@@ -7,7 +7,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Result};
 use mashedup_audio_engine::engine::AudioEngine;
@@ -171,6 +171,7 @@ impl HardwareManager {
                     std::collections::HashMap::new();
                 let mut hid_api: Option<hidapi::HidApi> = None;
                 let mut tick = 0u64;
+                let mut last_ui_emit = Instant::now() - Duration::from_millis(50);
 
                 loop {
                     tick = tick.wrapping_add(1);
@@ -295,12 +296,14 @@ impl HardwareManager {
                             }
                         }
 
-                        // 2. Push fresh telemetry to UI immediately on F1 input (no waiting for 16ms timer),
-                        // and update F1 LEDs whenever visual state changed!
+                        // 2. Push lightweight telemetry (without 128-slot waveforms) to UI at <=30 Hz
+                        //    during rapid fader/knob sweeps (audio engine already received commands at 250 Hz!),
+                        //    and update F1 LEDs whenever visual state changed!
                         let should_check_leds = any_input_dispatched || tick % 6 == 0 || force_led_keepalive;
                         if should_check_leds {
-                            let telemetry: EngineTelemetry = engine.telemetry();
-                            if any_input_dispatched {
+                            let telemetry: EngineTelemetry = engine.telemetry_light();
+                            if any_input_dispatched && last_ui_emit.elapsed() >= Duration::from_millis(32) {
+                                last_ui_emit = Instant::now();
                                 let _ = app.emit("mashedup://telemetry", &telemetry);
                             }
                             for (serial, _) in &serials {
@@ -318,8 +321,13 @@ impl HardwareManager {
                                 if let Some(unit) = unit_snap {
                                     let deck_snap = &telemetry.decks[unit.active_deck().index()];
                                     let quant_on = telemetry.quantize != QuantizeMode::Off;
-                                    let report =
-                                        build_f1_led_report(&unit, deck_snap, quant_on, blink_on);
+                                    let report = build_f1_led_report(
+                                        &unit,
+                                        deck_snap,
+                                        &telemetry.fx_units,
+                                        quant_on,
+                                        blink_on,
+                                    );
                                     let changed = last_led_reports
                                         .get(serial)
                                         .map(|prev| prev != &report)
@@ -433,6 +441,12 @@ fn dispatch_f1_event(
         F1Event::ColumnMuteToggle { deck, stem } => {
             engine.toggle_column_mute(deck, stem);
         }
+        F1Event::ColumnCycleColorFx { deck, stem } => {
+            let next = engine.telemetry_light().decks[deck.index()].columns[stem.index()]
+                .color_fx
+                .next();
+            engine.set_column_color_fx(deck, stem, next);
+        }
         F1Event::ColumnVolume { deck, stem, value } => {
             engine.set_column_volume(deck, stem, value)
         }
@@ -440,15 +454,39 @@ fn dispatch_f1_event(
             engine.set_column_filter(deck, stem, value)
         }
         F1Event::QuantToggle => {
-            let next = engine.telemetry().quantize.next();
+            let next = engine.telemetry_light().quantize.next();
             engine.set_quantize(next);
         }
         F1Event::SyncToggle { deck } => {
-            let cur = engine.telemetry().decks[deck.index()].sync;
+            let cur = engine.telemetry_light().decks[deck.index()].sync;
             engine.set_deck_sync(deck, !cur);
         }
         F1Event::SetMasterDeck { deck } => {
             engine.set_master_deck(deck);
+        }
+        F1Event::CycleColorFx { deck, columns } => {
+            let tel = engine.telemetry_light();
+            if columns {
+                let next = tel.decks[deck.index()].columns[0].color_fx.next();
+                for stem in mashedup_audio_engine::types::StemType::ALL {
+                    engine.set_column_color_fx(deck, stem, next);
+                }
+            } else {
+                let next = tel.decks[deck.index()].color_fx.next();
+                engine.set_deck_color_fx(deck, next);
+            }
+        }
+        F1Event::CycleFxBeatDiv { unit } => {
+            let tel = engine.telemetry_light();
+            if let Some(u) = tel.fx_units.get(unit) {
+                engine.set_fx_unit_beat_div(unit, u.beat_div.next());
+            }
+        }
+        F1Event::ToggleFxUnit { unit } => {
+            let tel = engine.telemetry_light();
+            if let Some(u) = tel.fx_units.get(unit) {
+                engine.set_fx_unit_enabled(unit, !u.enabled);
+            }
         }
         F1Event::CaptureScene => {
             let active = engine.capture_active_scene();
@@ -488,19 +526,25 @@ fn handle_midi_dispatch(
             MidiTarget::DeckVolume { deck } => engine.set_deck_volume(deck, value),
             MidiTarget::DeckTrim { deck } => engine.set_deck_trim(deck, value),
             MidiTarget::DeckEqLow { deck } => {
-                let d = &engine.telemetry().decks[deck.index()];
+                let d = &engine.telemetry_light().decks[deck.index()];
                 engine.set_deck_eq(deck, value, d.eq_mid, d.eq_high);
             }
             MidiTarget::DeckEqMid { deck } => {
-                let d = &engine.telemetry().decks[deck.index()];
+                let d = &engine.telemetry_light().decks[deck.index()];
                 engine.set_deck_eq(deck, d.eq_low, value, d.eq_high);
             }
             MidiTarget::DeckEqHigh { deck } => {
-                let d = &engine.telemetry().decks[deck.index()];
+                let d = &engine.telemetry_light().decks[deck.index()];
                 engine.set_deck_eq(deck, d.eq_low, d.eq_mid, value);
             }
             MidiTarget::DeckFilter { deck } => {
                 engine.set_deck_filter(deck, value * 2.0 - 1.0);
+            }
+            MidiTarget::DeckColorFxNext { deck } => {
+                if value > 0.0 {
+                    let next = engine.telemetry_light().decks[deck.index()].color_fx.next();
+                    engine.set_deck_color_fx(deck, next);
+                }
             }
             MidiTarget::DeckCue { deck } => {
                 if value > 0.0 {
@@ -518,13 +562,13 @@ fn handle_midi_dispatch(
             }
             MidiTarget::DeckSync { deck } => {
                 if value > 0.0 {
-                    let cur = engine.telemetry().decks[deck.index()].sync;
+                    let cur = engine.telemetry_light().decks[deck.index()].sync;
                     engine.set_deck_sync(deck, !cur);
                 }
             }
             MidiTarget::DeckKeySync { deck } => {
                 if value > 0.0 {
-                    let cur = engine.telemetry().decks[deck.index()].key_sync;
+                    let cur = engine.telemetry_light().decks[deck.index()].key_sync;
                     engine.set_deck_key_sync(deck, !cur);
                 }
             }
@@ -535,6 +579,33 @@ fn handle_midi_dispatch(
             MidiTarget::ColumnMute { deck, stem } => {
                 if value > 0.0 {
                     engine.toggle_column_mute(deck, stem);
+                }
+            }
+            MidiTarget::FxUnitToggle { unit } => {
+                if value > 0.0 {
+                    if let Some(u) = engine.telemetry_light().fx_units.get(unit) {
+                        engine.set_fx_unit_enabled(unit, !u.enabled);
+                    }
+                }
+            }
+            MidiTarget::FxUnitWet { unit } => {
+                engine.set_fx_unit_wet(unit, value);
+            }
+            MidiTarget::FxUnitParam { unit } => {
+                engine.set_fx_unit_param(unit, value);
+            }
+            MidiTarget::FxUnitKindNext { unit } => {
+                if value > 0.0 {
+                    if let Some(u) = engine.telemetry_light().fx_units.get(unit) {
+                        engine.set_fx_unit_kind(unit, u.kind.next());
+                    }
+                }
+            }
+            MidiTarget::FxUnitBeatDivNext { unit } => {
+                if value > 0.0 {
+                    if let Some(u) = engine.telemetry_light().fx_units.get(unit) {
+                        engine.set_fx_unit_beat_div(unit, u.beat_div.next());
+                    }
                 }
             }
             MidiTarget::MasterTempo => {

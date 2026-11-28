@@ -12,6 +12,7 @@ import {
   ChevronDown,
   ChevronRight,
   ChevronUp,
+  Cpu,
   Disc3,
   FileAudio,
   Headphones,
@@ -33,6 +34,7 @@ import {
   Trash2,
   Wand2,
   X,
+  Zap,
 } from "lucide-react";
 import { api, artworkUrl, isTauri } from "@/api";
 import { Fader } from "@/components/audio-ui/fader";
@@ -1324,6 +1326,33 @@ export const LibraryView: React.FC<LibraryViewProps> = React.memo(
       [onNotify]
     );
 
+    const handleUpgradeToStudioRow = useCallback(
+      async (row: LibraryRowDto) => {
+        try {
+          await api.enqueueIngest([row.file_path], true, { backendOverride: "local" });
+          onNotify(`Queued "${row.title}" for Studio RoFormer stem upgrade`);
+        } catch (e) {
+          onNotify(`Studio upgrade failed: ${String(e)}`);
+        }
+      },
+      [onNotify]
+    );
+
+    const handleQuickSplitMlxRow = useCallback(
+      async (row: LibraryRowDto) => {
+        try {
+          await api.enqueueIngest([row.file_path], false, {
+            backendOverride: "local_mlx_fast",
+            quickMode: true,
+          });
+          onNotify(`Queued "${row.title}" for MLX Fast 4-stem split (~4s)`);
+        } catch (e) {
+          onNotify(`MLX Fast split failed: ${String(e)}`);
+        }
+      },
+      [onNotify]
+    );
+
     const handleSelectRow = useCallback((filePath: string) => {
       setSelectedFilePath(filePath);
     }, []);
@@ -2383,6 +2412,12 @@ export const LibraryView: React.FC<LibraryViewProps> = React.memo(
                                 <RefreshCw className="text-zinc-300" />
                                 Re-separate Stems
                               </DropdownMenuItem>
+                              <DropdownMenuItem
+                                onClick={() => void handleUpgradeToStudioRow(row)}
+                              >
+                                <Cpu className="text-amber-400" />
+                                Upgrade to Studio Stems (RoFormer)
+                              </DropdownMenuItem>
                             </>
                           )}
                           <DropdownMenuSeparator />
@@ -2423,6 +2458,12 @@ export const LibraryView: React.FC<LibraryViewProps> = React.memo(
                               <Sparkles className="text-emerald-400" />
                             )}
                             {isError ? "Retry Stem Analysis" : "Analyze Stems"}
+                          </DropdownMenuItem>
+                          <DropdownMenuItem
+                            onClick={() => void handleQuickSplitMlxRow(row)}
+                          >
+                            <Zap className="text-emerald-400" />
+                            Quick Split (MLX Fast · ~4s)
                           </DropdownMenuItem>
                           <DropdownMenuItem
                             onClick={() => handleToggleRowPreview(row)}

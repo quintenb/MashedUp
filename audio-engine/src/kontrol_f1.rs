@@ -12,7 +12,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::types::{DeckId, DeckSnapshot, SlotState, StemType};
+use crate::types::{ColorFxKind, DeckId, DeckSnapshot, FxUnitSnapshot, SlotState, StemType};
 
 pub const NI_VENDOR_ID: u16 = 0x17CC;
 pub const KONTROL_F1_PRODUCT_ID: u16 = 0x1120;
@@ -101,6 +101,12 @@ pub enum F1Event {
         deck: DeckId,
         stem: StemType,
     },
+    /// Shift + Stop/Mute button cycles that stem column's Color FX mode
+    /// (`Filter -> Space -> DubEcho -> Crush -> Jet`).
+    ColumnCycleColorFx {
+        deck: DeckId,
+        stem: StemType,
+    },
     /// 4 Vertical Faders (`0.0..=1.0`).
     ColumnVolume {
         deck: DeckId,
@@ -129,6 +135,19 @@ pub enum F1Event {
     /// Shift + Sync (printed "MASTER" on Kontrol F1 faceplate) promotes active deck to Master.
     SetMasterDeck {
         deck: DeckId,
+    },
+    /// `Type` button cycles active deck's Color FX (`Shift + Type` cycles all 4 stem columns' Color FX).
+    CycleColorFx {
+        deck: DeckId,
+        columns: bool,
+    },
+    /// `Size` button cycles FX 1 Beat Division (`Shift + Size` cycles FX 2 Beat Division).
+    CycleFxBeatDiv {
+        unit: usize,
+    },
+    /// `Reverse` button (without Shift) toggles FX 1 On/Off.
+    ToggleFxUnit {
+        unit: usize,
     },
     CaptureScene,
 }
@@ -244,6 +263,26 @@ impl F1InputDecoder {
             events.push(F1Event::DeckToggled {
                 deck: unit.active_deck(),
             });
+        } else if !unit.shift_held && pressed(2, 0x40) {
+            // Plain Reverse button toggles the active deck's Beat FX On/Off
+            events.push(F1Event::ToggleFxUnit {
+                unit: unit.active_deck().index(),
+            });
+        }
+
+        // Type button (report[3] bit 5 = 0x20): cycle Deck Color FX (Shift + Type: cycle stem column Color FX)
+        if pressed(2, 0x20) {
+            events.push(F1Event::CycleColorFx {
+                deck: unit.active_deck(),
+                columns: unit.shift_held,
+            });
+        }
+
+        // Size button (report[3] bit 4 = 0x10): cycle active deck's Beat FX beat division
+        if pressed(2, 0x10) {
+            events.push(F1Event::CycleFxBeatDiv {
+                unit: unit.active_deck().index(),
+            });
         }
 
         // Browse encoder rotation switches Bank 1 <-> Bank 2
@@ -303,14 +342,22 @@ impl F1InputDecoder {
         }
 
         // 4 Bottom Stop/Mute buttons (report[4] bits 7..4 -> columns 0..3)
+        // Plain press toggles column mute; Shift + Stop cycles that lane's Color FX mode.
         for col in 0..4usize {
             let mask = 1u8 << (7 - col);
             if pressed(3, mask) {
                 if let Some(stem) = StemType::from_index(col) {
-                    events.push(F1Event::ColumnMuteToggle {
-                        deck: unit.active_deck(),
-                        stem,
-                    });
+                    if unit.shift_held {
+                        events.push(F1Event::ColumnCycleColorFx {
+                            deck: unit.active_deck(),
+                            stem,
+                        });
+                    } else {
+                        events.push(F1Event::ColumnMuteToggle {
+                            deck: unit.active_deck(),
+                            stem,
+                        });
+                    }
                 }
             }
         }
@@ -400,6 +447,7 @@ pub const fn stem_led_rgb(stem: StemType) -> (u8, u8, u8) {
 pub fn build_f1_led_report(
     unit: &KontrolF1UnitState,
     deck: &DeckSnapshot,
+    fx_units: &[FxUnitSnapshot; 4],
     quantize_active: bool,
     blink_on: bool,
 ) -> [u8; 81] {
@@ -417,10 +465,17 @@ pub fn build_f1_led_report(
     out[9..17].copy_from_slice(&left_digit);
 
     // Bytes 17..25: Control button LEDs (Browse, Size, Type, Reverse, Shift, Capture, Quant, Sync)
+    let any_col_fx = deck.columns.iter().any(|c| c.color_fx != ColorFxKind::Filter);
+    let type_lit = if unit.shift_held {
+        any_col_fx
+    } else {
+        deck.color_fx != ColorFxKind::Filter
+    };
+    let fx_on = fx_units[unit.active_deck().index()].enabled;
     out[17] = if unit.secondary_active { 0x7F } else { 0x14 }; // Browse (lit bright on Deck C/D)
-    out[18] = 0x00; // Size
-    out[19] = 0x00; // Type
-    out[20] = 0x00; // Reverse
+    out[18] = if fx_on { 0x7F } else { 0x10 }; // Size (Deck Beat FX division)
+    out[19] = if type_lit { 0x7F } else { 0x10 }; // Type (Color FX mode)
+    out[20] = if fx_on { 0x7F } else { 0x10 }; // Reverse (Deck Beat FX toggle)
     out[21] = if unit.shift_held { 0x7F } else { 0x08 }; // Shift
     out[22] = 0x18; // Capture ready dim glow
     out[23] = if quantize_active { 0x7F } else { 0x10 }; // Quant
@@ -478,14 +533,22 @@ pub fn build_f1_led_report(
     // col 3 [Vocals] = 73..75, col 2 [Melody] = 75..77, col 1 [Bass] = 77..79, col 0 [Drums] = 79..81)
     for col in 0..4usize {
         let off = 73 + (3 - col) * 2;
-        let muted = deck.columns[col].muted;
-        let active = deck.columns[col].active_slot.is_some();
-        let brightness = if muted {
-            0x7F
-        } else if active {
-            0x18
+        let brightness = if unit.shift_held {
+            if deck.columns[col].color_fx != ColorFxKind::Filter {
+                0x7F
+            } else {
+                0x18
+            }
         } else {
-            0x00
+            let muted = deck.columns[col].muted;
+            let active = deck.columns[col].active_slot.is_some();
+            if muted {
+                0x7F
+            } else if active {
+                0x18
+            } else {
+                0x00
+            }
         };
         out[off] = brightness;
         out[off + 1] = brightness;
@@ -528,6 +591,7 @@ mod tests {
                 stem_type: stem,
                 volume: 0.9,
                 filter: 0.0,
+                color_fx: ColorFxKind::Filter,
                 muted: false,
                 cue: false,
                 active_slot: Some(0),
@@ -545,6 +609,7 @@ mod tests {
             eq_mid: 0.5,
             eq_high: 0.5,
             filter: 0.0,
+            color_fx: ColorFxKind::Filter,
             cue: false,
             is_master: id == DeckId::A,
             bpm: 124.0,
@@ -640,9 +705,10 @@ mod tests {
         let unit = KontrolF1UnitState::new("F1-SN001".into(), F1DeckPair::AC);
         let mut deck = dummy_deck(DeckId::A);
         deck.columns[0].muted = true; // Mute Drums (col 0 -> bytes 79..81!)
+        let fx_units: [FxUnitSnapshot; 4] = std::array::from_fn(FxUnitSnapshot::default_unit);
 
-        let r_on = build_f1_led_report(&unit, &deck, true, true);
-        let r_off = build_f1_led_report(&unit, &deck, true, false);
+        let r_on = build_f1_led_report(&unit, &deck, &fx_units, true, true);
+        let r_off = build_f1_led_report(&unit, &deck, &fx_units, true, false);
 
         assert_eq!(r_on[0], 0x80);
         // Right digit (bytes 1..9) = '1' (no dot, segments c & b at offsets 3 & 4)
@@ -711,12 +777,82 @@ mod tests {
         let mut deck_a = dummy_deck(DeckId::A); // is_master = true, sync = false
         let mut unit_ac = KontrolF1UnitState::new("F1-SN001".into(), F1DeckPair::AC);
         unit_ac.shift_held = true;
-        let r_master = build_f1_led_report(&unit_ac, &deck_a, false, false);
+        let fx_units: [FxUnitSnapshot; 4] = std::array::from_fn(FxUnitSnapshot::default_unit);
+        let r_master = build_f1_led_report(&unit_ac, &deck_a, &fx_units, false, false);
         assert_eq!(r_master[24], 0x7F);
 
         deck_a.is_master = false;
         deck_a.sync = true;
-        let r_non_master = build_f1_led_report(&unit_ac, &deck_a, false, false);
+        let r_non_master = build_f1_led_report(&unit_ac, &deck_a, &fx_units, false, false);
         assert_eq!(r_non_master[24], 0x10);
+    }
+
+    #[test]
+    fn f1_shift_stop_cycles_lane_color_fx_and_updates_stop_leds() {
+        let mut unit = KontrolF1UnitState::new("F1-SN001".into(), F1DeckPair::AC);
+        let mut dec = F1InputDecoder::default();
+
+        // Plain Stop col 2 (Melody = report[4] bit 5 = 0x20) -> ColumnMuteToggle only
+        let mut rep = [0u8; 22];
+        rep[0] = 0x01;
+        rep[4] = 0x20;
+        let ev_mute = dec.decode(&rep, &mut unit);
+        assert!(ev_mute.contains(&F1Event::ColumnMuteToggle {
+            deck: DeckId::A,
+            stem: StemType::Melody,
+        }));
+        assert!(!ev_mute
+            .iter()
+            .any(|e| matches!(e, F1Event::ColumnCycleColorFx { .. })));
+
+        // Release Stop, hold Shift
+        rep[3] = 0x80; // Shift
+        rep[4] = 0x00;
+        let _ = dec.decode(&rep, &mut unit);
+        assert!(unit.shift_held);
+
+        // Press Stop col 2 (Melody) while Shift is held -> ColumnCycleColorFx on Deck A Melody
+        rep[4] = 0x20;
+        let ev_fx_melody = dec.decode(&rep, &mut unit);
+        assert!(ev_fx_melody.contains(&F1Event::ColumnCycleColorFx {
+            deck: DeckId::A,
+            stem: StemType::Melody,
+        }));
+        assert!(!ev_fx_melody
+            .iter()
+            .any(|e| matches!(e, F1Event::ColumnMuteToggle { .. })));
+
+        // Switch active deck to C, release Stop, then Shift + Stop col 3 (Vocals = 0x10)
+        unit.toggle_deck();
+        rep[4] = 0x00;
+        let _ = dec.decode(&rep, &mut unit);
+        rep[4] = 0x10;
+        let ev_fx_vocals = dec.decode(&rep, &mut unit);
+        assert!(ev_fx_vocals.contains(&F1Event::ColumnCycleColorFx {
+            deck: DeckId::C,
+            stem: StemType::Vocals,
+        }));
+
+        // LED check: while Shift is held, Stop button LEDs show non-default Color FX per lane
+        let mut deck_c = dummy_deck(DeckId::C);
+        deck_c.columns[0].muted = true; // Drums muted, default Filter
+        deck_c.columns[2].color_fx = ColorFxKind::DubEcho; // Melody non-default Color FX
+        let fx_units: [FxUnitSnapshot; 4] = std::array::from_fn(FxUnitSnapshot::default_unit);
+
+        let r_shift = build_f1_led_report(&unit, &deck_c, &fx_units, false, false);
+        // Col 2 (Melody) is bytes 75..77 -> bright because DubEcho != Filter
+        assert_eq!(r_shift[75], 0x7F);
+        assert_eq!(r_shift[76], 0x7F);
+        // Col 0 (Drums) is bytes 79..81 -> dim because Filter (even though muted)
+        assert_eq!(r_shift[79], 0x18);
+        assert_eq!(r_shift[80], 0x18);
+
+        // Releasing Shift restores mute LED display
+        unit.shift_held = false;
+        let r_plain = build_f1_led_report(&unit, &deck_c, &fx_units, false, false);
+        assert_eq!(r_plain[79], 0x7F);
+        assert_eq!(r_plain[80], 0x7F);
+        assert_eq!(r_plain[75], 0x18);
+        assert_eq!(r_plain[76], 0x18);
     }
 }

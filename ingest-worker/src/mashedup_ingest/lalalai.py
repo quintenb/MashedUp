@@ -180,9 +180,17 @@ def resolve_stem_config(
     else:
         musicai_workflow = DEFAULT_MUSICAI_WORKFLOW
 
+    if base.vocal_restore_explicit:
+        vocal_restore = base.vocal_restore
+    elif "local_apollo_restore" in saved:
+        vocal_restore = "apollo_lew" if bool(saved["local_apollo_restore"]) else "none"
+    else:
+        vocal_restore = base.vocal_restore
+
     return replace(
         base,
         backend=backend,
+        vocal_restore=vocal_restore,
         lalalai_api_key=api_key,
         lalalai_base_url=(base.lalalai_base_url or DEFAULT_LALALAI_BASE_URL).rstrip("/"),
         lalalai_splitter=splitter,

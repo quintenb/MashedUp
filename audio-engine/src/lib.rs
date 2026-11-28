@@ -8,6 +8,7 @@ pub mod kontrol_f1;
 pub mod midi;
 pub mod quantizer;
 pub mod recorder;
+pub mod rt_pool;
 pub mod types;
 pub mod voice;
 pub mod warp;

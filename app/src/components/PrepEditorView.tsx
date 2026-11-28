@@ -75,6 +75,7 @@ import {
   partitionTracksByAnalysis,
 } from "@/lib/tracks";
 import { cn } from "@/lib/utils";
+import { SlotWaveform } from "./SlotWaveform";
 import {
   STEM_META,
   STEM_TYPES,
@@ -233,7 +234,111 @@ const MIN_ZOOM = 1;
 const MAX_ZOOM = 32;
 const ZOOM_PRESETS = [1, 2, 4, 8, 16, 32] as const;
 const HI_RES_WAVEFORM_BINS = 8192;
+const PREP_CARD_WAVEFORM_BINS = 96;
 const CENTER_PLAYHEAD_STORAGE_KEY = "mashedup.prepCenterPlayhead";
+
+interface LoopCardVisual {
+  peaks?: number[];
+  startSec: number;
+  endSec: number;
+}
+
+function getBeatTimeSec(beatTimes: number[], beatIdx: number, fallbackBpm = 120): number {
+  if (beatTimes.length === 0) {
+    return beatIdx * (60 / Math.max(40, fallbackBpm));
+  }
+  if (beatIdx < beatTimes.length) {
+    return beatTimes[Math.max(0, beatIdx)];
+  }
+  const last = beatTimes[beatTimes.length - 1];
+  const step =
+    beatTimes.length >= 2
+      ? (last - beatTimes[0]) / Math.max(1, beatTimes.length - 1)
+      : 60 / Math.max(40, fallbackBpm);
+  return last + (beatIdx - (beatTimes.length - 1)) * step;
+}
+
+/**
+ * Slice a `0..=255` waveform peak envelope for a Prep loop card directly from the loaded
+ * 4-stem track waveforms, combining any active multi-stem tracks cleanly.
+ */
+function extractLoopCardVisual(
+  waveforms: StemWaveformsDto | null,
+  beatTimes: number[],
+  durationSec: number,
+  loop: LoopDto,
+  fallbackBpm = 120,
+  numBins = PREP_CARD_WAVEFORM_BINS
+): LoopCardVisual {
+  const startSec = Math.max(
+    0,
+    getBeatTimeSec(beatTimes, loop.start_beat, fallbackBpm) - (loop.pickup_ms ?? 0) / 1000
+  );
+  const rawEndSec = getBeatTimeSec(beatTimes, loop.end_beat, fallbackBpm);
+  const endSec = Math.min(Math.max(durationSec, rawEndSec), Math.max(startSec + 0.05, rawEndSec));
+
+  if (!waveforms || durationSec <= 0 || numBins <= 0) {
+    return { peaks: undefined, startSec, endSec };
+  }
+
+  const activeStems = canonicalizeActiveStems(loop.stem_type, loop.active_stems);
+  const stemArrays = activeStems
+    .map((st) => waveforms[st])
+    .filter((arr): arr is number[] => Array.isArray(arr) && arr.length > 0);
+  if (stemArrays.length === 0) {
+    return { peaks: undefined, startSec, endSec };
+  }
+
+  const spanSec = endSec - startSec;
+  if (spanSec <= 0.01) {
+    return { peaks: undefined, startSec, endSec };
+  }
+
+  const raw = new Array<number>(numBins);
+  let maxPeak = 0;
+
+  for (let i = 0; i < numBins; i++) {
+    const t0 = startSec + (i / numBins) * spanSec;
+    const t1 = startSec + ((i + 1) / numBins) * spanSec;
+    let binPeak = 0;
+
+    for (let s = 0; s < stemArrays.length; s++) {
+      const arr = stemArrays[s];
+      const n = arr.length;
+      const f0 = (t0 / durationSec) * n;
+      const f1 = (t1 / durationSec) * n;
+      const b0 = Math.max(0, Math.min(n - 1, Math.floor(f0)));
+      const b1 = Math.max(b0 + 1, Math.min(n, Math.ceil(f1)));
+
+      let stemMax = 0;
+      if (b1 - b0 === 1 && b0 + 1 < n && f1 - f0 < 1) {
+        const mid = (f0 + f1) * 0.5;
+        const lo = Math.max(0, Math.min(n - 1, Math.floor(mid)));
+        const hi = Math.min(n - 1, lo + 1);
+        const frac = mid - lo;
+        stemMax = arr[lo] * (1 - frac) + arr[hi] * frac;
+      } else {
+        for (let b = b0; b < b1; b++) {
+          if (arr[b] > stemMax) stemMax = arr[b];
+        }
+      }
+      if (stemMax > binPeak) binPeak = stemMax;
+    }
+
+    raw[i] = binPeak;
+    if (binPeak > maxPeak) maxPeak = binPeak;
+  }
+
+  if (maxPeak <= 0.002) {
+    return { peaks: new Array<number>(numBins).fill(0), startSec, endSec };
+  }
+
+  const gain = Math.min(3.5, 1.0 / Math.max(maxPeak, 0.28));
+  for (let i = 0; i < numBins; i++) {
+    raw[i] = Math.round(Math.max(0, Math.min(1, raw[i] * gain)) * 255);
+  }
+  return { peaks: raw, startSec, endSec };
+}
 
 function readInitialCenterPlayhead(): boolean {
   try {
@@ -733,6 +838,20 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
       [detail, cuePreviewLoopId]
     );
     activeAuditionLoopRef.current = activeAuditionLoop;
+
+    // Precompute compact waveform envelopes & time bounds for every Prep loop card
+    const loopCardVisuals = useMemo(() => {
+      const map = new Map<string, LoopCardVisual>();
+      if (!detail) return map;
+      const fallbackBpm = detail.track.avg_bpm ?? 120;
+      for (const lp of detail.loops) {
+        map.set(
+          lp.id,
+          extractLoopCardVisual(waveforms, detail.beat_times, trackDurationSec, lp, fallbackBpm)
+        );
+      }
+      return map;
+    }, [detail, waveforms, trackDurationSec]);
 
     // Sync local label input draft & waveform stem checkboxes whenever the selected loop changes
     const selectedLoopActiveStemsKey = selectedLoop
@@ -5265,6 +5384,31 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
                                       );
                                     })()}
                                   </div>
+                                  {(() => {
+                                    const vis = loopCardVisuals.get(lp.id);
+                                    const beatCount = Math.max(
+                                      1,
+                                      lp.end_beat - lp.start_beat || lp.bar_count * 4
+                                    );
+                                    const prepMode = isPlaying
+                                      ? "loop"
+                                      : !cuePreviewLoopId && isTrackPlaying
+                                        ? "track"
+                                        : null;
+                                    return (
+                                      <SlotWaveform
+                                        peaks={vis?.peaks}
+                                        totalBeats={beatCount}
+                                        playing={isPlaying}
+                                        color={meta.color}
+                                        energyScore={lp.energy_score}
+                                        prepPlayheadMode={prepMode}
+                                        prepStartSec={vis?.startSec ?? 0}
+                                        prepEndSec={vis?.endSec ?? trackDurationSec}
+                                        className="mt-0.5"
+                                      />
+                                    );
+                                  })()}
                                 </div>
                               </div>
                             );
@@ -5288,6 +5432,12 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
             const isSelected = draggedLoop.id === selectedLoopId;
             const isPlaying = cuePreviewLoopId === draggedLoop.id;
             const isLoading = pendingAuditionId === draggedLoop.id && !isPlaying;
+            const dragMeta = STEM_META[draggedLoop.stem_type];
+            const dragVis = loopCardVisuals.get(draggedLoop.id);
+            const dragBeats = Math.max(
+              1,
+              draggedLoop.end_beat - draggedLoop.start_beat || draggedLoop.bar_count * 4
+            );
             const x =
               slotDrag.cardLeft +
               Math.max(-24, Math.min(24, (slotDrag.pointerX - slotDrag.startX) * 0.25));
@@ -5341,6 +5491,17 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
                     ) · E {Math.round(draggedLoop.energy_score * 100)}% · Seam{" "}
                     {Math.round(draggedLoop.seam_score * 100)}%
                   </div>
+                  <SlotWaveform
+                    peaks={dragVis?.peaks}
+                    totalBeats={dragBeats}
+                    playing={isPlaying}
+                    color={dragMeta.color}
+                    energyScore={draggedLoop.energy_score}
+                    prepPlayheadMode={isPlaying ? "loop" : null}
+                    prepStartSec={dragVis?.startSec ?? 0}
+                    prepEndSec={dragVis?.endSec ?? trackDurationSec}
+                    className="mt-0.5"
+                  />
                 </div>
               </div>
             );

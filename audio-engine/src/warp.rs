@@ -16,13 +16,15 @@ use std::sync::Arc;
 use signalsmith_stretch::Stretch;
 
 use crate::decoder::StereoBuffer;
-use crate::types::{BeatGridData, WarpMode};
+use crate::types::{BeatGridData, StemType, WarpMode};
 
 const MAX_SCRATCH_FRAMES: usize = 8192;
+const MODE_XFADE_FRAMES: usize = 128;
 
 /// Active loop geometry + beatgrid warp engine backed by `Signalsmith Stretch`.
 pub struct LoopWarper {
     stretch: Stretch,
+    use_cheaper_preset: bool,
     output_sample_rate: f64,
     buffer: Option<Arc<StereoBuffer>>,
     beatgrid: Option<Arc<BeatGridData>>,
@@ -35,6 +37,10 @@ pub struct LoopWarper {
     /// Bypass Signalsmith Stretch and play raw samples at native speed & original pitch
     /// (used by Prep Editor sample auditioning so loops match whole-track playback 1:1).
     native_playback: bool,
+    /// Tracks whether `stretch` is currently primed & active (false when running in 1:1 bypass).
+    stretch_active: bool,
+    /// True once at least one block has been rendered since trigger (controls mode-switch crossfade).
+    has_rendered: bool,
 
     /// Current read cursor in source audio frames.
     read_pos_frames: f64,
@@ -47,6 +53,7 @@ pub struct LoopWarper {
     /// Pre-allocated scratch buffers so CoreAudio callback NEVER allocates!
     in_scratch: Vec<f32>,
     out_scratch: Vec<f32>,
+    xfade_scratch: Vec<f32>,
     /// Micro raised-cosine fade-in (~5ms) on trigger so sample start NEVER produces a tick/pop.
     fade_in_pos: usize,
     fade_in_frames: usize,
@@ -54,12 +61,26 @@ pub struct LoopWarper {
 
 impl LoopWarper {
     pub fn new(output_sample_rate: u32) -> Self {
+        Self::new_with_preset(output_sample_rate, false)
+    }
+
+    /// Create a warper tuned for `stem`:
+    /// - Drums use Signalsmith's 2.5×-overlap `preset_cheaper` (tighter transients & ~40% less CPU).
+    /// - Bass, Melody, and Vocals use the full 4×-overlap `preset_default` for phase coherence.
+    pub fn new_for_stem(stem: StemType, output_sample_rate: u32) -> Self {
+        Self::new_with_preset(output_sample_rate, matches!(stem, StemType::Drums))
+    }
+
+    fn new_with_preset(output_sample_rate: u32, use_cheaper_preset: bool) -> Self {
         let sr = output_sample_rate.max(8000);
-        // Use Signalsmith's full-quality default preset (4x STFT overlap vs 2.5x in `preset_cheaper`)
-        // for cleaner vocal phase coherence and tighter low-end bass definition.
-        let stretch = Stretch::preset_default(2, sr);
+        let stretch = if use_cheaper_preset {
+            Stretch::preset_cheaper(2, sr)
+        } else {
+            Stretch::preset_default(2, sr)
+        };
         Self {
             stretch,
+            use_cheaper_preset,
             output_sample_rate: sr as f64,
             buffer: None,
             beatgrid: None,
@@ -70,11 +91,14 @@ impl LoopWarper {
             preserve_formants: false,
             semitones: 0,
             native_playback: false,
+            stretch_active: false,
+            has_rendered: false,
             read_pos_frames: 0.0,
             frac_in_frames: 0.0,
             loop_beat_pos: 0.0,
             in_scratch: vec![0.0; MAX_SCRATCH_FRAMES * 2],
             out_scratch: vec![0.0; MAX_SCRATCH_FRAMES * 2],
+            xfade_scratch: vec![0.0; MODE_XFADE_FRAMES * 2],
             fade_in_pos: 0,
             fade_in_frames: ((sr as f64) * 0.005).round().max(32.0) as usize,
         }
@@ -84,26 +108,40 @@ impl LoopWarper {
         let sr = sr.max(8000);
         if (sr as f64 - self.output_sample_rate).abs() > 1.0 {
             self.output_sample_rate = sr as f64;
-            self.stretch = Stretch::preset_default(2, sr);
+            self.stretch = if self.use_cheaper_preset {
+                Stretch::preset_cheaper(2, sr)
+            } else {
+                Stretch::preset_default(2, sr)
+            };
             self.fade_in_frames = ((sr as f64) * 0.005).round().max(32.0) as usize;
             self.fade_in_pos = 0;
             self.apply_pitch_settings();
-            if self.buffer.is_some() && !self.native_playback {
-                let latency_in = self.stretch.input_latency().min(MAX_SCRATCH_FRAMES);
-                if latency_in > 0 {
-                    self.fill_preroll_chunk(self.read_pos_frames, latency_in);
-                    self.stretch.seek(&self.in_scratch[..latency_in * 2], 1.0);
-                }
-                let latency_out = self.stretch.output_latency().min(MAX_SCRATCH_FRAMES);
-                if latency_out > 0 {
-                    self.fill_source_chunk(latency_out);
-                    self.stretch.process(
-                        &self.in_scratch[..latency_out * 2],
-                        &mut self.out_scratch[..latency_out * 2],
-                    );
-                }
+            if self.buffer.is_some() && !self.native_playback && self.stretch_active {
+                self.prime_stretch_at_pos(self.read_pos_frames);
             }
         }
+    }
+
+    fn prime_stretch_at_pos(&mut self, anchor_frame: f64) {
+        self.stretch.reset();
+        self.apply_pitch_settings();
+        self.read_pos_frames = anchor_frame;
+        self.frac_in_frames = 0.0;
+
+        let latency_in = self.stretch.input_latency().min(MAX_SCRATCH_FRAMES);
+        if latency_in > 0 {
+            self.fill_preroll_chunk(anchor_frame, latency_in);
+            self.stretch.seek(&self.in_scratch[..latency_in * 2], 1.0);
+        }
+        let latency_out = self.stretch.output_latency().min(MAX_SCRATCH_FRAMES);
+        if latency_out > 0 {
+            self.fill_source_chunk(latency_out);
+            self.stretch.process(
+                &self.in_scratch[..latency_out * 2],
+                &mut self.out_scratch[..latency_out * 2],
+            );
+        }
+        self.stretch_active = true;
     }
 
     /// Configure this warper for a loop and return the previous `Arc<StereoBuffer>` (if any)
@@ -154,22 +192,13 @@ impl LoopWarper {
         };
 
         self.fade_in_pos = 0;
+        self.stretch_active = false;
+        self.has_rendered = false;
 
-        // Prime Signalsmith Stretch with pre-roll BEFORE `trigger_sec` (windowed smoothly from 0.0)
-        // so Beat 1 is NOT skipped and the FFT window sees zero step-edge transient!
-        let latency_in = self.stretch.input_latency().min(MAX_SCRATCH_FRAMES);
-        if latency_in > 0 {
-            self.fill_preroll_chunk(trigger_sec * src_sr, latency_in);
-            self.stretch.seek(&self.in_scratch[..latency_in * 2], 1.0);
-        }
-        // Flush output latency starting at `trigger_sec` so audio emerges immediately on Beat 1
-        let latency_out = self.stretch.output_latency().min(MAX_SCRATCH_FRAMES);
-        if latency_out > 0 {
-            self.fill_source_chunk(latency_out);
-            self.stretch.process(
-                &self.in_scratch[..latency_out * 2],
-                &mut self.out_scratch[..latency_out * 2],
-            );
+        // Defer Signalsmith priming until the first `render()` so 1:1 native-BPM unshifted stems
+        // bypass STFT completely with zero priming overhead!
+        if self.semitones != 0 {
+            self.prime_stretch_at_pos(trigger_sec * src_sr);
         }
 
         (prev, prev_grid)
@@ -216,6 +245,8 @@ impl LoopWarper {
             0.0
         };
         self.fade_in_pos = 0;
+        self.stretch_active = false;
+        self.has_rendered = false;
 
         (prev, prev_grid)
     }
@@ -234,6 +265,8 @@ impl LoopWarper {
 
     pub fn stop(&mut self) {
         self.frac_in_frames = 0.0;
+        self.stretch_active = false;
+        self.has_rendered = false;
         self.stretch.reset();
     }
 
@@ -305,15 +338,87 @@ impl LoopWarper {
         let tempo_ratio = (master_bpm / local_bpm).clamp(0.4, 2.5);
         let sr_ratio = src_sr / self.output_sample_rate;
 
-        let exact_in = out_frames as f64 * tempo_ratio * sr_ratio + self.frac_in_frames;
-        let in_frames = (exact_in.floor() as usize).clamp(1, MAX_SCRATCH_FRAMES);
-        self.frac_in_frames = (exact_in - in_frames as f64).clamp(0.0, 1.0);
+        // Zero-STFT fast bypass when playing at exact native tempo & 0 semitones!
+        let can_bypass = self.semitones == 0 && (tempo_ratio - 1.0).abs() < 0.0005;
 
-        self.fill_source_chunk(in_frames);
-        self.stretch.process(
-            &self.in_scratch[..in_frames * 2],
-            &mut self.out_scratch[..out_frames * 2],
-        );
+        if can_bypass {
+            let xfade_n = if self.has_rendered && self.stretch_active {
+                let n = out_frames.min(MODE_XFADE_FRAMES);
+                // Render a brief stretch tail to crossfade seamlessly into dry bypass
+                let tail_in = ((n as f64 * tempo_ratio * sr_ratio).round() as usize)
+                    .clamp(1, MAX_SCRATCH_FRAMES);
+                let saved_pos = self.read_pos_frames;
+                self.fill_source_chunk(tail_in);
+                self.stretch.process(
+                    &self.in_scratch[..tail_in * 2],
+                    &mut self.xfade_scratch[..n * 2],
+                );
+                // Rewind read cursor back to the output-aligned position before dry read
+                let out_lat = self.stretch.output_latency() as f64;
+                self.read_pos_frames = self.wrap_loop_pos(saved_pos - out_lat);
+                self.stretch_active = false;
+                self.stretch.reset();
+                n
+            } else {
+                0
+            };
+
+            self.render_direct_into_out(out_frames, sr_ratio);
+
+            if xfade_n > 0 {
+                let denom = xfade_n as f32;
+                for i in 0..xfade_n {
+                    let t = i as f32 / denom;
+                    let fade_out = (t * FRAC_PI_2).cos();
+                    let fade_in = (t * FRAC_PI_2).sin();
+                    self.out_scratch[i * 2] =
+                        self.xfade_scratch[i * 2] * fade_out + self.out_scratch[i * 2] * fade_in;
+                    self.out_scratch[i * 2 + 1] = self.xfade_scratch[i * 2 + 1] * fade_out
+                        + self.out_scratch[i * 2 + 1] * fade_in;
+                }
+            }
+        } else {
+            let xfade_n = if !self.stretch_active {
+                let n = if self.has_rendered {
+                    let n = out_frames.min(MODE_XFADE_FRAMES);
+                    let saved_pos = self.read_pos_frames;
+                    self.render_direct_into_xfade(n, sr_ratio);
+                    self.read_pos_frames = saved_pos;
+                    n
+                } else {
+                    0
+                };
+                self.prime_stretch_at_pos(self.read_pos_frames);
+                n
+            } else {
+                0
+            };
+
+            let exact_in = out_frames as f64 * tempo_ratio * sr_ratio + self.frac_in_frames;
+            let in_frames = (exact_in.floor() as usize).clamp(1, MAX_SCRATCH_FRAMES);
+            self.frac_in_frames = (exact_in - in_frames as f64).clamp(0.0, 1.0);
+
+            self.fill_source_chunk(in_frames);
+            self.stretch.process(
+                &self.in_scratch[..in_frames * 2],
+                &mut self.out_scratch[..out_frames * 2],
+            );
+
+            if xfade_n > 0 {
+                let denom = xfade_n as f32;
+                for i in 0..xfade_n {
+                    let t = i as f32 / denom;
+                    let fade_out = (t * FRAC_PI_2).cos();
+                    let fade_in = (t * FRAC_PI_2).sin();
+                    self.out_scratch[i * 2] =
+                        self.xfade_scratch[i * 2] * fade_out + self.out_scratch[i * 2] * fade_in;
+                    self.out_scratch[i * 2 + 1] = self.xfade_scratch[i * 2 + 1] * fade_out
+                        + self.out_scratch[i * 2 + 1] * fade_in;
+                }
+            }
+        }
+
+        self.has_rendered = true;
 
         // Apply smooth 5ms raised-cosine micro fade-in on loop start to eliminate any startup tick
         if self.fade_in_pos < self.fade_in_frames {
@@ -339,6 +444,59 @@ impl LoopWarper {
         if self.loop_beat_pos >= loop_beats {
             self.loop_beat_pos %= loop_beats;
         }
+    }
+
+    /// Wrap an arbitrary source frame position cleanly inside the loop boundaries.
+    fn wrap_loop_pos(&self, pos: f64) -> f64 {
+        let Some(buf) = &self.buffer else {
+            return pos.max(0.0);
+        };
+        let src_sr = buf.sample_rate.max(1) as f64;
+        let max_frame = buf.num_frames().saturating_sub(1) as f64;
+        if max_frame <= 1.0 {
+            return 0.0;
+        }
+        let start_f = (self.loop_start_sec() * src_sr).clamp(0.0, max_frame - 1.0);
+        let end_f = (self.loop_end_sec() * src_sr).clamp(start_f + 64.0, max_frame);
+        let loop_len = (end_f - start_f).max(64.0);
+        if pos < start_f {
+            let back = (start_f - pos) % loop_len;
+            (end_f - back).clamp(start_f, max_frame)
+        } else if pos >= end_f {
+            start_f + ((pos - end_f) % loop_len)
+        } else {
+            pos
+        }
+    }
+
+    /// Direct zero-STFT playback chunk into `self.out_scratch`.
+    fn render_direct_into_out(&mut self, out_frames: usize, step: f64) {
+        let start_sec = self.loop_start_sec();
+        let end_sec = self.loop_end_sec();
+        render_direct_chunk_raw(
+            self.buffer.as_deref(),
+            start_sec,
+            end_sec,
+            &mut self.read_pos_frames,
+            out_frames,
+            step,
+            &mut self.out_scratch,
+        );
+    }
+
+    /// Direct zero-STFT playback chunk into `self.xfade_scratch`.
+    fn render_direct_into_xfade(&mut self, out_frames: usize, step: f64) {
+        let start_sec = self.loop_start_sec();
+        let end_sec = self.loop_end_sec();
+        render_direct_chunk_raw(
+            self.buffer.as_deref(),
+            start_sec,
+            end_sec,
+            &mut self.read_pos_frames,
+            out_frames,
+            step,
+            &mut self.xfade_scratch,
+        );
     }
 
     /// Render `out_frames` at original tempo & pitch directly from the stereo buffer with
@@ -516,6 +674,56 @@ impl LoopWarper {
             if self.read_pos_frames >= end_f {
                 self.read_pos_frames = start_f + (self.read_pos_frames - end_f);
             }
+        }
+    }
+}
+
+/// Direct zero-STFT playback chunk with linear SRC and 6ms equal-power loop wrap crossfade.
+fn render_direct_chunk_raw(
+    buffer: Option<&StereoBuffer>,
+    loop_start_sec: f64,
+    loop_end_sec: f64,
+    read_pos_frames: &mut f64,
+    out_frames: usize,
+    step: f64,
+    dst: &mut [f32],
+) {
+    let Some(buf) = buffer else {
+        dst[..out_frames * 2].fill(0.0);
+        return;
+    };
+    let src_sr = buf.sample_rate.max(1) as f64;
+    let max_frame = buf.num_frames().saturating_sub(1) as f64;
+    if max_frame <= 1.0 {
+        dst[..out_frames * 2].fill(0.0);
+        return;
+    }
+
+    let start_f = (loop_start_sec * src_sr).clamp(0.0, max_frame - 1.0);
+    let end_f = (loop_end_sec * src_sr).clamp(start_f + 64.0, max_frame);
+    let loop_len = (end_f - start_f).max(64.0);
+    let xfade_frames = (0.006 * src_sr).min(loop_len * 0.15).max(8.0);
+
+    for i in 0..out_frames {
+        let pos = *read_pos_frames;
+        let (mut l, mut r) = buf.sample_lerp(pos);
+
+        if pos >= end_f - xfade_frames && pos < end_f {
+            let u = ((pos - (end_f - xfade_frames)) / xfade_frames).clamp(0.0, 1.0) as f32;
+            let fade_out = (u * FRAC_PI_2).cos();
+            let fade_in = (u * FRAC_PI_2).sin();
+            let wrap_pos = start_f + (pos - (end_f - xfade_frames));
+            let (wl, wr) = buf.sample_lerp(wrap_pos);
+            l = l * fade_out + wl * fade_in;
+            r = r * fade_out + wr * fade_in;
+        }
+
+        dst[i * 2] = l;
+        dst[i * 2 + 1] = r;
+
+        *read_pos_frames += step;
+        if *read_pos_frames >= end_f {
+            *read_pos_frames = start_f + ((*read_pos_frames - end_f) % loop_len);
         }
     }
 }

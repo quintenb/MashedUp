@@ -216,6 +216,235 @@ pub enum CrossfaderAssign {
     Right,
 }
 
+/// 5 switchable 1-knob bipolar Color FX modes available on every Remix Deck and Stem Column.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ColorFxKind {
+    /// Resonant HP/LP State-Variable Filter (left = LP, right = HP).
+    #[default]
+    Filter,
+    /// Bipolar Space Reverb (left = warm dark room, right = airy high-passed hall wash).
+    Space,
+    /// Tempo-synced Dub Echo (left = warm 1/2-beat tape dub, right = 3/4-beat HP wash-out echo).
+    DubEcho,
+    /// Analog Tape Drive / Lo-Fi Bitcrusher (left = warm saturation, right = bit/sample-rate crush).
+    Crush,
+    /// Stereo Jet Flanger (left = deep hollow sweep, right = bright resonant jet sweep).
+    Jet,
+}
+
+impl ColorFxKind {
+    pub const ALL: [ColorFxKind; 5] = [
+        ColorFxKind::Filter,
+        ColorFxKind::Space,
+        ColorFxKind::DubEcho,
+        ColorFxKind::Crush,
+        ColorFxKind::Jet,
+    ];
+
+    pub const fn next(self) -> Self {
+        match self {
+            ColorFxKind::Filter => ColorFxKind::Space,
+            ColorFxKind::Space => ColorFxKind::DubEcho,
+            ColorFxKind::DubEcho => ColorFxKind::Crush,
+            ColorFxKind::Crush => ColorFxKind::Jet,
+            ColorFxKind::Jet => ColorFxKind::Filter,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            ColorFxKind::Filter => "filter",
+            ColorFxKind::Space => "space",
+            ColorFxKind::DubEcho => "dub_echo",
+            ColorFxKind::Crush => "crush",
+            ColorFxKind::Jet => "jet",
+        }
+    }
+}
+
+/// 5 beat-synced Performance FX available in the 2 assignable FX Units (FX 1 & FX 2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum BeatFxKind {
+    /// Tempo-synced stereo ping-pong Dub Delay with filtered feedback & post-fader ring-out tails.
+    #[default]
+    DubDelay,
+    /// High-passed algorithmic Wash Reverb with tempo-scaled pre-delay & post-fader ring-out tails.
+    Reverb,
+    /// Tempo-synced Beat Repeat / Slip Roll stutter buffer locked to Master Clock.
+    BeatRepeat,
+    /// Tempo-synced rhythmic Trance Gater / Slicer locked to Master Clock beat phase.
+    Gater,
+    /// Vinyl / Tape Stop slowdown brake with tempo-synced deceleration time.
+    TapeStop,
+}
+
+impl BeatFxKind {
+    pub const ALL: [BeatFxKind; 5] = [
+        BeatFxKind::DubDelay,
+        BeatFxKind::Reverb,
+        BeatFxKind::BeatRepeat,
+        BeatFxKind::Gater,
+        BeatFxKind::TapeStop,
+    ];
+
+    pub const fn next(self) -> Self {
+        match self {
+            BeatFxKind::DubDelay => BeatFxKind::Reverb,
+            BeatFxKind::Reverb => BeatFxKind::BeatRepeat,
+            BeatFxKind::BeatRepeat => BeatFxKind::Gater,
+            BeatFxKind::Gater => BeatFxKind::TapeStop,
+            BeatFxKind::TapeStop => BeatFxKind::DubDelay,
+        }
+    }
+
+    /// True for send/return effects whose tails should ring out naturally after muting/stopping stems.
+    pub const fn is_send(self) -> bool {
+        matches!(self, BeatFxKind::DubDelay | BeatFxKind::Reverb)
+    }
+}
+
+/// Musical beat division for Beat-Synced FX Units.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum BeatDivision {
+    Beat1_16,
+    Beat1_8,
+    Beat1_4,
+    Beat1_2,
+    #[default]
+    Beat3_4,
+    Beat1,
+    Beat2,
+    Beat4,
+}
+
+impl BeatDivision {
+    pub const ALL: [BeatDivision; 8] = [
+        BeatDivision::Beat1_16,
+        BeatDivision::Beat1_8,
+        BeatDivision::Beat1_4,
+        BeatDivision::Beat1_2,
+        BeatDivision::Beat3_4,
+        BeatDivision::Beat1,
+        BeatDivision::Beat2,
+        BeatDivision::Beat4,
+    ];
+
+    /// Duration in beats (4/4 DJ convention: `1` = 1 beat, `3/4` = dotted 8th, `1/4` = 16th note).
+    pub const fn beats(self) -> f64 {
+        match self {
+            BeatDivision::Beat1_16 => 0.0625,
+            BeatDivision::Beat1_8 => 0.125,
+            BeatDivision::Beat1_4 => 0.25,
+            BeatDivision::Beat1_2 => 0.5,
+            BeatDivision::Beat3_4 => 0.75,
+            BeatDivision::Beat1 => 1.0,
+            BeatDivision::Beat2 => 2.0,
+            BeatDivision::Beat4 => 4.0,
+        }
+    }
+
+    pub const fn next(self) -> Self {
+        match self {
+            BeatDivision::Beat1_16 => BeatDivision::Beat1_8,
+            BeatDivision::Beat1_8 => BeatDivision::Beat1_4,
+            BeatDivision::Beat1_4 => BeatDivision::Beat1_2,
+            BeatDivision::Beat1_2 => BeatDivision::Beat3_4,
+            BeatDivision::Beat3_4 => BeatDivision::Beat1,
+            BeatDivision::Beat1 => BeatDivision::Beat2,
+            BeatDivision::Beat2 => BeatDivision::Beat4,
+            BeatDivision::Beat4 => BeatDivision::Beat1_16,
+        }
+    }
+
+    pub const fn prev(self) -> Self {
+        match self {
+            BeatDivision::Beat1_16 => BeatDivision::Beat4,
+            BeatDivision::Beat1_8 => BeatDivision::Beat1_16,
+            BeatDivision::Beat1_4 => BeatDivision::Beat1_8,
+            BeatDivision::Beat1_2 => BeatDivision::Beat1_4,
+            BeatDivision::Beat3_4 => BeatDivision::Beat1_2,
+            BeatDivision::Beat1 => BeatDivision::Beat3_4,
+            BeatDivision::Beat2 => BeatDivision::Beat1,
+            BeatDivision::Beat4 => BeatDivision::Beat2,
+        }
+    }
+}
+
+/// Routing bitmask constants for Beat FX units.
+pub const FX_DECK_A_BIT: u8 = 1 << 0;
+pub const FX_DECK_B_BIT: u8 = 1 << 1;
+pub const FX_DECK_C_BIT: u8 = 1 << 2;
+pub const FX_DECK_D_BIT: u8 = 1 << 3;
+pub const FX_MASTER_BIT: u8 = 1 << 4;
+pub const FX_ALL_STEMS_MASK: u8 = 0b1111;
+
+/// Snapshot of one assignable Beat-Synced FX Unit (`FX 1` or `FX 2`).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct FxUnitSnapshot {
+    pub unit: usize,
+    pub enabled: bool,
+    pub kind: BeatFxKind,
+    /// Wet/Dry mix (`0.0..=1.0`).
+    pub wet: f32,
+    /// Secondary intensity parameter (`0.0..=1.0`: feedback / decay / gate / brake curve).
+    pub param: f32,
+    pub beat_div: BeatDivision,
+    /// Assigned sources: bits 0..3 = Decks A..D, bit 4 = Master bus.
+    pub deck_mask: u8,
+    /// Stem filter bitmask (`0b1111` = all stems; bits 0..3 = Drums, Bass, Melody, Vocals).
+    pub stem_mask: u8,
+}
+
+impl FxUnitSnapshot {
+    pub fn default_unit(unit: usize) -> Self {
+        match unit {
+            0 => Self {
+                unit: 0,
+                enabled: false,
+                kind: BeatFxKind::DubDelay,
+                wet: 0.55,
+                param: 0.58,
+                beat_div: BeatDivision::Beat3_4,
+                deck_mask: FX_DECK_A_BIT | FX_DECK_B_BIT,
+                stem_mask: FX_ALL_STEMS_MASK,
+            },
+            1 => Self {
+                unit: 1,
+                enabled: false,
+                kind: BeatFxKind::BeatRepeat,
+                wet: 1.0,
+                param: 0.75,
+                beat_div: BeatDivision::Beat1_4,
+                deck_mask: FX_DECK_A_BIT | FX_DECK_B_BIT,
+                stem_mask: FX_ALL_STEMS_MASK,
+            },
+            2 => Self {
+                unit: 2,
+                enabled: false,
+                kind: BeatFxKind::Reverb,
+                wet: 0.55,
+                param: 0.62,
+                beat_div: BeatDivision::Beat1_2,
+                deck_mask: FX_MASTER_BIT,
+                stem_mask: FX_ALL_STEMS_MASK,
+            },
+            _ => Self {
+                unit: 3,
+                enabled: false,
+                kind: BeatFxKind::Gater,
+                wet: 0.85,
+                param: 0.5,
+                beat_div: BeatDivision::Beat1_8,
+                deck_mask: FX_DECK_A_BIT | FX_DECK_B_BIT,
+                stem_mask: FX_ALL_STEMS_MASK,
+            },
+        }
+    }
+}
+
 /// Recording output format.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
@@ -323,6 +552,22 @@ impl BeatGridData {
     }
 }
 
+/// Target integrated loudness (ITU-R BS.1770 LUFS) for automatic DJ Remix Deck gain matching.
+pub const TARGET_INTEGRATED_LUFS: f32 = -10.0;
+
+/// Convert a track's measured integrated LUFS into a safe linear auto-gain multiplier
+/// (`-12 dB .. +12 dB` clamp; returns `1.0` when unmeasured or out of plausible range).
+pub fn lufs_to_auto_gain_linear(integrated_lufs: Option<f32>) -> f32 {
+    let Some(lufs) = integrated_lufs else {
+        return 1.0;
+    };
+    if !lufs.is_finite() || lufs <= -60.0 || lufs > 6.0 {
+        return 1.0;
+    }
+    let delta_db = (TARGET_INTEGRATED_LUFS - lufs).clamp(-12.0, 12.0);
+    10.0_f32.powf(delta_db / 20.0)
+}
+
 /// Metadata + non-destructive beat pointers for one loop loaded into a Remix Deck slot.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LoopSlotMeta {
@@ -345,6 +590,9 @@ pub struct LoopSlotMeta {
     pub camelot_key: Option<String>,
     pub musical_key: Option<String>,
     pub semitone_override: i32,
+    /// Track integrated loudness (LUFS) for automatic DJ volume matching (`None` = unity gain).
+    #[serde(default)]
+    pub integrated_lufs: Option<f32>,
     pub stem_file_path: String,
     /// Per-stem resolved file paths (`[drums, bass, melody, vocals]`) for multi-stem playback & live Prep preview.
     pub stem_file_paths: [Option<String>; 4],
@@ -384,8 +632,9 @@ pub struct SlotSnapshot {
     pub applied_semitones: i32,
     pub key_distance_warning: bool,
     /// Downsampled beat-aligned waveform peak envelope (`0..=255`) across the loop span for card display.
-    #[serde(default)]
-    pub waveform_peaks: Vec<u8>,
+    /// Omitted from incremental knob/FX telemetry frames when unchanged so IPC payloads stay tiny.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waveform_peaks: Option<Vec<u8>>,
 }
 
 impl SlotSnapshot {
@@ -410,7 +659,7 @@ impl SlotSnapshot {
             auto_semitones: 0,
             applied_semitones: 0,
             key_distance_warning: false,
-            waveform_peaks: Vec::new(),
+            waveform_peaks: None,
         }
     }
 }
@@ -420,7 +669,9 @@ impl SlotSnapshot {
 pub struct ColumnSnapshot {
     pub stem_type: StemType,
     pub volume: f32,
-    pub filter: f32, // -1.0 (LP) .. 0.0 (bypass) .. +1.0 (HP)
+    pub filter: f32, // -1.0 .. 0.0 (bypass) .. +1.0 (active Color FX bipolar amount)
+    #[serde(default)]
+    pub color_fx: ColorFxKind,
     pub muted: bool,
     pub cue: bool,
     pub active_slot: Option<usize>,
@@ -441,6 +692,8 @@ pub struct DeckSnapshot {
     pub eq_mid: f32,
     pub eq_high: f32,
     pub filter: f32,
+    #[serde(default)]
+    pub color_fx: ColorFxKind,
     pub cue: bool,
     /// True when this deck is the active Master Deck driving synced BPM & Key.
     pub is_master: bool,
@@ -493,6 +746,7 @@ pub struct EngineTelemetry {
     pub audio_running: bool,
     pub active_device: Option<String>,
     pub decks: [DeckSnapshot; 4],
+    pub fx_units: [FxUnitSnapshot; 4],
 }
 
 /// Lightweight (~240-byte) high-frequency meter, clock, playhead & loop-progress frame emitted at ~30 Hz
@@ -515,4 +769,51 @@ pub struct LiveMeterFrame {
     pub cue_preview_position_sec: f64,
     pub track_preview_playing: bool,
     pub track_preview_position_sec: f64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lufs_auto_gain_normalizes_and_clamps_safely() {
+        assert!((lufs_to_auto_gain_linear(None) - 1.0).abs() < 1e-6);
+        assert!((lufs_to_auto_gain_linear(Some(-10.0)) - 1.0).abs() < 1e-5);
+        // -16 LUFS is 6 dB quieter than -10 LUFS -> ~2.0x linear gain
+        let boost_6db = lufs_to_auto_gain_linear(Some(-16.0));
+        assert!((boost_6db - 1.995_262).abs() < 0.01, "boost_6db={boost_6db}");
+        // -4 LUFS is 6 dB louder -> ~0.5x linear gain
+        let cut_6db = lufs_to_auto_gain_linear(Some(-4.0));
+        assert!((cut_6db - 0.501_187).abs() < 0.01, "cut_6db={cut_6db}");
+        // Extreme quiet track clamps at +12 dB (~3.98x)
+        let clamped_hi = lufs_to_auto_gain_linear(Some(-35.0));
+        assert!((clamped_hi - 3.981_07).abs() < 0.02, "clamped_hi={clamped_hi}");
+        // Silence / implausible values fall back to unity
+        assert!((lufs_to_auto_gain_linear(Some(-80.0)) - 1.0).abs() < 1e-6);
+        assert!((lufs_to_auto_gain_linear(Some(f32::NAN)) - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn fx_enums_cycle_through_all_variants() {
+        let mut c = ColorFxKind::Filter;
+        for expected in ColorFxKind::ALL {
+            assert_eq!(c, expected);
+            c = c.next();
+        }
+        assert_eq!(c, ColorFxKind::Filter);
+
+        let mut b = BeatFxKind::DubDelay;
+        for expected in BeatFxKind::ALL {
+            assert_eq!(b, expected);
+            b = b.next();
+        }
+        assert_eq!(b, BeatFxKind::DubDelay);
+
+        let mut d = BeatDivision::Beat1_16;
+        for expected in BeatDivision::ALL {
+            assert_eq!(d, expected);
+            d = d.next();
+        }
+        assert_eq!(d, BeatDivision::Beat1_16);
+    }
 }

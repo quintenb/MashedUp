@@ -23,7 +23,14 @@ import numpy as np
 import requests
 import soundfile as sf
 
+from mashedup_ingest.model_cache import load_or_heal
+
 logger = logging.getLogger(__name__)
+
+
+def unload_apollo_model() -> None:
+    """Release any cached Apollo state (currently loaded per-pass, kept as hook for worker cleanup)."""
+    gc.collect()
 
 APOLLO_SAMPLE_RATE = 44_100
 APOLLO_LEW_FILENAME = "apollo_lew_vocal.ckpt"
@@ -475,20 +482,28 @@ def restore_vocal_file(
     progress_cb: Callable[[str], None] | None = None,
 ) -> Path:
     """Restore an isolated vocal stem file using Apollo (Lew's Vocal Enhancer)."""
-    ckpt_path = ensure_apollo_checkpoint(model_cache_dir=model_cache_dir, progress_cb=progress_cb)
     audio, sr = sf.read(str(input_path), dtype="float32", always_2d=True)
 
     # Run Apollo at unity gain when input came from headroom-attenuated Stage 1 output.
     scaled_in = audio * np.float32(input_scale) if abs(input_scale - 1.0) > 1e-6 else audio
-    restored = restore_vocal_array(
-        scaled_in,
-        sample_rate=sr,
-        checkpoint_path=ckpt_path,
-        use_mps=use_mps,
-        chunk_seconds=chunk_seconds,
-        overlap_seconds=overlap_seconds,
-        chunk_pad_seconds=chunk_pad_seconds,
-        wet_mix=wet_mix,
+
+    def _run_with_ckpt() -> np.ndarray:
+        ckpt_path = ensure_apollo_checkpoint(model_cache_dir=model_cache_dir, progress_cb=progress_cb)
+        return restore_vocal_array(
+            scaled_in,
+            sample_rate=sr,
+            checkpoint_path=ckpt_path,
+            use_mps=use_mps,
+            chunk_seconds=chunk_seconds,
+            overlap_seconds=overlap_seconds,
+            chunk_pad_seconds=chunk_pad_seconds,
+            wet_mix=wet_mix,
+        )
+
+    restored = load_or_heal(
+        _run_with_ckpt,
+        lambda: [default_apollo_checkpoint_path(model_cache_dir)],
+        label="Apollo vocal checkpoint",
     )
     final = restored * np.float32(output_scale) if abs(output_scale - 1.0) > 1e-6 else restored
 

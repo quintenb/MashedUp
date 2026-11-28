@@ -204,6 +204,10 @@ function VolumeKnob({
   }, [clipThreshold, meterMax, meterMin, meterScale, meterStrokeWidth, warnThreshold]);
 
   useEffect(() => {
+    let lastPercent = -1;
+    let lastWarning: boolean | null = null;
+    let lastClipping: boolean | null = null;
+
     const paintZone = (
       el: SVGPathElement | null,
       zone: ZoneSpec | null,
@@ -213,7 +217,7 @@ function VolumeKnob({
       if (percent <= zone.start + 0.0005) {
         if (el.style.opacity !== "0") {
           el.style.opacity = "0";
-          el.style.strokeDashoffset = String(zone.length);
+          el.style.strokeDashoffset = zone.length.toFixed(2);
         }
         return;
       }
@@ -222,7 +226,10 @@ function VolumeKnob({
       const frac = clamp01(
         (effectiveEnd - zone.start) / (zone.end - zone.start)
       );
-      el.style.strokeDashoffset = String(zone.length * (1 - frac));
+      const nextOffset = (zone.length * (1 - frac)).toFixed(2);
+      if (el.style.strokeDashoffset !== nextOffset) {
+        el.style.strokeDashoffset = nextOffset;
+      }
       if (el.style.opacity !== "1") {
         el.style.opacity = "1";
       }
@@ -230,14 +237,24 @@ function VolumeKnob({
 
     const paintLevel = (db: number) => {
       const percent = clamp01(geometry.position(db));
+      const quantPercent = Math.round(percent * 160) / 160;
       const clipping = db >= clipThreshold;
       const warning = !clipping && db >= warnThreshold;
 
-      paintZone(normalRef.current, geometry.normalZone, percent);
-      paintZone(warnRef.current, geometry.warnZone, percent);
-      paintZone(clipRef.current, geometry.clipZone, percent);
+      if (
+        quantPercent === lastPercent &&
+        warning === lastWarning &&
+        clipping === lastClipping
+      ) {
+        return;
+      }
+      lastPercent = quantPercent;
 
-      const visible = percent > 0.001;
+      paintZone(normalRef.current, geometry.normalZone, quantPercent);
+      paintZone(warnRef.current, geometry.warnZone, quantPercent);
+      paintZone(clipRef.current, geometry.clipZone, quantPercent);
+
+      const visible = quantPercent > 0.001;
       const startCap = startCapRef.current;
       if (startCap) {
         const nextOpacity = visible ? "1" : "0";
@@ -253,9 +270,9 @@ function VolumeKnob({
             endCap.style.opacity = "0";
           }
         } else {
-          const tip = arcPoint(geometry.radius, percent);
-          endCap.setAttribute("cx", String(tip.x));
-          endCap.setAttribute("cy", String(tip.y));
+          const tip = arcPoint(geometry.radius, quantPercent);
+          endCap.setAttribute("cx", tip.x.toFixed(2));
+          endCap.setAttribute("cy", tip.y.toFixed(2));
           const tipColor = clipping
             ? CLIP_COLOR
             : warning
@@ -272,8 +289,14 @@ function VolumeKnob({
 
       const svg = svgRef.current;
       if (svg) {
-        setPresence(svg, "data-warning", warning);
-        setPresence(svg, "data-clipping", clipping);
+        if (warning !== lastWarning) {
+          lastWarning = warning;
+          setPresence(svg, "data-warning", warning);
+        }
+        if (clipping !== lastClipping) {
+          lastClipping = clipping;
+          setPresence(svg, "data-clipping", clipping);
+        }
       }
     };
 

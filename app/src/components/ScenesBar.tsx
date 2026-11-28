@@ -1,5 +1,5 @@
 import React, { useState } from "react";
-import { Camera, Columns2, FolderOpen, LayoutGrid, Save, Trash2, Zap } from "lucide-react";
+import { Camera, Columns2, FolderOpen, LayoutGrid, Save, Sparkles, Trash2, Zap } from "lucide-react";
 import { api } from "@/api";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -25,6 +25,9 @@ interface ScenesBarProps {
   hiddenActiveCount: number;
   compactMode: boolean;
   onToggleCompact: () => void;
+  fxRackOpen: boolean;
+  onToggleFxRack: () => void;
+  fxActiveCount: number;
   onScenesChanged: (s: MashupSceneDto[]) => void;
   onSetsChanged: () => void;
   onNotify: (msg: string) => void;
@@ -38,6 +41,9 @@ export const ScenesBar: React.FC<ScenesBarProps> = React.memo(({
   hiddenActiveCount,
   compactMode,
   onToggleCompact,
+  fxRackOpen,
+  onToggleFxRack,
+  fxActiveCount,
   onScenesChanged,
   onSetsChanged,
   onNotify,
@@ -145,6 +151,33 @@ export const ScenesBar: React.FC<ScenesBarProps> = React.memo(({
         </div>
 
         <div className="flex shrink-0 items-center gap-1.5">
+          <Tooltip>
+            <TooltipTrigger
+              render={
+                <Button
+                  size="xs"
+                  variant={fxRackOpen ? "secondary" : "outline"}
+                  onClick={onToggleFxRack}
+                  aria-pressed={fxRackOpen}
+                  className={cn(
+                    "h-6 gap-1 px-2 font-mono text-[11px] font-semibold",
+                    fxActiveCount > 0 &&
+                      "border-sky-500/70 bg-sky-500/15 text-sky-200 hover:bg-sky-500/25"
+                  )}
+                />
+              }
+            >
+              <Sparkles className="size-3 text-sky-400" />
+              FX
+              {fxActiveCount > 0 && (
+                <span className="ml-0.5 inline-flex size-1.5 rounded-full bg-sky-400" />
+              )}
+            </TooltipTrigger>
+            <TooltipContent>
+              {fxRackOpen ? "Hide Global Effects Bar (3 FX Slots)" : "Show Global Effects Bar (3 FX Slots)"}
+            </TooltipContent>
+          </Tooltip>
+
           <ToggleGroup
             spacing={0}
             variant="outline"

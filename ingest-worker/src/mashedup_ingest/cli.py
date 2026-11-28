@@ -73,7 +73,7 @@ def analyze_cmd(
     db_path: Path = typer.Option(Path("data/library.db"), "--db", help="SQLite library database path."),
     cache_dir: Path = typer.Option(Path("stems_cache"), "--cache-dir", help="Directory for cached lossless stems."),
     report_dir: Path = typer.Option(Path("data/reports"), "--report-dir", help="Output directory for HTML audition reports."),
-    stem_backend: Optional[str] = typer.Option(None, "--stem-backend", help="Stem separation backend ('local', 'lalalai', or 'musicai'). Defaults to Settings / DB."),
+    stem_backend: Optional[str] = typer.Option(None, "--stem-backend", help="Stem separation backend ('local', 'local_mlx_fast', 'local_mlx_ft', 'lalalai', or 'musicai'). Defaults to Settings / DB."),
     lalalai_splitter: Optional[str] = typer.Option(None, "--lalalai-splitter", help=f"LALAL.AI splitter model ('andromeda', 'perseus', 'orion', 'phoenix', 'auto'; default: {DEFAULT_LALALAI_SPLITTER})."),
     lalalai_extraction: Optional[str] = typer.Option(None, "--lalalai-extraction", help=f"LALAL.AI extraction level ('deep_extraction' or 'clear_cut'; default: {DEFAULT_LALALAI_EXTRACTION_LEVEL})."),
     lalalai_dereverb: bool = typer.Option(False, "--lalalai-dereverb", help="Enable LALAL.AI vocal de-reverb (Andromeda cascade mode)."),
@@ -81,9 +81,10 @@ def analyze_cmd(
     stage1_model: str = typer.Option(DEFAULT_STAGE1_MODEL, "--stage1-model", help="Stage 1 vocal/instrumental model ('mel_ft2_bleedless', 'bs_viperx_1297', 'none', or filename)."),
     stage2_model: str = typer.Option(DEFAULT_STAGE2_MODEL, "--stage2-model", help="Stage 2 instrumental split model ('bs_roformer_sw', 'htdemucs_ft', or filename)."),
     mdxc_overlap: int = typer.Option(2, "--overlap", min=1, max=8, help="RoFormer chunk overlap (2 = fast default, 4 = extra-high archival quality)."),
-    vocal_restore: bool = typer.Option(True, "--vocal-restore/--no-vocal-restore", help="Run Apollo (Lew's Vocal Enhancer) restoration pass on separated vocals."),
+    vocal_restore: Optional[bool] = typer.Option(None, "--vocal-restore/--no-vocal-restore", help="Override Apollo vocal restoration pass (defaults to Settings / DB, enabled by default)."),
     vocal_restore_mix: float = typer.Option(1.0, "--vocal-restore-mix", min=0.0, max=1.0, help="Wet/dry mix for Apollo vocal restoration (1.0 = 100% restored)."),
     fast_single_stage: bool = typer.Option(False, "--fast", help="Single-stage BS-RoFormer-SW mode (~2.5x faster than 2-stage)."),
+    quick_mode: bool = typer.Option(False, "--quick", help="Fast drop-and-play mode (skips Whisper ASR, allin1 & cloud AI loop selection)."),
     fp32: bool = typer.Option(False, "--fp32", help="Disable native FP16 / torch.compile MPS acceleration."),
     whisper_model: str = typer.Option(DEFAULT_WHISPER_MODEL, "--whisper-model", help="HuggingFace repo or local path for mlx-whisper."),
     language: Optional[str] = typer.Option(None, "--language", help="Optional language hint for mlx-whisper (e.g. 'en')."),
@@ -92,8 +93,10 @@ def analyze_cmd(
     no_beat_this: bool = typer.Option(False, "--no-beat-this", help="Use librosa fallback instead of beat-this."),
     no_djay_beatgrid: bool = typer.Option(False, "--no-djay-beatgrid", help="Ignore local djay Pro beatgrids and always track beats from audio."),
     prefer_djay_key: bool = typer.Option(False, "--prefer-djay-key", help="Use djay Pro's detected key when a matching track exists in djay."),
-    no_allin1: bool = typer.Option(False, "--no-allin1", help="Use built-in bar-synchronous novelty segmenter instead of allin1."),
+    no_allin1: bool = typer.Option(False, "--no-allin1", help="Use built-in bar-synchronous novelty segmenter instead of all-in-one-infer."),
     skip_vocals_asr: bool = typer.Option(False, "--skip-vocals-asr", help="Skip mlx-whisper transcription (uses energy-based vocal chops)."),
+    no_lrclib: bool = typer.Option(False, "--no-lrclib", help="Disable LRCLIB synced lyrics lookup & enrichment."),
+    split_lead_vocals: bool = typer.Option(False, "--split-lead-vocals", help="Also split isolated vocals into lead_vocals.flac + backing_vocals.flac."),
     openrouter_model: Optional[str] = typer.Option(None, "--openrouter-model", help=f"OpenRouter audio-capable model for AI sample selection (default: {DEFAULT_OPENROUTER_MODEL})."),
     no_ai_selector: bool = typer.Option(False, "--no-ai-selector", help="Disable OpenRouter AI sample selection and use local DSP heuristics."),
     no_report: bool = typer.Option(False, "--no-report", help="Skip HTML audition report generation."),
@@ -109,12 +112,18 @@ def analyze_cmd(
             backend_explicit=stem_backend is not None,
             stage1_model="none" if fast_single_stage else stage1_model,
             stage2_model=stage2_model,
-            vocal_restore=DEFAULT_VOCAL_RESTORE_MODEL if vocal_restore else "none",
+            vocal_restore=(
+                DEFAULT_VOCAL_RESTORE_MODEL
+                if vocal_restore is None or vocal_restore
+                else "none"
+            ),
+            vocal_restore_explicit=vocal_restore is not None,
             vocal_restore_mix=vocal_restore_mix,
             mdxc_overlap=mdxc_overlap,
             use_native_fp16=not fp32,
             use_torch_compile=not fp32,
             force_reseparate=force_stems,
+            split_lead_vocals=split_lead_vocals,
             lalalai_splitter=lalalai_splitter or DEFAULT_LALALAI_SPLITTER,
             lalalai_extraction_level=lalalai_extraction or DEFAULT_LALALAI_EXTRACTION_LEVEL,
             lalalai_dereverb=lalalai_dereverb,
@@ -129,6 +138,7 @@ def analyze_cmd(
             whisper_model=whisper_model,
             language=language,
             skip_asr=skip_vocals_asr,
+            use_lrclib=not no_lrclib,
         ),
         ai_selector=AISelectorConfig(
             enabled=not no_ai_selector,
@@ -144,6 +154,7 @@ def analyze_cmd(
             config=cfg,
             preseparated_stems_dir=stems_dir,
             generate_report=not no_report,
+            quick_mode=quick_mode,
             progress_cb=lambda msg: console.print(f"  [dim]•[/dim] {msg}"),
         )
     except (MusicAiError, LalalAiError, FileNotFoundError, ValueError, RuntimeError) as exc:
@@ -192,7 +203,8 @@ def env_check_cmd() -> None:
     for pkg_label, mod_name in (
         ("audio-separator", "audio_separator"),
         ("beat-this", "beat_this"),
-        ("allin1 (optional)", "allin1"),
+        ("all-in-one-infer", "allin1_infer"),
+        ("pyloudnorm", "pyloudnorm"),
         ("essentia (optional)", "essentia"),
         ("mlx-whisper", "mlx_whisper"),
         ("librosa", "librosa"),
@@ -609,15 +621,96 @@ def test_musicai_cmd(
         raise typer.Exit(code=1)
 
 
+@app.command("worker")
+def worker_cmd(
+    idle_timeout: float = typer.Option(
+        180.0,
+        "--idle-timeout",
+        min=0.0,
+        help="Seconds of inactivity before unloading cached models and exiting (0 = never).",
+    ),
+    parent_pid: Optional[int] = typer.Option(
+        None,
+        "--parent-pid",
+        help="Optional parent process PID; worker exits automatically if the parent terminates.",
+    ),
+) -> None:
+    """Run persistent JSON-line ingest worker keeping ML models warm across batch queues."""
+    from mashedup_ingest.worker import run_worker_loop
+
+    code = run_worker_loop(
+        idle_timeout_sec=idle_timeout,
+        parent_pid=parent_pid,
+        exit_on_idle=True,
+    )
+    if code != 0:
+        raise typer.Exit(code=code)
+
+
+@app.command("split-vocals")
+def split_vocals_cmd(
+    track_id: str = typer.Argument(..., help="Track ID whose cached vocals.flac should be split into lead & backing."),
+    db_path: Path = typer.Option(Path("data/library.db"), "--db", help="SQLite library database path."),
+    use_lead_as_vocals: bool = typer.Option(
+        False,
+        "--use-lead-as-vocals",
+        help="Replace vocals.flac with lead_vocals.flac (backing up original as vocals.full.flac).",
+    ),
+    json_output: bool = typer.Option(False, "--json", help="Emit machine-readable JSON result to stdout."),
+) -> None:
+    """Split a track's isolated vocal stem into lead_vocals.flac and backing_vocals.flac."""
+    from mashedup_ingest.stems import split_lead_backing_vocals
+
+    with LibraryDB(db_path) as db:
+        track = db.get_track(track_id)
+        if track is None:
+            _emit_cli_error(ValueError(f"Track not found: {track_id}"))
+            raise typer.Exit(code=1)
+        if not track.stems_dir:
+            _emit_cli_error(ValueError(f"Track '{track.title or track_id}' has no cached stems directory."))
+            raise typer.Exit(code=1)
+
+    stems = load_preseparated_stems(Path(track.stems_dir))
+    try:
+        lead_path, backing_path = split_lead_backing_vocals(
+            vocals_path=stems.vocals,
+            out_dir=stems.stems_dir,
+            replace_vocals=use_lead_as_vocals,
+            progress_cb=(None if json_output else lambda msg: console.print(f"  [dim]•[/dim] {msg}")),
+        )
+    except Exception as exc:
+        _emit_cli_error(exc)
+        raise typer.Exit(code=1) from None
+
+    if json_output:
+        typer.echo(
+            json.dumps(
+                {
+                    "track_id": track_id,
+                    "lead_vocals": str(lead_path),
+                    "backing_vocals": str(backing_path),
+                    "replaced_vocals": use_lead_as_vocals,
+                }
+            )
+        )
+        return
+
+    console.print(
+        f"[bold green]Split vocals[/bold green] for [bold]{track.title or track_id}[/bold]: "
+        f"{lead_path.name} + {backing_path.name}"
+    )
+
+
 def _print_analysis_summary(result: AnalysisResult) -> None:
     t = result.track
     bg = result.beatgrid
     k = result.key
+    lufs_note = f" · {t.integrated_lufs:.1f} LUFS" if t.integrated_lufs is not None else ""
     console.print()
     console.print(
         f"[bold green]Done![/bold green] ID=[cyan]{t.id}[/cyan] · "
         f"[bold]{bg.avg_bpm:.1f} BPM[/bold] ({'dynamic' if bg.is_variable_bpm else 'steady'}) · "
-        f"[magenta]{k.camelot_key} ({k.musical_key})[/magenta] · "
+        f"[magenta]{k.camelot_key} ({k.musical_key})[/magenta]{lufs_note} · "
         f"{len(bg.sections)} sections · {len(result.loops)} loops extracted"
     )
 

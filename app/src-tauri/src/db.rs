@@ -33,6 +33,7 @@ CREATE TABLE IF NOT EXISTS tracks (
     musical_key TEXT,
     camelot_key TEXT,
     is_variable_bpm INTEGER DEFAULT 0,
+    integrated_lufs REAL,
     stems_dir TEXT,
     analysis_status TEXT DEFAULT 'pending',
     created_at TEXT
@@ -221,6 +222,8 @@ pub struct TrackDto {
     pub musical_key: Option<String>,
     pub camelot_key: Option<String>,
     pub is_variable_bpm: bool,
+    #[serde(default)]
+    pub integrated_lufs: Option<f64>,
     pub stems_dir: Option<String>,
     pub analysis_status: String,
     pub created_at: Option<String>,
@@ -425,7 +428,8 @@ impl LibraryStore {
                     t.musical_key, t.camelot_key, t.is_variable_bpm, t.stems_dir,
                     t.analysis_status, t.created_at,
                     (SELECT COUNT(*) FROM loops l WHERE l.track_id = t.id AND l.is_hidden = 0) AS loop_count,
-                    CASE WHEN f.has_artwork = 1 THEN f.artwork_key ELSE NULL END AS artwork_key
+                    CASE WHEN f.has_artwork = 1 THEN f.artwork_key ELSE NULL END AS artwork_key,
+                    t.integrated_lufs
              FROM tracks t
              LEFT JOIN file_meta_cache f ON f.file_path = t.file_path
              ORDER BY t.created_at DESC, t.title ASC",
@@ -446,6 +450,7 @@ impl LibraryStore {
                 musical_key: r.get(6)?,
                 camelot_key: r.get(7)?,
                 is_variable_bpm: r.get::<_, Option<i32>>(8)?.unwrap_or(0) != 0,
+                integrated_lufs: r.get(14)?,
                 stems_dir: r.get(9)?,
                 analysis_status: r.get::<_, Option<String>>(10)?.unwrap_or_else(|| "ready".into()),
                 created_at: r.get(11)?,
@@ -466,7 +471,8 @@ impl LibraryStore {
                         t.musical_key, t.camelot_key, t.is_variable_bpm, t.stems_dir,
                         t.analysis_status, t.created_at,
                         (SELECT COUNT(*) FROM loops l WHERE l.track_id = t.id AND l.is_hidden = 0) AS loop_count,
-                        CASE WHEN f.has_artwork = 1 THEN f.artwork_key ELSE NULL END AS artwork_key
+                        CASE WHEN f.has_artwork = 1 THEN f.artwork_key ELSE NULL END AS artwork_key,
+                        t.integrated_lufs
                  FROM tracks t
                  LEFT JOIN file_meta_cache f ON f.file_path = t.file_path
                  WHERE t.id = ?1",
@@ -487,6 +493,7 @@ impl LibraryStore {
                         musical_key: r.get(6)?,
                         camelot_key: r.get(7)?,
                         is_variable_bpm: r.get::<_, Option<i32>>(8)?.unwrap_or(0) != 0,
+                        integrated_lufs: r.get(14)?,
                         stems_dir: r.get(9)?,
                         analysis_status: r.get::<_, Option<String>>(10)?.unwrap_or_else(|| "ready".into()),
                         created_at: r.get(11)?,
@@ -653,6 +660,7 @@ impl LibraryStore {
                 camelot_key: lp.track_camelot,
                 musical_key: lp.track_musical_key,
                 semitone_override: 0,
+                integrated_lufs: detail.track.integrated_lufs.map(|v| v as f32),
                 stem_file_path,
                 stem_file_paths: stem_paths.clone(),
                 beatgrid: beatgrid.clone(),
@@ -854,7 +862,7 @@ impl LibraryStore {
                     l.label, l.lyrics_text, l.start_beat, l.end_beat, l.bar_count, l.pickup_ms,
                     l.energy_score, l.seam_score, l.warp_mode, t.camelot_key, t.musical_key,
                     t.stems_dir, t.avg_bpm, b.beat_times_json, b.downbeat_indices_json,
-                    l.active_stems_json
+                    l.active_stems_json, t.integrated_lufs
              FROM loops l
              JOIN tracks t ON t.id = l.track_id
              LEFT JOIN beatgrids b ON b.track_id = t.id
@@ -866,6 +874,7 @@ impl LibraryStore {
                 let bt_json: Option<String> = r.get(18)?;
                 let db_json: Option<String> = r.get(19)?;
                 let active_json: Option<String> = r.get(20)?;
+                let integrated_lufs: Option<f64> = r.get(21)?;
                 let avg_bpm: f64 = r.get::<_, Option<f64>>(17)?.unwrap_or(120.0);
                 Ok((
                     r.get::<_, String>(0)?,
@@ -889,6 +898,7 @@ impl LibraryStore {
                     bt_json,
                     db_json,
                     active_json,
+                    integrated_lufs,
                 ))
             },
         )?;
@@ -949,6 +959,7 @@ impl LibraryStore {
             camelot_key: row.14,
             musical_key: row.15,
             semitone_override: 0,
+            integrated_lufs: row.21.map(|v| v as f32),
             stem_file_path,
             stem_file_paths,
             beatgrid: BeatGridData {
@@ -2578,6 +2589,14 @@ fn ensure_loops_active_stems_column(conn: &Connection) -> Result<()> {
     }
     if !cols.iter().any(|c| c == "section_index") {
         conn.execute("ALTER TABLE loops ADD COLUMN section_index INTEGER", [])?;
+    }
+    let mut tstmt = conn.prepare("PRAGMA table_info(tracks)")?;
+    let tcols: Vec<String> = tstmt
+        .query_map([], |r| r.get::<_, String>(1))?
+        .filter_map(Result::ok)
+        .collect();
+    if !tcols.iter().any(|c| c == "integrated_lufs") {
+        conn.execute("ALTER TABLE tracks ADD COLUMN integrated_lufs REAL", [])?;
     }
     Ok(())
 }

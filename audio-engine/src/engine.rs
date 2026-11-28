@@ -19,13 +19,19 @@ use rtrb::{Consumer, Producer, RingBuffer};
 
 use crate::camelot::compute_key_sync;
 use crate::decoder::{AudioBufferCache, StereoBuffer};
-use crate::dsp::{equal_power_crossfade, BipolarFilter, GainSmoother, PeakMeter, ThreeBandEq};
+use crate::dsp::{
+    equal_power_crossfade, fast_tanh, BeatFxUnit, ColorFxProcessor, GainSmoother, PeakMeter,
+    ThreeBandEq,
+};
 use crate::quantizer::{MasterClock, QuantizedAction, QuantizerQueue};
 use crate::recorder::{LiveSetRecorder, RecorderTap};
+use crate::rt_pool::{mix_add_in_place, RtDeckPool};
 use crate::types::{
-    canonicalize_active_stems, stems_to_mask, AudioDeviceInfo, AudioRoutingConfig, BeatGridData,
-    ColumnSnapshot, CrossfaderAssign, DeckId, DeckSnapshot, EngineTelemetry, LiveMeterFrame,
+    canonicalize_active_stems, lufs_to_auto_gain_linear, stems_to_mask, AudioDeviceInfo,
+    AudioRoutingConfig, BeatDivision, BeatFxKind, BeatGridData, ColorFxKind, ColumnSnapshot,
+    CrossfaderAssign, DeckId, DeckSnapshot, EngineTelemetry, FxUnitSnapshot, LiveMeterFrame,
     LoopSlotMeta, QuantizeMode, RecorderFormat, SlotSnapshot, SlotState, StemType, WarpMode,
+    FX_ALL_STEMS_MASK, FX_MASTER_BIT,
 };
 use crate::voice::{DroppedVoiceResources, LoadedSlotAudio, StemVoice};
 
@@ -78,6 +84,11 @@ pub enum AudioCommand {
         stem: StemType,
         filter: f32,
     },
+    SetColumnColorFx {
+        deck: DeckId,
+        stem: StemType,
+        kind: ColorFxKind,
+    },
     SetColumnMute {
         deck: DeckId,
         stem: StemType,
@@ -117,6 +128,35 @@ pub enum AudioCommand {
     SetDeckFilter {
         deck: DeckId,
         filter: f32,
+    },
+    SetDeckColorFx {
+        deck: DeckId,
+        kind: ColorFxKind,
+    },
+    SetFxUnitEnabled {
+        unit: usize,
+        enabled: bool,
+    },
+    SetFxUnitKind {
+        unit: usize,
+        kind: BeatFxKind,
+    },
+    SetFxUnitWet {
+        unit: usize,
+        wet: f32,
+    },
+    SetFxUnitParam {
+        unit: usize,
+        param: f32,
+    },
+    SetFxUnitBeatDiv {
+        unit: usize,
+        beat_div: BeatDivision,
+    },
+    SetFxUnitRouting {
+        unit: usize,
+        deck_mask: u8,
+        stem_mask: u8,
     },
     SetDeckCue {
         deck: DeckId,
@@ -258,7 +298,7 @@ struct RtDeck {
     trim: f32,
     vol_smoother: GainSmoother,
     eq: ThreeBandEq,
-    filter: BipolarFilter,
+    color_fx: ColorFxProcessor,
     cue: bool,
     bpm: f64,
     sync: bool,
@@ -271,6 +311,10 @@ struct RtDeck {
     peak_l: PeakMeter,
     peak_r: PeakMeter,
     mix_buf: Vec<f32>,
+    stem_bufs: [Vec<f32>; 4],
+    post_out: Vec<f32>,
+    cue_out: Vec<f32>,
+    gain_scratch: Vec<f32>,
 }
 
 impl RtDeck {
@@ -289,7 +333,7 @@ impl RtDeck {
             trim: 0.5,
             vol_smoother: GainSmoother::new(0.9, sr, 6.0),
             eq: ThreeBandEq::new(sr),
-            filter: BipolarFilter::new(sr),
+            color_fx: ColorFxProcessor::new(sr),
             cue: false,
             bpm: 124.0,
             sync: default_synced,
@@ -302,6 +346,10 @@ impl RtDeck {
             peak_l: PeakMeter::new(sr),
             peak_r: PeakMeter::new(sr),
             mix_buf: vec![0.0; MAX_CALLBACK_FRAMES * 2],
+            stem_bufs: std::array::from_fn(|_| vec![0.0; MAX_CALLBACK_FRAMES * 2]),
+            post_out: vec![0.0; MAX_CALLBACK_FRAMES * 2],
+            cue_out: vec![0.0; MAX_CALLBACK_FRAMES * 2],
+            gain_scratch: vec![0.0; MAX_CALLBACK_FRAMES],
         }
     }
 
@@ -346,6 +394,9 @@ pub struct AudioKernel {
     track_preview_seq: u32,
     master_buf: Vec<f32>,
     cue_buf: Vec<f32>,
+    fx_units: [BeatFxUnit; 4],
+    fx_in_buf: Vec<f32>,
+    fx_out_buf: Vec<f32>,
 
     master_peak_l: PeakMeter,
     master_peak_r: PeakMeter,
@@ -357,6 +408,7 @@ pub struct AudioKernel {
     garbage_tx: Producer<DeferredDrop>,
     recorder_tap: Option<RecorderTap>,
     frames_since_telemetry: usize,
+    rt_pool: Option<RtDeckPool>,
 }
 
 impl AudioKernel {
@@ -399,6 +451,9 @@ impl AudioKernel {
             track_preview_seq: 0,
             master_buf: vec![0.0; MAX_CALLBACK_FRAMES * 2],
             cue_buf: vec![0.0; MAX_CALLBACK_FRAMES * 2],
+            fx_units: std::array::from_fn(|i| BeatFxUnit::new(sr as f32, i)),
+            fx_in_buf: vec![0.0; MAX_CALLBACK_FRAMES * 2],
+            fx_out_buf: vec![0.0; MAX_CALLBACK_FRAMES * 2],
             master_peak_l: PeakMeter::new(sr as f32),
             master_peak_r: PeakMeter::new(sr as f32),
             cue_peak_l: PeakMeter::new(sr as f32),
@@ -408,6 +463,22 @@ impl AudioKernel {
             garbage_tx,
             recorder_tap: None,
             frames_since_telemetry: 0,
+            rt_pool: None,
+        }
+    }
+
+    /// Enable (or reconfigure) the real-time multi-core parallel deck pool, joining CoreAudio's
+    /// Audio Workgroup (`os_workgroup_t`) for `device_name` on macOS Apple Silicon!
+    pub fn enable_parallel_pool(
+        &mut self,
+        sample_rate: u32,
+        buffer_frames: u32,
+        device_name: Option<&str>,
+    ) {
+        if let Some(pool) = &self.rt_pool {
+            pool.reconfigure(sample_rate, buffer_frames, device_name);
+        } else {
+            self.rt_pool = Some(RtDeckPool::new(sample_rate, buffer_frames, device_name));
         }
     }
 
@@ -431,7 +502,7 @@ impl AudioKernel {
                 deck.clock.set_sample_rate(sr as f64);
                 deck.vol_smoother = GainSmoother::new(deck.effective_gain(), sr as f32, 6.0);
                 deck.eq.set_sample_rate(sr as f32);
-                deck.filter.set_sample_rate(sr as f32);
+                deck.color_fx.set_sample_rate(sr as f32);
                 deck.peak_l = PeakMeter::new(sr as f32);
                 deck.peak_r = PeakMeter::new(sr as f32);
                 for voice in &mut deck.voices {
@@ -452,6 +523,9 @@ impl AudioKernel {
             self.master_peak_r = PeakMeter::new(sr as f32);
             self.cue_peak_l = PeakMeter::new(sr as f32);
             self.cue_peak_r = PeakMeter::new(sr as f32);
+            for unit in &mut self.fx_units {
+                unit.set_sample_rate(sr as f32);
+            }
         }
 
         // Smooth 6ms ramp-in on the new device if whole-track preview is playing
@@ -633,6 +707,9 @@ impl AudioKernel {
                 AudioCommand::SetColumnFilter { deck, stem, filter } => {
                     self.decks[deck.index()].voices[stem.index()].set_filter(filter);
                 }
+                AudioCommand::SetColumnColorFx { deck, stem, kind } => {
+                    self.decks[deck.index()].voices[stem.index()].set_color_fx(kind);
+                }
                 AudioCommand::SetColumnMute { deck, stem, muted } => {
                     self.decks[deck.index()].voices[stem.index()].set_muted(muted);
                 }
@@ -677,7 +754,44 @@ impl AudioKernel {
                     self.decks[deck.index()].eq.set_bands(low, mid, high);
                 }
                 AudioCommand::SetDeckFilter { deck, filter } => {
-                    self.decks[deck.index()].filter.set_param(filter);
+                    self.decks[deck.index()].color_fx.set_param(filter);
+                }
+                AudioCommand::SetDeckColorFx { deck, kind } => {
+                    self.decks[deck.index()].color_fx.set_kind(kind);
+                }
+                AudioCommand::SetFxUnitEnabled { unit, enabled } => {
+                    if let Some(u) = self.fx_units.get_mut(unit) {
+                        u.set_enabled(enabled);
+                    }
+                }
+                AudioCommand::SetFxUnitKind { unit, kind } => {
+                    if let Some(u) = self.fx_units.get_mut(unit) {
+                        u.set_kind(kind);
+                    }
+                }
+                AudioCommand::SetFxUnitWet { unit, wet } => {
+                    if let Some(u) = self.fx_units.get_mut(unit) {
+                        u.set_wet(wet);
+                    }
+                }
+                AudioCommand::SetFxUnitParam { unit, param } => {
+                    if let Some(u) = self.fx_units.get_mut(unit) {
+                        u.set_param(param);
+                    }
+                }
+                AudioCommand::SetFxUnitBeatDiv { unit, beat_div } => {
+                    if let Some(u) = self.fx_units.get_mut(unit) {
+                        u.set_beat_div(beat_div);
+                    }
+                }
+                AudioCommand::SetFxUnitRouting {
+                    unit,
+                    deck_mask,
+                    stem_mask,
+                } => {
+                    if let Some(u) = self.fx_units.get_mut(unit) {
+                        u.set_routing(deck_mask, stem_mask);
+                    }
                 }
                 AudioCommand::SetDeckCue { deck, cue } => {
                     self.decks[deck.index()].cue = cue;
@@ -958,16 +1072,20 @@ impl AudioKernel {
 
     fn process_chunk(&mut self, out: &mut [f32], frames: usize, out_ch: usize) {
         // 1. Advance Master Clock & per-deck independent clocks, executing due quantized triggers
-        let (_, master_beat) = self.clock.advance(frames);
+        let (prev_master_beat, master_beat) = self.clock.advance(frames);
+        let mut prev_deck_beats = [prev_master_beat; 4];
         let master_idx = self.master_deck.index();
         for di in 0..4 {
             let is_synced = di == master_idx || self.decks[di].sync;
             let deck_beat = if is_synced {
+                prev_deck_beats[di] = prev_master_beat;
                 self.decks[di].clock.beat_pos = master_beat;
                 master_beat
             } else {
                 self.decks[di].clock.playing = self.clock.playing;
-                self.decks[di].clock.advance(frames).1
+                let (prev_d, next_d) = self.decks[di].clock.advance(frames);
+                prev_deck_beats[di] = prev_d;
+                next_d
             };
             self.decks[di]
                 .quantizer
@@ -1002,55 +1120,182 @@ impl AudioKernel {
         let master_bpm = self.clock.bpm;
         let (xf_left, xf_right) = equal_power_crossfade(self.crossfader);
 
-        // 3. Render all 4 Remix Decks (16 stereo stem voices) at each deck's effective BPM
+        // Pre-check whether any Beat FX unit needs per-stem taps for each deck
+        let mut deck_needs_stem_taps = [false; 4];
+        for unit in &self.fx_units {
+            let is_master = (unit.deck_mask & FX_MASTER_BIT) != 0;
+            let needs_tap = unit.is_active_or_tail()
+                || matches!(unit.kind, BeatFxKind::BeatRepeat | BeatFxKind::TapeStop);
+            if !is_master && needs_tap && (unit.stem_mask & FX_ALL_STEMS_MASK) != FX_ALL_STEMS_MASK {
+                for di in 0..4 {
+                    if (unit.deck_mask & (1 << di)) != 0 {
+                        deck_needs_stem_taps[di] = true;
+                    }
+                }
+            }
+        }
+
+        let mut deck_has_audio = [false; 4];
+
+        // 3. Render all 4 Remix Decks (16 stereo stem voices) at each deck's effective BPM.
+        //    When 2+ decks are active and the real-time Audio Workgroup pool is enabled, decks
+        //    render in parallel across Apple Silicon Performance cores!
+        let mut active_jobs: [(*mut std::ffi::c_void, f64, usize, f32, bool); 4] =
+            [(std::ptr::null_mut(), 124.0, 0, 1.0, false); 4];
+        let mut active_job_count = 0usize;
+
         for di in 0..4 {
             let deck_bpm = self.deck_effective_bpm(di);
             let deck = &mut self.decks[di];
-            let any_active = deck.voices.iter().any(|v| v.active_slot.is_some());
+            let any_active = deck
+                .voices
+                .iter()
+                .any(|v| v.active_slot.is_some() || v.has_fx_tail())
+                || deck.color_fx.has_tail();
             if !any_active {
                 // Fast path for completely idle decks: decay peak meters & advance smoother without
-                // running 3-band EQ + SVF biquads on buffers of zeros!
+                // running 3-band EQ + Color FX on buffers of zeros!
                 for voice in &mut deck.voices {
-                    voice.render_into(deck_bpm, frames, &mut deck.mix_buf, &mut self.cue_buf);
+                    voice.render_into(deck_bpm, frames, &mut deck.mix_buf, &mut deck.cue_out);
                 }
                 deck.peak_l.decay_frames(frames);
                 deck.peak_r.decay_frames(frames);
-                for _ in 0..frames {
-                    deck.vol_smoother.next();
+                if !deck.vol_smoother.is_settled() {
+                    for _ in 0..frames {
+                        deck.vol_smoother.next();
+                    }
                 }
                 continue;
             }
 
-            deck.mix_buf[..frames * 2].fill(0.0);
-            for voice in &mut deck.voices {
-                voice.render_into(deck_bpm, frames, &mut deck.mix_buf, &mut self.cue_buf);
-            }
-
+            deck_has_audio[di] = true;
             let xf_gain = match deck.crossfader_assign {
                 CrossfaderAssign::Left => xf_left,
                 CrossfaderAssign::Right => xf_right,
                 CrossfaderAssign::Thru => 1.0,
             };
+            active_jobs[active_job_count] = (
+                (deck as *mut RtDeck) as *mut std::ffi::c_void,
+                deck_bpm,
+                frames,
+                xf_gain,
+                deck_needs_stem_taps[di],
+            );
+            active_job_count += 1;
+        }
 
-            for i in 0..frames {
-                let raw_l = deck.mix_buf[i * 2];
-                let raw_r = deck.mix_buf[i * 2 + 1];
-                let (eq_l, eq_r) = deck.eq.process_stereo(raw_l, raw_r);
-                let (flt_l, flt_r) = deck.filter.process_stereo(eq_l, eq_r);
-                let g = deck.vol_smoother.next();
-                let pre_xf_l = flt_l * g;
-                let pre_xf_r = flt_r * g;
-
-                deck.peak_l.observe(pre_xf_l);
-                deck.peak_r.observe(pre_xf_r);
-
-                if deck.cue {
-                    self.cue_buf[i * 2] += pre_xf_l;
-                    self.cue_buf[i * 2 + 1] += pre_xf_r;
+        if active_job_count >= 2 {
+            if let Some(pool) = &self.rt_pool {
+                unsafe {
+                    pool.run_batch(render_single_deck_job, &active_jobs[..active_job_count]);
                 }
+            } else {
+                for &(ptr, bpm, f, xf, taps) in &active_jobs[..active_job_count] {
+                    unsafe { render_single_deck_job(ptr, bpm, f, xf, taps) };
+                }
+            }
+        } else if active_job_count == 1 {
+            let (ptr, bpm, f, xf, taps) = active_jobs[0];
+            unsafe { render_single_deck_job(ptr, bpm, f, xf, taps) };
+        }
 
-                self.master_buf[i * 2] += pre_xf_l * xf_gain;
-                self.master_buf[i * 2 + 1] += pre_xf_r * xf_gain;
+        // Vector-sum all active decks' Master & Headphone Cue outputs via Apple vDSP / NEON
+        let n_samples = frames * 2;
+        for di in 0..4 {
+            if deck_has_audio[di] {
+                let deck = &self.decks[di];
+                mix_add_in_place(&mut self.master_buf[..n_samples], &deck.post_out[..n_samples]);
+                mix_add_in_place(&mut self.cue_buf[..n_samples], &deck.cue_out[..n_samples]);
+            }
+        }
+
+        // 3b. Process 4 Per-Deck Beat-Synced Performance FX Units (Decks A, B, C, D)
+        for u in 0..4 {
+            let deck_mask = self.fx_units[u].deck_mask;
+            let stem_mask = self.fx_units[u].stem_mask & FX_ALL_STEMS_MASK;
+            let is_master = (deck_mask & FX_MASTER_BIT) != 0;
+            let active = self.fx_units[u].is_active_or_tail();
+            let needs_passthrough = !active
+                && matches!(
+                    self.fx_units[u].kind,
+                    BeatFxKind::BeatRepeat | BeatFxKind::TapeStop
+                );
+
+            if (!active && !needs_passthrough) || deck_mask == 0 {
+                continue;
+            }
+
+            if is_master {
+                self.fx_in_buf[..frames * 2].copy_from_slice(&self.master_buf[..frames * 2]);
+            } else {
+                self.fx_in_buf[..frames * 2].fill(0.0);
+                let all_stems = stem_mask == FX_ALL_STEMS_MASK;
+                for di in 0..4 {
+                    if (deck_mask & (1 << di)) == 0 || !deck_has_audio[di] {
+                        continue;
+                    }
+                    let deck = &self.decks[di];
+                    if all_stems {
+                        mix_add_in_place(&mut self.fx_in_buf[..frames * 2], &deck.post_out[..frames * 2]);
+                    } else {
+                        for si in 0..4 {
+                            if (stem_mask & (1 << si)) == 0 {
+                                continue;
+                            }
+                            let sb = &deck.stem_bufs[si];
+                            for i in 0..frames {
+                                let g = deck.gain_scratch[i];
+                                self.fx_in_buf[i * 2] += sb[i * 2] * g;
+                                self.fx_in_buf[i * 2 + 1] += sb[i * 2 + 1] * g;
+                            }
+                        }
+                    }
+                }
+            }
+
+            if needs_passthrough {
+                self.fx_units[u].feed_passthrough(&self.fx_in_buf, frames);
+                continue;
+            }
+
+            // Lock tempo/phase to a single deck's clock when routed exclusively to that deck,
+            // otherwise lock to Master Clock (multi-deck or Master bus).
+            let deck_bits = deck_mask & 0b1111;
+            let single_deck_idx = if !is_master && deck_bits.count_ones() == 1 {
+                Some(deck_bits.trailing_zeros() as usize)
+            } else {
+                None
+            };
+            let (unit_bpm, unit_start_beat) = match single_deck_idx {
+                Some(di) if di < 4 => (self.deck_effective_bpm(di), prev_deck_beats[di]),
+                _ => (master_bpm, prev_master_beat),
+            };
+            let unit_bps = if self.clock.playing {
+                (unit_bpm / 60.0) / (self.sample_rate.max(8000) as f64)
+            } else {
+                0.0
+            };
+
+            self.fx_units[u].process_block(
+                &self.fx_in_buf,
+                &mut self.fx_out_buf,
+                frames,
+                unit_bpm,
+                unit_start_beat,
+                unit_bps,
+            );
+
+            if self.fx_units[u].is_send() {
+                // Send/Return (DubDelay, Reverb): add wet return onto Master bus (post-fader tails!)
+                mix_add_in_place(&mut self.master_buf[..frames * 2], &self.fx_out_buf[..frames * 2]);
+            } else if is_master {
+                // Insert on Master bus: replace directly
+                self.master_buf[..frames * 2].copy_from_slice(&self.fx_out_buf[..frames * 2]);
+            } else {
+                // Insert on selected decks/stems: swap tapped dry slice with processed slice
+                for k in 0..frames * 2 {
+                    self.master_buf[k] += self.fx_out_buf[k] - self.fx_in_buf[k];
+                }
             }
         }
 
@@ -1261,12 +1506,107 @@ impl AudioKernel {
     }
 }
 
+/// Render one active `RtDeck` completely independently (safe to run concurrently across
+/// multiple Apple Silicon Performance cores for distinct decks!).
+unsafe fn render_single_deck_job(
+    deck_ptr: *mut std::ffi::c_void,
+    deck_bpm: f64,
+    frames: usize,
+    xf_gain: f32,
+    needs_stem_taps: bool,
+) {
+    let deck = &mut *(deck_ptr as *mut RtDeck);
+    let n_samples = frames * 2;
+    deck.mix_buf[..n_samples].fill(0.0);
+    deck.cue_out[..n_samples].fill(0.0);
+
+    if needs_stem_taps {
+        for si in 0..4 {
+            deck.stem_bufs[si][..n_samples].fill(0.0);
+            deck.voices[si].render_into(
+                deck_bpm,
+                frames,
+                &mut deck.stem_bufs[si],
+                &mut deck.cue_out,
+            );
+            mix_add_in_place(&mut deck.mix_buf[..n_samples], &deck.stem_bufs[si][..n_samples]);
+        }
+    } else {
+        for voice in &mut deck.voices {
+            voice.render_into(deck_bpm, frames, &mut deck.mix_buf, &mut deck.cue_out);
+        }
+    }
+
+    // Block-process 3-Band EQ (O(1) bypass when flat)
+    deck.eq.process_block(&mut deck.mix_buf[..n_samples], frames);
+
+    let post_fader_color_fx = matches!(
+        deck.color_fx.kind(),
+        ColorFxKind::Space | ColorFxKind::DubEcho
+    );
+
+    if post_fader_color_fx {
+        // Apply deck gain first so Space/DubEcho tails ring out naturally when deck fader drops
+        if deck.vol_smoother.is_settled() {
+            let g = deck.vol_smoother.current();
+            let g_xf = g * xf_gain;
+            for i in 0..frames {
+                deck.mix_buf[i * 2] *= g;
+                deck.mix_buf[i * 2 + 1] *= g;
+                deck.gain_scratch[i] = g_xf;
+            }
+        } else {
+            for i in 0..frames {
+                let g = deck.vol_smoother.next();
+                deck.mix_buf[i * 2] *= g;
+                deck.mix_buf[i * 2 + 1] *= g;
+                deck.gain_scratch[i] = g * xf_gain;
+            }
+        }
+        deck.color_fx
+            .process_block(&mut deck.mix_buf[..n_samples], frames, deck_bpm);
+    } else {
+        // Pre-fader tonal/nonlinear Color FX: block-process FX, then apply deck fader gain
+        deck.color_fx
+            .process_block(&mut deck.mix_buf[..n_samples], frames, deck_bpm);
+        if deck.vol_smoother.is_settled() {
+            let g = deck.vol_smoother.current();
+            let g_xf = g * xf_gain;
+            for i in 0..frames {
+                deck.mix_buf[i * 2] *= g;
+                deck.mix_buf[i * 2 + 1] *= g;
+                deck.gain_scratch[i] = g_xf;
+            }
+        } else {
+            for i in 0..frames {
+                let g = deck.vol_smoother.next();
+                deck.mix_buf[i * 2] *= g;
+                deck.mix_buf[i * 2 + 1] *= g;
+                deck.gain_scratch[i] = g * xf_gain;
+            }
+        }
+    }
+
+    // Observe peaks, route Deck Cue if enabled, and apply crossfader gain into `post_out`
+    if deck.cue {
+        mix_add_in_place(&mut deck.cue_out[..n_samples], &deck.mix_buf[..n_samples]);
+    }
+    for i in 0..frames {
+        let l = deck.mix_buf[i * 2];
+        let r = deck.mix_buf[i * 2 + 1];
+        deck.peak_l.observe(l);
+        deck.peak_r.observe(r);
+        deck.post_out[i * 2] = l * xf_gain;
+        deck.post_out[i * 2 + 1] = r * xf_gain;
+    }
+}
+
 #[inline]
 fn soft_clip(x: f32) -> f32 {
     if x.abs() <= 0.85 {
         x
     } else {
-        x.tanh()
+        fast_tanh(x)
     }
 }
 
@@ -1274,6 +1614,7 @@ fn soft_clip(x: f32) -> f32 {
 struct MirrorColumn {
     volume: f32,
     filter: f32,
+    color_fx: ColorFxKind,
     muted: bool,
     cue: bool,
     slots: [Option<LoopSlotMeta>; 8],
@@ -1299,6 +1640,7 @@ struct MirrorDeck {
     eq_mid: f32,
     eq_high: f32,
     filter: f32,
+    color_fx: ColorFxKind,
     cue: bool,
     bpm: f64,
     sync: bool,
@@ -1317,6 +1659,7 @@ impl MirrorDeck {
             eq_mid: 0.5,
             eq_high: 0.5,
             filter: 0.0,
+            color_fx: ColorFxKind::Filter,
             cue: false,
             bpm: 124.0,
             sync: default_synced,
@@ -1326,6 +1669,7 @@ impl MirrorDeck {
             columns: std::array::from_fn(|_| MirrorColumn {
                 volume: 0.9,
                 filter: 0.0,
+                color_fx: ColorFxKind::Filter,
                 muted: false,
                 cue: false,
                 slots: std::array::from_fn(|_| None),
@@ -1370,6 +1714,7 @@ struct EngineInner {
     playing: bool,
     crossfader: f32,
     decks: [MirrorDeck; 4],
+    fx_units: [FxUnitSnapshot; 4],
     cue_preview_loop_id: Option<String>,
     cue_preview_loaded_mask: u8,
     track_preview_track_id: Option<String>,
@@ -1392,6 +1737,7 @@ pub struct TelemetrySyncState {
         bool,
         bool,
     )>,
+    last_waveform_rev: Option<u64>,
     last_meter: Option<LiveMeterFrame>,
 }
 
@@ -1401,6 +1747,7 @@ pub struct AudioEngine {
     inner: Mutex<EngineInner>,
     buffer_cache: Arc<AudioBufferCache>,
     structural_rev: AtomicU64,
+    waveform_rev: AtomicU64,
     cue_preview_gen: AtomicU64,
 }
 
@@ -1445,6 +1792,7 @@ impl AudioEngine {
                 MirrorDeck::new(true),
                 MirrorDeck::new(true),
             ],
+            fx_units: std::array::from_fn(FxUnitSnapshot::default_unit),
             cue_preview_loop_id: None,
             cue_preview_loaded_mask: 0,
             track_preview_track_id: None,
@@ -1466,6 +1814,7 @@ impl AudioEngine {
             inner: Mutex::new(inner),
             buffer_cache: Arc::new(AudioBufferCache::default()),
             structural_rev: AtomicU64::new(1),
+            waveform_rev: AtomicU64::new(1),
             cue_preview_gen: AtomicU64::new(0),
         }
     }
@@ -1477,6 +1826,11 @@ impl AudioEngine {
     #[inline]
     fn bump_rev(&self) {
         self.structural_rev.fetch_add(1, Ordering::Release);
+    }
+
+    #[inline]
+    fn bump_waveform_rev(&self) {
+        self.waveform_rev.fetch_add(1, Ordering::Release);
     }
 
     /// List all available CoreAudio output devices and their channel counts.
@@ -1736,6 +2090,7 @@ impl AudioEngine {
         if deck_was_empty {
             adopt_deck_native_tempo_key(&mut inner, deck, Some(loop_bpm), loop_cam.as_deref());
         }
+        self.bump_waveform_rev();
         self.bump_rev();
         Ok(())
     }
@@ -1795,6 +2150,7 @@ impl AudioEngine {
                 audio,
             });
         }
+        self.bump_waveform_rev();
         self.bump_rev();
         Ok(true)
     }
@@ -1941,6 +2297,7 @@ impl AudioEngine {
         if loaded > 0 {
             adopt_deck_native_tempo_key(&mut inner, deck, track_bpm, track_cam.as_deref());
         }
+        self.bump_waveform_rev();
         self.bump_rev();
         Ok(loaded)
     }
@@ -1953,6 +2310,7 @@ impl AudioEngine {
         drain_garbage(&mut inner);
         inner.decks[deck.index()].columns[stem.index()].clear_slot(slot);
         let _ = inner.cmd_tx.push(AudioCommand::ClearSlot { deck, stem, slot });
+        self.bump_waveform_rev();
         self.bump_rev();
     }
 
@@ -2017,6 +2375,15 @@ impl AudioEngine {
         let _ = inner
             .cmd_tx
             .push(AudioCommand::SetColumnFilter { deck, stem, filter: f });
+        self.bump_rev();
+    }
+
+    pub fn set_column_color_fx(&self, deck: DeckId, stem: StemType, kind: ColorFxKind) {
+        let mut inner = self.inner.lock().unwrap();
+        inner.decks[deck.index()].columns[stem.index()].color_fx = kind;
+        let _ = inner
+            .cmd_tx
+            .push(AudioCommand::SetColumnColorFx { deck, stem, kind });
         self.bump_rev();
     }
 
@@ -2129,6 +2496,89 @@ impl AudioEngine {
         let f = filter.clamp(-1.0, 1.0);
         inner.decks[deck.index()].filter = f;
         let _ = inner.cmd_tx.push(AudioCommand::SetDeckFilter { deck, filter: f });
+        self.bump_rev();
+    }
+
+    pub fn set_deck_color_fx(&self, deck: DeckId, kind: ColorFxKind) {
+        let mut inner = self.inner.lock().unwrap();
+        inner.decks[deck.index()].color_fx = kind;
+        let _ = inner.cmd_tx.push(AudioCommand::SetDeckColorFx { deck, kind });
+        self.bump_rev();
+    }
+
+    pub fn set_fx_unit_enabled(&self, unit: usize, enabled: bool) {
+        if unit >= 4 {
+            return;
+        }
+        let mut inner = self.inner.lock().unwrap();
+        inner.fx_units[unit].enabled = enabled;
+        let _ = inner
+            .cmd_tx
+            .push(AudioCommand::SetFxUnitEnabled { unit, enabled });
+        self.bump_rev();
+    }
+
+    pub fn set_fx_unit_kind(&self, unit: usize, kind: BeatFxKind) {
+        if unit >= 4 {
+            return;
+        }
+        let mut inner = self.inner.lock().unwrap();
+        inner.fx_units[unit].kind = kind;
+        let _ = inner.cmd_tx.push(AudioCommand::SetFxUnitKind { unit, kind });
+        self.bump_rev();
+    }
+
+    pub fn set_fx_unit_wet(&self, unit: usize, wet: f32) {
+        if unit >= 4 {
+            return;
+        }
+        let mut inner = self.inner.lock().unwrap();
+        let w = wet.clamp(0.0, 1.0);
+        inner.fx_units[unit].wet = w;
+        let _ = inner.cmd_tx.push(AudioCommand::SetFxUnitWet { unit, wet: w });
+        self.bump_rev();
+    }
+
+    pub fn set_fx_unit_param(&self, unit: usize, param: f32) {
+        if unit >= 4 {
+            return;
+        }
+        let mut inner = self.inner.lock().unwrap();
+        let p = param.clamp(0.0, 1.0);
+        inner.fx_units[unit].param = p;
+        let _ = inner
+            .cmd_tx
+            .push(AudioCommand::SetFxUnitParam { unit, param: p });
+        self.bump_rev();
+    }
+
+    pub fn set_fx_unit_beat_div(&self, unit: usize, beat_div: BeatDivision) {
+        if unit >= 4 {
+            return;
+        }
+        let mut inner = self.inner.lock().unwrap();
+        inner.fx_units[unit].beat_div = beat_div;
+        let _ = inner
+            .cmd_tx
+            .push(AudioCommand::SetFxUnitBeatDiv { unit, beat_div });
+        self.bump_rev();
+    }
+
+    pub fn set_fx_unit_routing(&self, unit: usize, deck_mask: u8, stem_mask: u8) {
+        if unit >= 4 {
+            return;
+        }
+        let mut inner = self.inner.lock().unwrap();
+        let dm = deck_mask & 0b1_1111;
+        let sm_raw = stem_mask & FX_ALL_STEMS_MASK;
+        let sm = if sm_raw == 0 { FX_ALL_STEMS_MASK } else { sm_raw };
+        inner.fx_units[unit].deck_mask = dm;
+        inner.fx_units[unit].stem_mask = sm;
+        let _ = inner.cmd_tx.push(AudioCommand::SetFxUnitRouting {
+            unit,
+            deck_mask: dm,
+            stem_mask: sm,
+        });
         self.bump_rev();
     }
 
@@ -2572,6 +3022,7 @@ impl AudioEngine {
         drain_telemetry(&mut inner);
 
         let rev = self.structural_rev.load(Ordering::Acquire);
+        let wf_rev = self.waveform_rev.load(Ordering::Acquire);
         let f = inner.last_frame;
         let is_rec = inner.recorder.is_some();
         let (tp_playing, tp_pos_sec) = if f.track_preview_seq == inner.track_preview_seq {
@@ -2593,7 +3044,9 @@ impl AudioEngine {
 
         let full_telemetry = if sync.last_structural_key.as_ref() != Some(&structural_key) {
             sync.last_structural_key = Some(structural_key);
-            Some(build_telemetry_locked(&mut inner))
+            let include_waveforms = sync.last_waveform_rev != Some(wf_rev);
+            sync.last_waveform_rev = Some(wf_rev);
+            Some(build_telemetry_locked(&mut inner, include_waveforms))
         } else {
             None
         };
@@ -2641,12 +3094,21 @@ impl AudioEngine {
         (full_telemetry, live_meter)
     }
 
-    /// Build a complete `EngineTelemetry` snapshot for the UI & Kontrol F1 LEDs.
+    /// Build a complete `EngineTelemetry` snapshot (including slot waveforms) for initial UI sync.
     pub fn telemetry(&self) -> EngineTelemetry {
         let mut inner = self.inner.lock().unwrap();
         drain_garbage(&mut inner);
         drain_telemetry(&mut inner);
-        build_telemetry_locked(&mut inner)
+        build_telemetry_locked(&mut inner, true)
+    }
+
+    /// Build a lightweight `EngineTelemetry` snapshot WITHOUT slot waveform peak arrays
+    /// (~10× smaller JSON & zero 128-slot waveform clones; ideal for Kontrol F1 / MIDI LED sync!).
+    pub fn telemetry_light(&self) -> EngineTelemetry {
+        let mut inner = self.inner.lock().unwrap();
+        drain_garbage(&mut inner);
+        drain_telemetry(&mut inner);
+        build_telemetry_locked(&mut inner, false)
     }
 }
 
@@ -2886,6 +3348,7 @@ fn build_loaded_slot_audio(
         camelot_bytes,
         camelot_len,
         semitone_override: meta.semitone_override,
+        auto_gain_linear: lufs_to_auto_gain_linear(meta.integrated_lufs),
     }
 }
 
@@ -2945,7 +3408,7 @@ fn adopt_deck_native_tempo_key(
     }
 }
 
-fn build_telemetry_locked(inner: &mut EngineInner) -> EngineTelemetry {
+fn build_telemetry_locked(inner: &mut EngineInner, include_waveforms: bool) -> EngineTelemetry {
     let f = inner.last_frame;
     let master_deck = inner.master_deck;
     let master_idx = master_deck.index();
@@ -3025,7 +3488,11 @@ fn build_telemetry_locked(inner: &mut EngineInner) -> EngineTelemetry {
                     auto_semitones: decision.auto_semitones,
                     applied_semitones: decision.total_semitones,
                     key_distance_warning: decision.amber_warning,
-                    waveform_peaks: mc.slot_waveforms[slot_idx].clone(),
+                    waveform_peaks: if include_waveforms {
+                        Some(mc.slot_waveforms[slot_idx].clone())
+                    } else {
+                        None
+                    },
                 }
             });
 
@@ -3033,6 +3500,7 @@ fn build_telemetry_locked(inner: &mut EngineInner) -> EngineTelemetry {
                 stem_type,
                 volume: mc.volume,
                 filter: mc.filter,
+                color_fx: mc.color_fx,
                 muted: mc.muted,
                 cue: mc.cue,
                 active_slot,
@@ -3051,6 +3519,7 @@ fn build_telemetry_locked(inner: &mut EngineInner) -> EngineTelemetry {
             eq_mid: md.eq_mid,
             eq_high: md.eq_high,
             filter: md.filter,
+            color_fx: md.color_fx,
             cue: md.cue,
             is_master,
             bpm: md.bpm,
@@ -3115,6 +3584,7 @@ fn build_telemetry_locked(inner: &mut EngineInner) -> EngineTelemetry {
         audio_running: inner.stream.is_some(),
         active_device: inner.active_device.clone(),
         decks,
+        fx_units: inner.fx_units,
     }
 }
 
@@ -3293,10 +3763,17 @@ fn open_cpal_stream(
         config.buffer_size = cpal::BufferSize::Fixed(buf);
     }
 
-    // Reconfigure the preserved AudioKernel for the new device BEFORE starting the callback
+    let eff_buf_frames = match config.buffer_size {
+        cpal::BufferSize::Fixed(b) => b,
+        cpal::BufferSize::Default => routing.buffer_size.unwrap_or(512),
+    };
+
+    // Reconfigure the preserved AudioKernel for the new device AND bind the multi-core
+    // real-time worker pool to CoreAudio's Audio Workgroup (`os_workgroup_t`) BEFORE starting!
     {
         let mut guard = kernel.lock().unwrap();
         guard.reconfigure(sample_rate, routing);
+        guard.enable_parallel_pool(sample_rate, eff_buf_frames, Some(&device_name));
     }
 
     let stream_active = Arc::new(AtomicBool::new(true));
@@ -3787,6 +4264,7 @@ mod tests {
                     camelot_bytes: cam,
                     camelot_len: cam_len,
                     semitone_override: 0,
+                    auto_gain_linear: 1.0,
                 },
                 sync_to_master: true,
             })
@@ -4206,5 +4684,121 @@ mod tests {
             "Expected multi-stem second half around ~128, got {:?}",
             &multi_peaks[16..]
         );
+    }
+
+    #[test]
+    fn parallel_four_deck_render_matches_serial_with_fx_active() {
+        let routing = AudioRoutingConfig::default();
+        let sr = 48000u32;
+
+        // Build synthetic stereo stem buffer (2s at 120 BPM)
+        let mut samples = Vec::with_capacity(sr as usize * 2 * 2);
+        for i in 0..(sr as usize * 2) {
+            let s = (2.0 * std::f32::consts::PI * 220.0 * i as f32 / sr as f32).sin() * 0.25;
+            samples.push(s);
+            samples.push(s * 0.8);
+        }
+        let buf = Arc::new(StereoBuffer::new(samples, sr));
+        let grid = Arc::new(BeatGridData {
+            beat_times: (0..8).map(|i| i as f64 * 0.5).collect(),
+            downbeat_indices: vec![0, 4],
+            avg_bpm: 120.0,
+        });
+        let (cam, cam_len) = LoadedSlotAudio::encode_camelot(Some("8A"));
+
+        let build_kernel = |parallel: bool| {
+            let (mut cmd_tx, cmd_rx) = RingBuffer::<AudioCommand>::new(256);
+            let (tel_tx, _tel_rx) = RingBuffer::<AudioStateFrame>::new(32);
+            let (g_tx, _g_rx) = RingBuffer::<DeferredDrop>::new(64);
+            let mut k = AudioKernel::new(sr, &routing, cmd_rx, tel_tx, g_tx);
+            if parallel {
+                k.enable_parallel_pool(sr, 512, None);
+            }
+            cmd_tx.push(AudioCommand::SetQuantize(QuantizeMode::Off)).unwrap();
+            let fx_kinds = [
+                ColorFxKind::Space,
+                ColorFxKind::DubEcho,
+                ColorFxKind::Crush,
+                ColorFxKind::Jet,
+            ];
+            for (di, deck) in DeckId::ALL.into_iter().enumerate() {
+                cmd_tx
+                    .push(AudioCommand::SetDeckColorFx {
+                        deck,
+                        kind: fx_kinds[di],
+                    })
+                    .unwrap();
+                cmd_tx
+                    .push(AudioCommand::SetDeckFilter {
+                        deck,
+                        filter: 0.55,
+                    })
+                    .unwrap();
+                for stem in StemType::ALL {
+                    cmd_tx
+                        .push(AudioCommand::LoadSlot {
+                            deck,
+                            stem,
+                            slot: 0,
+                            audio: LoadedSlotAudio::single_stem(
+                                stem,
+                                Arc::clone(&buf),
+                                Arc::clone(&grid),
+                                0,
+                                4,
+                                0.0,
+                                WarpMode::BeatLock,
+                                cam,
+                                cam_len,
+                                if di == 1 && stem.is_pitched() { 2 } else { 0 },
+                            ),
+                        })
+                        .unwrap();
+                    cmd_tx
+                        .push(AudioCommand::TriggerSlot {
+                            deck,
+                            stem,
+                            slot: 0,
+                        })
+                        .unwrap();
+                }
+            }
+            cmd_tx
+                .push(AudioCommand::SetFxUnitEnabled {
+                    unit: 0,
+                    enabled: true,
+                })
+                .unwrap();
+            cmd_tx
+                .push(AudioCommand::SetFxUnitEnabled {
+                    unit: 2,
+                    enabled: true,
+                })
+                .unwrap();
+            k
+        };
+
+        let mut serial = build_kernel(false);
+        let mut parallel = build_kernel(true);
+
+        let mut out_s = vec![0.0_f32; 512 * 2];
+        let mut out_p = vec![0.0_f32; 512 * 2];
+
+        for _ in 0..8 {
+            serial.process_output(&mut out_s, 2);
+            parallel.process_output(&mut out_p, 2);
+            let mut max_diff = 0.0_f32;
+            for (&a, &b) in out_s.iter().zip(out_p.iter()) {
+                assert!(a.is_finite() && b.is_finite());
+                max_diff = max_diff.max((a - b).abs());
+            }
+            assert!(
+                max_diff < 1e-5,
+                "Parallel 4-deck output diverged from serial reference: max_diff={max_diff}"
+            );
+        }
+
+        let energy: f32 = out_p.iter().map(|v| v.abs()).sum();
+        assert!(energy > 10.0, "Expected audible 4-deck parallel output, got energy={energy}");
     }
 }

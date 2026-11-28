@@ -7,6 +7,164 @@ export type QuantizeMode = "off" | "beat1" | "bar1" | "bar4" | "phrase";
 export type CrossfaderAssign = "left" | "thru" | "right";
 export type RecorderFormat = "wav" | "flac";
 export type SlotState = "empty" | "loaded" | "queued" | "playing";
+export type ColorFxKind = "filter" | "space" | "dub_echo" | "crush" | "jet";
+export type BeatFxKind = "dub_delay" | "reverb" | "beat_repeat" | "gater" | "tape_stop";
+export type BeatDivision =
+  | "beat1_16"
+  | "beat1_8"
+  | "beat1_4"
+  | "beat1_2"
+  | "beat3_4"
+  | "beat1"
+  | "beat2"
+  | "beat4";
+
+export const FX_DECK_BITS: Record<DeckId, number> = {
+  A: 1 << 0,
+  B: 1 << 1,
+  C: 1 << 2,
+  D: 1 << 3,
+};
+export const FX_STEM_BITS: Record<StemType, number> = {
+  drums: 1 << 0,
+  bass: 1 << 1,
+  melody: 1 << 2,
+  vocals: 1 << 3,
+};
+export const FX_MASTER_BIT = 1 << 4;
+export const FX_ALL_STEMS_MASK = 0b1111;
+
+export const COLOR_FX_LIST: ColorFxKind[] = ["filter", "space", "dub_echo", "crush", "jet"];
+
+export const COLOR_FX_META: Record<
+  ColorFxKind,
+  {
+    label: string;
+    short: string;
+    accent: string;
+    leftLabel: string;
+    rightLabel: string;
+    description: string;
+  }
+> = {
+  filter: {
+    label: "Filter",
+    short: "FLT",
+    accent: "#a855f7",
+    leftLabel: "LP",
+    rightLabel: "HP",
+    description: "Resonant DJ low-pass (left) & high-pass (right) filter",
+  },
+  space: {
+    label: "Space",
+    short: "SPC",
+    accent: "#38bdf8",
+    leftLabel: "ROOM",
+    rightLabel: "WASH",
+    description: "Warm room reverb (left) & airy high-passed hall wash (right)",
+  },
+  dub_echo: {
+    label: "Dub Echo",
+    short: "DUB",
+    accent: "#10b981",
+    leftLabel: "DUB",
+    rightLabel: "ECHO",
+    description: "1/2-beat tape dub (left) & 3/4-beat HP wash-out echo (right)",
+  },
+  crush: {
+    label: "Crush",
+    short: "CRU",
+    accent: "#f97316",
+    leftLabel: "DRV",
+    rightLabel: "CRU",
+    description: "Analog tape drive (left) & lo-fi bitcrusher (right)",
+  },
+  jet: {
+    label: "Jet",
+    short: "JET",
+    accent: "#ec4899",
+    leftLabel: "DEEP",
+    rightLabel: "JET",
+    description: "Hollow negative flanger (left) & bright resonant jet sweep (right)",
+  },
+};
+
+export const BEAT_FX_LIST: BeatFxKind[] = [
+  "dub_delay",
+  "reverb",
+  "beat_repeat",
+  "gater",
+  "tape_stop",
+];
+
+export const BEAT_FX_META: Record<
+  BeatFxKind,
+  {
+    label: string;
+    short: string;
+    paramLabel: string;
+    modeTag: "SEND" | "INSERT";
+    description: string;
+  }
+> = {
+  dub_delay: {
+    label: "Dub Delay",
+    short: "DELAY",
+    paramLabel: "FBK",
+    modeTag: "SEND",
+    description: "Tempo-synced ping-pong dub delay with post-fader ring-out tails",
+  },
+  reverb: {
+    label: "Wash Reverb",
+    short: "VERB",
+    paramLabel: "DECAY",
+    modeTag: "SEND",
+    description: "High-passed hall reverb wash with ring-out tails on mute/stop",
+  },
+  beat_repeat: {
+    label: "Beat Repeat",
+    short: "ROLL",
+    paramLabel: "GATE",
+    modeTag: "INSERT",
+    description: "Tempo-synced slip roll & stutter build locked to Master Clock",
+  },
+  gater: {
+    label: "Gater",
+    short: "GATE",
+    paramLabel: "DUTY",
+    modeTag: "INSERT",
+    description: "Rhythmic trance gate / slicer locked to Master Clock beat phase",
+  },
+  tape_stop: {
+    label: "Tape Stop",
+    short: "BRAKE",
+    paramLabel: "CURVE",
+    modeTag: "INSERT",
+    description: "Vinyl / tape slowdown brake synced to the selected beat length",
+  },
+};
+
+export const BEAT_DIVISIONS: { id: BeatDivision; label: string }[] = [
+  { id: "beat1_16", label: "1/16" },
+  { id: "beat1_8", label: "1/8" },
+  { id: "beat1_4", label: "1/4" },
+  { id: "beat1_2", label: "1/2" },
+  { id: "beat3_4", label: "3/4" },
+  { id: "beat1", label: "1" },
+  { id: "beat2", label: "2" },
+  { id: "beat4", label: "4" },
+];
+
+export interface FxUnitSnapshot {
+  unit: number;
+  enabled: boolean;
+  kind: BeatFxKind;
+  wet: number;
+  param: number;
+  beat_div: BeatDivision;
+  deck_mask: number;
+  stem_mask: number;
+}
 
 export const DECK_IDS: DeckId[] = ["A", "B", "C", "D"];
 export const STEM_TYPES: StemType[] = ["drums", "bass", "melody", "vocals"];
@@ -184,6 +342,7 @@ export interface ColumnSnapshot {
   stem_type: StemType;
   volume: number;
   filter: number;
+  color_fx: ColorFxKind;
   muted: boolean;
   cue: boolean;
   active_slot: number | null;
@@ -201,6 +360,7 @@ export interface DeckSnapshot {
   eq_mid: number;
   eq_high: number;
   filter: number;
+  color_fx: ColorFxKind;
   cue: boolean;
   is_master: boolean;
   bpm: number;
@@ -244,6 +404,7 @@ export interface EngineTelemetry {
   audio_running: boolean;
   active_device: string | null;
   decks: DeckSnapshot[];
+  fx_units: FxUnitSnapshot[];
 }
 
 export interface LiveMeterFrame {
@@ -275,6 +436,7 @@ export interface TrackDto {
   musical_key: string | null;
   camelot_key: string | null;
   is_variable_bpm: boolean;
+  integrated_lufs?: number | null;
   stems_dir: string | null;
   analysis_status: string;
   created_at: string | null;
@@ -426,12 +588,20 @@ export interface OpenRouterTestResultDto {
   message: string;
 }
 
-export type StemSeparatorBackend = "local" | "lalalai" | "musicai";
+export type StemSeparatorBackend =
+  | "local"
+  | "local_mlx_fast"
+  | "local_mlx_ft"
+  | "lalalai"
+  | "musicai";
 export type LalalAiSplitter = "andromeda" | "perseus" | "orion" | "phoenix" | "auto";
 export type LalalAiExtractionLevel = "deep_extraction" | "clear_cut";
 
 export interface StemSeparatorSettingsDto {
   backend: StemSeparatorBackend;
+  local_apollo_restore: boolean;
+  instant_deck_split: boolean;
+  instant_deck_fast_mlx: boolean;
   lalalai_api_key: string;
   lalalai_splitter: LalalAiSplitter;
   lalalai_extraction_level: LalalAiExtractionLevel;
@@ -444,6 +614,9 @@ export interface StemSeparatorSettingsDto {
 
 export interface StemSeparatorSettingsInput {
   backend: StemSeparatorBackend;
+  local_apollo_restore: boolean;
+  instant_deck_split: boolean;
+  instant_deck_fast_mlx: boolean;
   lalalai_api_key: string;
   lalalai_splitter: LalalAiSplitter;
   lalalai_extraction_level: LalalAiExtractionLevel;

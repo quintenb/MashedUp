@@ -36,6 +36,7 @@ STAGE2_MODEL_PRESETS: dict[str, str] = {
 }
 
 DEFAULT_STAGE2_MODEL = STAGE2_MODEL_PRESETS["bs_roformer_sw"]
+DEFAULT_KARAOKE_MODEL = "UVR_MDXNET_KARA_2.onnx"
 DEFAULT_WHISPER_MODEL = "mlx-community/whisper-large-v3-turbo"
 DEFAULT_OPENROUTER_MODEL = "google/gemini-2.5-flash"
 DEFAULT_OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
@@ -43,7 +44,15 @@ AI_SELECTOR_SETTINGS_KEY = "ai_sample_selector_v1"
 
 STEM_SEPARATOR_SETTINGS_KEY = "stem_separator_v1"
 DEFAULT_STEM_BACKEND = "local"
-VALID_STEM_BACKENDS: tuple[str, ...] = ("local", "lalalai", "musicai")
+VALID_STEM_BACKENDS: tuple[str, ...] = (
+    "local",
+    "local_mlx_fast",
+    "local_mlx_ft",
+    "lalalai",
+    "musicai",
+)
+DEFAULT_MLX_FAST_MODEL = "htdemucs"
+DEFAULT_MLX_FT_MODEL = "htdemucs_ft"
 DEFAULT_LALALAI_BASE_URL = "https://www.lalal.ai/api/v1"
 DEFAULT_LALALAI_SPLITTER = "andromeda"
 LALALAI_VALID_SPLITTERS: tuple[str, ...] = ("andromeda", "perseus", "orion", "phoenix", "auto")
@@ -66,6 +75,7 @@ class StemConfig:
     stage1_model: str = DEFAULT_STAGE1_MODEL
     stage2_model: str = DEFAULT_STAGE2_MODEL
     vocal_restore: str = DEFAULT_VOCAL_RESTORE_MODEL
+    vocal_restore_explicit: bool = False
     vocal_restore_mix: float = 1.0
     vocal_restore_chunk_seconds: float = 10.0
     vocal_restore_overlap_seconds: float = 2.0
@@ -80,7 +90,12 @@ class StemConfig:
     mdxc_overlap: int = 2
     demucs_shifts: int = 2
     demucs_overlap: float = 0.5
+    mlx_shifts: int = 0
+    mlx_overlap: float = 0.25
     headroom_scale: float = 0.5
+    # Optional lead vs. backing vocal split (MIT UVR-MDX-NET Karaoke 2 via audio-separator)
+    split_lead_vocals: bool = False
+    karaoke_model: str = DEFAULT_KARAOKE_MODEL
     # LALAL.AI Cloud API v1 settings
     lalalai_api_key: str | None = None
     lalalai_base_url: str = DEFAULT_LALALAI_BASE_URL
@@ -131,6 +146,7 @@ class BeatGridConfig:
     variable_bpm_std_threshold: float = 1.5
     variable_bpm_drift_pct: float = 2.5
     use_allin1: bool = True
+    allin1_model: str = "harmonix-all"
 
 
 @dataclass(slots=True)
@@ -155,6 +171,7 @@ class VocalLoopConfig:
     whisper_model: str = DEFAULT_WHISPER_MODEL
     language: str | None = None
     skip_asr: bool = False
+    use_lrclib: bool = True
     max_loops: int = 8
     candidate_bar_lengths: tuple[int, ...] = (2, 4, 8, 16, 32)
     silence_threshold_dbfs: float = -38.0

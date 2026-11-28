@@ -11,6 +11,7 @@ import {
   Eye,
   EyeOff,
   Gamepad2,
+  Gauge,
   Headphones,
   Layers,
   Loader2,
@@ -22,6 +23,7 @@ import {
   Sparkles,
   Trash2,
   XCircle,
+  Zap,
 } from "lucide-react";
 import { api } from "@/api";
 import { Fader } from "@/components/audio-ui/fader";
@@ -87,8 +89,26 @@ const LEARNABLE_TARGETS: { label: string; target: Record<string, unknown> }[] = 
   { label: "Deck B Volume", target: { type: "deck_volume", deck: "B" } },
   { label: "Deck C Volume", target: { type: "deck_volume", deck: "C" } },
   { label: "Deck D Volume", target: { type: "deck_volume", deck: "D" } },
-  { label: "Deck A Filter", target: { type: "deck_filter", deck: "A" } },
-  { label: "Deck B Filter", target: { type: "deck_filter", deck: "B" } },
+  { label: "Deck A Filter / Color FX", target: { type: "deck_filter", deck: "A" } },
+  { label: "Deck B Filter / Color FX", target: { type: "deck_filter", deck: "B" } },
+  { label: "Deck A Cycle Color FX Mode", target: { type: "deck_color_fx_next", deck: "A" } },
+  { label: "Deck B Cycle Color FX Mode", target: { type: "deck_color_fx_next", deck: "B" } },
+  { label: "FX 1 On / Off Toggle", target: { type: "fx_unit_toggle", unit: 0 } },
+  { label: "FX 1 Dry / Wet", target: { type: "fx_unit_wet", unit: 0 } },
+  { label: "FX 1 Parameter (Fbk/Decay/Gate)", target: { type: "fx_unit_param", unit: 0 } },
+  { label: "FX 1 Cycle Effect", target: { type: "fx_unit_kind_next", unit: 0 } },
+  { label: "FX 1 Cycle Beat Division", target: { type: "fx_unit_beat_div_next", unit: 0 } },
+  { label: "FX 2 On / Off Toggle", target: { type: "fx_unit_toggle", unit: 1 } },
+  { label: "FX 2 Dry / Wet", target: { type: "fx_unit_wet", unit: 1 } },
+  { label: "FX 2 Parameter (Fbk/Decay/Gate)", target: { type: "fx_unit_param", unit: 1 } },
+  { label: "FX 2 Cycle Effect", target: { type: "fx_unit_kind_next", unit: 1 } },
+  { label: "FX 2 Cycle Beat Division", target: { type: "fx_unit_beat_div_next", unit: 1 } },
+  { label: "FX 3 On / Off Toggle", target: { type: "fx_unit_toggle", unit: 2 } },
+  { label: "FX 3 Dry / Wet", target: { type: "fx_unit_wet", unit: 2 } },
+  { label: "FX 3 Parameter (Fbk/Decay/Gate)", target: { type: "fx_unit_param", unit: 2 } },
+  { label: "FX 4 On / Off Toggle", target: { type: "fx_unit_toggle", unit: 3 } },
+  { label: "FX 4 Dry / Wet", target: { type: "fx_unit_wet", unit: 3 } },
+  { label: "FX 4 Parameter (Fbk/Decay/Gate)", target: { type: "fx_unit_param", unit: 3 } },
   { label: "Deck A Headphone Cue", target: { type: "deck_cue", deck: "A" } },
   { label: "Deck B Headphone Cue", target: { type: "deck_cue", deck: "B" } },
   { label: "Deck A Master", target: { type: "deck_master", deck: "A" } },
@@ -136,8 +156,11 @@ const F1_MAPPING_ITEMS: { control: string; action: string }[] = [
   { control: "Browse Encoder", action: "Switch Bank 1 (1–4) / Bank 2 (5–8)" },
   { control: "Browse / Push", action: "Toggle Deck A↔C or B↔D" },
   { control: "4 Faders", action: "Direct stem column volumes" },
-  { control: "4 Knobs", action: "Direct bipolar HP / LP filters" },
-  { control: "4 Stop Buttons", action: "Toggle column mute (syncs UI & LED)" },
+  { control: "4 Knobs", action: "Direct bipolar Color FX (Filter / Space / Dub / Crush / Jet)" },
+  { control: "4 Stop Buttons", action: "Toggle column mute (Shift + Stop cycles that lane's Color FX)" },
+  { control: "Type / Shift + Type", action: "Cycle Deck Color FX / Cycle all Stem Color FX" },
+  { control: "Size / Shift + Size", action: "Cycle FX 1 / FX 2 Beat Division" },
+  { control: "Reverse", action: "Toggle FX 1 On / Off (Shift + Reverse toggles Deck)" },
   { control: "Quant / Sync / Capture", action: "Cycle quantize, deck sync & scene capture" },
   { control: "Shift + Sync", action: "Set active deck as Master" },
 ];
@@ -151,12 +174,28 @@ const STEM_PROVIDERS: {
   accent: string;
 }[] = [
   {
-    id: "local",
-    title: "Local (Apple Silicon)",
-    cost: "Free · Offline",
-    summary: "2-stage RoFormer + Apollo restoration directly on this Mac.",
-    icon: Cpu,
+    id: "local_mlx_fast",
+    title: "Local MLX Fast",
+    cost: "Free · ~3s / track",
+    summary: "Apple Silicon MLX htdemucs (~49× RT). Near-instant 4-stem splits.",
+    icon: Zap,
     accent: "text-emerald-400",
+  },
+  {
+    id: "local_mlx_ft",
+    title: "Local MLX High",
+    cost: "Free · ~13s / track",
+    summary: "Apple Silicon MLX htdemucs_ft 4-model ensemble (~12× RT).",
+    icon: Gauge,
+    accent: "text-sky-400",
+  },
+  {
+    id: "local",
+    title: "Local Studio",
+    cost: "Free · ~1.5–3 min",
+    summary: "2-stage RoFormer + optional Apollo restoration for studio acapellas.",
+    icon: Cpu,
+    accent: "text-amber-400",
   },
   {
     id: "lalalai",
@@ -371,6 +410,9 @@ export const HardwareSettingsView: React.FC<HardwareSettingsViewProps> = React.m
       try {
         const saved = await api.setStemSeparatorSettings({
           backend: next.backend,
+          local_apollo_restore: next.local_apollo_restore,
+          instant_deck_split: next.instant_deck_split,
+          instant_deck_fast_mlx: next.instant_deck_fast_mlx,
           lalalai_api_key: next.lalalai_api_key,
           lalalai_splitter: next.lalalai_splitter,
           lalalai_extraction_level: next.lalalai_extraction_level,
@@ -380,14 +422,19 @@ export const HardwareSettingsView: React.FC<HardwareSettingsViewProps> = React.m
         });
         setStemSettings(saved);
         setSavedStemSettings(saved);
+        window.dispatchEvent(new CustomEvent("mashedup:stem-settings-changed", { detail: saved }));
         if (!quiet) {
-          onNotify(
-            saved.backend === "lalalai"
-              ? `Saved LALAL.AI settings (${saved.lalalai_splitter})`
-              : saved.backend === "musicai"
-                ? `Saved Music.ai settings${saved.musicai_workflow ? ` (${saved.musicai_workflow})` : ""}`
-                : "Switched stem separation to Local Apple Silicon"
-          );
+          const backendLabel =
+            saved.backend === "local_mlx_fast"
+              ? "Local MLX Fast (htdemucs · ~3s)"
+              : saved.backend === "local_mlx_ft"
+                ? "Local MLX High (htdemucs_ft · ~13s)"
+                : saved.backend === "lalalai"
+                  ? `LALAL.AI (${saved.lalalai_splitter})`
+                  : saved.backend === "musicai"
+                    ? `Music.ai${saved.musicai_workflow ? ` (${saved.musicai_workflow})` : ""}`
+                    : "Local Studio (RoFormer)";
+          onNotify(`Saved stem separation settings: ${backendLabel}`);
         }
       } catch (e) {
         onNotify(`Failed to save stem separation settings: ${String(e)}`);
@@ -535,15 +582,19 @@ export const HardwareSettingsView: React.FC<HardwareSettingsViewProps> = React.m
         id: "stems",
         label: "Stem Separation",
         status:
-          stemSettings?.backend === "lalalai"
-            ? lalalConfigured
-              ? "LALAL.AI"
-              : "LALAL.AI · Needs key"
-            : stemSettings?.backend === "musicai"
-              ? musicAiConfigured
-                ? "Music.ai"
-                : "Music.ai · Needs key"
-              : "Local (Apple Silicon)",
+          stemSettings?.backend === "local_mlx_fast"
+            ? "Local MLX Fast (~3s)"
+            : stemSettings?.backend === "local_mlx_ft"
+              ? "Local MLX High (~13s)"
+              : stemSettings?.backend === "lalalai"
+                ? lalalConfigured
+                  ? "LALAL.AI"
+                  : "LALAL.AI · Needs key"
+                : stemSettings?.backend === "musicai"
+                  ? musicAiConfigured
+                    ? "Music.ai"
+                    : "Music.ai · Needs key"
+                  : "Local Studio (RoFormer)",
         dot:
           stemSettings?.backend === "lalalai"
             ? lalalConfigured
@@ -933,7 +984,7 @@ export const HardwareSettingsView: React.FC<HardwareSettingsViewProps> = React.m
                 {stemSettings && (
                   <>
                     {/* Provider Selection Cards */}
-                    <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
+                    <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-3">
                       {STEM_PROVIDERS.map((p) => {
                         const Icon = p.icon;
                         const selected = stemSettings.backend === p.id;
@@ -977,12 +1028,85 @@ export const HardwareSettingsView: React.FC<HardwareSettingsViewProps> = React.m
                     </div>
 
                     {/* Active Provider Details — only shows the selected provider */}
+                    {(stemSettings.backend === "local_mlx_fast" ||
+                      stemSettings.backend === "local_mlx_ft") && (
+                      <Card className="border border-border">
+                        <CardHeader className="border-b border-border/70 pb-3">
+                          <CardTitle className="flex items-center gap-2 text-sm font-semibold">
+                            {stemSettings.backend === "local_mlx_fast" ? (
+                              <Zap className="size-4 text-emerald-400" />
+                            ) : (
+                              <Gauge className="size-4 text-sky-400" />
+                            )}
+                            {stemSettings.backend === "local_mlx_fast"
+                              ? "Local MLX Fast (demucs-mlx · htdemucs)"
+                              : "Local MLX High (demucs-mlx · htdemucs_ft)"}
+                          </CardTitle>
+                          <CardAction>
+                            <Badge
+                              variant="outline"
+                              className="border-emerald-500/50 bg-emerald-500/10 font-mono text-[10px] text-emerald-300"
+                            >
+                              {stemSettings.backend === "local_mlx_fast"
+                                ? "~49× REAL-TIME · MLX"
+                                : "~12× REAL-TIME · MLX"}
+                            </Badge>
+                          </CardAction>
+                          <CardDescription className="text-xs">
+                            Native Apple Silicon GPU inference via MLX. Upgrade any favorite track to
+                            Studio RoFormer stems anytime from the Library menu.
+                          </CardDescription>
+                        </CardHeader>
+                        <CardContent>
+                          <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
+                            <div className="rounded-lg border border-border/70 bg-background/50 p-3">
+                              <div className="text-[11px] font-medium text-muted-foreground">
+                                Full 3-Min Track
+                              </div>
+                              <div className="mt-0.5 font-mono text-xs font-semibold text-emerald-300">
+                                {stemSettings.backend === "local_mlx_fast" ? "~3–4 seconds" : "~13–15 seconds"}
+                              </div>
+                              <div className="mt-1 text-[11px] text-muted-foreground">
+                                Warm model stays resident in unified GPU RAM (~70 ms load)
+                              </div>
+                            </div>
+                            <div className="rounded-lg border border-border/70 bg-background/50 p-3">
+                              <div className="text-[11px] font-medium text-muted-foreground">
+                                Model Architecture
+                              </div>
+                              <div className="mt-0.5 text-xs font-semibold text-foreground">
+                                {stemSettings.backend === "local_mlx_fast"
+                                  ? "HTDemucs Single-Pass"
+                                  : "HTDemucs Fine-Tuned (4×)"}
+                              </div>
+                              <div className="mt-1 text-[11px] text-muted-foreground">
+                                {stemSettings.backend === "local_mlx_fast"
+                                  ? "Drums, Bass, Melody & Vocals in one pass (24-bit FLAC)"
+                                  : "4-model ensemble for tighter cymbals & cleaner vocals"}
+                              </div>
+                            </div>
+                            <div className="rounded-lg border border-border/70 bg-background/50 p-3">
+                              <div className="text-[11px] font-medium text-muted-foreground">
+                                Studio Upgrade Path
+                              </div>
+                              <div className="mt-0.5 text-xs font-semibold text-foreground">
+                                1-Click RoFormer Upgrade
+                              </div>
+                              <div className="mt-1 text-[11px] text-muted-foreground">
+                                Use Library → Upgrade to Studio Stems for pristine acapellas
+                              </div>
+                            </div>
+                          </div>
+                        </CardContent>
+                      </Card>
+                    )}
+
                     {stemSettings.backend === "local" && (
                       <Card className="border border-border">
                         <CardHeader className="border-b border-border/70 pb-3">
                           <CardTitle className="flex items-center gap-2 text-sm font-semibold">
-                            <Cpu className="size-4 text-emerald-400" />
-                            Local Apple Silicon Pipeline
+                            <Cpu className="size-4 text-amber-400" />
+                            Local Studio Pipeline (RoFormer)
                           </CardTitle>
                           <CardAction>
                             <Badge
@@ -993,44 +1117,71 @@ export const HardwareSettingsView: React.FC<HardwareSettingsViewProps> = React.m
                             </Badge>
                           </CardAction>
                           <CardDescription className="text-xs">
-                            No API keys or internet connection required.
+                            Maximum bleed-free separation directly on Apple Silicon. No API keys required.
                           </CardDescription>
                         </CardHeader>
-                        <CardContent>
+                        <CardContent className="flex flex-col gap-3">
                           <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
                             <div className="rounded-lg border border-border/70 bg-background/50 p-3">
                               <div className="text-[11px] font-medium text-muted-foreground">
-                                Stage 1
+                                Stage 1 (~40s)
                               </div>
                               <div className="mt-0.5 text-xs font-semibold text-foreground">
                                 Mel-Band RoFormer
                               </div>
                               <div className="mt-1 text-[11px] text-muted-foreground">
-                                High-precision vocal &amp; instrumental isolation
+                                Bleed-free vocal &amp; clean instrumental isolation
                               </div>
                             </div>
                             <div className="rounded-lg border border-border/70 bg-background/50 p-3">
                               <div className="text-[11px] font-medium text-muted-foreground">
-                                Stage 2
+                                Stage 2 (~50s)
                               </div>
                               <div className="mt-0.5 text-xs font-semibold text-foreground">
                                 BS-RoFormer-SW
                               </div>
                               <div className="mt-1 text-[11px] text-muted-foreground">
-                                Splits instrumental into Drums, Bass &amp; Melody
+                                Splits clean instrumental into Drums, Bass &amp; Melody
                               </div>
                             </div>
                             <div className="rounded-lg border border-border/70 bg-background/50 p-3">
                               <div className="text-[11px] font-medium text-muted-foreground">
-                                Post-Processing
+                                Stage 1.5 ({stemSettings.local_apollo_restore ? "~115s" : "Off"})
                               </div>
                               <div className="mt-0.5 text-xs font-semibold text-foreground">
                                 Apollo Restoration
                               </div>
                               <div className="mt-1 text-[11px] text-muted-foreground">
-                                Restores high-frequency clarity on separated stems
+                                Reconstructs 10–20 kHz vocal air &amp; studio presence
                               </div>
                             </div>
+                          </div>
+
+                          <div className="border-t border-border/60 pt-3">
+                            <SettingRow
+                              label="Apollo Vocal Restoration"
+                              description="Adds ~1.5–2 min per track to restore high-frequency vocal air. Turn off for ~90s 2-stage RoFormer runs."
+                            >
+                              <div className="flex items-center justify-end gap-2.5">
+                                <span className="font-mono text-[11px] text-muted-foreground">
+                                  {stemSettings.local_apollo_restore ? "Enabled" : "Skipped (2× faster)"}
+                                </span>
+                                <RockerSwitch
+                                  aria-label="Enable Apollo Vocal Restoration"
+                                  orientation="horizontal"
+                                  size="sm"
+                                  offLabel="OFF"
+                                  onLabel="ON"
+                                  checked={stemSettings.local_apollo_restore}
+                                  onCheckedChange={(checked) =>
+                                    void saveStemSettings(
+                                      { ...stemSettings, local_apollo_restore: checked },
+                                      true
+                                    )
+                                  }
+                                />
+                              </div>
+                            </SettingRow>
                           </div>
                         </CardContent>
                       </Card>
@@ -1458,6 +1609,88 @@ export const HardwareSettingsView: React.FC<HardwareSettingsViewProps> = React.m
                         </CardContent>
                       </Card>
                     )}
+
+                    {/* Live Workflow: Drop-and-Play Instant Deck Split */}
+                    <Card className="border border-border">
+                      <CardHeader className="border-b border-border/70 pb-3">
+                        <CardTitle className="flex items-center gap-2 text-sm font-semibold">
+                          <Zap className="size-4 text-emerald-400" />
+                          Drop-and-Play Instant Deck Split
+                        </CardTitle>
+                        <CardAction>
+                          <Badge
+                            variant="outline"
+                            className={cn(
+                              "font-mono text-[10px]",
+                              stemSettings.instant_deck_split
+                                ? "border-emerald-500/50 bg-emerald-500/10 text-emerald-300"
+                                : "border-border text-muted-foreground"
+                            )}
+                          >
+                            {stemSettings.instant_deck_split ? "ENABLED" : "OFF"}
+                          </Badge>
+                        </CardAction>
+                        <CardDescription className="text-xs">
+                          djay-style live loading: drag any un-analyzed track straight onto Deck A–D
+                          to split and load its 4 stems automatically.
+                        </CardDescription>
+                      </CardHeader>
+                      <CardContent className="divide-y divide-border/60">
+                        <SettingRow
+                          label="Split Un-Analyzed Tracks on Deck Drop"
+                          description="Automatically split raw tracks when dropped onto a Remix Deck and load them the moment stems finish."
+                        >
+                          <div className="flex items-center justify-end gap-2.5">
+                            <span className="font-mono text-[11px] text-muted-foreground">
+                              {stemSettings.instant_deck_split ? "Drop & Split" : "Require Prep"}
+                            </span>
+                            <RockerSwitch
+                              aria-label="Enable Drop-and-Play Instant Deck Split"
+                              orientation="horizontal"
+                              size="sm"
+                              offLabel="OFF"
+                              onLabel="ON"
+                              checked={stemSettings.instant_deck_split}
+                              onCheckedChange={(checked) =>
+                                void saveStemSettings(
+                                  { ...stemSettings, instant_deck_split: checked },
+                                  true
+                                )
+                              }
+                            />
+                          </div>
+                        </SettingRow>
+
+                        {stemSettings.instant_deck_split && (
+                          <SettingRow
+                            label="Use MLX Fast + Quick Loops on Deck Drop"
+                            description="Forces demucs-mlx htdemucs (~3–6s total) and skips Whisper lyrics & cloud AI curation when dropping live onto a deck, even if your library default is Studio or Cloud."
+                          >
+                            <div className="flex items-center justify-end gap-2.5">
+                              <span className="font-mono text-[11px] text-muted-foreground">
+                                {stemSettings.instant_deck_fast_mlx
+                                  ? "MLX Fast (~4–6s)"
+                                  : "Active Backend"}
+                              </span>
+                              <RockerSwitch
+                                aria-label="Force MLX Fast on Deck Drop"
+                                orientation="horizontal"
+                                size="sm"
+                                offLabel="DEF"
+                                onLabel="MLX"
+                                checked={stemSettings.instant_deck_fast_mlx}
+                                onCheckedChange={(checked) =>
+                                  void saveStemSettings(
+                                    { ...stemSettings, instant_deck_fast_mlx: checked },
+                                    true
+                                  )
+                                }
+                              />
+                            </div>
+                          </SettingRow>
+                        )}
+                      </CardContent>
+                    </Card>
                   </>
                 )}
               </>

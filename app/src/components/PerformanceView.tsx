@@ -15,19 +15,33 @@ import {
   type DeckId,
   type DeckLayoutVariant,
   type DeckSnapshot,
+  type FxUnitSnapshot,
   type IngestJobDto,
   type MashupSceneDto,
   type MashupSetDto,
   type SamplePackDto,
   type TrackDto,
 } from "@/types";
+import { FxRackBar } from "./FxRackBar";
 import { LibraryView, type LibraryDockMode } from "./LibraryView";
 import { RemixDeck } from "./RemixDeck";
 import { ScenesBar } from "./ScenesBar";
 
 const FOUR_DECK_COMPACT_STORAGE_KEY = "mashedup.fourDeckCompact";
+const FX_RACK_OPEN_STORAGE_KEY = "mashedup.fxRackOpen";
 const DOCK_MODE_STORAGE_KEY = "mashedup.libraryDockMode";
 const DOCK_HEIGHT_STORAGE_KEY = "mashedup.libraryDockHeight";
+
+function readInitialFxRackOpen(): boolean {
+  try {
+    const raw = window.localStorage.getItem(FX_RACK_OPEN_STORAGE_KEY);
+    if (raw === "false") return false;
+    if (raw === "true") return true;
+  } catch {
+    // Ignore storage errors
+  }
+  return true;
+}
 
 const DEFAULT_SMALL_DOCK_HEIGHT = 172;
 const MIN_DOCK_HEIGHT = 116;
@@ -70,6 +84,7 @@ function readInitialDockHeight(): number {
 
 interface PerformanceViewProps {
   decks: DeckSnapshot[];
+  fxUnits: FxUnitSnapshot[];
   deckCount: DeckCount;
   onChangeDeckCount: (count: DeckCount) => void;
   tracks: TrackDto[];
@@ -99,7 +114,10 @@ const DECK_DROP_PILL_STYLES: Record<DeckId, string> = {
 
 const DRAG_ACTIVATION_PX = 6;
 
-const LibraryDragOverlay: React.FC<{ drag: ActiveLibraryDrag | null }> = ({ drag }) => {
+const LibraryDragOverlay: React.FC<{
+  drag: ActiveLibraryDrag | null;
+  instantDeckSplit: boolean;
+}> = ({ drag, instantDeckSplit }) => {
   if (!drag) return null;
 
   const vw = typeof window !== "undefined" ? window.innerWidth : 1440;
@@ -111,6 +129,7 @@ const LibraryDragOverlay: React.FC<{ drag: ActiveLibraryDrag | null }> = ({ drag
 
   if (drag.payload.kind === "track") {
     const { row, isReady, isIngesting } = drag.payload;
+    const canInstantSplit = !isReady && !isIngesting && instantDeckSplit;
     const artSrc = artworkUrl(row.artwork_key);
     const metaParts = [
       row.artist,
@@ -129,7 +148,9 @@ const LibraryDragOverlay: React.FC<{ drag: ActiveLibraryDrag | null }> = ({ drag
             drag.hoverDeck
               ? isReady || isIngesting
                 ? "border-sky-400/70 ring-1 ring-sky-400/40"
-                : "border-amber-400/60 ring-1 ring-amber-400/30"
+                : canInstantSplit
+                  ? "border-emerald-400/70 ring-1 ring-emerald-400/40"
+                  : "border-amber-400/60 ring-1 ring-amber-400/30"
               : "border-white/15"
           )}
         >
@@ -165,6 +186,10 @@ const LibraryDragOverlay: React.FC<{ drag: ActiveLibraryDrag | null }> = ({ drag
               >
                 {isReady ? `→ ${drag.hoverDeck}` : `⏳ ${drag.hoverDeck}`}
               </span>
+            ) : canInstantSplit ? (
+              <span className="shrink-0 rounded border border-emerald-500/50 bg-emerald-500/20 px-1.5 py-0.5 font-mono text-[10.5px] font-bold text-emerald-300 shadow-sm">
+                ⚡ {drag.hoverDeck}
+              </span>
             ) : (
               <span className="shrink-0 rounded border border-amber-500/40 bg-amber-500/15 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-amber-300">
                 Analyze first
@@ -172,7 +197,7 @@ const LibraryDragOverlay: React.FC<{ drag: ActiveLibraryDrag | null }> = ({ drag
             )
           ) : (
             <span className="shrink-0 rounded border border-white/10 bg-white/5 px-1.5 py-0.5 font-mono text-[10px] text-zinc-400">
-              {isReady || isIngesting ? "Deck" : "Unanalyzed"}
+              {isReady || isIngesting ? "Deck" : canInstantSplit ? "⚡ Split" : "Unanalyzed"}
             </span>
           )}
         </div>
@@ -249,6 +274,7 @@ const LibraryDragOverlay: React.FC<{ drag: ActiveLibraryDrag | null }> = ({ drag
 export const PerformanceView: React.FC<PerformanceViewProps> = React.memo(
   ({
     decks,
+    fxUnits,
     deckCount,
     onChangeDeckCount,
     tracks,
@@ -269,19 +295,57 @@ export const PerformanceView: React.FC<PerformanceViewProps> = React.memo(
     onNotify,
   }) => {
     const [compact, setCompact] = useState<boolean>(readInitialFourDeckCompact);
+    const [fxRackOpen, setFxRackOpen] = useState<boolean>(readInitialFxRackOpen);
     const [dockMode, setDockMode] = useState<LibraryDockMode>(readInitialDockMode);
     const [dockHeight, setDockHeight] = useState<number>(readInitialDockHeight);
     const [dragPreviewHeight, setDragPreviewHeight] = useState<number | null>(null);
     const [isDraggingDock, setIsDraggingDock] = useState(false);
     const [activeDrag, setActiveDrag] = useState<ActiveLibraryDrag | null>(null);
+    const [instantDeckSplit, setInstantDeckSplit] = useState(true);
+    const [instantDeckFastMlx, setInstantDeckFastMlx] = useState(true);
 
     const dragStartYRef = useRef(0);
     const dragStartHeightRef = useRef(DEFAULT_SMALL_DOCK_HEIGHT);
     const dockModeRef = useRef<LibraryDockMode>(dockMode);
     dockModeRef.current = dockMode;
+    const instantDeckSplitRef = useRef(instantDeckSplit);
+    instantDeckSplitRef.current = instantDeckSplit;
+    const instantDeckFastMlxRef = useRef(instantDeckFastMlx);
+    instantDeckFastMlxRef.current = instantDeckFastMlx;
     const modeBeforeLargeRef = useRef<"collapsed" | "small">("small");
     const cleanupLibraryDragRef = useRef<(() => void) | null>(null);
     const pendingDeckLoadsRef = useRef<Map<string, { deckId: DeckId; title: string }>>(new Map());
+
+    useEffect(() => {
+      let cancelled = false;
+      api
+        .getStemSeparatorSettings()
+        .then((st) => {
+          if (cancelled) return;
+          setInstantDeckSplit(st.instant_deck_split ?? true);
+          setInstantDeckFastMlx(st.instant_deck_fast_mlx ?? true);
+        })
+        .catch(() => {});
+
+      const onChanged = (ev: Event) => {
+        const detail = (ev as CustomEvent<{
+          instant_deck_split?: boolean;
+          instant_deck_fast_mlx?: boolean;
+        }>).detail;
+        if (!detail) return;
+        if (typeof detail.instant_deck_split === "boolean") {
+          setInstantDeckSplit(detail.instant_deck_split);
+        }
+        if (typeof detail.instant_deck_fast_mlx === "boolean") {
+          setInstantDeckFastMlx(detail.instant_deck_fast_mlx);
+        }
+      };
+      window.addEventListener("mashedup:stem-settings-changed", onChanged);
+      return () => {
+        cancelled = true;
+        window.removeEventListener("mashedup:stem-settings-changed", onChanged);
+      };
+    }, []);
 
     const updateDockMode = useCallback((next: LibraryDockMode) => {
       if (next === "large" && dockModeRef.current !== "large") {
@@ -455,12 +519,17 @@ export const PerformanceView: React.FC<PerformanceViewProps> = React.memo(
             return;
           }
 
-          if (payload.kind === "track" && !payload.isReady && !payload.isIngesting) {
+          if (
+            payload.kind === "track" &&
+            !payload.isReady &&
+            !payload.isIngesting &&
+            !instantDeckSplitRef.current
+          ) {
             if (expandedBeforeDrag) {
               setDockMode("large");
             }
             onNotify(
-              `"${payload.row.title}" has no extracted stems yet — click Analyze in Library first`
+              `"${payload.row.title}" has no extracted stems yet — click Analyze in Library or enable Drop-and-Play in Settings → Stem Separation`
             );
             return;
           }
@@ -494,6 +563,26 @@ export const PerformanceView: React.FC<PerformanceViewProps> = React.memo(
                 title: row.title,
               });
               onNotify(`"${row.title}" is analyzing — will load into Deck ${dropDeck} when ready`);
+            } else if (instantDeckSplitRef.current) {
+              const useFastMlx = instantDeckFastMlxRef.current;
+              pendingDeckLoadsRef.current.set(row.file_path, {
+                deckId: dropDeck,
+                title: row.title,
+              });
+              void api
+                .enqueueIngest([row.file_path], false, {
+                  backendOverride: useFastMlx ? "local_mlx_fast" : null,
+                  quickMode: useFastMlx,
+                })
+                .then(() => {
+                  onNotify(
+                    `Splitting "${row.title}" via ${useFastMlx ? "MLX Fast (~4–6s)" : "active stem engine"} — will load into Deck ${dropDeck} automatically`
+                  );
+                })
+                .catch((err) => {
+                  pendingDeckLoadsRef.current.delete(row.file_path);
+                  onNotify(`Instant split failed: ${String(err)}`);
+                });
             }
             return;
           }
@@ -692,6 +781,23 @@ export const PerformanceView: React.FC<PerformanceViewProps> = React.memo(
       });
     }, []);
 
+    const toggleFxRack = useCallback(() => {
+      setFxRackOpen((prev) => {
+        const next = !prev;
+        try {
+          window.localStorage.setItem(FX_RACK_OPEN_STORAGE_KEY, String(next));
+        } catch {
+          // Ignore storage errors
+        }
+        return next;
+      });
+    }, []);
+
+    const fxActiveCount = useMemo(
+      () => fxUnits.filter((u) => u.enabled).length,
+      [fxUnits]
+    );
+
     const layout: DeckLayoutVariant =
       deckCount === 2 ? "two-deck" : compact ? "four-compact" : "four-grid";
 
@@ -726,10 +832,15 @@ export const PerformanceView: React.FC<PerformanceViewProps> = React.memo(
             hiddenActiveCount={hiddenActiveCount}
             compactMode={compact}
             onToggleCompact={toggleCompact}
+            fxRackOpen={fxRackOpen}
+            onToggleFxRack={toggleFxRack}
+            fxActiveCount={fxActiveCount}
             onScenesChanged={onScenesChanged}
             onSetsChanged={onSetsChanged}
             onNotify={onNotify}
           />
+
+          {fxRackOpen && <FxRackBar fxUnits={fxUnits} deckCount={deckCount} />}
 
           <div
             className={cn(
@@ -750,7 +861,9 @@ export const PerformanceView: React.FC<PerformanceViewProps> = React.memo(
                     ? "load"
                     : activeDrag.payload.isIngesting
                       ? "pending"
-                      : "unanalyzed";
+                      : instantDeckSplit
+                        ? "instant"
+                        : "unanalyzed";
               const dropTargetTitle = !isDeckTarget
                 ? null
                 : activeDrag.payload.kind === "track"
@@ -845,7 +958,7 @@ export const PerformanceView: React.FC<PerformanceViewProps> = React.memo(
           />
         </div>
 
-        <LibraryDragOverlay drag={activeDrag} />
+        <LibraryDragOverlay drag={activeDrag} instantDeckSplit={instantDeckSplit} />
       </div>
     );
   }

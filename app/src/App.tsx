@@ -12,10 +12,14 @@ import { TooltipProvider } from "./components/ui/tooltip";
 import { pushLiveMeterFrame, syncMetersFromTelemetry } from "./lib/liveMeters";
 import {
   DECK_IDS,
+  FX_ALL_STEMS_MASK,
+  FX_DECK_BITS,
+  FX_MASTER_BIT,
   STEM_TYPES,
   type DeckCount,
   type DeckSnapshot,
   type EngineTelemetry,
+  type FxUnitSnapshot,
   type HardwareStatusDto,
   type IngestJobDto,
   type MashupSceneDto,
@@ -74,6 +78,7 @@ function createInitialTelemetry(): EngineTelemetry {
       eq_mid: 0.5,
       eq_high: 0.5,
       filter: 0,
+      color_fx: "filter",
       cue: false,
       is_master: deck_id === "A",
       bpm: 124.0,
@@ -89,6 +94,7 @@ function createInitialTelemetry(): EngineTelemetry {
         stem_type,
         volume: 0.9,
         filter: 0,
+        color_fx: "filter",
         muted: false,
         cue: false,
         active_slot: null,
@@ -119,7 +125,102 @@ function createInitialTelemetry(): EngineTelemetry {
         })),
       })),
     })),
+    fx_units: [
+      {
+        unit: 0,
+        enabled: false,
+        kind: "dub_delay",
+        wet: 0.55,
+        param: 0.58,
+        beat_div: "beat3_4",
+        deck_mask: FX_DECK_BITS.A | FX_DECK_BITS.B,
+        stem_mask: FX_ALL_STEMS_MASK,
+      },
+      {
+        unit: 1,
+        enabled: false,
+        kind: "beat_repeat",
+        wet: 1.0,
+        param: 0.75,
+        beat_div: "beat1_4",
+        deck_mask: FX_DECK_BITS.A | FX_DECK_BITS.B,
+        stem_mask: FX_ALL_STEMS_MASK,
+      },
+      {
+        unit: 2,
+        enabled: false,
+        kind: "reverb",
+        wet: 0.55,
+        param: 0.62,
+        beat_div: "beat1_2",
+        deck_mask: FX_MASTER_BIT,
+        stem_mask: FX_ALL_STEMS_MASK,
+      },
+      {
+        unit: 3,
+        enabled: false,
+        kind: "gater",
+        wet: 0.85,
+        param: 0.5,
+        beat_div: "beat1_8",
+        deck_mask: FX_DECK_BITS.A | FX_DECK_BITS.B,
+        stem_mask: FX_ALL_STEMS_MASK,
+      },
+    ],
   };
+}
+
+function fxUnitEqual(x: FxUnitSnapshot, y: FxUnitSnapshot): boolean {
+  return (
+    x.enabled === y.enabled &&
+    x.kind === y.kind &&
+    x.wet === y.wet &&
+    x.param === y.param &&
+    x.beat_div === y.beat_div &&
+    x.deck_mask === y.deck_mask &&
+    x.stem_mask === y.stem_mask
+  );
+}
+
+/** Merge incremental FX units while preserving unchanged per-unit object references for React.memo. */
+function mergeFxUnitsStable(
+  prev: FxUnitSnapshot[],
+  next: FxUnitSnapshot[] | undefined
+): { units: FxUnitSnapshot[]; changed: boolean } {
+  if (!Array.isArray(next) || next.length === 0) {
+    return { units: prev, changed: false };
+  }
+  let changed = prev.length !== next.length;
+  const merged = next.map((u, i) => {
+    const prevUnit = prev[i];
+    if (prevUnit && fxUnitEqual(prevUnit, u)) {
+      return prevUnit;
+    }
+    changed = true;
+    return u;
+  });
+  return { units: changed ? merged : prev, changed };
+}
+
+/** Carry forward cached `waveform_peaks` when incremental Rust telemetry omits unchanged waveforms. */
+function carryForwardDeckWaveforms(prevDeck: DeckSnapshot | undefined, nextDeck: DeckSnapshot): DeckSnapshot {
+  if (!prevDeck) return nextDeck;
+  for (let ci = 0; ci < 4; ci++) {
+    const prevCol = prevDeck.columns[ci];
+    const nextCol = nextDeck.columns[ci];
+    if (!prevCol || !nextCol) continue;
+    for (let si = 0; si < 8; si++) {
+      const prevSlot = prevCol.slots[si];
+      const nextSlot = nextCol.slots[si];
+      if (!prevSlot || !nextSlot) continue;
+      if (nextSlot.waveform_peaks === undefined) {
+        if (nextSlot.state !== "empty" && nextSlot.loop_id === prevSlot.loop_id) {
+          nextSlot.waveform_peaks = prevSlot.waveform_peaks;
+        }
+      }
+    }
+  }
+  return nextDeck;
 }
 
 /** Structural comparison of one DeckSnapshot (ignoring high-frequency peak/progress fields driven by liveMeters). */
@@ -131,6 +232,7 @@ function deckStructurallyEqual(a: DeckSnapshot, b: DeckSnapshot): boolean {
     a.eq_mid !== b.eq_mid ||
     a.eq_high !== b.eq_high ||
     a.filter !== b.filter ||
+    a.color_fx !== b.color_fx ||
     a.cue !== b.cue ||
     a.is_master !== b.is_master ||
     a.bpm !== b.bpm ||
@@ -149,6 +251,7 @@ function deckStructurallyEqual(a: DeckSnapshot, b: DeckSnapshot): boolean {
     if (
       ca.volume !== cb.volume ||
       ca.filter !== cb.filter ||
+      ca.color_fx !== cb.color_fx ||
       ca.muted !== cb.muted ||
       ca.cue !== cb.cue ||
       ca.active_slot !== cb.active_slot ||
@@ -174,35 +277,49 @@ function deckStructurallyEqual(a: DeckSnapshot, b: DeckSnapshot): boolean {
         sa.bar_count !== sb.bar_count ||
         sa.beat_count !== sb.beat_count ||
         sa.pickup_ms !== sb.pickup_ms ||
-        (sa.active_stems?.join(",") ?? "") !== (sb.active_stems?.join(",") ?? "") ||
-        (sa.waveform_peaks?.length ?? 0) !== (sb.waveform_peaks?.length ?? 0) ||
-        Boolean(
-          sa.waveform_peaks &&
-            sb.waveform_peaks &&
-            sa.waveform_peaks.some((v, idx) => v !== sb.waveform_peaks![idx])
-        )
+        (sa.active_stems?.join(",") ?? "") !== (sb.active_stems?.join(",") ?? "")
       ) {
         return false;
+      }
+      // Fast reference check: omitted waveforms share the exact `prevSlot.waveform_peaks` array ref!
+      if (sa.waveform_peaks !== sb.waveform_peaks) {
+        if (
+          (sa.waveform_peaks?.length ?? 0) !== (sb.waveform_peaks?.length ?? 0) ||
+          Boolean(
+            sa.waveform_peaks &&
+              sb.waveform_peaks &&
+              sa.waveform_peaks.some((v, idx) => v !== sb.waveform_peaks![idx])
+          )
+        ) {
+          return false;
+        }
       }
     }
   }
   return true;
 }
 
-/** Keep identical object references for unchanged decks so React.memo skips untouched RemixDecks! */
+/** Keep identical object references for unchanged decks & FX units so React.memo skips untouched components! */
 function mergeTelemetryStable(prev: EngineTelemetry, next: EngineTelemetry): EngineTelemetry {
   let decksChanged = false;
   const decks = next.decks.map((d, i) => {
     const prevDeck = prev.decks[i];
-    if (prevDeck && deckStructurallyEqual(prevDeck, d)) {
+    const hydrated = carryForwardDeckWaveforms(prevDeck, d);
+    if (prevDeck && deckStructurallyEqual(prevDeck, hydrated)) {
       return prevDeck;
     }
     decksChanged = true;
-    return d;
+    return hydrated;
   });
+
+  const { units: mergedFxUnits, changed: fxChanged } = mergeFxUnitsStable(
+    prev.fx_units,
+    next.fx_units
+  );
 
   if (
     !decksChanged &&
+    !fxChanged &&
     prev.master_deck === next.master_deck &&
     prev.master_bpm === next.master_bpm &&
     prev.master_camelot === next.master_camelot &&
@@ -223,7 +340,11 @@ function mergeTelemetryStable(prev: EngineTelemetry, next: EngineTelemetry): Eng
     return prev;
   }
 
-  return decksChanged ? { ...next, decks } : { ...next, decks: prev.decks };
+  return {
+    ...next,
+    decks: decksChanged ? decks : prev.decks,
+    fx_units: mergedFxUnits,
+  };
 }
 
 export default function App() {
@@ -362,6 +483,7 @@ export default function App() {
           <div className={view === "performance" ? "flex min-h-0 flex-1 flex-col" : "hidden"}>
             <PerformanceView
               decks={telemetry.decks}
+              fxUnits={telemetry.fx_units}
               deckCount={deckCount}
               onChangeDeckCount={handleChangeDeckCount}
               tracks={tracks}

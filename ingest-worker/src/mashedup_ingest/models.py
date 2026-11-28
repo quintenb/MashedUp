@@ -179,6 +179,7 @@ class TrackRecord:
     musical_key: str | None = None
     camelot_key: str | None = None
     is_variable_bpm: int = 0
+    integrated_lufs: float | None = None
     stems_dir: str | None = None
     analysis_status: str = "pending"
     created_at: str | None = None

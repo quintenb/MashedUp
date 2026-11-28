@@ -63,6 +63,21 @@ const lastColDb: number[][] = Array.from({ length: 4 }, () => [-60, -60, -60, -6
 let pendingFrame: LiveMeterFrame | null = null;
 let rafId = 0;
 
+/** Single shared 60fps animation ticker so all playing SlotWaveforms share ONE rAF loop (zero idle CPU). */
+const animationTickListeners = new Set<(now: number) => void>();
+let animTickRafId = 0;
+
+function runAnimationTick(now: number) {
+  animTickRafId = 0;
+  if (animationTickListeners.size === 0) return;
+  for (const cb of animationTickListeners) {
+    cb(now);
+  }
+  if (animationTickListeners.size > 0) {
+    animTickRafId = requestAnimationFrame(runAnimationTick);
+  }
+}
+
 const levelChanged = (next: number, prev: number) =>
   Math.abs(next - prev) > 0.05 || (next <= -60 && prev > -60);
 
@@ -233,5 +248,20 @@ export const liveMeters = {
     if (!set) return () => {};
     set.add(cb);
     return () => set.delete(cb);
+  },
+
+  /** Subscribe to the single shared requestAnimationFrame ticker (starts/stops automatically). */
+  subscribeAnimationTick(cb: (now: number) => void): () => void {
+    animationTickListeners.add(cb);
+    if (animTickRafId === 0 && typeof requestAnimationFrame === "function") {
+      animTickRafId = requestAnimationFrame(runAnimationTick);
+    }
+    return () => {
+      animationTickListeners.delete(cb);
+      if (animationTickListeners.size === 0 && animTickRafId !== 0) {
+        cancelAnimationFrame(animTickRafId);
+        animTickRafId = 0;
+      }
+    };
   },
 };

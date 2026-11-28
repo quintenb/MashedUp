@@ -5,10 +5,18 @@ members = [
     "app/src-tauri",
 ]
 
+# Use local Accelerate-enabled Signalsmith Stretch (vDSP / AMX hardware FFTs on Apple Silicon).
+[patch.crates-io]
+signalsmith-stretch = { path = "vendor/signalsmith-stretch" }
+
 # Optimize dependencies (especially pure-Rust symphonia FLAC/MP3 decoders & signalsmith-stretch DSP)
-# in dev builds so `tauri dev` doesn't spend 20-40s decoding stems or glitch CoreAudio callbacks.
+# AND our own real-time audio engine crate in dev builds so `tauri dev` runs at full native DSP speed
+# with LLVM inlining & ARM NEON auto-vectorization instead of unoptimized debug code.
 [profile.dev.package."*"]
 opt-level = 2
+
+[profile.dev.package.mashedup-audio-engine]
+opt-level = 3
 
 [profile.dev.package.symphonia-core]
 opt-level = 3

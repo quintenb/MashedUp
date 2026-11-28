@@ -14,8 +14,8 @@ use mashedup_audio_engine::decoder::StereoBuffer;
 use mashedup_audio_engine::engine::AudioEngine;
 use mashedup_audio_engine::midi::{MidiBinding, MidiTarget};
 use mashedup_audio_engine::types::{
-    AudioDeviceInfo, AudioRoutingConfig, CrossfaderAssign, DeckId, EngineTelemetry, QuantizeMode,
-    RecorderFormat, StemType, WarpMode,
+    AudioDeviceInfo, AudioRoutingConfig, BeatDivision, BeatFxKind, ColorFxKind, CrossfaderAssign,
+    DeckId, EngineTelemetry, QuantizeMode, RecorderFormat, StemType, WarpMode,
 };
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, State};
@@ -166,6 +166,16 @@ pub fn set_column_filter(state: State<'_, AppState>, deck: DeckId, stem: StemTyp
 }
 
 #[tauri::command]
+pub fn set_column_color_fx(
+    state: State<'_, AppState>,
+    deck: DeckId,
+    stem: StemType,
+    kind: ColorFxKind,
+) {
+    state.engine.set_column_color_fx(deck, stem, kind);
+}
+
+#[tauri::command]
 pub fn set_column_mute(state: State<'_, AppState>, deck: DeckId, stem: StemType, muted: bool) {
     state.engine.set_column_mute(deck, stem, muted);
 }
@@ -217,6 +227,46 @@ pub fn set_deck_eq(state: State<'_, AppState>, deck: DeckId, low: f32, mid: f32,
 #[tauri::command]
 pub fn set_deck_filter(state: State<'_, AppState>, deck: DeckId, filter: f32) {
     state.engine.set_deck_filter(deck, filter);
+}
+
+#[tauri::command]
+pub fn set_deck_color_fx(state: State<'_, AppState>, deck: DeckId, kind: ColorFxKind) {
+    state.engine.set_deck_color_fx(deck, kind);
+}
+
+#[tauri::command]
+pub fn set_fx_unit_enabled(state: State<'_, AppState>, unit: usize, enabled: bool) {
+    state.engine.set_fx_unit_enabled(unit, enabled);
+}
+
+#[tauri::command]
+pub fn set_fx_unit_kind(state: State<'_, AppState>, unit: usize, kind: BeatFxKind) {
+    state.engine.set_fx_unit_kind(unit, kind);
+}
+
+#[tauri::command]
+pub fn set_fx_unit_wet(state: State<'_, AppState>, unit: usize, wet: f32) {
+    state.engine.set_fx_unit_wet(unit, wet);
+}
+
+#[tauri::command]
+pub fn set_fx_unit_param(state: State<'_, AppState>, unit: usize, param: f32) {
+    state.engine.set_fx_unit_param(unit, param);
+}
+
+#[tauri::command]
+pub fn set_fx_unit_beat_div(state: State<'_, AppState>, unit: usize, beat_div: BeatDivision) {
+    state.engine.set_fx_unit_beat_div(unit, beat_div);
+}
+
+#[tauri::command]
+pub fn set_fx_unit_routing(
+    state: State<'_, AppState>,
+    unit: usize,
+    deck_mask: u8,
+    stem_mask: u8,
+) {
+    state.engine.set_fx_unit_routing(unit, deck_mask, stem_mask);
 }
 
 #[tauri::command]
@@ -860,10 +910,19 @@ pub async fn enqueue_ingest(
     app: AppHandle,
     paths: Vec<String>,
     force_stems: Option<bool>,
+    backend_override: Option<String>,
+    quick_mode: Option<bool>,
 ) -> Result<Vec<IngestJobDto>, String> {
     let ingest = Arc::clone(&state.ingest);
     let force = force_stems.unwrap_or(false);
-    blocking(move || Ok(ingest.enqueue(paths, force, app))).await
+    let quick = quick_mode.unwrap_or(false);
+    let cleaned_override = backend_override
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(normalize_stem_backend);
+    blocking(move || Ok(ingest.enqueue_with_options(paths, force, cleaned_override, quick, app)))
+        .await
 }
 
 #[tauri::command]
@@ -983,6 +1042,8 @@ pub async fn test_openrouter_connection(
 
 fn normalize_stem_backend(raw: &str) -> String {
     match raw.trim().to_ascii_lowercase().as_str() {
+        "local_mlx_fast" => "local_mlx_fast".to_string(),
+        "local_mlx_ft" => "local_mlx_ft".to_string(),
         "lalalai" => "lalalai".to_string(),
         "musicai" => "musicai".to_string(),
         _ => DEFAULT_STEM_BACKEND.to_string(),
@@ -1035,6 +1096,9 @@ pub async fn get_stem_separator_settings(
             .unwrap_or_default();
         Ok(StemSeparatorSettingsDto {
             backend: normalize_stem_backend(&stored.backend),
+            local_apollo_restore: stored.local_apollo_restore,
+            instant_deck_split: stored.instant_deck_split,
+            instant_deck_fast_mlx: stored.instant_deck_fast_mlx,
             lalalai_api_key: stored.lalalai_api_key,
             lalalai_splitter: normalize_lalalai_splitter(&stored.lalalai_splitter),
             lalalai_extraction_level: normalize_lalalai_extraction(&stored.lalalai_extraction_level),
@@ -1057,6 +1121,9 @@ pub async fn set_stem_separator_settings(
     blocking(move || {
         let stored = StemSeparatorSettingsStored {
             backend: normalize_stem_backend(&settings.backend),
+            local_apollo_restore: settings.local_apollo_restore,
+            instant_deck_split: settings.instant_deck_split,
+            instant_deck_fast_mlx: settings.instant_deck_fast_mlx,
             lalalai_api_key: settings.lalalai_api_key.trim().to_string(),
             lalalai_splitter: normalize_lalalai_splitter(&settings.lalalai_splitter),
             lalalai_extraction_level: normalize_lalalai_extraction(
@@ -1072,6 +1139,9 @@ pub async fn set_stem_separator_settings(
             .map_err(err_str)?;
         Ok(StemSeparatorSettingsDto {
             backend: stored.backend,
+            local_apollo_restore: stored.local_apollo_restore,
+            instant_deck_split: stored.instant_deck_split,
+            instant_deck_fast_mlx: stored.instant_deck_fast_mlx,
             lalalai_api_key: stored.lalalai_api_key,
             lalalai_splitter: stored.lalalai_splitter,
             lalalai_extraction_level: stored.lalalai_extraction_level,

@@ -226,28 +226,22 @@
 }
 
 .skin-hardware [data-slot="volume-knob-meter"][data-clipping] {
-  filter: drop-shadow(0 0 2.5px color-mix(in oklab, var(--audio-clip) 75%, transparent));
+  opacity: 1;
 }
 
 .skin-hardware [data-slot="knob-needle"] {
   color: var(--audio-print);
 }
 
+/* Lightweight SVG background ticks (avoids WebKit offscreen CSS mask compositing layers across 50+ knobs) */
 .skin-hardware [data-slot="knob"]:not([data-marks])::before {
   content: "";
   position: absolute;
-  inset: -0.35rem;
-  border-radius: 9999px;
+  inset: -18%;
   pointer-events: none;
-  background: repeating-conic-gradient(
-    from 224deg,
-    color-mix(in oklab, var(--audio-print) 55%, transparent) 0deg 2deg,
-    transparent 2deg 27deg
-  );
-  mask:
-    radial-gradient(farthest-side, transparent calc(100% - 0.22rem), #000 calc(100% - 0.18rem)),
-    conic-gradient(from 136deg, transparent 0deg 88deg, #000 0deg);
-  mask-composite: intersect;
+  opacity: 0.45;
+  background: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Cg stroke='%23cbd5e1' stroke-width='1.7' stroke-linecap='round'%3E%3Cline x1='32' y1='1' x2='32' y2='4.6' transform='rotate(-144 32 32)'/%3E%3Cline x1='32' y1='1' x2='32' y2='4.6' transform='rotate(-115.2 32 32)'/%3E%3Cline x1='32' y1='1' x2='32' y2='4.6' transform='rotate(-86.4 32 32)'/%3E%3Cline x1='32' y1='1' x2='32' y2='4.6' transform='rotate(-57.6 32 32)'/%3E%3Cline x1='32' y1='1' x2='32' y2='4.6' transform='rotate(-28.8 32 32)'/%3E%3Cline x1='32' y1='1' x2='32' y2='4.6'/%3E%3Cline x1='32' y1='1' x2='32' y2='4.6' transform='rotate(28.8 32 32)'/%3E%3Cline x1='32' y1='1' x2='32' y2='4.6' transform='rotate(57.6 32 32)'/%3E%3Cline x1='32' y1='1' x2='32' y2='4.6' transform='rotate(86.4 32 32)'/%3E%3Cline x1='32' y1='1' x2='32' y2='4.6' transform='rotate(115.2 32 32)'/%3E%3Cline x1='32' y1='1' x2='32' y2='4.6' transform='rotate(144 32 32)'/%3E%3C/g%3E%3C/svg%3E")
+    center / 100% 100% no-repeat;
 }
 
 .skin-hardware

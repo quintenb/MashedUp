@@ -14,7 +14,10 @@ from __future__ import annotations
 
 import gc
 import logging
+import os
+import shutil
 import tempfile
+import uuid
 from collections.abc import Callable
 from pathlib import Path
 
@@ -23,7 +26,8 @@ import numpy as np
 import soundfile as sf
 
 from mashedup_ingest.audio_io import ensure_soundfile_readable
-from mashedup_ingest.config import StemConfig
+from mashedup_ingest.config import DEFAULT_KARAOKE_MODEL, StemConfig
+from mashedup_ingest.model_cache import audio_separator_cache_paths, load_or_heal
 from mashedup_ingest.models import StemPaths
 
 logger = logging.getLogger(__name__)
@@ -156,7 +160,7 @@ def separate_stems_two_stage(
             if progress_cb:
                 progress_cb(f"Separating 4 stems in single pass ({stage2_model})...")
             sep2 = _make_separator(stage2_dir)
-            sep2.load_model(model_filename=stage2_model)
+            _load_separator_model(sep2, stage2_model, cfg.model_cache_dir)
             stage2_outputs = [
                 _resolve_output_path(stage2_dir, p) for p in sep2.separate(str(headroom_wav))
             ]
@@ -175,7 +179,7 @@ def separate_stems_two_stage(
             if progress_cb:
                 progress_cb(f"Stage 1/2: Isolating vocals & clean instrumental ({stage1_model})...")
             sep1 = _make_separator(stage1_dir)
-            sep1.load_model(model_filename=stage1_model)
+            _load_separator_model(sep1, stage1_model, cfg.model_cache_dir)
             stage1_outputs = [
                 _resolve_output_path(stage1_dir, p) for p in sep1.separate(str(headroom_wav))
             ]
@@ -214,7 +218,7 @@ def separate_stems_two_stage(
                     f"Stage 2/2: Splitting clean instrumental into drums/bass/melody ({stage2_model})..."
                 )
             sep2 = _make_separator(stage2_dir)
-            sep2.load_model(model_filename=stage2_model)
+            _load_separator_model(sep2, stage2_model, cfg.model_cache_dir)
             stage2_outputs = [
                 _resolve_output_path(stage2_dir, p) for p in sep2.separate(str(inst_src))
             ]
@@ -370,6 +374,127 @@ def _write_unified_flacs(
 def _resolve_output_path(base_dir: Path, raw_path: str | Path) -> Path:
     p = Path(raw_path)
     return p if p.is_absolute() else base_dir / p
+
+
+def _load_separator_model(separator: object, model_filename: str, model_cache_dir: Path | None) -> None:
+    """Load an `audio-separator` model with self-healing cache retry on corrupt downloads."""
+    load_or_heal(
+        lambda: separator.load_model(model_filename=model_filename),  # type: ignore[attr-defined]
+        lambda: audio_separator_cache_paths(model_filename, model_cache_dir),
+        label=f"audio-separator ({model_filename})",
+    )
+
+
+def split_lead_backing_vocals(
+    vocals_path: Path,
+    out_dir: Path | None = None,
+    karaoke_model: str = DEFAULT_KARAOKE_MODEL,
+    model_cache_dir: Path | None = None,
+    replace_vocals: bool = False,
+    progress_cb: Callable[[str], None] | None = None,
+) -> tuple[Path, Path]:
+    """Split an isolated vocal stem into `lead_vocals.flac` and `backing_vocals.flac`.
+
+    Uses the MIT-licensed `UVR_MDXNET_KARA_2.onnx` model via `audio-separator`.
+    Writes atomically via a temporary working directory so interrupted runs never leave
+    half-written stems behind. When `replace_vocals=True`, backs up the full vocal stem
+    to `vocals.full.flac` (once) and copies `lead_vocals.flac` into `vocals_path`.
+    """
+    vocals_path = Path(vocals_path).resolve()
+    if not vocals_path.is_file():
+        raise FileNotFoundError(f"Vocals stem not found: {vocals_path}")
+
+    target_dir = Path(out_dir).resolve() if out_dir is not None else vocals_path.parent
+    target_dir.mkdir(parents=True, exist_ok=True)
+    lead_dst = target_dir / "lead_vocals.flac"
+    backing_dst = target_dir / "backing_vocals.flac"
+
+    from audio_separator.separator import Separator
+
+    work_dir = target_dir / f".lead_split.{uuid.uuid4().hex[:10]}.tmp"
+    work_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        if progress_cb:
+            progress_cb(f"Splitting lead vs. backing vocals ({karaoke_model})...")
+        sep_dir = work_dir / "sep"
+        sep_dir.mkdir()
+        readable = ensure_soundfile_readable(vocals_path, work_dir / "in", sample_rate=44100)
+        headroom_wav, eff_gain = _prepare_headroom_wav(
+            readable,
+            work_dir / "vocals_headroom.wav",
+            sample_rate=44100,
+            target_gain=0.5,
+        )
+
+        kwargs: dict[str, object] = {
+            "log_level": logging.WARNING,
+            "output_dir": str(sep_dir),
+            "output_format": "WAV",
+            "sample_rate": 44100,
+            "normalization_threshold": 1.0,
+            "use_soundfile": True,
+            "use_autocast": False,
+        }
+        if model_cache_dir is not None:
+            model_cache_dir.mkdir(parents=True, exist_ok=True)
+            kwargs["model_file_dir"] = str(model_cache_dir)
+
+        sep = Separator(**kwargs)  # type: ignore[arg-type]
+        _load_separator_model(sep, karaoke_model, model_cache_dir)
+        raw_outputs = [
+            _resolve_output_path(sep_dir, p)
+            for p in sep.separate(
+                str(headroom_wav),
+                {"Vocals": "lead_vocals", "Instrumental": "backing_vocals"},
+            )
+        ]
+        del sep
+        gc.collect()
+
+        lead_src = _match_stem_file(raw_outputs, ("lead_vocals", "(vocals)", "_vocals", "vocals"))
+        backing_src = _match_stem_file(
+            raw_outputs,
+            ("backing_vocals", "(instrumental)", "_instrumental", "instrumental"),
+            exclude={lead_src} if lead_src is not None else None,
+        )
+        if lead_src is None or backing_src is None:
+            raise RuntimeError(
+                f"Karaoke model {karaoke_model} did not produce lead & backing vocal files. "
+                f"Outputs: {[p.name for p in raw_outputs]}"
+            )
+
+        restore_gain = 1.0 / max(eff_gain, 1e-6)
+        lead_arr, sr_l = sf.read(str(lead_src), dtype="float32", always_2d=True)
+        back_arr, sr_b = sf.read(str(backing_src), dtype="float32", always_2d=True)
+        n = min(len(lead_arr), len(back_arr))
+        lead_arr = lead_arr[:n] * np.float32(restore_gain)
+        back_arr = back_arr[:n] * np.float32(restore_gain)
+        peak = max(
+            float(np.max(np.abs(lead_arr))) if lead_arr.size else 0.0,
+            float(np.max(np.abs(back_arr))) if back_arr.size else 0.0,
+        )
+        scale = (0.99 / peak) if peak > 0.99 else 1.0
+        if scale != 1.0:
+            lead_arr *= np.float32(scale)
+            back_arr *= np.float32(scale)
+
+        lead_tmp = work_dir / "lead_vocals.flac"
+        back_tmp = work_dir / "backing_vocals.flac"
+        sf.write(str(lead_tmp), lead_arr, sr_l, format="FLAC", subtype="PCM_24")
+        sf.write(str(back_tmp), back_arr, sr_b, format="FLAC", subtype="PCM_24")
+
+        os.replace(lead_tmp, lead_dst)
+        os.replace(back_tmp, backing_dst)
+
+        if replace_vocals:
+            backup_path = vocals_path.with_name(f"{vocals_path.stem}.full{vocals_path.suffix}")
+            if not backup_path.exists():
+                shutil.copy2(vocals_path, backup_path)
+            shutil.copy2(lead_dst, vocals_path)
+
+        return lead_dst, backing_dst
+    finally:
+        shutil.rmtree(work_dir, ignore_errors=True)
 
 
 def _match_stem_file(

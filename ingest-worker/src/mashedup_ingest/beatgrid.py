@@ -6,6 +6,8 @@ from dataclasses import dataclass
 import logging
 from pathlib import Path
 import tempfile
+import threading
+from typing import Any
 
 import librosa
 import numpy as np
@@ -14,9 +16,38 @@ import soundfile as sf
 
 from mashedup_ingest.audio_io import ensure_soundfile_readable, load_audio
 from mashedup_ingest.config import BeatGridConfig
+from mashedup_ingest.model_cache import beat_this_cache_paths, load_or_heal
 from mashedup_ingest.models import BeatGrid
 
 logger = logging.getLogger(__name__)
+
+_BEAT_THIS_LOCK = threading.Lock()
+_BEAT_THIS_CACHE: dict[tuple[str, str], Any] = {}
+
+
+def unload_beat_this_model() -> None:
+    """Release any cached `beat-this` model from memory."""
+    with _BEAT_THIS_LOCK:
+        _BEAT_THIS_CACHE.clear()
+
+
+def _get_beat_this_model(checkpoint_path: str, device: str) -> Any:
+    key = (checkpoint_path, device)
+    with _BEAT_THIS_LOCK:
+        cached = _BEAT_THIS_CACHE.get(key)
+        if cached is not None:
+            return cached
+
+    from beat_this.inference import Audio2Frames
+
+    model = load_or_heal(
+        lambda: Audio2Frames(checkpoint_path=checkpoint_path, device=device),
+        lambda: beat_this_cache_paths(checkpoint_path),
+        label=f"beat-this ({checkpoint_path})",
+    )
+    with _BEAT_THIS_LOCK:
+        _BEAT_THIS_CACHE[key] = model
+    return model
 
 
 @dataclass(slots=True)
@@ -227,7 +258,6 @@ def _run_beat_this_frames(
 ) -> tuple[list[float], list[float], np.ndarray | None, float, float]:
     """Run `beat-this` framewise inference so we retain full downbeat activation probabilities."""
     import torch
-    from beat_this.inference import Audio2Frames
     from beat_this.model.postprocessor import Postprocessor
     from beat_this.preprocessing import load_audio as bt_load_audio
 
@@ -239,12 +269,12 @@ def _run_beat_this_frames(
         duration_sec = float(len(signal) / max(int(sr), 1))
 
         try:
-            frame_model = Audio2Frames(checkpoint_path="final0", device=preferred_device)
+            frame_model = _get_beat_this_model(checkpoint_path="final0", device=preferred_device)
             beat_logits, downbeat_logits = frame_model(signal, sr)
         except Exception as mps_exc:
             if preferred_device != "cpu":
                 logger.info("beat-this MPS inference fell back to CPU: %s", mps_exc)
-                frame_model = Audio2Frames(checkpoint_path="final0", device="cpu")
+                frame_model = _get_beat_this_model(checkpoint_path="final0", device="cpu")
                 beat_logits, downbeat_logits = frame_model(signal, sr)
             else:
                 raise

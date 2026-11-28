@@ -6,6 +6,9 @@ import type {
   AiSelectorSettingsInput,
   AudioDeviceInfo,
   AudioRoutingConfig,
+  BeatDivision,
+  BeatFxKind,
+  ColorFxKind,
   CreateSamplePackInput,
   CrossfaderAssign,
   DeckId,
@@ -33,6 +36,7 @@ import type {
   ReselectTrackResultDto,
   SamplePackDto,
   SectionDto,
+  StemSeparatorBackend,
   StemSeparatorSettingsDto,
   StemSeparatorSettingsInput,
   StemType,
@@ -49,15 +53,47 @@ export const isTauri = (): boolean =>
 export const artworkUrl = (key: string | null | undefined): string | null =>
   key ? `mashedup-art://localhost/${encodeURIComponent(key)}` : null;
 
+/**
+ * Coalesce high-frequency continuous knob/fader IPC calls (e.g. 120 Hz ProMotion pointermove)
+ * to at most one Tauri `invoke` per animation frame per control key, always delivering the
+ * latest value so audio stays responsive without flooding the WKWebView IPC bridge.
+ */
+const pendingControls = new Map<string, () => void>();
+let controlFlushRaf = 0;
+
+function flushPendingControls() {
+  controlFlushRaf = 0;
+  if (pendingControls.size === 0) return;
+  const tasks = Array.from(pendingControls.values());
+  pendingControls.clear();
+  for (const run of tasks) {
+    run();
+  }
+}
+
+function invokeCoalesced(key: string, cmd: string, args: Record<string, unknown>): Promise<void> {
+  pendingControls.set(key, () => {
+    void invoke<void>(cmd, args);
+  });
+  if (controlFlushRaf === 0) {
+    if (typeof requestAnimationFrame === "function") {
+      controlFlushRaf = requestAnimationFrame(flushPendingControls);
+    } else {
+      flushPendingControls();
+    }
+  }
+  return Promise.resolve();
+}
+
 export const api = {
   // Telemetry & Transport
   getTelemetry: () => invoke<EngineTelemetry>("get_telemetry"),
   setPlaying: (playing: boolean) => invoke<void>("set_playing", { playing }),
   setMasterDeck: (deck: DeckId) => invoke<void>("set_master_deck", { deck }),
-  setMasterBpm: (bpm: number) => invoke<void>("set_master_bpm", { bpm }),
+  setMasterBpm: (bpm: number) => invokeCoalesced("master:bpm", "set_master_bpm", { bpm }),
   setMasterCamelot: (camelot: string) => invoke<void>("set_master_camelot", { camelot }),
   setQuantize: (mode: QuantizeMode) => invoke<void>("set_quantize", { mode }),
-  setCrossfader: (pos: number) => invoke<void>("set_crossfader", { pos }),
+  setCrossfader: (pos: number) => invokeCoalesced("master:xf", "set_crossfader", { pos }),
   stopAll: () => invoke<void>("stop_all"),
 
   // Slots & Columns
@@ -75,9 +111,11 @@ export const api = {
     invoke<void>("stop_column", { deck, stem }),
   stopDeck: (deck: DeckId) => invoke<void>("stop_deck", { deck }),
   setColumnVolume: (deck: DeckId, stem: StemType, volume: number) =>
-    invoke<void>("set_column_volume", { deck, stem, volume }),
+    invokeCoalesced(`col:vol:${deck}:${stem}`, "set_column_volume", { deck, stem, volume }),
   setColumnFilter: (deck: DeckId, stem: StemType, filter: number) =>
-    invoke<void>("set_column_filter", { deck, stem, filter }),
+    invokeCoalesced(`col:flt:${deck}:${stem}`, "set_column_filter", { deck, stem, filter }),
+  setColumnColorFx: (deck: DeckId, stem: StemType, kind: ColorFxKind) =>
+    invoke<void>("set_column_color_fx", { deck, stem, kind }),
   setColumnMute: (deck: DeckId, stem: StemType, muted: boolean) =>
     invoke<void>("set_column_mute", { deck, stem, muted }),
   setColumnCue: (deck: DeckId, stem: StemType, cue: boolean) =>
@@ -88,13 +126,31 @@ export const api = {
     invoke<void>("set_slot_semitone_override", { deck, stem, slot, semitones }),
 
   // Deck Mixer
-  setDeckVolume: (deck: DeckId, volume: number) => invoke<void>("set_deck_volume", { deck, volume }),
-  setDeckTrim: (deck: DeckId, trim: number) => invoke<void>("set_deck_trim", { deck, trim }),
+  setDeckVolume: (deck: DeckId, volume: number) =>
+    invokeCoalesced(`deck:vol:${deck}`, "set_deck_volume", { deck, volume }),
+  setDeckTrim: (deck: DeckId, trim: number) =>
+    invokeCoalesced(`deck:trim:${deck}`, "set_deck_trim", { deck, trim }),
   setDeckEq: (deck: DeckId, low: number, mid: number, high: number) =>
-    invoke<void>("set_deck_eq", { deck, low, mid, high }),
-  setDeckFilter: (deck: DeckId, filter: number) => invoke<void>("set_deck_filter", { deck, filter }),
+    invokeCoalesced(`deck:eq:${deck}`, "set_deck_eq", { deck, low, mid, high }),
+  setDeckFilter: (deck: DeckId, filter: number) =>
+    invokeCoalesced(`deck:flt:${deck}`, "set_deck_filter", { deck, filter }),
+  setDeckColorFx: (deck: DeckId, kind: ColorFxKind) =>
+    invoke<void>("set_deck_color_fx", { deck, kind }),
+  setFxUnitEnabled: (unit: number, enabled: boolean) =>
+    invoke<void>("set_fx_unit_enabled", { unit, enabled }),
+  setFxUnitKind: (unit: number, kind: BeatFxKind) =>
+    invoke<void>("set_fx_unit_kind", { unit, kind }),
+  setFxUnitWet: (unit: number, wet: number) =>
+    invokeCoalesced(`fx:wet:${unit}`, "set_fx_unit_wet", { unit, wet }),
+  setFxUnitParam: (unit: number, param: number) =>
+    invokeCoalesced(`fx:param:${unit}`, "set_fx_unit_param", { unit, param }),
+  setFxUnitBeatDiv: (unit: number, beatDiv: BeatDivision) =>
+    invoke<void>("set_fx_unit_beat_div", { unit, beatDiv }),
+  setFxUnitRouting: (unit: number, deckMask: number, stemMask: number) =>
+    invoke<void>("set_fx_unit_routing", { unit, deckMask, stemMask }),
   setDeckCue: (deck: DeckId, cue: boolean) => invoke<void>("set_deck_cue", { deck, cue }),
-  setDeckBpm: (deck: DeckId, bpm: number) => invoke<void>("set_deck_bpm", { deck, bpm }),
+  setDeckBpm: (deck: DeckId, bpm: number) =>
+    invokeCoalesced(`deck:bpm:${deck}`, "set_deck_bpm", { deck, bpm }),
   setDeckSync: (deck: DeckId, sync: boolean) => invoke<void>("set_deck_sync", { deck, sync }),
   setDeckCamelot: (deck: DeckId, camelot: string) =>
     invoke<void>("set_deck_camelot", { deck, camelot }),
@@ -172,8 +228,20 @@ export const api = {
     search_text?: string | null;
   }) => invoke<LoopDto[]>("query_loops", { query }),
   deleteTrack: (trackId: string) => invoke<void>("delete_track", { trackId }),
-  enqueueIngest: (paths: string[], forceStems = false) =>
-    invoke<IngestJobDto[]>("enqueue_ingest", { paths, forceStems }),
+  enqueueIngest: (
+    paths: string[],
+    forceStems = false,
+    options?: {
+      backendOverride?: StemSeparatorBackend | null;
+      quickMode?: boolean;
+    }
+  ) =>
+    invoke<IngestJobDto[]>("enqueue_ingest", {
+      paths,
+      forceStems,
+      backendOverride: options?.backendOverride ?? null,
+      quickMode: options?.quickMode ?? false,
+    }),
   getIngestJobs: () => invoke<IngestJobDto[]>("get_ingest_jobs"),
   seedDemoLibrary: () => invoke<number>("seed_demo_library"),
   importDjayBeatgrids: (trackId?: string | null, importKey = true) =>

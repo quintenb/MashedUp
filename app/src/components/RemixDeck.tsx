@@ -53,10 +53,13 @@ import { SlotWaveform } from "./SlotWaveform";
 import {
   CAMELOT_COLORS,
   CAMELOT_KEYS,
+  COLOR_FX_LIST,
+  COLOR_FX_META,
   STEM_META,
   canonicalizeActiveStems,
   formatActiveStemsShort,
   isMultiStemSelection,
+  type ColorFxKind,
   type ColumnSnapshot,
   type DeckId,
   type DeckLayoutVariant,
@@ -77,7 +80,7 @@ interface RemixDeckProps {
   onOpenPrep: (trackId: string) => void;
   onNotify: (msg: string) => void;
   isDropTarget?: boolean;
-  dropTargetKind?: "load" | "pending" | "unanalyzed" | "loop" | null;
+  dropTargetKind?: "load" | "pending" | "instant" | "unanalyzed" | "loop" | null;
   dropTargetTitle?: string | null;
   dropTargetSlot?: { stem: StemType; slot: number } | null;
 }
@@ -319,12 +322,68 @@ const SEMITONE_MARKS = [
 
 const formatEqPercent = (v: number) => `${Math.round((v - 0.5) * 200)}%`;
 const formatPercent = (v: number) => `${Math.round(v * 100)}%`;
-const formatFilter = (v: number) =>
-  Math.abs(v) < 0.03
-    ? "OFF"
-    : v < 0
-      ? `LP ${Math.round(Math.abs(v) * 100)}%`
-      : `HP ${Math.round(v * 100)}%`;
+const formatColorFxValue = (kind: ColorFxKind, v: number) => {
+  if (Math.abs(v) < 0.03) return "OFF";
+  const m = COLOR_FX_META[kind] ?? COLOR_FX_META.filter;
+  return v < 0
+    ? `${m.leftLabel} ${Math.round(Math.abs(v) * 100)}%`
+    : `${m.rightLabel} ${Math.round(v * 100)}%`;
+};
+
+const ColorFxPicker: React.FC<{
+  kind: ColorFxKind;
+  ariaLabel: string;
+  onChange: (next: ColorFxKind) => void;
+}> = React.memo(({ kind, ariaLabel, onChange }) => {
+  const meta = COLOR_FX_META[kind] ?? COLOR_FX_META.filter;
+  const isCustom = kind !== "filter";
+  return (
+    <DropdownMenu>
+      <DropdownMenuTrigger
+        aria-label={ariaLabel}
+        title={`${meta.label}: ${meta.description} (click to switch Color FX)`}
+        className={cn(
+          "audio-print inline-flex items-center gap-0.5 rounded px-1 py-[1px] transition-colors outline-none hover:bg-white/10 focus-visible:ring-1 focus-visible:ring-ring",
+          isCustom && "bg-white/[0.06] font-bold"
+        )}
+        style={isCustom ? { color: meta.accent } : undefined}
+      >
+        <span>{meta.short}</span>
+        <ChevronDown className="size-2 opacity-65" />
+      </DropdownMenuTrigger>
+      <DropdownMenuContent align="center" sideOffset={4} className="w-48">
+        <DropdownMenuGroup>
+          <DropdownMenuLabel className="font-mono text-[10px] tracking-wider text-muted-foreground uppercase">
+            Color FX (Bipolar)
+          </DropdownMenuLabel>
+          {COLOR_FX_LIST.map((fxId) => {
+            const item = COLOR_FX_META[fxId];
+            const selected = fxId === kind;
+            return (
+              <DropdownMenuItem
+                key={fxId}
+                onClick={() => onChange(fxId)}
+                className={cn("flex items-center gap-2 py-1.5 text-xs", selected && "bg-accent/70")}
+              >
+                <span
+                  className="size-2 shrink-0 rounded-full"
+                  style={{ backgroundColor: item.accent }}
+                />
+                <div className="min-w-0 flex-1">
+                  <div className="font-semibold text-foreground">{item.label}</div>
+                  <div className="font-mono text-[10px] text-muted-foreground">
+                    {item.leftLabel} ← 0 → {item.rightLabel}
+                  </div>
+                </div>
+                {selected && <Check className="size-3 shrink-0 text-emerald-400" />}
+              </DropdownMenuItem>
+            );
+          })}
+        </DropdownMenuGroup>
+      </DropdownMenuContent>
+    </DropdownMenu>
+  );
+});
 
 export const RemixDeck: React.FC<RemixDeckProps> = React.memo(
   ({
@@ -435,20 +494,30 @@ export const RemixDeck: React.FC<RemixDeckProps> = React.memo(
         isDropTarget &&
           (dropTargetKind === "unanalyzed"
             ? "ring-2 ring-amber-500/60"
-            : dropStyle.ring)
+            : dropTargetKind === "instant"
+              ? "ring-2 ring-emerald-400/70"
+              : dropStyle.ring)
       )}
     >
       {isDropTarget && dropTargetKind && !dropTargetSlot && (
         <div
           className={cn(
             "pointer-events-none absolute inset-0 z-20 flex items-center justify-center rounded-xl backdrop-blur-[2px]",
-            dropTargetKind === "unanalyzed" ? "bg-amber-500/10" : dropStyle.overlay
+            dropTargetKind === "unanalyzed"
+              ? "bg-amber-500/10"
+              : dropTargetKind === "instant"
+                ? "bg-emerald-500/10"
+                : dropStyle.overlay
           )}
         >
           <div
             className={cn(
               "flex max-w-[85%] items-center gap-2.5 rounded-xl border bg-[#0e1015]/95 px-4 py-2.5 shadow-2xl",
-              dropTargetKind === "unanalyzed" ? "border-amber-500/50" : dropStyle.pillBorder
+              dropTargetKind === "unanalyzed"
+                ? "border-amber-500/50"
+                : dropTargetKind === "instant"
+                  ? "border-emerald-400/60"
+                  : dropStyle.pillBorder
             )}
           >
             <span
@@ -456,31 +525,45 @@ export const RemixDeck: React.FC<RemixDeckProps> = React.memo(
                 "inline-flex size-7 shrink-0 items-center justify-center rounded-md text-sm font-extrabold",
                 dropTargetKind === "unanalyzed"
                   ? "bg-amber-500/20 text-amber-300 ring-1 ring-amber-500/40"
-                  : DECK_BADGE_STYLES[deck.deck_id]
+                  : dropTargetKind === "instant"
+                    ? "bg-emerald-500/20 text-emerald-300 ring-1 ring-emerald-400/50"
+                    : DECK_BADGE_STYLES[deck.deck_id]
               )}
             >
-              {dropTargetKind === "unanalyzed" ? "!" : deck.deck_id}
+              {dropTargetKind === "unanalyzed"
+                ? "!"
+                : dropTargetKind === "instant"
+                  ? "⚡"
+                  : deck.deck_id}
             </span>
             <div className="min-w-0">
               <div
                 className={cn(
                   "text-xs font-bold tracking-wide uppercase",
-                  dropTargetKind === "unanalyzed" ? "text-amber-200" : "text-white"
+                  dropTargetKind === "unanalyzed"
+                    ? "text-amber-200"
+                    : dropTargetKind === "instant"
+                      ? "text-emerald-200"
+                      : "text-white"
                 )}
               >
                 {dropTargetKind === "unanalyzed"
                   ? "Extract Stems First"
-                  : dropTargetKind === "pending"
-                    ? `Load into Deck ${deck.deck_id} When Ready`
-                    : dropTargetKind === "loop"
-                      ? `Drop Loop into Deck ${deck.deck_id}`
-                      : `Drop to Load into Deck ${deck.deck_id}`}
+                  : dropTargetKind === "instant"
+                    ? `Split & Load into Deck ${deck.deck_id}`
+                    : dropTargetKind === "pending"
+                      ? `Load into Deck ${deck.deck_id} When Ready`
+                      : dropTargetKind === "loop"
+                        ? `Drop Loop into Deck ${deck.deck_id}`
+                        : `Drop to Load into Deck ${deck.deck_id}`}
               </div>
               {dropTargetTitle && (
                 <div className="truncate text-[11px] text-zinc-300">
                   {dropTargetKind === "unanalyzed"
                     ? `${dropTargetTitle} — click Analyze in Library`
-                    : dropTargetTitle}
+                    : dropTargetKind === "instant"
+                      ? `${dropTargetTitle} · Instant 4-stem split`
+                      : dropTargetTitle}
                 </div>
               )}
             </div>
@@ -1090,26 +1173,36 @@ export const RemixDeck: React.FC<RemixDeckProps> = React.memo(
             <span className="audio-print">LOW</span>
           </div>
 
-          <div
-            className="flex flex-col items-center gap-1.5"
-            style={{ "--audio-accent": "#a855f7" } as React.CSSProperties}
-          >
-            <Knob
-              aria-label={`Deck ${deck.deck_id} Filter`}
-              size="xs"
-              dragMode="vertical"
-              min={-1}
-              max={1}
-              step={0.01}
-              defaultValue={0}
-              anchor={0}
-              value={deck.filter}
-              valueLabel="auto"
-              formatValue={formatFilter}
-              onValueChange={(v) => api.setDeckFilter(deck.deck_id, v)}
-            />
-            <span className="audio-print">FLT</span>
-          </div>
+          {(() => {
+            const deckFxKind: ColorFxKind = deck.color_fx ?? "filter";
+            const deckFxMeta = COLOR_FX_META[deckFxKind] ?? COLOR_FX_META.filter;
+            return (
+              <div
+                className="flex flex-col items-center gap-1"
+                style={{ "--audio-accent": deckFxMeta.accent } as React.CSSProperties}
+              >
+                <Knob
+                  aria-label={`Deck ${deck.deck_id} ${deckFxMeta.label}`}
+                  size="xs"
+                  dragMode="vertical"
+                  min={-1}
+                  max={1}
+                  step={0.01}
+                  defaultValue={0}
+                  anchor={0}
+                  value={deck.filter}
+                  valueLabel="auto"
+                  formatValue={(v) => formatColorFxValue(deckFxKind, v)}
+                  onValueChange={(v) => api.setDeckFilter(deck.deck_id, v)}
+                />
+                <ColorFxPicker
+                  kind={deckFxKind}
+                  ariaLabel={`Select Deck ${deck.deck_id} Color FX`}
+                  onChange={(next) => api.setDeckColorFx(deck.deck_id, next)}
+                />
+              </div>
+            );
+          })()}
         </div>
 
         {/* Deck Volume Knob with Integrated Live Level Meter Ring */}
@@ -1493,23 +1586,44 @@ export const RemixDeck: React.FC<RemixDeckProps> = React.memo(
                 )}
               >
                 <div className="flex w-full min-w-0 flex-col items-center justify-center gap-2 @[88px]:flex-row @[88px]:justify-evenly @[88px]:gap-3">
-                  <div className="flex flex-col items-center gap-1 pt-1.5">
-                    <Knob
-                      aria-label={`Deck ${deck.deck_id} ${meta.label} Filter`}
-                      size="xs"
-                      dragMode="vertical"
-                      min={-1}
-                      max={1}
-                      step={0.01}
-                      defaultValue={0}
-                      anchor={0}
-                      value={col.filter}
-                      valueLabel="auto"
-                      formatValue={formatFilter}
-                      onValueChange={(v) => api.setColumnFilter(deck.deck_id, col.stem_type, v)}
-                    />
-                    <span className="audio-print">FLT</span>
-                  </div>
+                  {(() => {
+                    const colFxKind: ColorFxKind = col.color_fx ?? "filter";
+                    const colFxMeta = COLOR_FX_META[colFxKind] ?? COLOR_FX_META.filter;
+                    return (
+                      <div
+                        className="flex flex-col items-center gap-1 pt-1.5"
+                        style={
+                          colFxKind !== "filter"
+                            ? ({ "--audio-accent": colFxMeta.accent } as React.CSSProperties)
+                            : undefined
+                        }
+                      >
+                        <Knob
+                          aria-label={`Deck ${deck.deck_id} ${meta.label} ${colFxMeta.label}`}
+                          size="xs"
+                          dragMode="vertical"
+                          min={-1}
+                          max={1}
+                          step={0.01}
+                          defaultValue={0}
+                          anchor={0}
+                          value={col.filter}
+                          valueLabel="auto"
+                          formatValue={(v) => formatColorFxValue(colFxKind, v)}
+                          onValueChange={(v) =>
+                            api.setColumnFilter(deck.deck_id, col.stem_type, v)
+                          }
+                        />
+                        <ColorFxPicker
+                          kind={colFxKind}
+                          ariaLabel={`Select Deck ${deck.deck_id} ${meta.label} Color FX`}
+                          onChange={(next) =>
+                            api.setColumnColorFx(deck.deck_id, col.stem_type, next)
+                          }
+                        />
+                      </div>
+                    );
+                  })()}
 
                   <div className="flex flex-col items-center gap-1 pt-1.5">
                     <VolumeKnob

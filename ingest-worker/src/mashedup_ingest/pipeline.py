@@ -32,11 +32,18 @@ from mashedup_ingest.djay import DjayTrackImport, lookup_djay_track
 from mashedup_ingest.key_detection import detect_harmonic_key
 from mashedup_ingest.lalalai import resolve_stem_config, separate_stems_lalalai
 from mashedup_ingest.loop_extractor import extract_instrumental_loops
+from mashedup_ingest.loudness import measure_file_integrated_lufs
+from mashedup_ingest.lyrics_lookup import enrich_words_with_lrclib
 from mashedup_ingest.models import AnalysisResult, BeatGrid, LoopRecord, StemPaths, TrackRecord, WordToken
+from mashedup_ingest.mlx_stems import separate_stems_mlx
 from mashedup_ingest.musicai import separate_stems_musicai
 from mashedup_ingest.report import generate_audition_report
 from mashedup_ingest.section_loops import extract_section_loops
-from mashedup_ingest.stems import load_preseparated_stems, separate_stems_two_stage
+from mashedup_ingest.stems import (
+    load_preseparated_stems,
+    separate_stems_two_stage,
+    split_lead_backing_vocals,
+)
 from mashedup_ingest.structure import analyze_structure
 from mashedup_ingest.vocal_extractor import extract_vocal_loops
 from mashedup_ingest.vocals import transcribe_vocals_mlx
@@ -169,6 +176,7 @@ def run_ingest_pipeline(
     preseparated_stems_dir: Path | None = None,
     precomputed_words: list[WordToken] | None = None,
     generate_report: bool = True,
+    quick_mode: bool = False,
     progress_cb: Callable[[str], None] | None = None,
 ) -> AnalysisResult:
     """Analyze an audio track end-to-end, persist to SQLite, and emit an HTML audition report."""
@@ -209,13 +217,27 @@ def run_ingest_pipeline(
             if work_audio_path != audio_path:
                 _log(f"Decoded {audio_path.suffix.lower()} container to temporary lossless WAV...")
 
-            # 1. Stem separation (Local 2-stage RoFormer, LALAL.AI Cloud, or Music.ai Cloud)
+            # Measure integrated ITU-R BS.1770 LUFS loudness for automatic DJ deck gain matching
+            lufs_val = measure_file_integrated_lufs(work_audio_path)
+            if lufs_val is not None:
+                track.integrated_lufs = lufs_val
+                _log(f"Measured integrated loudness: {lufs_val:.1f} LUFS...")
+
+            # 1. Stem separation (Local Studio RoFormer, Local MLX Fast/High, LALAL.AI, or Music.ai)
             if preseparated_stems_dir is not None:
                 _log(f"Loading pre-separated stems from {preseparated_stems_dir}...")
                 stems = load_preseparated_stems(preseparated_stems_dir)
             else:
                 resolved_stem_cfg = resolve_stem_config(cfg.stems, db=db)
-                if resolved_stem_cfg.backend == "lalalai":
+                if resolved_stem_cfg.backend in ("local_mlx_fast", "local_mlx_ft"):
+                    stems = separate_stems_mlx(
+                        audio_path=work_audio_path,
+                        track_id=track_id,
+                        stems_cache_dir=cfg.stems_cache_dir,
+                        config=resolved_stem_cfg,
+                        progress_cb=progress_cb,
+                    )
+                elif resolved_stem_cfg.backend == "lalalai":
                     stems = separate_stems_lalalai(
                         audio_path=work_audio_path,
                         track_id=track_id,
@@ -241,6 +263,18 @@ def run_ingest_pipeline(
                         config=resolved_stem_cfg,
                         progress_cb=progress_cb,
                     )
+                if resolved_stem_cfg.split_lead_vocals:
+                    try:
+                        split_lead_backing_vocals(
+                            vocals_path=stems.vocals,
+                            out_dir=stems.stems_dir,
+                            karaoke_model=resolved_stem_cfg.karaoke_model,
+                            model_cache_dir=resolved_stem_cfg.model_cache_dir,
+                            replace_vocals=False,
+                            progress_cb=progress_cb,
+                        )
+                    except Exception as exc:
+                        logger.warning("Optional lead/backing vocal split failed (%s); keeping full vocals", exc)
             track.stems_dir = str(stems.stems_dir.resolve())
 
             # 2. Dynamic Beatgrid + Phrase Structure (prefer djay Pro when available)
@@ -275,13 +309,15 @@ def run_ingest_pipeline(
             sections, struct_backend = analyze_structure(
                 audio_path=work_audio_path,
                 beatgrid=beatgrid,
-                use_allin1=cfg.beatgrid.use_allin1,
+                use_allin1=False if quick_mode else cfg.beatgrid.use_allin1,
+                stems=stems,
+                model_name=cfg.beatgrid.allin1_model,
             )
             beatgrid.sections = sections
             beatgrid.structure_backend = struct_backend
 
             # 3. Harmonic Key & Camelot detection on isolated bass + melody (or djay Pro key)
-            if cfg.prefer_djay_key and djay_match is not None and djay_match.key is not None:
+            if (cfg.prefer_djay_key or quick_mode) and djay_match is not None and djay_match.key is not None:
                 key_result = djay_match.key
                 _log(
                     f"Imported harmonic key from djay Pro ({key_result.camelot_key} · {key_result.musical_key})..."
@@ -290,9 +326,12 @@ def run_ingest_pipeline(
                 _log("Detecting harmonic key & Camelot code on bass + melody stems...")
                 key_result = detect_harmonic_key(stems.bass, stems.melody)
 
-            # 4. Vocal word alignment (mlx-whisper)
+            # 4. Vocal word alignment (mlx-whisper + LRCLIB synced lyrics enrichment)
             if precomputed_words is not None:
                 words = precomputed_words
+            elif quick_mode:
+                _log("Quick deck mode: using fast vocal energy chop detection (skipping ASR)...")
+                words = []
             else:
                 _log(
                     "Skipping vocal ASR (--skip-vocals-asr)"
@@ -300,6 +339,24 @@ def run_ingest_pipeline(
                     else f"Aligning vocal words with mlx-whisper ({cfg.vocal_loops.whisper_model})..."
                 )
                 words = transcribe_vocals_mlx(stems.vocals, config=cfg.vocal_loops)
+                if cfg.vocal_loops.use_lrclib:
+                    words, lrc_res = enrich_words_with_lrclib(
+                        vocals_path=stems.vocals,
+                        whisper_words=words,
+                        title=track.title,
+                        artist=track.artist,
+                        duration_sec=track.duration_sec,
+                        enabled=True,
+                    )
+                    if lrc_res is not None:
+                        shift_note = (
+                            f", shifted {lrc_res.applied_offset_sec:+.2f}s"
+                            if abs(lrc_res.applied_offset_sec) >= 0.16
+                            else ""
+                        )
+                        _log(
+                            f"Enriched vocal lyrics via LRCLIB ({len(lrc_res.lines)} synced lines{shift_note})..."
+                        )
 
             # 5. Smart Loop Extraction (OpenRouter AI multimodal selector or local DSP fallback)
             track.avg_bpm = beatgrid.avg_bpm
@@ -307,7 +364,10 @@ def run_ingest_pipeline(
             track.camelot_key = key_result.camelot_key
             track.is_variable_bpm = 1 if beatgrid.is_variable_bpm else 0
 
-            resolved_ai_cfg = resolve_ai_selector_config(cfg.ai_selector, db=db)
+            if quick_mode:
+                resolved_ai_cfg = AISelectorConfig(enabled=False, fallback_to_heuristic=True)
+            else:
+                resolved_ai_cfg = resolve_ai_selector_config(cfg.ai_selector, db=db)
             all_loops, _selector_backend, _sec_upd, _fb_reason = _select_track_loops(
                 audio_path=work_audio_path,
                 stems=stems,

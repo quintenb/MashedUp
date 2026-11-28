@@ -4,15 +4,19 @@ import { cn } from "@/lib/utils";
 
 interface SlotWaveformProps {
   peaks?: number[];
-  deckIdx: number;
-  colIdx: number;
+  deckIdx?: number;
+  colIdx?: number;
   totalBeats: number;
-  effectiveBpm: number;
+  effectiveBpm?: number;
   playing: boolean;
-  queued: boolean;
+  queued?: boolean;
   color: string;
   energyScore: number;
   compact?: boolean;
+  /** Optional Prep Editor playhead tracking ("loop" = cue preview audition, "track" = whole-track preview). */
+  prepPlayheadMode?: "loop" | "track" | null;
+  prepStartSec?: number;
+  prepEndSec?: number;
   className?: string;
 }
 
@@ -53,20 +57,26 @@ export const SlotWaveform: React.FC<SlotWaveformProps> = React.memo(
     deckIdx,
     colIdx,
     totalBeats,
-    effectiveBpm,
+    effectiveBpm = 0,
     playing,
-    queued,
+    queued = false,
     color,
     energyScore,
     compact = false,
+    prepPlayheadMode = null,
+    prepStartSec = 0,
+    prepEndSec = 0,
     className,
   }) => {
     const wrapRef = useRef<HTMLDivElement | null>(null);
     const canvasRef = useRef<HTMLCanvasElement | null>(null);
+    const overlayGroupRef = useRef<HTMLDivElement | null>(null);
     const playedOverlayRef = useRef<HTMLDivElement | null>(null);
     const unplayedMaskRef = useRef<HTMLDivElement | null>(null);
     const playheadRef = useRef<HTMLDivElement | null>(null);
+    const widthRef = useRef<number>(0);
     const [size, setSize] = useState<{ w: number; h: number }>({ w: 0, h: 0 });
+    const showPlayheadOverlay = playing || prepPlayheadMode !== null;
 
     // Track actual pixel dimensions so canvas stays razor-sharp across 2-deck, 4-compact, and 4-grid layouts
     useEffect(() => {
@@ -76,6 +86,7 @@ export const SlotWaveform: React.FC<SlotWaveformProps> = React.memo(
         const rect = el.getBoundingClientRect();
         const w = Math.round(rect.width);
         const h = Math.round(rect.height);
+        widthRef.current = w;
         setSize((prev) => (prev.w === w && prev.h === h ? prev : { w, h }));
       };
       measure();
@@ -183,15 +194,13 @@ export const SlotWaveform: React.FC<SlotWaveformProps> = React.memo(
 
     // Drive 60fps playhead needle & played/unplayed masks directly via DOM refs (zero React renders)
     useEffect(() => {
-      if (!playing) return;
+      if (!showPlayheadOverlay) return;
 
-      const sample = liveMeters.getColProgressSample(deckIdx, colIdx);
-      let latestProg = sample.progress;
-      let latestAtMs = sample.atMs || performance.now();
-      let rafId = 0;
-
-      const beatsPerSec = effectiveBpm > 0 ? effectiveBpm / 60 : 0;
-      const progressPerSec = totalBeats > 0 && beatsPerSec > 0 ? beatsPerSec / totalBeats : 0;
+      const setOverlayVisible = (visible: boolean) => {
+        if (overlayGroupRef.current) {
+          overlayGroupRef.current.style.opacity = visible ? "1" : "0";
+        }
+      };
 
       const applyProgress = (rawP: number) => {
         const p = Math.max(0, Math.min(1, Number.isFinite(rawP) ? rawP : 0));
@@ -202,11 +211,70 @@ export const SlotWaveform: React.FC<SlotWaveformProps> = React.memo(
           unplayedMaskRef.current.style.transform = `scaleX(${1 - p})`;
         }
         if (playheadRef.current) {
-          const w = wrapRef.current?.clientWidth ?? size.w;
+          // Use ResizeObserver-cached width (zero per-frame `clientWidth` layout thrashing!)
+          const w = widthRef.current || size.w;
           const x = Math.max(0, Math.min(Math.max(0, w - 2), p * w));
-          playheadRef.current.style.transform = `translate3d(${x.toFixed(2)}px, 0, 0)`;
+          playheadRef.current.style.transform = `translate3d(${x.toFixed(1)}px, 0, 0)`;
         }
       };
+
+      // Mode A: Prep Editor playhead (audition loop or whole-track preview sweeping across cards)
+      if (prepPlayheadMode !== null) {
+        const span = Math.max(0.05, prepEndSec - prepStartSec);
+        const isLoopMode = prepPlayheadMode === "loop";
+        const initialSnap = liveMeters.getPlayheadSnapshot();
+        let anchorSec = isLoopMode
+          ? initialSnap.cue_preview_position_sec
+          : initialSnap.track_preview_position_sec;
+        let anchorAtMs = initialSnap.atMs || performance.now();
+
+        const applySec = (sec: number) => {
+          if (isLoopMode) {
+            setOverlayVisible(true);
+            applyProgress((sec - prepStartSec) / span);
+          } else if (sec >= prepStartSec && sec <= prepEndSec) {
+            setOverlayVisible(true);
+            applyProgress((sec - prepStartSec) / span);
+          } else {
+            setOverlayVisible(false);
+          }
+        };
+
+        applySec(anchorSec);
+
+        const unsub = liveMeters.subscribePlayhead((next) => {
+          anchorSec = isLoopMode
+            ? next.cue_preview_position_sec
+            : next.track_preview_position_sec;
+          anchorAtMs = next.atMs || performance.now();
+          applySec(anchorSec);
+        });
+
+        const unsubTick = liveMeters.subscribeAnimationTick((now) => {
+          const dt = Math.min(0.12, Math.max(0, (now - anchorAtMs) / 1000));
+          let pred = anchorSec + dt;
+          if (isLoopMode && pred > prepEndSec) {
+            pred = prepStartSec + ((pred - prepStartSec) % span);
+          }
+          applySec(pred);
+        });
+
+        return () => {
+          unsub();
+          unsubTick();
+        };
+      }
+
+      // Mode B: Remix Deck live column progress
+      if (deckIdx === undefined || colIdx === undefined) return;
+      setOverlayVisible(true);
+
+      const sample = liveMeters.getColProgressSample(deckIdx, colIdx);
+      let latestProg = sample.progress;
+      let latestAtMs = sample.atMs || performance.now();
+
+      const beatsPerSec = effectiveBpm > 0 ? effectiveBpm / 60 : 0;
+      const progressPerSec = totalBeats > 0 && beatsPerSec > 0 ? beatsPerSec / totalBeats : 0;
 
       applyProgress(latestProg);
 
@@ -216,7 +284,7 @@ export const SlotWaveform: React.FC<SlotWaveformProps> = React.memo(
         applyProgress(prog);
       });
 
-      const tick = (now: number) => {
+      const unsubTick = liveMeters.subscribeAnimationTick((now) => {
         const clock = liveMeters.getClockSnapshot();
         if (clock.playing && progressPerSec > 0) {
           const dtSec = Math.max(0, (now - latestAtMs) / 1000);
@@ -226,15 +294,23 @@ export const SlotWaveform: React.FC<SlotWaveformProps> = React.memo(
             applyProgress(extrap);
           }
         }
-        rafId = requestAnimationFrame(tick);
-      };
+      });
 
-      rafId = requestAnimationFrame(tick);
       return () => {
         unsub();
-        if (rafId) cancelAnimationFrame(rafId);
+        unsubTick();
       };
-    }, [playing, deckIdx, colIdx, totalBeats, effectiveBpm, size.w]);
+    }, [
+      showPlayheadOverlay,
+      prepPlayheadMode,
+      prepStartSec,
+      prepEndSec,
+      deckIdx,
+      colIdx,
+      totalBeats,
+      effectiveBpm,
+      size.w,
+    ]);
 
     return (
       <div
@@ -253,8 +329,12 @@ export const SlotWaveform: React.FC<SlotWaveformProps> = React.memo(
       >
         <canvas ref={canvasRef} className="block size-full" />
 
-        {playing && (
-          <>
+        {showPlayheadOverlay && (
+          <div
+            ref={overlayGroupRef}
+            className="pointer-events-none absolute inset-0"
+            style={{ opacity: playing || prepPlayheadMode === "loop" ? 1 : 0 }}
+          >
             {/* Subtle stem-tinted played progress wash */}
             <div
               ref={playedOverlayRef}
@@ -291,7 +371,7 @@ export const SlotWaveform: React.FC<SlotWaveformProps> = React.memo(
                 }}
               />
             </div>
-          </>
+          </div>
         )}
 
         {queued && !playing && (

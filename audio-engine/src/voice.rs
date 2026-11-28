@@ -8,8 +8,9 @@ use std::sync::Arc;
 
 use crate::camelot::compute_key_sync;
 use crate::decoder::StereoBuffer;
-use crate::dsp::{BipolarFilter, GainSmoother, PeakMeter};
-use crate::types::{BeatGridData, StemType, WarpMode};
+use crate::dsp::{ColorFxProcessor, GainSmoother, PeakMeter};
+use crate::rt_pool::{mix_add_in_place, mix_add_scaled};
+use crate::types::{BeatGridData, ColorFxKind, StemType, WarpMode};
 use crate::warp::LoopWarper;
 
 /// Up to 4 `Arc<StereoBuffer>`s and 1 `Arc<BeatGridData>` returned for off-thread drop.
@@ -31,6 +32,8 @@ pub struct LoadedSlotAudio {
     pub camelot_bytes: [u8; 4],
     pub camelot_len: u8,
     pub semitone_override: i32,
+    /// Linear LUFS auto-gain multiplier for this slot (`1.0` = unity gain).
+    pub auto_gain_linear: f32,
 }
 
 impl LoadedSlotAudio {
@@ -61,6 +64,7 @@ impl LoadedSlotAudio {
             camelot_bytes,
             camelot_len,
             semitone_override,
+            auto_gain_linear: 1.0,
         }
     }
 
@@ -94,6 +98,7 @@ pub struct StemVoice {
     pub muted: bool,
     pub cue: bool,
     pub filter_val: f32,
+    active_auto_gain: f32,
 
     /// When `true` (used by Prep Cue Preview), warpers run for all loaded stem buffers in lockstep
     /// so `set_live_stem_mask` can smoothly fade individual stems in/out in 6ms without restarting!
@@ -106,7 +111,7 @@ pub struct StemVoice {
     stem_gains: [GainSmoother; 4],
 
     vol_smoother: GainSmoother,
-    filter: BipolarFilter,
+    color_fx: ColorFxProcessor,
     peak: PeakMeter,
     warpers: [LoopWarper; 4],
     scratch: Vec<f32>,
@@ -136,14 +141,15 @@ impl StemVoice {
             muted: false,
             cue: false,
             filter_val: 0.0,
+            active_auto_gain: 1.0,
             keep_inactive_synced,
             running_stem_mask: 0,
             audible_stem_mask: 0,
             stem_gains: std::array::from_fn(|_| GainSmoother::new(1.0, sr, 6.0)),
             vol_smoother: GainSmoother::new(0.9, sr, 6.0),
-            filter: BipolarFilter::new(sr),
+            color_fx: ColorFxProcessor::new(sr),
             peak: PeakMeter::new(sr),
-            warpers: std::array::from_fn(|_| LoopWarper::new(sample_rate)),
+            warpers: std::array::from_fn(|si| LoopWarper::new_for_stem(StemType::ALL[si], sample_rate)),
             scratch: vec![0.0; 4096 * 2],
             stem_scratch: vec![0.0; 4096 * 2],
             env_gain: 0.0,
@@ -155,7 +161,7 @@ impl StemVoice {
     pub fn set_sample_rate(&mut self, sample_rate: u32) {
         let sr = sample_rate as f32;
         self.vol_smoother = GainSmoother::new(self.effective_target_gain(), sr, 6.0);
-        self.filter.set_sample_rate(sr);
+        self.color_fx.set_sample_rate(sr);
         self.peak = PeakMeter::new(sr);
         for (si, w) in self.warpers.iter_mut().enumerate() {
             w.set_output_sample_rate(sample_rate);
@@ -225,12 +231,18 @@ impl StemVoice {
             return (dropped_bufs, dropped_grid);
         };
 
-        if self.active_slot.is_none() {
-            self.filter.reset();
+        if self.active_slot.is_none() && !self.color_fx.has_tail() {
+            self.color_fx.reset();
         }
         self.active_slot = Some(slot_idx);
         self.stopping = false;
         self.env_gain = 0.0;
+        self.active_auto_gain = if slot.auto_gain_linear.is_finite() && slot.auto_gain_linear > 0.0 {
+            slot.auto_gain_linear.clamp(0.25, 4.0)
+        } else {
+            1.0
+        };
+        self.vol_smoother.set_immediate(self.effective_target_gain());
 
         let mut running_mask = 0u8;
         let mut audible_mask = 0u8;
@@ -365,7 +377,20 @@ impl StemVoice {
 
     pub fn set_filter(&mut self, val: f32) {
         self.filter_val = val.clamp(-1.0, 1.0);
-        self.filter.set_param(self.filter_val);
+        self.color_fx.set_param(self.filter_val);
+    }
+
+    pub fn set_color_fx(&mut self, kind: ColorFxKind) {
+        self.color_fx.set_kind(kind);
+    }
+
+    pub fn color_fx(&self) -> ColorFxKind {
+        self.color_fx.kind()
+    }
+
+    #[inline]
+    pub fn has_fx_tail(&self) -> bool {
+        self.color_fx.has_tail()
     }
 
     pub fn set_slot_warp_mode(&mut self, slot_idx: usize, mode: WarpMode) {
@@ -460,7 +485,7 @@ impl StemVoice {
         if self.muted {
             0.0
         } else {
-            self.volume
+            self.volume * self.active_auto_gain
         }
     }
 
@@ -473,8 +498,24 @@ impl StemVoice {
         deck_out: &mut [f32],
         col_cue_out: &mut [f32],
     ) {
-        if self.active_slot.is_none() || self.running_stem_mask == 0 {
-            self.peak.decay_frames(frames);
+        let is_active = self.active_slot.is_some() && self.running_stem_mask != 0;
+        if !is_active {
+            if !self.color_fx.has_tail() {
+                self.peak.decay_frames(frames);
+                return;
+            }
+            // Ring out Space / DubEcho tails cleanly after a stem stops
+            let n = frames.min(self.scratch.len() / 2);
+            for i in 0..n {
+                let (l, r) = self.color_fx.process_stereo(0.0, 0.0, master_bpm);
+                self.peak.observe(l.abs().max(r.abs()));
+                deck_out[i * 2] += l;
+                deck_out[i * 2 + 1] += r;
+                if self.cue {
+                    col_cue_out[i * 2] += l;
+                    col_cue_out[i * 2 + 1] += r;
+                }
+            }
             return;
         }
         let n = frames.min(self.scratch.len() / 2);
@@ -487,34 +528,86 @@ impl StemVoice {
             }
             self.warpers[si].render(master_bpm, &mut self.stem_scratch[..n * 2]);
             let sg = &mut self.stem_gains[si];
-            for i in 0..n {
-                let g = sg.next();
+            if sg.is_settled() {
+                let g = sg.current();
                 if g > 1e-6 {
-                    self.scratch[i * 2] += self.stem_scratch[i * 2] * g;
-                    self.scratch[i * 2 + 1] += self.stem_scratch[i * 2 + 1] * g;
+                    mix_add_scaled(&mut self.scratch[..n * 2], &self.stem_scratch[..n * 2], g);
+                }
+            } else {
+                for i in 0..n {
+                    let g = sg.next();
+                    if g > 1e-6 {
+                        self.scratch[i * 2] += self.stem_scratch[i * 2] * g;
+                        self.scratch[i * 2 + 1] += self.stem_scratch[i * 2 + 1] * g;
+                    }
                 }
             }
         }
 
-        for i in 0..n {
-            if self.stopping {
-                self.env_gain = (self.env_gain - self.env_step).max(0.0);
-            } else if self.env_gain < 1.0 {
-                self.env_gain = (self.env_gain + self.env_step).min(1.0);
-            }
-            let raw_l = self.scratch[i * 2];
-            let raw_r = self.scratch[i * 2 + 1];
-            let (fl, fr) = self.filter.process_stereo(raw_l, raw_r);
-            let gain = self.vol_smoother.next() * self.env_gain;
-            let l = fl * gain;
-            let r = fr * gain;
+        // Time-based Color FX (Space, DubEcho) run post-fader/post-mute so tails ring out on mute/stop;
+        // tonal/nonlinear Color FX (Filter, Crush, Jet) run pre-fader so saturation stays level-independent.
+        let post_fader_fx = matches!(self.color_fx.kind(), ColorFxKind::Space | ColorFxKind::DubEcho);
+        let fast_gain = !self.stopping && self.env_gain >= 1.0 && self.vol_smoother.is_settled();
 
-            self.peak.observe(l.abs().max(r.abs()));
-            deck_out[i * 2] += l;
-            deck_out[i * 2 + 1] += r;
+        if self.color_fx.is_fast_bypass() && fast_gain {
+            // Ultra-fast vectorized path: settled gain + bypassed Color FX
+            let gain = self.vol_smoother.current();
+            if gain > 1e-6 {
+                let slice = &mut self.scratch[..n * 2];
+                for i in 0..n {
+                    let l = slice[i * 2] * gain;
+                    let r = slice[i * 2 + 1] * gain;
+                    slice[i * 2] = l;
+                    slice[i * 2 + 1] = r;
+                    self.peak.observe(l.abs().max(r.abs()));
+                }
+                mix_add_in_place(&mut deck_out[..n * 2], slice);
+                if self.cue {
+                    mix_add_in_place(&mut col_cue_out[..n * 2], slice);
+                }
+            } else {
+                self.peak.decay_frames(n);
+            }
+        } else if post_fader_fx {
+            // Apply fader/envelope gain first, then block-process Color FX
+            for i in 0..n {
+                if self.stopping {
+                    self.env_gain = (self.env_gain - self.env_step).max(0.0);
+                } else if self.env_gain < 1.0 {
+                    self.env_gain = (self.env_gain + self.env_step).min(1.0);
+                }
+                let gain = self.vol_smoother.next() * self.env_gain;
+                self.scratch[i * 2] *= gain;
+                self.scratch[i * 2 + 1] *= gain;
+            }
+            self.color_fx.process_block(&mut self.scratch[..n * 2], n, master_bpm);
+            for i in 0..n {
+                self.peak
+                    .observe(self.scratch[i * 2].abs().max(self.scratch[i * 2 + 1].abs()));
+            }
+            mix_add_in_place(&mut deck_out[..n * 2], &self.scratch[..n * 2]);
             if self.cue {
-                col_cue_out[i * 2] += l;
-                col_cue_out[i * 2 + 1] += r;
+                mix_add_in_place(&mut col_cue_out[..n * 2], &self.scratch[..n * 2]);
+            }
+        } else {
+            // Pre-fader tonal/nonlinear Color FX: block-process FX, then apply fader/envelope gain
+            self.color_fx.process_block(&mut self.scratch[..n * 2], n, master_bpm);
+            for i in 0..n {
+                if self.stopping {
+                    self.env_gain = (self.env_gain - self.env_step).max(0.0);
+                } else if self.env_gain < 1.0 {
+                    self.env_gain = (self.env_gain + self.env_step).min(1.0);
+                }
+                let gain = self.vol_smoother.next() * self.env_gain;
+                let l = self.scratch[i * 2] * gain;
+                let r = self.scratch[i * 2 + 1] * gain;
+                self.scratch[i * 2] = l;
+                self.scratch[i * 2 + 1] = r;
+                self.peak.observe(l.abs().max(r.abs()));
+            }
+            mix_add_in_place(&mut deck_out[..n * 2], &self.scratch[..n * 2]);
+            if self.cue {
+                mix_add_in_place(&mut col_cue_out[..n * 2], &self.scratch[..n * 2]);
             }
         }
 

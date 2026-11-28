@@ -24,6 +24,7 @@ CREATE TABLE IF NOT EXISTS tracks (
     musical_key TEXT,
     camelot_key TEXT,
     is_variable_bpm INTEGER DEFAULT 0,
+    integrated_lufs REAL,
     stems_dir TEXT,
     analysis_status TEXT DEFAULT 'pending',
     created_at TEXT
@@ -147,6 +148,12 @@ class LibraryDB:
         }
         if "section_index" not in cols:
             self._conn.execute("ALTER TABLE loops ADD COLUMN section_index INTEGER")
+        track_cols = {
+            row["name"]
+            for row in self._conn.execute("PRAGMA table_info(tracks)").fetchall()
+        }
+        if "integrated_lufs" not in track_cols:
+            self._conn.execute("ALTER TABLE tracks ADD COLUMN integrated_lufs REAL")
         self._conn.commit()
 
     # ------------------------------------------------------------------
@@ -159,10 +166,10 @@ class LibraryDB:
             """
             INSERT INTO tracks (
                 id, file_path, title, artist, duration_sec, avg_bpm,
-                musical_key, camelot_key, is_variable_bpm, stems_dir,
+                musical_key, camelot_key, is_variable_bpm, integrated_lufs, stems_dir,
                 analysis_status, created_at
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(id) DO UPDATE SET
                 file_path = excluded.file_path,
                 title = excluded.title,
@@ -172,6 +179,7 @@ class LibraryDB:
                 musical_key = excluded.musical_key,
                 camelot_key = excluded.camelot_key,
                 is_variable_bpm = excluded.is_variable_bpm,
+                integrated_lufs = COALESCE(excluded.integrated_lufs, tracks.integrated_lufs),
                 stems_dir = excluded.stems_dir,
                 analysis_status = excluded.analysis_status
             """,
@@ -185,6 +193,7 @@ class LibraryDB:
                 track.musical_key,
                 track.camelot_key,
                 int(track.is_variable_bpm),
+                track.integrated_lufs,
                 track.stems_dir,
                 track.analysis_status,
                 created_at,
@@ -230,6 +239,11 @@ class LibraryDB:
             musical_key=row["musical_key"],
             camelot_key=row["camelot_key"],
             is_variable_bpm=int(row["is_variable_bpm"] or 0),
+            integrated_lufs=(
+                float(row["integrated_lufs"])
+                if "integrated_lufs" in row.keys() and row["integrated_lufs"] is not None
+                else None
+            ),
             stems_dir=row["stems_dir"],
             analysis_status=row["analysis_status"] or "pending",
             created_at=row["created_at"],

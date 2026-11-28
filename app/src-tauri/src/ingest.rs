@@ -3,9 +3,9 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::f32::consts::PI;
-use std::io::{BufRead, BufReader, Read};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Instant;
@@ -66,10 +66,20 @@ pub const DEFAULT_LALALAI_SPLITTER: &str = "andromeda";
 pub const DEFAULT_LALALAI_EXTRACTION_LEVEL: &str = "deep_extraction";
 pub const DEFAULT_MUSICAI_WORKFLOW: &str = "";
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StemSeparatorSettingsStored {
     #[serde(default = "default_stem_backend")]
     pub backend: String,
+    #[serde(default = "default_true")]
+    pub local_apollo_restore: bool,
+    #[serde(default = "default_true")]
+    pub instant_deck_split: bool,
+    #[serde(default = "default_true")]
+    pub instant_deck_fast_mlx: bool,
     #[serde(default)]
     pub lalalai_api_key: String,
     #[serde(default = "default_lalalai_splitter")]
@@ -100,6 +110,9 @@ impl Default for StemSeparatorSettingsStored {
     fn default() -> Self {
         Self {
             backend: DEFAULT_STEM_BACKEND.to_string(),
+            local_apollo_restore: true,
+            instant_deck_split: true,
+            instant_deck_fast_mlx: true,
             lalalai_api_key: String::new(),
             lalalai_splitter: DEFAULT_LALALAI_SPLITTER.to_string(),
             lalalai_extraction_level: DEFAULT_LALALAI_EXTRACTION_LEVEL.to_string(),
@@ -113,6 +126,9 @@ impl Default for StemSeparatorSettingsStored {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StemSeparatorSettingsDto {
     pub backend: String,
+    pub local_apollo_restore: bool,
+    pub instant_deck_split: bool,
+    pub instant_deck_fast_mlx: bool,
     pub lalalai_api_key: String,
     pub lalalai_splitter: String,
     pub lalalai_extraction_level: String,
@@ -126,6 +142,12 @@ pub struct StemSeparatorSettingsDto {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StemSeparatorSettingsInput {
     pub backend: String,
+    #[serde(default = "default_true")]
+    pub local_apollo_restore: bool,
+    #[serde(default = "default_true")]
+    pub instant_deck_split: bool,
+    #[serde(default = "default_true")]
+    pub instant_deck_fast_mlx: bool,
     #[serde(default)]
     pub lalalai_api_key: String,
     #[serde(default = "default_lalalai_splitter")]
@@ -229,14 +251,242 @@ pub struct ReselectTrackResultDto {
     pub fallback_reason: Option<String>,
 }
 
+const PERSISTENT_WORKER_IDLE_TIMEOUT_SEC: u64 = 180;
+
+struct WorkerStderrState {
+    current_stage: String,
+    recent_stderr: String,
+    on_progress: Option<Box<dyn FnMut(&str) + Send>>,
+}
+
+struct PersistentWorker {
+    child: Child,
+    stdin: ChildStdin,
+    stdout: BufReader<ChildStdout>,
+    stderr_state: Arc<Mutex<WorkerStderrState>>,
+}
+
+impl PersistentWorker {
+    fn spawn(worker_bin: &Path) -> Result<Self> {
+        if !worker_bin.is_file() {
+            anyhow::bail!(
+                "Python ingest worker not found at {:?}. Run `uv pip install -e .` inside `ingest-worker/`.",
+                worker_bin
+            );
+        }
+
+        let mut child = Command::new(worker_bin)
+            .arg("worker")
+            .arg("--idle-timeout")
+            .arg(PERSISTENT_WORKER_IDLE_TIMEOUT_SEC.to_string())
+            .arg("--parent-pid")
+            .arg(std::process::id().to_string())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .context("Failed to launch persistent mashedup-ingest worker")?;
+
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| anyhow::anyhow!("Persistent worker stdin unavailable"))?;
+        let stdout = BufReader::new(
+            child
+                .stdout
+                .take()
+                .ok_or_else(|| anyhow::anyhow!("Persistent worker stdout unavailable"))?,
+        );
+        let stderr_state = Arc::new(Mutex::new(WorkerStderrState {
+            current_stage: String::from("Starting warm AI worker..."),
+            recent_stderr: String::new(),
+            on_progress: None,
+        }));
+
+        if let Some(stderr) = child.stderr.take() {
+            let st_err = Arc::clone(&stderr_state);
+            thread::Builder::new()
+                .name("mashedup-worker-stderr".into())
+                .spawn(move || {
+                    let mut reader = BufReader::new(stderr);
+                    let mut buf = [0u8; 512];
+                    let mut pending = String::new();
+                    let mut last_emit = Instant::now();
+
+                    while let Ok(n) = reader.read(&mut buf) {
+                        if n == 0 {
+                            break;
+                        }
+                        let chunk = String::from_utf8_lossy(&buf[..n]);
+                        {
+                            let mut st = st_err.lock().unwrap();
+                            st.recent_stderr.push_str(&chunk);
+                            if st.recent_stderr.len() > 16_384 {
+                                let drop_len = st.recent_stderr.len() - 16_384;
+                                st.recent_stderr.drain(..drop_len);
+                            }
+                        }
+                        pending.push_str(&chunk);
+
+                        while let Some(pos) = pending.find(['\r', '\n']) {
+                            let line = pending[..pos].trim().to_string();
+                            pending.drain(..=pos);
+                            if let Some(pct_summary) = parse_tqdm_progress(&line) {
+                                if last_emit.elapsed().as_millis() >= 600 {
+                                    let mut st = st_err.lock().unwrap();
+                                    let msg = format!("{} ({pct_summary})", st.current_stage);
+                                    if let Some(cb) = st.on_progress.as_mut() {
+                                        cb(&msg);
+                                    }
+                                    last_emit = Instant::now();
+                                }
+                            }
+                        }
+                    }
+                })
+                .ok();
+        }
+
+        let mut worker = Self {
+            child,
+            stdin,
+            stdout,
+            stderr_state,
+        };
+
+        // Wait for initial `{"type":"ready"}` handshake line
+        let mut line = String::new();
+        let n = worker.stdout.read_line(&mut line)?;
+        if n == 0 {
+            let stderr = worker.stderr_state.lock().unwrap().recent_stderr.clone();
+            anyhow::bail!(
+                "Persistent worker exited during startup: {}",
+                extract_stderr_summary(&stderr)
+            );
+        }
+        let msg: serde_json::Value = serde_json::from_str(line.trim())
+            .context("Invalid handshake JSON from persistent worker")?;
+        if msg.get("type").and_then(|v| v.as_str()) != Some("ready") {
+            anyhow::bail!("Unexpected handshake from persistent worker: {}", line.trim());
+        }
+        Ok(worker)
+    }
+
+    fn is_alive(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(None))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_analyze(
+        &mut self,
+        audio_path: &str,
+        db_path: &Path,
+        stems_dir: &Path,
+        reports_dir: &Path,
+        force_stems: bool,
+        backend_override: Option<&str>,
+        quick_mode: bool,
+        on_line: impl FnMut(&str) + Send + 'static,
+    ) -> Result<()> {
+        {
+            let mut st = self.stderr_state.lock().unwrap();
+            st.recent_stderr.clear();
+            st.current_stage = String::from("Running AI stem separation...");
+            st.on_progress = Some(Box::new(on_line));
+        }
+
+        let req = serde_json::json!({
+            "cmd": "analyze",
+            "audio_path": audio_path,
+            "db_path": db_path.to_string_lossy(),
+            "cache_dir": stems_dir.to_string_lossy(),
+            "report_dir": reports_dir.to_string_lossy(),
+            "force_stems": force_stems,
+            "backend_override": backend_override,
+            "quick_mode": quick_mode,
+            "no_report": true,
+        });
+        let write_res = writeln!(self.stdin, "{req}").and_then(|_| self.stdin.flush());
+        if let Err(err) = write_res {
+            self.stderr_state.lock().unwrap().on_progress = None;
+            return Err(err.into());
+        }
+
+        let mut line = String::new();
+        loop {
+            line.clear();
+            let n = match self.stdout.read_line(&mut line) {
+                Ok(n) => n,
+                Err(err) => {
+                    self.stderr_state.lock().unwrap().on_progress = None;
+                    return Err(err.into());
+                }
+            };
+            if n == 0 {
+                let mut st = self.stderr_state.lock().unwrap();
+                st.on_progress = None;
+                let summary = extract_stderr_summary(&st.recent_stderr);
+                anyhow::bail!("Persistent worker exited unexpectedly: {summary}");
+            }
+            let Ok(frame) = serde_json::from_str::<serde_json::Value>(line.trim()) else {
+                continue;
+            };
+            match frame.get("type").and_then(|v| v.as_str()) {
+                Some("progress") => {
+                    if let Some(msg) = frame.get("message").and_then(|v| v.as_str()) {
+                        let trimmed = msg.trim();
+                        if !trimmed.is_empty() {
+                            let mut st = self.stderr_state.lock().unwrap();
+                            st.current_stage = trimmed.to_string();
+                            if let Some(cb) = st.on_progress.as_mut() {
+                                cb(trimmed);
+                            }
+                        }
+                    }
+                }
+                Some("done") => {
+                    self.stderr_state.lock().unwrap().on_progress = None;
+                    return Ok(());
+                }
+                Some("error") => {
+                    self.stderr_state.lock().unwrap().on_progress = None;
+                    let msg = frame
+                        .get("message")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("Ingest failed");
+                    anyhow::bail!("{msg}");
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+impl Drop for PersistentWorker {
+    fn drop(&mut self) {
+        let _ = writeln!(self.stdin, "{{\"cmd\":\"shutdown\"}}");
+        let _ = self.stdin.flush();
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+struct PendingIngestItem {
+    job_idx: usize,
+    force_stems: bool,
+    backend_override: Option<String>,
+    quick_mode: bool,
+}
+
 struct QueueState {
     jobs: Vec<IngestJobDto>,
-    pending: VecDeque<(usize, bool)>,
+    pending: VecDeque<PendingIngestItem>,
     running: bool,
 }
 
 pub struct IngestManager {
     state: Arc<Mutex<QueueState>>,
+    persistent_worker: Arc<Mutex<Option<PersistentWorker>>>,
     worker_bin: PathBuf,
     db_path: PathBuf,
     stems_cache_dir: PathBuf,
@@ -262,6 +512,7 @@ impl IngestManager {
                 pending: VecDeque::new(),
                 running: false,
             })),
+            persistent_worker: Arc::new(Mutex::new(None)),
             worker_bin,
             db_path,
             stems_cache_dir,
@@ -483,9 +734,25 @@ impl IngestManager {
         force_stems: bool,
         app: AppHandle,
     ) -> Vec<IngestJobDto> {
+        self.enqueue_with_options(paths, force_stems, None, false, app)
+    }
+
+    /// Enqueue audio files with optional per-job backend override (e.g. Studio upgrade / MLX Fast)
+    /// and `quick_mode` (fast Drop-and-Play deck split).
+    pub fn enqueue_with_options(
+        &self,
+        paths: Vec<String>,
+        force_stems: bool,
+        backend_override: Option<String>,
+        quick_mode: bool,
+        app: AppHandle,
+    ) -> Vec<IngestJobDto> {
         let expanded = expand_audio_paths(&paths);
         let mut added = Vec::new();
         let should_spawn;
+        let cleaned_override = backend_override
+            .map(|b| b.trim().to_ascii_lowercase())
+            .filter(|b| !b.is_empty());
 
         {
             let mut st = self.state.lock().unwrap();
@@ -500,14 +767,23 @@ impl IngestManager {
                     file_path: p.to_string_lossy().to_string(),
                     file_name: fname,
                     status: "queued".into(),
-                    message: if force_stems {
+                    message: if quick_mode {
+                        "Queued for fast MLX Drop-and-Play deck split...".into()
+                    } else if cleaned_override.as_deref() == Some("local") && force_stems {
+                        "Queued for Studio RoFormer stem upgrade...".into()
+                    } else if force_stems {
                         "Waiting in queue for fresh AI stem re-separation...".into()
                     } else {
                         "Waiting in background AI ingest queue...".into()
                     },
                 };
                 st.jobs.push(job.clone());
-                st.pending.push_back((idx, force_stems));
+                st.pending.push_back(PendingIngestItem {
+                    job_idx: idx,
+                    force_stems,
+                    backend_override: cleaned_override.clone(),
+                    quick_mode,
+                });
                 added.push(job);
             }
             should_spawn = !st.running && !st.pending.is_empty();
@@ -520,6 +796,7 @@ impl IngestManager {
 
         if should_spawn {
             let state = Arc::clone(&self.state);
+            let persistent_worker = Arc::clone(&self.persistent_worker);
             let worker_bin = self.worker_bin.clone();
             let db_path = self.db_path.clone();
             let stems_dir = self.stems_cache_dir.clone();
@@ -529,15 +806,19 @@ impl IngestManager {
                 .name("mashedup-ingest-worker".into())
                 .spawn(move || {
                     loop {
-                        let next_idx = {
+                        let next_item = {
                             let mut st = state.lock().unwrap();
                             match st.pending.pop_front() {
-                                Some((i, force)) => {
-                                    st.jobs[i].status = "processing".into();
-                                    st.jobs[i].message =
+                                Some(item) => {
+                                    st.jobs[item.job_idx].status = "processing".into();
+                                    st.jobs[item.job_idx].message = if item.quick_mode {
+                                        "Splitting 4 stems for instant deck playback...".into()
+                                    } else {
                                         "Starting AI stem separation, beatgrid, key & smart loop extraction..."
-                                            .into();
-                                    Some((i, st.jobs[i].file_path.clone(), force))
+                                            .into()
+                                    };
+                                    let file_path = st.jobs[item.job_idx].file_path.clone();
+                                    Some((item, file_path))
                                 }
                                 None => {
                                     st.running = false;
@@ -546,29 +827,35 @@ impl IngestManager {
                             }
                         };
 
-                        let Some((job_idx, file_path, force)) = next_idx else {
+                        let Some((item, file_path)) = next_item else {
                             let _ = app.emit("mashedup://ingest-update", state.lock().unwrap().jobs.clone());
                             break;
                         };
+                        let job_idx = item.job_idx;
 
                         let _ = app.emit("mashedup://ingest-update", state.lock().unwrap().jobs.clone());
 
                         let state_cb = Arc::clone(&state);
                         let app_cb = app.clone();
-                        let result = run_python_ingest(
+                        let progress_cb = move |line: &str| {
+                            let mut st = state_cb.lock().unwrap();
+                            st.jobs[job_idx].message = line.to_string();
+                            let snapshot = st.jobs.clone();
+                            drop(st);
+                            let _ = app_cb.emit("mashedup://ingest-update", snapshot);
+                        };
+
+                        let result = run_via_persistent_or_fallback(
+                            &persistent_worker,
                             &worker_bin,
                             &file_path,
                             &db_path,
                             &stems_dir,
                             &reports_dir,
-                            force,
-                            move |line| {
-                                let mut st = state_cb.lock().unwrap();
-                                st.jobs[job_idx].message = line.to_string();
-                                let snapshot = st.jobs.clone();
-                                drop(st);
-                                let _ = app_cb.emit("mashedup://ingest-update", snapshot);
-                            },
+                            item.force_stems,
+                            item.backend_override.as_deref(),
+                            item.quick_mode,
+                            progress_cb,
                         );
 
                         {
@@ -625,6 +912,60 @@ fn expand_audio_paths(inputs: &[String]) -> Vec<PathBuf> {
     out
 }
 
+#[allow(clippy::too_many_arguments)]
+fn run_via_persistent_or_fallback(
+    worker_slot: &Arc<Mutex<Option<PersistentWorker>>>,
+    worker_bin: &Path,
+    audio_path: &str,
+    db_path: &Path,
+    stems_dir: &Path,
+    reports_dir: &Path,
+    force_stems: bool,
+    backend_override: Option<&str>,
+    quick_mode: bool,
+    on_line: impl FnMut(&str) + Send + 'static,
+) -> Result<()> {
+    let mut guard = worker_slot.lock().unwrap();
+    let alive = guard.as_mut().map(|w| w.is_alive()).unwrap_or(false);
+    if !alive {
+        *guard = None;
+        match PersistentWorker::spawn(worker_bin) {
+            Ok(w) => *guard = Some(w),
+            Err(_) => {
+                drop(guard);
+                return run_python_ingest(
+                    worker_bin,
+                    audio_path,
+                    db_path,
+                    stems_dir,
+                    reports_dir,
+                    force_stems,
+                    backend_override,
+                    quick_mode,
+                    on_line,
+                );
+            }
+        }
+    }
+
+    let res = guard.as_mut().unwrap().run_analyze(
+        audio_path,
+        db_path,
+        stems_dir,
+        reports_dir,
+        force_stems,
+        backend_override,
+        quick_mode,
+        on_line,
+    );
+    if res.is_err() {
+        // Tear down worker after a failure so the next job starts from a clean ML memory state.
+        *guard = None;
+    }
+    res
+}
+
+#[allow(clippy::too_many_arguments)]
 fn run_python_ingest(
     worker_bin: &Path,
     audio_path: &str,
@@ -632,6 +973,8 @@ fn run_python_ingest(
     stems_dir: &Path,
     reports_dir: &Path,
     force_stems: bool,
+    backend_override: Option<&str>,
+    quick_mode: bool,
     on_line: impl FnMut(&str) + Send + 'static,
 ) -> Result<()> {
     if !worker_bin.is_file() {
@@ -653,6 +996,12 @@ fn run_python_ingest(
         .arg("--no-report");
     if force_stems {
         cmd.arg("--force-stems");
+    }
+    if let Some(backend) = backend_override {
+        cmd.arg("--stem-backend").arg(backend);
+    }
+    if quick_mode {
+        cmd.arg("--quick");
     }
     let mut child = cmd
         .stdout(Stdio::piped())
