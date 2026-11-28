@@ -148,7 +148,9 @@ const LibraryDragOverlay: React.FC<{ drag: ActiveLibraryDrag | null }> = ({ drag
           className={cn(
             "flex w-[272px] items-center gap-2.5 rounded-lg border bg-[#14151a]/95 px-2.5 py-2 shadow-2xl backdrop-blur-md",
             drag.hoverDeck
-              ? "border-sky-400/70 ring-1 ring-sky-400/40"
+              ? isReady || isIngesting
+                ? "border-sky-400/70 ring-1 ring-sky-400/40"
+                : "border-amber-400/60 ring-1 ring-amber-400/30"
               : "border-white/15"
           )}
         >
@@ -175,17 +177,23 @@ const LibraryDragOverlay: React.FC<{ drag: ActiveLibraryDrag | null }> = ({ drag
           </div>
 
           {drag.hoverDeck ? (
-            <span
-              className={cn(
-                "shrink-0 rounded px-1.5 py-0.5 font-mono text-[10.5px] font-bold shadow-sm",
-                DECK_DROP_PILL_STYLES[drag.hoverDeck]
-              )}
-            >
-              {isReady ? `→ ${drag.hoverDeck}` : isIngesting ? `⏳ ${drag.hoverDeck}` : `✦ ${drag.hoverDeck}`}
-            </span>
+            isReady || isIngesting ? (
+              <span
+                className={cn(
+                  "shrink-0 rounded px-1.5 py-0.5 font-mono text-[10.5px] font-bold shadow-sm",
+                  DECK_DROP_PILL_STYLES[drag.hoverDeck]
+                )}
+              >
+                {isReady ? `→ ${drag.hoverDeck}` : `⏳ ${drag.hoverDeck}`}
+              </span>
+            ) : (
+              <span className="shrink-0 rounded border border-amber-500/40 bg-amber-500/15 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-amber-300">
+                Analyze first
+              </span>
+            )
           ) : (
             <span className="shrink-0 rounded border border-white/10 bg-white/5 px-1.5 py-0.5 font-mono text-[10px] text-zinc-400">
-              Deck
+              {isReady || isIngesting ? "Deck" : "Unanalyzed"}
             </span>
           )}
         </div>
@@ -469,6 +477,16 @@ export const PerformanceView: React.FC<PerformanceViewProps> = React.memo(
             return;
           }
 
+          if (payload.kind === "track" && !payload.isReady && !payload.isIngesting) {
+            if (expandedBeforeDrag) {
+              setDockMode("large");
+            }
+            onNotify(
+              `"${payload.row.title}" has no extracted stems yet — click Analyze in Library first`
+            );
+            return;
+          }
+
           if (expandedBeforeDrag) {
             const restoreMode = modeBeforeLargeRef.current;
             setDockMode(restoreMode);
@@ -498,22 +516,6 @@ export const PerformanceView: React.FC<PerformanceViewProps> = React.memo(
                 title: row.title,
               });
               onNotify(`"${row.title}" is analyzing — will load into Deck ${dropDeck} when ready`);
-            } else {
-              pendingDeckLoadsRef.current.set(row.file_path, {
-                deckId: dropDeck,
-                title: row.title,
-              });
-              void api
-                .enqueueIngest([row.file_path], false)
-                .then(() => {
-                  onNotify(
-                    `Queued "${row.title}" for stem analysis — will load into Deck ${dropDeck} when ready`
-                  );
-                })
-                .catch((err) => {
-                  pendingDeckLoadsRef.current.delete(row.file_path);
-                  onNotify(`Analyze failed: ${String(err)}`);
-                });
             }
             return;
           }
@@ -768,7 +770,9 @@ export const PerformanceView: React.FC<PerformanceViewProps> = React.memo(
                   ? "loop"
                   : activeDrag.payload.isReady
                     ? "load"
-                    : "analyze";
+                    : activeDrag.payload.isIngesting
+                      ? "pending"
+                      : "unanalyzed";
               const dropTargetTitle = !isDeckTarget
                 ? null
                 : activeDrag.payload.kind === "track"

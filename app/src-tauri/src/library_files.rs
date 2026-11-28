@@ -474,6 +474,18 @@ fn build_row_from_parts(
     }
 }
 
+fn list_existing_artwork_files(artwork_cache_dir: &Path) -> HashSet<String> {
+    let mut existing = HashSet::new();
+    if let Ok(entries) = std::fs::read_dir(artwork_cache_dir) {
+        for entry in entries.flatten() {
+            if let Some(name) = entry.file_name().to_str() {
+                existing.insert(name.to_string());
+            }
+        }
+    }
+    existing
+}
+
 fn ensure_file_metas_cached(
     store: &LibraryStore,
     artwork_cache_dir: &Path,
@@ -481,6 +493,7 @@ fn ensure_file_metas_cached(
 ) -> HashMap<String, CachedFileMeta> {
     let _ = std::fs::create_dir_all(artwork_cache_dir);
     let existing = store.get_all_cached_file_metas();
+    let existing_artworks = list_existing_artwork_files(artwork_cache_dir);
 
     let mut result: HashMap<String, CachedFileMeta> = HashMap::with_capacity(paths.len());
     let mut to_probe: Vec<(PathBuf, u64, u64, Option<String>)> = Vec::new();
@@ -496,7 +509,7 @@ fn ensure_file_metas_cached(
                 || cached
                     .artwork_key
                     .as_deref()
-                    .map(|k| artwork_cache_dir.join(k).is_file())
+                    .map(|k| existing_artworks.contains(k))
                     .unwrap_or(false);
             if cached.file_size == size && cached.mtime_sec == mtime && art_ok {
                 result.insert(p_str, cached.clone());
@@ -575,14 +588,15 @@ fn build_djay_lookup(
 fn find_djay_meta<'a>(
     p: &Path,
     p_str: &str,
+    canon_str: Option<&str>,
     by_path: &'a HashMap<String, DjayCachedMeta>,
     by_basename: &'a HashMap<String, DjayCachedMeta>,
 ) -> Option<&'a DjayCachedMeta> {
     if let Some(hit) = by_path.get(p_str) {
         return Some(hit);
     }
-    if let Ok(canon) = p.canonicalize() {
-        if let Some(hit) = by_path.get(&canon.to_string_lossy().to_string()) {
+    if let Some(c_str) = canon_str {
+        if let Some(hit) = by_path.get(c_str) {
             return Some(hit);
         }
     }
@@ -610,7 +624,11 @@ pub fn scan_folder_tracks(
     let metas = ensure_file_metas_cached(store, artwork_cache_dir, &files);
     let tracks_vec = store.list_tracks().unwrap_or_default();
     let mut tracks_by_path: HashMap<String, TrackDto> = HashMap::with_capacity(tracks_vec.len() * 2);
+    let mut track_basenames: HashSet<String> = HashSet::with_capacity(tracks_vec.len());
     for t in tracks_vec {
+        if let Some(name) = Path::new(&t.file_path).file_name().and_then(|s| s.to_str()) {
+            track_basenames.insert(name.to_ascii_lowercase());
+        }
         tracks_by_path.insert(t.file_path.clone(), t.clone());
         if let Ok(canon) = Path::new(&t.file_path).canonicalize() {
             tracks_by_path.insert(canon.to_string_lossy().to_string(), t);
@@ -619,16 +637,41 @@ pub fn scan_folder_tracks(
     let (djay_by_path, djay_by_base) = build_djay_lookup(store);
     let colors = store.get_all_track_colors();
 
+    // Canonicalize the scanned root once instead of calling realpath() per file (saves thousands of syscalls).
+    let canon_root_prefix: Option<PathBuf> = dir.canonicalize().ok().filter(|c| c != dir);
+
     let mut rows: Vec<LibraryRowDto> = files
         .iter()
         .map(|p| {
             let p_str = p.to_string_lossy().to_string();
-            let db_track = tracks_by_path.get(&p_str).or_else(|| {
-                p.canonicalize()
+            let canon_str: Option<String> = canon_root_prefix.as_ref().and_then(|c_root| {
+                p.strip_prefix(dir)
                     .ok()
-                    .and_then(|c| tracks_by_path.get(&c.to_string_lossy().to_string()))
+                    .map(|rel| c_root.join(rel).to_string_lossy().to_string())
             });
-            let djay_meta = find_djay_meta(p, &p_str, &djay_by_path, &djay_by_base);
+            let db_track = tracks_by_path
+                .get(&p_str)
+                .or_else(|| canon_str.as_deref().and_then(|c| tracks_by_path.get(c)))
+                .or_else(|| {
+                    let has_matching_name = p
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .map(|n| track_basenames.contains(&n.to_ascii_lowercase()))
+                        .unwrap_or(false);
+                    if !has_matching_name {
+                        return None;
+                    }
+                    p.canonicalize()
+                        .ok()
+                        .and_then(|c| tracks_by_path.get(&c.to_string_lossy().to_string()))
+                });
+            let djay_meta = find_djay_meta(
+                p,
+                &p_str,
+                canon_str.as_deref(),
+                &djay_by_path,
+                &djay_by_base,
+            );
             let color = colors.get(&p_str).cloned();
             build_row_from_parts(p, metas.get(&p_str), db_track, djay_meta, color)
         })
@@ -733,7 +776,17 @@ fn build_rows_for_tracks(
         .iter()
         .map(|t| {
             let p = Path::new(&t.file_path);
-            let djay_meta = find_djay_meta(p, &t.file_path, &djay_by_path, &djay_by_base);
+            let canon_str = p
+                .canonicalize()
+                .ok()
+                .map(|c| c.to_string_lossy().to_string());
+            let djay_meta = find_djay_meta(
+                p,
+                &t.file_path,
+                canon_str.as_deref(),
+                &djay_by_path,
+                &djay_by_base,
+            );
             let color = colors.get(&t.file_path).cloned();
             build_row_from_parts(p, metas.get(&t.file_path), Some(t), djay_meta, color)
         })

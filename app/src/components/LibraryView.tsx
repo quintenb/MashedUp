@@ -1,4 +1,11 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, {
+  useCallback,
+  useDeferredValue,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import {
   ArrowDown,
   ArrowUp,
@@ -39,7 +46,6 @@ import {
   DropdownMenuItem,
   DropdownMenuLabel,
   DropdownMenuSeparator,
-  DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { Input } from "@/components/ui/input";
 import {
@@ -54,6 +60,7 @@ import { Toggle } from "@/components/ui/toggle";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { cn } from "@/lib/utils";
 import type { LibraryDragPayload } from "@/lib/libraryDrag";
+import { SamplePacksView } from "./SamplePacksView";
 import {
   CAMELOT_COLORS,
   DECK_IDS,
@@ -101,6 +108,7 @@ interface LibraryViewProps {
 type LibrarySource =
   | { kind: "folder"; path: string; name: string }
   | { kind: "pack"; packId: string; name: string }
+  | { kind: "packs" }
   | { kind: "analyzed" }
   | { kind: "all" }
   | { kind: "loops" };
@@ -110,6 +118,169 @@ type SortDir = "asc" | "desc";
 
 const SELECTED_SOURCE_STORAGE_KEY = "mashedup.library.selectedSource";
 const EXPANDED_FOLDERS_STORAGE_KEY = "mashedup.library.expandedFolders";
+
+/** Reused collator: ~50x faster than calling String.prototype.localeCompare with options per comparison. */
+const SORT_COLLATOR = new Intl.Collator(undefined, { sensitivity: "base" });
+
+/**
+ * Shared client-side cache across docked LibraryView (PerformanceView) and full Library tab (App.tsx)
+ * so opening/switching tabs or folders renders immediately on frame 0 without duplicate IPC scans.
+ */
+let cachedRootFolders: FolderNodeDto[] | null = null;
+const cachedSubfoldersByPath = new Map<string, FolderNodeDto[]>();
+const cachedRowsBySourceKey = new Map<string, LibraryRowDto[]>();
+const inFlightRowsBySourceKey = new Map<string, Promise<LibraryRowDto[]>>();
+
+function sourceCacheKey(source: LibrarySource): string {
+  switch (source.kind) {
+    case "folder":
+      return `folder:${source.path}`;
+    case "pack":
+      return `pack:${source.packId}`;
+    case "packs":
+      return "packs";
+    case "analyzed":
+      return "analyzed";
+    case "all":
+      return "all";
+    case "loops":
+      return "loops";
+  }
+}
+
+function fetchRowsForSource(source: LibrarySource): Promise<LibraryRowDto[]> {
+  const key = sourceCacheKey(source);
+  const existing = inFlightRowsBySourceKey.get(key);
+  if (existing) return existing;
+
+  const promise = (async () => {
+    let fetched: LibraryRowDto[];
+    if (source.kind === "folder") {
+      fetched = await api.scanFolderTracks(source.path, true);
+    } else if (source.kind === "pack") {
+      fetched = await api.listPackLibraryRows(source.packId);
+    } else {
+      const allRows = await api.listLibraryRows();
+      cachedRowsBySourceKey.set("all", allRows);
+      cachedRowsBySourceKey.set(
+        "analyzed",
+        allRows.filter((r) => r.analysis_status === "ready")
+      );
+      fetched =
+        source.kind === "analyzed"
+          ? cachedRowsBySourceKey.get("analyzed")!
+          : allRows;
+    }
+    cachedRowsBySourceKey.set(key, fetched);
+    return fetched;
+  })().finally(() => {
+    inFlightRowsBySourceKey.delete(key);
+  });
+
+  inFlightRowsBySourceKey.set(key, promise);
+  return promise;
+}
+
+interface IndexedLibraryRow {
+  row: LibraryRowDto;
+  titleLower: string;
+  artistLower: string;
+  keyLower: string;
+  bpmStr: string;
+  camelotSort: number;
+}
+
+interface VirtualRange {
+  start: number;
+  end: number;
+}
+
+/**
+ * Lightweight zero-dependency fixed-height window virtualizer.
+ * Only triggers a React re-render when the visible index range `[start, end)` actually changes.
+ */
+function useVirtualRange(
+  scrollRef: React.RefObject<HTMLDivElement | null>,
+  itemCount: number,
+  rowHeight: number,
+  overscan: number,
+  enabled: boolean,
+  onScrollCallback?: () => void
+): {
+  start: number;
+  end: number;
+  topSpacerHeight: number;
+  bottomSpacerHeight: number;
+} {
+  const fallbackVisibleCount = Math.max(12, Math.ceil(520 / Math.max(1, rowHeight)) + overscan * 2);
+  const [range, setRange] = useState<VirtualRange>(() => ({
+    start: 0,
+    end: Math.min(itemCount, fallbackVisibleCount),
+  }));
+  const onScrollCallbackRef = useRef(onScrollCallback);
+  onScrollCallbackRef.current = onScrollCallback;
+
+  useEffect(() => {
+    if (!enabled) {
+      setRange((prev) => {
+        const nextEnd = Math.min(itemCount, fallbackVisibleCount);
+        return prev.start === 0 && prev.end === nextEnd ? prev : { start: 0, end: nextEnd };
+      });
+      return;
+    }
+    const el = scrollRef.current;
+    if (!el) return;
+
+    const compute = () => {
+      const scrollTop = el.scrollTop;
+      const viewportH = el.clientHeight > 0 ? el.clientHeight : 520;
+      const visibleCount = Math.ceil(viewportH / rowHeight);
+      const rawStart = Math.floor(scrollTop / rowHeight) - overscan;
+      const nextStart = Math.max(0, Math.min(rawStart, Math.max(0, itemCount - 1)));
+      const nextEnd = Math.min(itemCount, nextStart + visibleCount + overscan * 2 + 1);
+      setRange((prev) =>
+        prev.start === nextStart && prev.end === nextEnd
+          ? prev
+          : { start: nextStart, end: nextEnd }
+      );
+    };
+
+    compute();
+
+    let rafId = 0;
+    const handleScroll = () => {
+      onScrollCallbackRef.current?.();
+      if (rafId) return;
+      rafId = window.requestAnimationFrame(() => {
+        rafId = 0;
+        compute();
+      });
+    };
+
+    el.addEventListener("scroll", handleScroll, { passive: true });
+    let ro: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== "undefined") {
+      ro = new ResizeObserver(() => compute());
+      ro.observe(el);
+    }
+
+    return () => {
+      el.removeEventListener("scroll", handleScroll);
+      if (rafId) window.cancelAnimationFrame(rafId);
+      ro?.disconnect();
+    };
+  }, [scrollRef, itemCount, rowHeight, overscan, enabled]);
+
+  const safeStart = Math.min(range.start, itemCount);
+  const safeEnd = Math.min(Math.max(range.end, safeStart), itemCount);
+
+  return {
+    start: safeStart,
+    end: safeEnd,
+    topSpacerHeight: safeStart * rowHeight,
+    bottomSpacerHeight: Math.max(0, (itemCount - safeEnd) * rowHeight),
+  };
+}
 
 const CAMELOT_PITCH_CLASS: Record<number, number> = {
   1: 11,
@@ -178,6 +349,7 @@ function readStoredSource(): LibrarySource | null {
       (parsed.kind === "analyzed" ||
         parsed.kind === "all" ||
         parsed.kind === "loops" ||
+        parsed.kind === "packs" ||
         (parsed.kind === "folder" && typeof parsed.path === "string") ||
         (parsed.kind === "pack" && typeof parsed.packId === "string"))
     ) {
@@ -440,6 +612,261 @@ const FolderTreeNode: React.FC<FolderTreeNodeProps> = ({
   );
 };
 
+interface TrackTableRowProps {
+  row: LibraryRowDto;
+  idx: number;
+  isSmallDock: boolean;
+  isSelected: boolean;
+  isReady: boolean;
+  isError: boolean;
+  isIngesting: boolean;
+  isPreviewing: boolean;
+  isReselecting: boolean;
+  isColorPickerOpen: boolean;
+  isMenuOpen: boolean;
+  masterCamelot: string;
+  hasDrag: boolean;
+  onSelect: (filePath: string) => void;
+  onPreview: (row: LibraryRowDto) => void;
+  onToggleColorPicker: (filePath: string) => void;
+  onSelectColor: (filePath: string, color: string | null) => void;
+  onAnalyze: (row: LibraryRowDto) => void;
+  onOpenMenu: (filePath: string, anchorEl: HTMLButtonElement) => void;
+  onStartDrag?: (payload: LibraryDragPayload, e: React.PointerEvent) => void;
+}
+
+const TrackTableRow: React.FC<TrackTableRowProps> = React.memo(
+  ({
+    row,
+    idx,
+    isSmallDock,
+    isSelected,
+    isReady,
+    isError,
+    isIngesting,
+    isPreviewing,
+    isReselecting,
+    isColorPickerOpen,
+    isMenuOpen,
+    masterCamelot,
+    hasDrag,
+    onSelect,
+    onPreview,
+    onToggleColorPicker,
+    onSelectColor,
+    onAnalyze,
+    onOpenMenu,
+    onStartDrag,
+  }) => {
+    const keyColor = row.camelot_key
+      ? CAMELOT_COLORS[row.camelot_key.toUpperCase()] ?? "#d4d4d8"
+      : undefined;
+    const semitones = camelotSemitoneDistance(row.camelot_key, masterCamelot);
+    const keyTooltip = row.camelot_key
+      ? [
+          row.camelot_key,
+          row.musical_key,
+          semitones !== null
+            ? `${semitones >= 0 ? "+" : ""}${semitones}st vs ${masterCamelot}`
+            : null,
+        ]
+          .filter(Boolean)
+          .join(" · ")
+      : undefined;
+
+    return (
+      <tr
+        onPointerDown={
+          onStartDrag
+            ? (e) => onStartDrag({ kind: "track", row, isReady, isIngesting }, e)
+            : undefined
+        }
+        onClick={() => onSelect(row.file_path)}
+        onDoubleClick={() => onPreview(row)}
+        className={cn(
+          "group transition-colors",
+          hasDrag ? "cursor-grab active:cursor-grabbing" : "cursor-default",
+          isSmallDock ? "h-[34px]" : "h-[46px]",
+          isSelected
+            ? "bg-[#282932]"
+            : idx % 2 === 0
+              ? "bg-[#0a0a0c] hover:bg-[#1a1b20]"
+              : "bg-[#141417] hover:bg-[#1e1f25]"
+        )}
+      >
+        {/* # / Audition Play */}
+        <td className="w-[44px] px-2 text-center tabular-nums text-[13px] text-zinc-300">
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              onPreview(row);
+            }}
+            title={isPreviewing ? "Stop preview" : "Preview track"}
+            className="mx-auto flex size-6 items-center justify-center rounded-full transition-colors hover:bg-white/10"
+          >
+            {isPreviewing ? (
+              <Pause className="size-3.5 fill-current text-[#3b82f6]" />
+            ) : (
+              <>
+                <span className="group-hover:hidden">{idx + 1}</span>
+                <Play className="hidden size-3.5 fill-current text-white group-hover:block" />
+              </>
+            )}
+          </button>
+        </td>
+
+        {/* Album Cover Art */}
+        <td
+          className={cn(
+            "px-1.5 py-[2px]",
+            isSmallDock ? "w-[40px]" : "w-[54px]"
+          )}
+        >
+          <TrackArtworkThumb
+            artworkKey={row.artwork_key}
+            title={row.title}
+            compact={isSmallDock}
+          />
+        </td>
+
+        {/* Title */}
+        <td className="max-w-0 px-3">
+          <div className="flex min-w-0 items-center gap-2">
+            <span
+              className="truncate text-[13.5px] font-normal text-[#f2f2f5]"
+              title={row.title}
+            >
+              {row.title}
+            </span>
+            {isReady && (
+              <span
+                title={`Stems ready · ${row.loop_count} loops`}
+                className="inline-block size-1.5 shrink-0 rounded-full bg-emerald-400"
+              />
+            )}
+            {isIngesting && (
+              <Loader2
+                className="size-3 shrink-0 animate-spin text-amber-400"
+                aria-label="Analyzing stems"
+              />
+            )}
+            {isError && !isIngesting && (
+              <span
+                title="Stem analysis failed — click Retry"
+                className="inline-block size-1.5 shrink-0 rounded-full bg-red-400"
+              />
+            )}
+          </div>
+        </td>
+
+        {/* Color Tag */}
+        <td className="w-[62px] px-1">
+          <ColorCell
+            color={row.color}
+            isOpen={isColorPickerOpen}
+            onToggleOpen={() => onToggleColorPicker(row.file_path)}
+            onSelectColor={(c) => onSelectColor(row.file_path, c)}
+          />
+        </td>
+
+        {/* Artist */}
+        <td className="max-w-0 px-3">
+          <div
+            className="truncate text-[13.5px] font-normal text-[#e2e2e7]"
+            title={row.artist ?? undefined}
+          >
+            {row.artist ?? ""}
+          </div>
+        </td>
+
+        {/* Time */}
+        <td className="w-[70px] px-2.5 tabular-nums text-[13px] text-[#e2e2e7]">
+          {formatDuration(row.duration_sec)}
+        </td>
+
+        {/* BPM */}
+        <td
+          className="w-[62px] px-2.5 tabular-nums text-[13px] text-[#e2e2e7]"
+          title={
+            row.bpm
+              ? `${row.bpm.toFixed(1)} BPM${row.is_variable_bpm ? " (Dynamic)" : ""}${row.has_beatgrid ? " · Beatgrid synced" : ""}`
+              : undefined
+          }
+        >
+          {row.bpm ? Math.round(row.bpm) : ""}
+        </td>
+
+        {/* Key (Camelot color-coded!) */}
+        <td
+          className="w-[60px] px-2.5 font-medium tabular-nums text-[13px]"
+          style={{ color: keyColor }}
+          title={keyTooltip}
+        >
+          {row.camelot_key ?? ""}
+        </td>
+
+        {/* Added */}
+        <td className="w-[96px] px-2.5 tabular-nums text-[13px] text-[#d4d4d8]">
+          {formatAddedDate(row.added_at)}
+        </td>
+
+        {/* Compact MashedUp Analyze / Overflow Actions */}
+        <td
+          className="w-[104px] px-2 text-right"
+          onClick={(e) => e.stopPropagation()}
+          onDoubleClick={(e) => e.stopPropagation()}
+        >
+          <div className="flex items-center justify-end gap-1">
+            {isReady && row.track_id ? null : isIngesting ? (
+              <span className="shrink-0 whitespace-nowrap font-mono text-[10px] font-semibold text-amber-300">
+                STEMS…
+              </span>
+            ) : (
+              <button
+                type="button"
+                onClick={() => onAnalyze(row)}
+                className={cn(
+                  "h-6 shrink-0 whitespace-nowrap rounded px-2 text-[11px] font-medium transition-colors",
+                  isError
+                    ? "bg-red-500/15 text-red-300 ring-1 ring-red-500/40 hover:bg-red-500/25"
+                    : isSelected
+                      ? "bg-white/10 text-zinc-100 hover:bg-[#3b82f6] hover:text-white"
+                      : "bg-white/[0.04] text-zinc-400 opacity-0 group-hover:opacity-100 hover:bg-[#3b82f6] hover:text-white"
+                )}
+              >
+                {isError ? "Retry" : "Analyze"}
+              </button>
+            )}
+
+            <button
+              type="button"
+              aria-label={`Track options for ${row.title}`}
+              aria-haspopup="menu"
+              aria-expanded={isMenuOpen}
+              title="Track options"
+              onClick={(e) => {
+                e.stopPropagation();
+                onOpenMenu(row.file_path, e.currentTarget);
+              }}
+              className={cn(
+                "flex size-6 shrink-0 items-center justify-center rounded text-zinc-400 transition-colors hover:bg-white/10 hover:text-white",
+                isMenuOpen && "bg-white/10 text-white"
+              )}
+            >
+              {isReselecting ? (
+                <Loader2 className="size-3.5 animate-spin text-amber-400" />
+              ) : (
+                <MoreHorizontal className="size-3.5" />
+              )}
+            </button>
+          </div>
+        </td>
+      </tr>
+    );
+  }
+);
+
 export const LibraryView: React.FC<LibraryViewProps> = React.memo(
   ({
     tracks,
@@ -463,19 +890,29 @@ export const LibraryView: React.FC<LibraryViewProps> = React.memo(
     const isSmallDock = dockMode === "small";
     const isLargeDock = dockMode === "large";
     const isCollapsedDock = dockMode === "collapsed";
-    const [rootFolders, setRootFolders] = useState<FolderNodeDto[]>([]);
-    const [foldersLoaded, setFoldersLoaded] = useState(false);
+    const [rootFolders, setRootFolders] = useState<FolderNodeDto[]>(() => cachedRootFolders ?? []);
+    const [foldersLoaded, setFoldersLoaded] = useState(() => cachedRootFolders !== null);
     const [expanded, setExpanded] = useState<Set<string>>(readStoredExpanded);
-    const [childrenMap, setChildrenMap] = useState<Record<string, FolderNodeDto[]>>({});
+    const [childrenMap, setChildrenMap] = useState<Record<string, FolderNodeDto[]>>(() =>
+      Object.fromEntries(cachedSubfoldersByPath.entries())
+    );
     const [loadingSubfolders, setLoadingSubfolders] = useState<Set<string>>(new Set());
     const [source, setSource] = useState<LibrarySource>(() => readStoredSource() ?? { kind: "all" });
 
-    // Track table state
-    const [rows, setRows] = useState<LibraryRowDto[]>([]);
+    // Track table state (seeded from shared cache so opening the library renders in <1 frame!)
+    const [rows, setRows] = useState<LibraryRowDto[]>(() => {
+      const initial = readStoredSource() ?? { kind: "all" };
+      return cachedRowsBySourceKey.get(sourceCacheKey(initial)) ?? [];
+    });
     const [loadingRows, setLoadingRows] = useState(false);
     const [selectedFilePath, setSelectedFilePath] = useState<string | null>(null);
     const [openColorPickerPath, setOpenColorPickerPath] = useState<string | null>(null);
+    const [rowMenu, setRowMenu] = useState<{
+      filePath: string;
+      anchorEl: HTMLButtonElement;
+    } | null>(null);
     const [trackSearch, setTrackSearch] = useState("");
+    const deferredTrackSearch = useDeferredValue(trackSearch);
     const [keyMatchTracksOnly, setKeyMatchTracksOnly] = useState(false);
     const [sortField, setSortField] = useState<SortField>("title");
     const [sortDir, setSortDir] = useState<SortDir>("asc");
@@ -499,6 +936,8 @@ export const LibraryView: React.FC<LibraryViewProps> = React.memo(
     const scanReqIdRef = useRef(0);
     const searchInputRef = useRef<HTMLInputElement | null>(null);
     const loopSearchInputRef = useRef<HTMLInputElement | null>(null);
+    const tableScrollRef = useRef<HTMLDivElement | null>(null);
+    const loopsScrollRef = useRef<HTMLDivElement | null>(null);
     const pendingFocusSearchRef = useRef(false);
     const visibleDeckIds: DeckId[] = deckCount === 2 ? ["A", "B"] : DECK_IDS;
     const effectiveTargetDeck: DeckId = visibleDeckIds.includes(targetDeck) ? targetDeck : "A";
@@ -565,6 +1004,7 @@ export const LibraryView: React.FC<LibraryViewProps> = React.memo(
         .listLibraryFolders()
         .then((folders) => {
           if (cancelled) return;
+          cachedRootFolders = folders;
           setRootFolders(folders);
           setFoldersLoaded(true);
 
@@ -577,9 +1017,11 @@ export const LibraryView: React.FC<LibraryViewProps> = React.memo(
           // Re-hydrate children for previously expanded folders
           const storedExp = readStoredExpanded();
           for (const p of storedExp) {
+            if (cachedSubfoldersByPath.has(p)) continue;
             api
               .listSubfolders(p)
               .then((kids) => {
+                cachedSubfoldersByPath.set(p, kids);
                 if (!cancelled) {
                   setChildrenMap((prev) => ({ ...prev, [p]: kids }));
                 }
@@ -596,24 +1038,20 @@ export const LibraryView: React.FC<LibraryViewProps> = React.memo(
       };
     }, []);
 
-    // Load rows for active source (folder scan OR MashedUp library rows)
+    // Load rows for active source (folder scan OR MashedUp library rows) with shared cache + in-flight deduplication
     const refreshActiveRows = useCallback(async () => {
-      if (!isTauri() || source.kind === "loops") return;
+      if (!isTauri() || source.kind === "loops" || source.kind === "packs") return;
+      const key = sourceCacheKey(source);
+      const cached = cachedRowsBySourceKey.get(key);
+      if (cached) {
+        setRows(cached);
+      }
       const reqId = ++scanReqIdRef.current;
-      setLoadingRows(true);
+      if (!cached) {
+        setLoadingRows(true);
+      }
       try {
-        let fetched: LibraryRowDto[];
-        if (source.kind === "folder") {
-          fetched = await api.scanFolderTracks(source.path, true);
-        } else if (source.kind === "pack") {
-          fetched = await api.listPackLibraryRows(source.packId);
-        } else {
-          const allRows = await api.listLibraryRows();
-          fetched =
-            source.kind === "analyzed"
-              ? allRows.filter((r) => r.analysis_status === "ready")
-              : allRows;
-        }
+        const fetched = await fetchRowsForSource(source);
         if (scanReqIdRef.current === reqId) {
           setRows(fetched);
         }
@@ -673,6 +1111,7 @@ export const LibraryView: React.FC<LibraryViewProps> = React.memo(
         if (picked.length === 0) return;
         const folderPath = picked[0];
         const updated = await api.addLibraryFolder(folderPath);
+        cachedRootFolders = updated;
         setRootFolders(updated);
         const added = updated.find((f) => f.path === folderPath) ?? updated[updated.length - 1];
         if (added) {
@@ -687,6 +1126,7 @@ export const LibraryView: React.FC<LibraryViewProps> = React.memo(
     const handleRemoveRootFolder = async (folderPath: string) => {
       try {
         const updated = await api.removeLibraryFolder(folderPath);
+        cachedRootFolders = updated;
         setRootFolders(updated);
         if (source.kind === "folder" && (source.path === folderPath || source.path.startsWith(`${folderPath}/`))) {
           if (updated.length > 0) {
@@ -714,6 +1154,7 @@ export const LibraryView: React.FC<LibraryViewProps> = React.memo(
         setLoadingSubfolders((prev) => new Set(prev).add(node.path));
         try {
           const kids = await api.listSubfolders(node.path);
+          cachedSubfoldersByPath.set(node.path, kids);
           setChildrenMap((prev) => ({ ...prev, [node.path]: kids }));
         } catch (e) {
           console.error(e);
@@ -730,6 +1171,7 @@ export const LibraryView: React.FC<LibraryViewProps> = React.memo(
     const handleSelectFolder = (node: FolderNodeDto) => {
       setSource({ kind: "folder", path: node.path, name: node.name });
       setOpenColorPickerPath(null);
+      setRowMenu(null);
     };
 
     const handleImportFiles = async () => {
@@ -820,49 +1262,96 @@ export const LibraryView: React.FC<LibraryViewProps> = React.memo(
       }
     };
 
-    const handleToggleRowPreview = async (row: LibraryRowDto) => {
-      const previewKey = row.track_id && row.analysis_status === "ready" ? row.track_id : row.file_path;
-      const isThisPlaying =
-        trackPreviewPlaying &&
-        (trackPreviewTrackId === row.file_path ||
-          (row.track_id !== null && trackPreviewTrackId === row.track_id));
+    const handleToggleRowPreview = useCallback(
+      async (row: LibraryRowDto) => {
+        const previewKey =
+          row.track_id && row.analysis_status === "ready" ? row.track_id : row.file_path;
+        const isThisPlaying =
+          trackPreviewPlaying &&
+          (trackPreviewTrackId === row.file_path ||
+            (row.track_id !== null && trackPreviewTrackId === row.track_id));
 
-      if (isThisPlaying) {
-        await api.stopTrackPreview();
-        return;
-      }
-
-      try {
-        if (row.track_id && row.analysis_status === "ready") {
-          await api.playTrackPreview(row.track_id, 0);
-        } else {
-          await api.playFilePreview(previewKey, 0);
+        if (isThisPlaying) {
+          await api.stopTrackPreview();
+          return;
         }
-      } catch (e) {
-        onNotify(`Preview failed: ${String(e)}`);
-      }
-    };
 
-    const handleSetColor = async (filePath: string, color: string | null) => {
-      setOpenColorPickerPath(null);
-      setRows((prev) =>
-        prev.map((r) => (r.file_path === filePath ? { ...r, color } : r))
-      );
-      try {
-        await api.setTrackColor(filePath, color);
-      } catch (e) {
-        onNotify(`Failed to save color tag: ${String(e)}`);
-      }
-    };
+        try {
+          if (row.track_id && row.analysis_status === "ready") {
+            await api.playTrackPreview(row.track_id, 0);
+          } else {
+            await api.playFilePreview(previewKey, 0);
+          }
+        } catch (e) {
+          onNotify(`Preview failed: ${String(e)}`);
+        }
+      },
+      [trackPreviewPlaying, trackPreviewTrackId, onNotify]
+    );
 
-    const handleAnalyzeRow = async (row: LibraryRowDto, forceStems = false) => {
-      try {
-        await api.enqueueIngest([row.file_path], forceStems);
-        onNotify(`Queued "${row.title}" for AI stem separation`);
-      } catch (e) {
-        onNotify(`Analyze failed: ${String(e)}`);
-      }
-    };
+    const handleSetColor = useCallback(
+      async (filePath: string, color: string | null) => {
+        setOpenColorPickerPath(null);
+        setRows((prev) =>
+          prev.map((r) => (r.file_path === filePath ? { ...r, color } : r))
+        );
+        for (const [k, list] of cachedRowsBySourceKey.entries()) {
+          if (list.some((r) => r.file_path === filePath)) {
+            cachedRowsBySourceKey.set(
+              k,
+              list.map((r) => (r.file_path === filePath ? { ...r, color } : r))
+            );
+          }
+        }
+        try {
+          await api.setTrackColor(filePath, color);
+        } catch (e) {
+          onNotify(`Failed to save color tag: ${String(e)}`);
+        }
+      },
+      [onNotify]
+    );
+
+    const handleAnalyzeRow = useCallback(
+      async (row: LibraryRowDto, forceStems = false) => {
+        try {
+          await api.enqueueIngest([row.file_path], forceStems);
+          onNotify(`Queued "${row.title}" for AI stem separation`);
+        } catch (e) {
+          onNotify(`Analyze failed: ${String(e)}`);
+        }
+      },
+      [onNotify]
+    );
+
+    const handleSelectRow = useCallback((filePath: string) => {
+      setSelectedFilePath(filePath);
+    }, []);
+
+    const handleToggleColorPicker = useCallback((filePath: string) => {
+      setOpenColorPickerPath((prev) => (prev === filePath ? null : filePath));
+    }, []);
+
+    const handleAnalyzeRowDefault = useCallback(
+      (row: LibraryRowDto) => {
+        void handleAnalyzeRow(row, false);
+      },
+      [handleAnalyzeRow]
+    );
+
+    const handleOpenRowMenu = useCallback(
+      (filePath: string, anchorEl: HTMLButtonElement) => {
+        setRowMenu((prev) =>
+          prev && prev.filePath === filePath ? null : { filePath, anchorEl }
+        );
+      },
+      []
+    );
+
+    const handleCloseFloatingMenusOnScroll = useCallback(() => {
+      setRowMenu((prev) => (prev ? null : prev));
+      setOpenColorPickerPath((prev) => (prev ? null : prev));
+    }, []);
 
     const handleDeleteRow = async (row: LibraryRowDto) => {
       if (!row.track_id) return;
@@ -908,56 +1397,107 @@ export const LibraryView: React.FC<LibraryViewProps> = React.memo(
       }
     };
 
-    // Filter + sort displayed rows
+    // Precompute lowercase search keys & Camelot sort keys once per row batch
+    const indexedRows = useMemo<IndexedLibraryRow[]>(
+      () =>
+        rows.map((row) => ({
+          row,
+          titleLower: row.title.toLowerCase(),
+          artistLower: row.artist ? row.artist.toLowerCase() : "",
+          keyLower: row.camelot_key ? row.camelot_key.toLowerCase() : "",
+          bpmStr: row.bpm ? String(Math.round(row.bpm)) : "",
+          camelotSort: camelotSortValue(row.camelot_key),
+        })),
+      [rows]
+    );
+
+    // Filter + sort displayed rows using cached Intl.Collator (~50x faster than localeCompare)
     const displayedRows = useMemo(() => {
-      const q = trackSearch.trim().toLowerCase();
-      let list = rows;
+      const q = deferredTrackSearch.trim().toLowerCase();
+      let list = indexedRows;
 
       if (q) {
-        list = list.filter((r) => {
-          const bpmStr = r.bpm ? String(Math.round(r.bpm)) : "";
-          return (
-            r.title.toLowerCase().includes(q) ||
-            (r.artist?.toLowerCase().includes(q) ?? false) ||
-            (r.camelot_key?.toLowerCase().includes(q) ?? false) ||
-            bpmStr.includes(q)
-          );
-        });
+        list = list.filter(
+          (item) =>
+            item.titleLower.includes(q) ||
+            item.artistLower.includes(q) ||
+            item.keyLower.includes(q) ||
+            item.bpmStr.includes(q)
+        );
       }
 
       if (keyMatchTracksOnly) {
-        list = list.filter((r) => {
-          const dist = camelotSemitoneDistance(r.camelot_key, masterCamelot);
+        list = list.filter((item) => {
+          const dist = camelotSemitoneDistance(item.row.camelot_key, masterCamelot);
           return dist !== null && Math.abs(dist) <= 2;
         });
       }
 
       const dir = sortDir === "asc" ? 1 : -1;
-      return [...list].sort((a, b) => {
+      const sorted = [...list].sort((a, b) => {
         switch (sortField) {
           case "title":
-            return a.title.localeCompare(b.title, undefined, { sensitivity: "base" }) * dir;
+            return SORT_COLLATOR.compare(a.row.title, b.row.title) * dir;
           case "artist":
             return (
-              (a.artist ?? "\uffff").localeCompare(b.artist ?? "\uffff", undefined, {
-                sensitivity: "base",
-              }) * dir
+              SORT_COLLATOR.compare(a.row.artist ?? "\uffff", b.row.artist ?? "\uffff") * dir
             );
           case "color":
-            return (a.color ?? "zzz").localeCompare(b.color ?? "zzz") * dir;
+            return SORT_COLLATOR.compare(a.row.color ?? "zzz", b.row.color ?? "zzz") * dir;
           case "time":
-            return ((a.duration_sec || 0) - (b.duration_sec || 0)) * dir;
+            return ((a.row.duration_sec || 0) - (b.row.duration_sec || 0)) * dir;
           case "bpm":
-            return ((a.bpm ?? 0) - (b.bpm ?? 0)) * dir;
+            return ((a.row.bpm ?? 0) - (b.row.bpm ?? 0)) * dir;
           case "key":
-            return (camelotSortValue(a.camelot_key) - camelotSortValue(b.camelot_key)) * dir;
+            return (a.camelotSort - b.camelotSort) * dir;
           case "added":
-            return (a.added_at ?? "").localeCompare(b.added_at ?? "") * dir;
+            return (a.row.added_at ?? "").localeCompare(b.row.added_at ?? "") * dir;
           default:
             return 0;
         }
       });
-    }, [rows, trackSearch, keyMatchTracksOnly, masterCamelot, sortField, sortDir]);
+
+      return sorted.map((item) => item.row);
+    }, [indexedRows, deferredTrackSearch, keyMatchTracksOnly, masterCamelot, sortField, sortDir]);
+
+    const trackRowHeight = isSmallDock ? 34 : 46;
+    const trackVirtual = useVirtualRange(
+      tableScrollRef,
+      displayedRows.length,
+      trackRowHeight,
+      10,
+      !isCollapsedDock && source.kind !== "loops" && source.kind !== "packs",
+      handleCloseFloatingMenusOnScroll
+    );
+
+    const loopVirtual = useVirtualRange(
+      loopsScrollRef,
+      loops.length,
+      52,
+      8,
+      !isCollapsedDock && source.kind === "loops"
+    );
+
+    // Reset track scroll position when source, sort, or filters change
+    useEffect(() => {
+      if (tableScrollRef.current) {
+        tableScrollRef.current.scrollTop = 0;
+      }
+      setRowMenu(null);
+    }, [source, sortField, sortDir, deferredTrackSearch, keyMatchTracksOnly]);
+
+    // Close floating row menu if dock collapses
+    useEffect(() => {
+      if (isCollapsedDock) {
+        setRowMenu(null);
+        setOpenColorPickerPath(null);
+      }
+    }, [isCollapsedDock]);
+
+    const activeMenuRow = useMemo(() => {
+      if (!rowMenu) return null;
+      return displayedRows.find((r) => r.file_path === rowMenu.filePath) ?? null;
+    }, [rowMenu, displayedRows]);
 
     const unanalyzedInView = useMemo(
       () =>
@@ -992,15 +1532,22 @@ export const LibraryView: React.FC<LibraryViewProps> = React.memo(
         ? source.name
         : source.kind === "pack"
           ? samplePacks.find((p) => p.id === source.packId)?.name ?? source.name
-          : source.kind === "analyzed"
-            ? "Analyzed Stems"
-            : source.kind === "all"
-              ? "All Library"
-              : "Smart Loops & Lyrics";
+          : source.kind === "packs"
+            ? "Sample Packs"
+            : source.kind === "analyzed"
+              ? "Analyzed Stems"
+              : source.kind === "all"
+                ? "All Library"
+                : "Smart Loops & Lyrics";
 
     const activeSearchValue = source.kind === "loops" ? loopSearchText : trackSearch;
     const activeKeyMatch = source.kind === "loops" ? compatibleOnly : keyMatchTracksOnly;
-    const activeItemCount = source.kind === "loops" ? loops.length : displayedRows.length;
+    const activeItemCount =
+      source.kind === "loops"
+        ? loops.length
+        : source.kind === "packs"
+          ? samplePacks.length
+          : displayedRows.length;
 
     const handleOpenAndFocusSearch = () => {
       pendingFocusSearchRef.current = true;
@@ -1038,7 +1585,7 @@ export const LibraryView: React.FC<LibraryViewProps> = React.memo(
             </span>
             {source.kind === "analyzed" ? (
               <Layers className="size-3.5 shrink-0 text-emerald-400" />
-            ) : source.kind === "pack" ? (
+            ) : source.kind === "pack" || source.kind === "packs" ? (
               <Package className="size-3.5 shrink-0 text-amber-400" />
             ) : source.kind === "all" ? (
               <Library className="size-3.5 shrink-0 text-zinc-300" />
@@ -1249,7 +1796,7 @@ export const LibraryView: React.FC<LibraryViewProps> = React.memo(
                 MashedUp
               </div>
             )}
-            <div className={cn("flex gap-0.5", isSmallDock ? "flex-row" : "flex-col")}>
+            <div className={cn(isSmallDock ? "grid grid-cols-2 gap-0.5" : "flex flex-col gap-0.5")}>
               <button
                 type="button"
                 onClick={() => setSource({ kind: "analyzed" })}
@@ -1303,43 +1850,60 @@ export const LibraryView: React.FC<LibraryViewProps> = React.memo(
                 <Headphones className="size-3 shrink-0 text-sky-400" />
                 <span className="truncate text-left">{isSmallDock ? "Loops" : "Loops & Lyrics"}</span>
               </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  setSource({ kind: "packs" });
+                  if (isSmallDock) onChangeDockMode?.("large");
+                }}
+                title="Browse, Create & Install Sample Packs"
+                className={cn(
+                  "flex items-center gap-1.5 rounded-[6px] transition-colors",
+                  isSmallDock ? "h-6 flex-1 justify-center px-1.5 text-[11px]" : "h-[28px] px-2 text-[12.5px]",
+                  source.kind === "packs"
+                    ? "bg-[#3c3c41] text-white"
+                    : "text-zinc-300 hover:bg-white/[0.06]"
+                )}
+              >
+                <Package className="size-3 shrink-0 text-amber-400" />
+                <span className="truncate text-left">{isSmallDock ? "Packs" : "Sample Packs"}</span>
+                {!isSmallDock && (
+                  <span className="ml-auto font-mono text-[11px] text-zinc-400">
+                    {samplePacks.length > 0 ? samplePacks.length : "Hub"}
+                  </span>
+                )}
+              </button>
             </div>
 
             {samplePacks.length > 0 && (
-              <div className={cn("mt-1.5 border-t border-white/[0.06] pt-1.5")}>
-                {!isSmallDock && (
-                  <div className="mb-1 px-2 text-[10.5px] font-semibold tracking-wider text-zinc-500 uppercase">
-                    Sample Packs
-                  </div>
-                )}
-                <div className="flex max-h-28 flex-col gap-0.5 overflow-y-auto">
-                  {samplePacks.map((pack) => {
-                    const active = source.kind === "pack" && source.packId === pack.id;
-                    return (
-                      <button
-                        key={pack.id}
-                        type="button"
-                        onClick={() =>
-                          setSource({ kind: "pack", packId: pack.id, name: pack.name })
-                        }
-                        title={`${pack.name} (${pack.track_count} tracks)`}
-                        className={cn(
-                          "flex items-center gap-1.5 rounded-[6px] transition-colors",
-                          isSmallDock ? "h-6 px-1.5 text-[11px]" : "h-[26px] px-2 text-[12px]",
-                          active
-                            ? "bg-[#3c3c41] text-white"
-                            : "text-zinc-300 hover:bg-white/[0.06]"
-                        )}
-                      >
-                        <Package className="size-3 shrink-0 text-amber-400" />
-                        <span className="min-w-0 flex-1 truncate text-left">{pack.name}</span>
-                        <span className="shrink-0 font-mono text-[10.5px] text-zinc-400">
-                          {pack.track_count}
-                        </span>
-                      </button>
-                    );
-                  })}
-                </div>
+              <div className="mt-1 flex max-h-28 flex-col gap-0.5 overflow-y-auto pl-2.5">
+                {samplePacks.map((pack) => {
+                  const active = source.kind === "pack" && source.packId === pack.id;
+                  return (
+                    <button
+                      key={pack.id}
+                      type="button"
+                      onClick={() =>
+                        setSource({ kind: "pack", packId: pack.id, name: pack.name })
+                      }
+                      title={`${pack.name} (${pack.track_count} tracks)`}
+                      className={cn(
+                        "flex items-center gap-1.5 rounded-[6px] transition-colors",
+                        isSmallDock ? "h-6 px-1.5 text-[11px]" : "h-[25px] px-2 text-[12px]",
+                        active
+                          ? "bg-[#3c3c41] text-white"
+                          : "text-zinc-400 hover:bg-white/[0.06] hover:text-zinc-200"
+                      )}
+                    >
+                      <Package className="size-3 shrink-0 text-amber-400/80" />
+                      <span className="min-w-0 flex-1 truncate text-left">{pack.name}</span>
+                      <span className="shrink-0 font-mono text-[10.5px] text-zinc-500">
+                        {pack.track_count}
+                      </span>
+                    </button>
+                  );
+                })}
               </div>
             )}
           </div>
@@ -1393,7 +1957,21 @@ export const LibraryView: React.FC<LibraryViewProps> = React.memo(
 
         {/* Right Main Pane */}
         <section className="flex min-w-0 flex-1 flex-col bg-[#0b0b0d]">
-          {source.kind !== "loops" ? (
+          {source.kind === "packs" ? (
+            <div className="flex min-h-0 flex-1 flex-col p-2">
+              <SamplePacksView
+                tracks={tracks}
+                samplePacks={samplePacks}
+                deckCount={deckCount}
+                trackPreviewTrackId={trackPreviewTrackId}
+                trackPreviewPlaying={trackPreviewPlaying}
+                onRefreshLibrary={onRefreshLibrary}
+                onOpenPrep={onOpenPrep}
+                onNotify={onNotify}
+                dockControls={renderDockSizeControls()}
+              />
+            </div>
+          ) : source.kind !== "loops" ? (
             <>
               {/* Slim Top Toolbar */}
               <div className="flex shrink-0 flex-wrap items-center gap-2 border-b border-white/[0.08] bg-[#101013] px-3 py-1.5">
@@ -1541,9 +2119,9 @@ export const LibraryView: React.FC<LibraryViewProps> = React.memo(
                 </div>
               )}
 
-              {/* djay Pro Style Track Table */}
-              <div className="min-h-0 flex-1 overflow-auto">
-                <table className="w-full border-collapse text-left">
+              {/* djay Pro Style Virtualized Track Table */}
+              <div ref={tableScrollRef} className="min-h-0 flex-1 overflow-auto">
+                <table className="w-full min-w-[820px] table-fixed border-collapse text-left">
                   <thead className="sticky top-0 z-10 bg-[#0d0d0f] text-[12px] font-normal text-zinc-300 select-none">
                     <tr className="h-[30px] border-b border-white/[0.08]">
                       <th className="w-[44px] border-r border-white/[0.09] px-2 text-center font-normal">
@@ -1557,7 +2135,7 @@ export const LibraryView: React.FC<LibraryViewProps> = React.memo(
                       />
                       <th
                         onClick={() => toggleSort("title")}
-                        className="min-w-[230px] cursor-pointer border-r border-white/[0.09] px-3 font-normal hover:text-white"
+                        className="cursor-pointer border-r border-white/[0.09] px-3 font-normal hover:text-white"
                       >
                         Title{renderSortIcon("title")}
                       </th>
@@ -1569,7 +2147,7 @@ export const LibraryView: React.FC<LibraryViewProps> = React.memo(
                       </th>
                       <th
                         onClick={() => toggleSort("artist")}
-                        className="w-[22%] min-w-[150px] cursor-pointer border-r border-white/[0.09] px-3 font-normal hover:text-white"
+                        className="w-[22%] cursor-pointer border-r border-white/[0.09] px-3 font-normal hover:text-white"
                       >
                         Artist{renderSortIcon("artist")}
                       </th>
@@ -1621,385 +2199,259 @@ export const LibraryView: React.FC<LibraryViewProps> = React.memo(
                         </td>
                       </tr>
                     ) : (
-                      displayedRows.map((row, idx) => {
-                        const isSelected = selectedFilePath === row.file_path;
-                        const isReady = row.analysis_status === "ready";
-                        const isError = row.analysis_status === "error";
-                        const isIngesting =
-                          activeIngestByPath.has(row.file_path) ||
-                          row.analysis_status === "pending" ||
-                          row.analysis_status === "processing";
-                        const isPreviewing =
-                          trackPreviewPlaying &&
-                          (trackPreviewTrackId === row.file_path ||
-                            (row.track_id !== null && trackPreviewTrackId === row.track_id));
-                        const keyColor = row.camelot_key
-                          ? CAMELOT_COLORS[row.camelot_key.toUpperCase()] ?? "#d4d4d8"
-                          : undefined;
-                        const semitones = camelotSemitoneDistance(row.camelot_key, masterCamelot);
-                        const keyTooltip = row.camelot_key
-                          ? [
-                              row.camelot_key,
-                              row.musical_key,
-                              semitones !== null
-                                ? `${semitones >= 0 ? "+" : ""}${semitones}st vs ${masterCamelot}`
-                                : null,
-                            ]
-                              .filter(Boolean)
-                              .join(" · ")
-                          : undefined;
-
-                        return (
-                          <tr
-                            key={row.file_path}
-                            onPointerDown={
-                              onStartDrag
-                                ? (e) =>
-                                    onStartDrag(
-                                      { kind: "track", row, isReady, isIngesting },
-                                      e
-                                    )
-                                : undefined
-                            }
-                            onClick={() => setSelectedFilePath(row.file_path)}
-                            onDoubleClick={() => handleToggleRowPreview(row)}
-                            className={cn(
-                              "group transition-colors",
-                              onStartDrag ? "cursor-grab active:cursor-grabbing" : "cursor-default",
-                              isSmallDock ? "h-[34px]" : "h-[46px]",
-                              isSelected
-                                ? "bg-[#282932]"
-                                : idx % 2 === 0
-                                  ? "bg-[#0a0a0c] hover:bg-[#1a1b20]"
-                                  : "bg-[#141417] hover:bg-[#1e1f25]"
-                            )}
-                          >
-                            {/* # / Audition Play */}
-                            <td className="w-[44px] px-2 text-center tabular-nums text-[13px] text-zinc-300">
-                              <button
-                                type="button"
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  handleToggleRowPreview(row);
-                                }}
-                                title={isPreviewing ? "Stop preview" : "Preview track"}
-                                className="mx-auto flex size-6 items-center justify-center rounded-full transition-colors hover:bg-white/10"
-                              >
-                                {isPreviewing ? (
-                                  <Pause className="size-3.5 fill-current text-[#3b82f6]" />
-                                ) : (
-                                  <>
-                                    <span className="group-hover:hidden">{idx + 1}</span>
-                                    <Play className="hidden size-3.5 fill-current text-white group-hover:block" />
-                                  </>
-                                )}
-                              </button>
-                            </td>
-
-                            {/* Album Cover Art */}
+                      <>
+                        {trackVirtual.topSpacerHeight > 0 && (
+                          <tr aria-hidden="true">
                             <td
-                              className={cn(
-                                "px-1.5 py-[2px]",
-                                isSmallDock ? "w-[40px]" : "w-[54px]"
-                              )}
-                            >
-                              <TrackArtworkThumb
-                                artworkKey={row.artwork_key}
-                                title={row.title}
-                                compact={isSmallDock}
-                              />
-                            </td>
-
-                            {/* Title */}
-                            <td className="max-w-0 px-3">
-                              <div className="flex min-w-0 items-center gap-2">
-                                <span
-                                  className="truncate text-[13.5px] font-normal text-[#f2f2f5]"
-                                  title={row.title}
-                                >
-                                  {row.title}
-                                </span>
-                                {isReady && (
-                                  <span
-                                    title={`Stems ready · ${row.loop_count} loops`}
-                                    className="inline-block size-1.5 shrink-0 rounded-full bg-emerald-400"
-                                  />
-                                )}
-                                {isIngesting && (
-                                  <Loader2
-                                    className="size-3 shrink-0 animate-spin text-amber-400"
-                                    aria-label="Analyzing stems"
-                                  />
-                                )}
-                                {isError && !isIngesting && (
-                                  <span
-                                    title="Stem analysis failed — click Retry"
-                                    className="inline-block size-1.5 shrink-0 rounded-full bg-red-400"
-                                  />
-                                )}
-                              </div>
-                            </td>
-
-                            {/* Color Tag */}
-                            <td className="w-[62px] px-1">
-                              <ColorCell
-                                color={row.color}
-                                isOpen={openColorPickerPath === row.file_path}
-                                onToggleOpen={() =>
-                                  setOpenColorPickerPath((prev) =>
-                                    prev === row.file_path ? null : row.file_path
-                                  )
-                                }
-                                onSelectColor={(c) => handleSetColor(row.file_path, c)}
-                              />
-                            </td>
-
-                            {/* Artist */}
-                            <td className="max-w-0 px-3">
-                              <div
-                                className="truncate text-[13.5px] font-normal text-[#e2e2e7]"
-                                title={row.artist ?? undefined}
-                              >
-                                {row.artist ?? ""}
-                              </div>
-                            </td>
-
-                            {/* Time */}
-                            <td className="w-[70px] px-2.5 tabular-nums text-[13px] text-[#e2e2e7]">
-                              {formatDuration(row.duration_sec)}
-                            </td>
-
-                            {/* BPM */}
-                            <td
-                              className="w-[62px] px-2.5 tabular-nums text-[13px] text-[#e2e2e7]"
-                              title={
-                                row.bpm
-                                  ? `${row.bpm.toFixed(1)} BPM${row.is_variable_bpm ? " (Dynamic)" : ""}${row.has_beatgrid ? " · Beatgrid synced" : ""}`
-                                  : undefined
-                              }
-                            >
-                              {row.bpm ? Math.round(row.bpm) : ""}
-                            </td>
-
-                            {/* Key (Camelot color-coded!) */}
-                            <td
-                              className="w-[60px] px-2.5 font-medium tabular-nums text-[13px]"
-                              style={{ color: keyColor }}
-                              title={keyTooltip}
-                            >
-                              {row.camelot_key ?? ""}
-                            </td>
-
-                            {/* Added */}
-                            <td className="w-[96px] px-2.5 tabular-nums text-[13px] text-[#d4d4d8]">
-                              {formatAddedDate(row.added_at)}
-                            </td>
-
-                            {/* Compact MashedUp Analyze / Overflow Actions */}
-                            <td
-                              className="w-[104px] px-2 text-right"
-                              onClick={(e) => e.stopPropagation()}
-                              onDoubleClick={(e) => e.stopPropagation()}
-                            >
-                              <div className="flex items-center justify-end gap-1">
-                                {isReady && row.track_id ? null : isIngesting ? (
-                                  <span className="shrink-0 whitespace-nowrap font-mono text-[10px] font-semibold text-amber-300">
-                                    STEMS…
-                                  </span>
-                                ) : (
-                                  <button
-                                    type="button"
-                                    onClick={() => handleAnalyzeRow(row, false)}
-                                    className={cn(
-                                      "h-6 shrink-0 whitespace-nowrap rounded px-2 text-[11px] font-medium transition-colors",
-                                      isError
-                                        ? "bg-red-500/15 text-red-300 ring-1 ring-red-500/40 hover:bg-red-500/25"
-                                        : isSelected
-                                          ? "bg-white/10 text-zinc-100 hover:bg-[#3b82f6] hover:text-white"
-                                          : "bg-white/[0.04] text-zinc-400 opacity-0 group-hover:opacity-100 hover:bg-[#3b82f6] hover:text-white"
-                                    )}
-                                  >
-                                    {isError ? "Retry" : "Analyze"}
-                                  </button>
-                                )}
-
-                                <DropdownMenu>
-                                  <DropdownMenuTrigger
-                                    aria-label={`Track options for ${row.title}`}
-                                    title="Track options"
-                                    className="flex size-6 shrink-0 items-center justify-center rounded text-zinc-400 transition-colors hover:bg-white/10 hover:text-white data-popup-open:bg-white/10 data-popup-open:text-white"
-                                  >
-                                    {reselectingTrackId === row.track_id ? (
-                                      <Loader2 className="size-3.5 animate-spin text-amber-400" />
-                                    ) : (
-                                      <MoreHorizontal className="size-3.5" />
-                                    )}
-                                  </DropdownMenuTrigger>
-                                  <DropdownMenuContent align="end" sideOffset={4}>
-                                    {isReady && row.track_id ? (
-                                      <>
-                                        <DropdownMenuItem
-                                          onClick={() => onOpenPrep(row.track_id!)}
-                                        >
-                                          <Wand2 className="text-zinc-300" />
-                                          Open in Prep / Loop Editor
-                                        </DropdownMenuItem>
-                                        <DropdownMenuItem
-                                          onClick={() => handleToggleRowPreview(row)}
-                                        >
-                                          {isPreviewing ? (
-                                            <Pause className="text-sky-400" />
-                                          ) : (
-                                            <Play className="text-zinc-300" />
-                                          )}
-                                          {isPreviewing ? "Stop Preview" : "Preview Track"}
-                                        </DropdownMenuItem>
-                                        <DropdownMenuSeparator />
-                                        <DropdownMenuGroup>
-                                          <DropdownMenuLabel>Load 4 Stems</DropdownMenuLabel>
-                                          {visibleDeckIds.map((d) => (
-                                            <DropdownMenuItem
-                                              key={d}
-                                              onClick={() =>
-                                                handleLoadTrackToDeck(d, row.track_id!, row.title)
-                                              }
-                                            >
-                                              <Disc3 className="text-sky-400" />
-                                              Load into Deck {d}
-                                            </DropdownMenuItem>
-                                          ))}
-                                        </DropdownMenuGroup>
-                                        {samplePacks.length > 0 && (
-                                          <>
-                                            <DropdownMenuSeparator />
-                                            <DropdownMenuGroup>
-                                              <DropdownMenuLabel>Add to Sample Pack</DropdownMenuLabel>
-                                              {samplePacks.slice(0, 6).map((pack) => {
-                                                const alreadyIn = pack.track_ids.includes(
-                                                  row.track_id!
-                                                );
-                                                return (
-                                                  <DropdownMenuItem
-                                                    key={pack.id}
-                                                    disabled={alreadyIn}
-                                                    onClick={async () => {
-                                                      await api.addTracksToSamplePack(pack.id, [
-                                                        row.track_id!,
-                                                      ]);
-                                                      onRefreshLibrary();
-                                                      onNotify(
-                                                        `Added "${row.title}" to pack "${pack.name}"`
-                                                      );
-                                                    }}
-                                                  >
-                                                    <Package className="text-amber-400" />
-                                                    {alreadyIn
-                                                      ? `${pack.name} (Added)`
-                                                      : pack.name}
-                                                  </DropdownMenuItem>
-                                                );
-                                              })}
-                                            </DropdownMenuGroup>
-                                          </>
-                                        )}
-                                        {!row.track_id.startsWith("demo_") && (
-                                          <>
-                                            <DropdownMenuSeparator />
-                                            <DropdownMenuItem
-                                              disabled={reselectingTrackId !== null}
-                                              onClick={() => void handleAiReselectRow(row)}
-                                            >
-                                              {reselectingTrackId === row.track_id ? (
-                                                <Loader2 className="animate-spin text-amber-400" />
-                                              ) : (
-                                                <Sparkles className="text-amber-400" />
-                                              )}
-                                              {reselectingTrackId === row.track_id
-                                                ? "AI Re-Selecting Loops…"
-                                                : "AI Re-Select Loops"}
-                                            </DropdownMenuItem>
-                                            <DropdownMenuItem
-                                              onClick={() => handleAnalyzeRow(row, true)}
-                                            >
-                                              <RefreshCw className="text-zinc-300" />
-                                              Re-separate Stems
-                                            </DropdownMenuItem>
-                                          </>
-                                        )}
-                                        <DropdownMenuSeparator />
-                                        <DropdownMenuItem
-                                          variant="destructive"
-                                          onClick={() => void handleDeleteRow(row)}
-                                        >
-                                          <Trash2 />
-                                          Remove from Library
-                                        </DropdownMenuItem>
-                                      </>
-                                    ) : isIngesting ? (
-                                      <>
-                                        <DropdownMenuItem
-                                          onClick={() => handleToggleRowPreview(row)}
-                                        >
-                                          {isPreviewing ? (
-                                            <Pause className="text-sky-400" />
-                                          ) : (
-                                            <Play className="text-zinc-300" />
-                                          )}
-                                          {isPreviewing ? "Stop Preview" : "Preview Track"}
-                                        </DropdownMenuItem>
-                                        <DropdownMenuSeparator />
-                                        <DropdownMenuItem disabled>
-                                          <Loader2 className="animate-spin text-amber-400" />
-                                          Analyzing stems…
-                                        </DropdownMenuItem>
-                                      </>
-                                    ) : (
-                                      <>
-                                        <DropdownMenuItem
-                                          onClick={() => handleAnalyzeRow(row, false)}
-                                        >
-                                          {isError ? (
-                                            <RefreshCw className="text-red-300" />
-                                          ) : (
-                                            <Sparkles className="text-emerald-400" />
-                                          )}
-                                          {isError ? "Retry Stem Analysis" : "Analyze Stems"}
-                                        </DropdownMenuItem>
-                                        <DropdownMenuItem
-                                          onClick={() => handleToggleRowPreview(row)}
-                                        >
-                                          {isPreviewing ? (
-                                            <Pause className="text-sky-400" />
-                                          ) : (
-                                            <Play className="text-zinc-300" />
-                                          )}
-                                          {isPreviewing ? "Stop Preview" : "Preview Track"}
-                                        </DropdownMenuItem>
-                                        {row.track_id && (
-                                          <>
-                                            <DropdownMenuSeparator />
-                                            <DropdownMenuItem
-                                              variant="destructive"
-                                              onClick={() => void handleDeleteRow(row)}
-                                            >
-                                              <Trash2 />
-                                              Remove from Library
-                                            </DropdownMenuItem>
-                                          </>
-                                        )}
-                                      </>
-                                    )}
-                                  </DropdownMenuContent>
-                                </DropdownMenu>
-                              </div>
-                            </td>
+                              colSpan={10}
+                              style={{ height: trackVirtual.topSpacerHeight }}
+                              className="p-0"
+                            />
                           </tr>
-                        );
-                      })
+                        )}
+                        {displayedRows
+                          .slice(trackVirtual.start, trackVirtual.end)
+                          .map((row, offset) => {
+                            const idx = trackVirtual.start + offset;
+                            const isReady = row.analysis_status === "ready";
+                            const isError = row.analysis_status === "error";
+                            const isIngesting =
+                              activeIngestByPath.has(row.file_path) ||
+                              row.analysis_status === "pending" ||
+                              row.analysis_status === "processing";
+                            const isPreviewing =
+                              trackPreviewPlaying &&
+                              (trackPreviewTrackId === row.file_path ||
+                                (row.track_id !== null &&
+                                  trackPreviewTrackId === row.track_id));
+
+                            return (
+                              <TrackTableRow
+                                key={row.file_path}
+                                row={row}
+                                idx={idx}
+                                isSmallDock={isSmallDock}
+                                isSelected={selectedFilePath === row.file_path}
+                                isReady={isReady}
+                                isError={isError}
+                                isIngesting={isIngesting}
+                                isPreviewing={isPreviewing}
+                                isReselecting={
+                                  row.track_id !== null &&
+                                  reselectingTrackId === row.track_id
+                                }
+                                isColorPickerOpen={openColorPickerPath === row.file_path}
+                                isMenuOpen={rowMenu?.filePath === row.file_path}
+                                masterCamelot={masterCamelot}
+                                hasDrag={Boolean(onStartDrag)}
+                                onSelect={handleSelectRow}
+                                onPreview={handleToggleRowPreview}
+                                onToggleColorPicker={handleToggleColorPicker}
+                                onSelectColor={handleSetColor}
+                                onAnalyze={handleAnalyzeRowDefault}
+                                onOpenMenu={handleOpenRowMenu}
+                                onStartDrag={onStartDrag}
+                              />
+                            );
+                          })}
+                        {trackVirtual.bottomSpacerHeight > 0 && (
+                          <tr aria-hidden="true">
+                            <td
+                              colSpan={10}
+                              style={{ height: trackVirtual.bottomSpacerHeight }}
+                              className="p-0"
+                            />
+                          </tr>
+                        )}
+                      </>
                     )}
                   </tbody>
                 </table>
               </div>
+
+              {/* Single shared row-actions DropdownMenu anchored to whichever row's "..." button was clicked */}
+              <DropdownMenu
+                open={activeMenuRow !== null}
+                onOpenChange={(open) => {
+                  if (!open) setRowMenu(null);
+                }}
+              >
+                {activeMenuRow && rowMenu && (() => {
+                  const row = activeMenuRow;
+                  const isReady = row.analysis_status === "ready";
+                  const isError = row.analysis_status === "error";
+                  const isIngesting =
+                    activeIngestByPath.has(row.file_path) ||
+                    row.analysis_status === "pending" ||
+                    row.analysis_status === "processing";
+                  const isPreviewing =
+                    trackPreviewPlaying &&
+                    (trackPreviewTrackId === row.file_path ||
+                      (row.track_id !== null && trackPreviewTrackId === row.track_id));
+
+                  return (
+                    <DropdownMenuContent
+                      align="end"
+                      sideOffset={4}
+                      anchor={rowMenu.anchorEl}
+                    >
+                      {isReady && row.track_id ? (
+                        <>
+                          <DropdownMenuItem
+                            onClick={() => onOpenPrep(row.track_id!)}
+                          >
+                            <Wand2 className="text-zinc-300" />
+                            Open in Prep / Loop Editor
+                          </DropdownMenuItem>
+                          <DropdownMenuItem
+                            onClick={() => handleToggleRowPreview(row)}
+                          >
+                            {isPreviewing ? (
+                              <Pause className="text-sky-400" />
+                            ) : (
+                              <Play className="text-zinc-300" />
+                            )}
+                            {isPreviewing ? "Stop Preview" : "Preview Track"}
+                          </DropdownMenuItem>
+                          <DropdownMenuSeparator />
+                          <DropdownMenuGroup>
+                            <DropdownMenuLabel>Load 4 Stems</DropdownMenuLabel>
+                            {visibleDeckIds.map((d) => (
+                              <DropdownMenuItem
+                                key={d}
+                                onClick={() =>
+                                  handleLoadTrackToDeck(d, row.track_id!, row.title)
+                                }
+                              >
+                                <Disc3 className="text-sky-400" />
+                                Load into Deck {d}
+                              </DropdownMenuItem>
+                            ))}
+                          </DropdownMenuGroup>
+                          {samplePacks.length > 0 && (
+                            <>
+                              <DropdownMenuSeparator />
+                              <DropdownMenuGroup>
+                                <DropdownMenuLabel>Add to Sample Pack</DropdownMenuLabel>
+                                {samplePacks.slice(0, 6).map((pack) => {
+                                  const alreadyIn = pack.track_ids.includes(
+                                    row.track_id!
+                                  );
+                                  return (
+                                    <DropdownMenuItem
+                                      key={pack.id}
+                                      disabled={alreadyIn}
+                                      onClick={async () => {
+                                        await api.addTracksToSamplePack(pack.id, [
+                                          row.track_id!,
+                                        ]);
+                                        onRefreshLibrary();
+                                        onNotify(
+                                          `Added "${row.title}" to pack "${pack.name}"`
+                                        );
+                                      }}
+                                    >
+                                      <Package className="text-amber-400" />
+                                      {alreadyIn
+                                        ? `${pack.name} (Added)`
+                                        : pack.name}
+                                    </DropdownMenuItem>
+                                  );
+                                })}
+                              </DropdownMenuGroup>
+                            </>
+                          )}
+                          {!row.track_id.startsWith("demo_") && (
+                            <>
+                              <DropdownMenuSeparator />
+                              <DropdownMenuItem
+                                disabled={reselectingTrackId !== null}
+                                onClick={() => void handleAiReselectRow(row)}
+                              >
+                                {reselectingTrackId === row.track_id ? (
+                                  <Loader2 className="animate-spin text-amber-400" />
+                                ) : (
+                                  <Sparkles className="text-amber-400" />
+                                )}
+                                {reselectingTrackId === row.track_id
+                                  ? "AI Re-Selecting Loops…"
+                                  : "AI Re-Select Loops"}
+                              </DropdownMenuItem>
+                              <DropdownMenuItem
+                                onClick={() => handleAnalyzeRow(row, true)}
+                              >
+                                <RefreshCw className="text-zinc-300" />
+                                Re-separate Stems
+                              </DropdownMenuItem>
+                            </>
+                          )}
+                          <DropdownMenuSeparator />
+                          <DropdownMenuItem
+                            variant="destructive"
+                            onClick={() => void handleDeleteRow(row)}
+                          >
+                            <Trash2 />
+                            Remove from Library
+                          </DropdownMenuItem>
+                        </>
+                      ) : isIngesting ? (
+                        <>
+                          <DropdownMenuItem
+                            onClick={() => handleToggleRowPreview(row)}
+                          >
+                            {isPreviewing ? (
+                              <Pause className="text-sky-400" />
+                            ) : (
+                              <Play className="text-zinc-300" />
+                            )}
+                            {isPreviewing ? "Stop Preview" : "Preview Track"}
+                          </DropdownMenuItem>
+                          <DropdownMenuSeparator />
+                          <DropdownMenuItem disabled>
+                            <Loader2 className="animate-spin text-amber-400" />
+                            Analyzing stems…
+                          </DropdownMenuItem>
+                        </>
+                      ) : (
+                        <>
+                          <DropdownMenuItem
+                            onClick={() => handleAnalyzeRow(row, false)}
+                          >
+                            {isError ? (
+                              <RefreshCw className="text-red-300" />
+                            ) : (
+                              <Sparkles className="text-emerald-400" />
+                            )}
+                            {isError ? "Retry Stem Analysis" : "Analyze Stems"}
+                          </DropdownMenuItem>
+                          <DropdownMenuItem
+                            onClick={() => handleToggleRowPreview(row)}
+                          >
+                            {isPreviewing ? (
+                              <Pause className="text-sky-400" />
+                            ) : (
+                              <Play className="text-zinc-300" />
+                            )}
+                            {isPreviewing ? "Stop Preview" : "Preview Track"}
+                          </DropdownMenuItem>
+                          {row.track_id && (
+                            <>
+                              <DropdownMenuSeparator />
+                              <DropdownMenuItem
+                                variant="destructive"
+                                onClick={() => void handleDeleteRow(row)}
+                              >
+                                <Trash2 />
+                                Remove from Library
+                              </DropdownMenuItem>
+                            </>
+                          )}
+                        </>
+                      )}
+                    </DropdownMenuContent>
+                  );
+                })()}
+              </DropdownMenu>
             </>
           ) : (
             /* Smart Loop & FTS5 Lyric Browser */
@@ -2115,14 +2567,14 @@ export const LibraryView: React.FC<LibraryViewProps> = React.memo(
                 </div>
               </div>
 
-              <div className="min-h-0 flex-1 overflow-auto">
-                <Table className="text-xs">
+              <div ref={loopsScrollRef} className="min-h-0 flex-1 overflow-auto">
+                <Table className="table-fixed text-xs">
                   <TableHeader className="sticky top-0 z-10 bg-[#0d0d0f]">
                     <TableRow>
                       <TableHead className="w-10 text-[11px] uppercase">Cue</TableHead>
                       <TableHead className="w-24 text-[11px] uppercase">Stem</TableHead>
                       <TableHead className="text-[11px] uppercase">Loop Label / Lyrics</TableHead>
-                      <TableHead className="text-[11px] uppercase">Track</TableHead>
+                      <TableHead className="w-[24%] text-[11px] uppercase">Track</TableHead>
                       <TableHead className="w-16 text-[11px] uppercase">BPM</TableHead>
                       <TableHead className="w-24 text-[11px] uppercase">Key</TableHead>
                       <TableHead className="w-20 text-[11px] uppercase">Energy</TableHead>
@@ -2130,7 +2582,17 @@ export const LibraryView: React.FC<LibraryViewProps> = React.memo(
                     </TableRow>
                   </TableHeader>
                   <TableBody>
-                    {loops.map((lp, idx) => {
+                    {loopVirtual.topSpacerHeight > 0 && (
+                      <tr aria-hidden="true">
+                        <td
+                          colSpan={8}
+                          style={{ height: loopVirtual.topSpacerHeight }}
+                          className="p-0"
+                        />
+                      </tr>
+                    )}
+                    {loops.slice(loopVirtual.start, loopVirtual.end).map((lp, offset) => {
+                      const idx = loopVirtual.start + offset;
                       const meta = STEM_META[lp.stem_type as StemType] ?? STEM_META.melody;
                       const lpActiveStems = canonicalizeActiveStems(lp.stem_type, lp.active_stems);
                       const isMultiStem = isMultiStemSelection(lp.stem_type, lpActiveStems);
@@ -2156,7 +2618,7 @@ export const LibraryView: React.FC<LibraryViewProps> = React.memo(
                               : undefined
                           }
                           className={cn(
-                            "cursor-grab active:cursor-grabbing",
+                            "h-[52px] cursor-grab active:cursor-grabbing",
                             idx % 2 === 0 ? "bg-[#0a0a0c]" : "bg-[#141417]"
                           )}
                         >
@@ -2203,25 +2665,30 @@ export const LibraryView: React.FC<LibraryViewProps> = React.memo(
                               )}
                             </div>
                           </TableCell>
-                          <TableCell>
-                            <div className="flex items-center gap-1.5 font-semibold text-foreground">
-                              <span>{lp.label}</span>
+                          <TableCell className="max-w-0">
+                            <div className="flex min-w-0 items-center gap-1.5 font-semibold text-foreground">
+                              <span className="truncate">{lp.label}</span>
                               {lp.pickup_ms > 5 && (
                                 <Badge
                                   variant="secondary"
-                                  className="h-4.5 px-1.5 font-mono text-[10px]"
+                                  className="h-4.5 shrink-0 px-1.5 font-mono text-[10px]"
                                 >
                                   +{Math.round(lp.pickup_ms)}ms
                                 </Badge>
                               )}
                             </div>
                             {lp.lyrics_text && (
-                              <div className="text-[11px] text-purple-300">
+                              <div
+                                className="truncate text-[11px] text-purple-300"
+                                title={lp.lyrics_text}
+                              >
                                 “{lp.lyrics_text}”
                               </div>
                             )}
                           </TableCell>
-                          <TableCell className="text-zinc-300">{lp.track_title}</TableCell>
+                          <TableCell className="max-w-0 truncate text-zinc-300" title={lp.track_title}>
+                            {lp.track_title}
+                          </TableCell>
                           <TableCell className="font-mono text-zinc-200">
                             {lp.track_bpm?.toFixed(1) ?? "—"}
                           </TableCell>
@@ -2271,6 +2738,15 @@ export const LibraryView: React.FC<LibraryViewProps> = React.memo(
                         </TableRow>
                       );
                     })}
+                    {loopVirtual.bottomSpacerHeight > 0 && (
+                      <tr aria-hidden="true">
+                        <td
+                          colSpan={8}
+                          style={{ height: loopVirtual.bottomSpacerHeight }}
+                          className="p-0"
+                        />
+                      </tr>
+                    )}
                   </TableBody>
                 </Table>
               </div>

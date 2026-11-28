@@ -66,6 +66,8 @@ interface SamplePacksViewProps {
   onRefreshLibrary: () => void;
   onOpenPrep: (trackId: string) => void;
   onNotify: (msg: string) => void;
+  /** Optional dock resize/close controls when rendered inside the PerformanceView bottom Library drawer. */
+  dockControls?: React.ReactNode;
 }
 
 const ACCENT_OPTIONS: { id: string; label: string; swatch: string; gradient: string }[] = [
@@ -125,6 +127,7 @@ export const SamplePacksView: React.FC<SamplePacksViewProps> = React.memo(
     onRefreshLibrary,
     onOpenPrep,
     onNotify,
+    dockControls,
   }) => {
     const [tab, setTab] = useState<"mine" | "hub">(() =>
       samplePacks.length > 0 ? "mine" : "hub"
@@ -566,6 +569,8 @@ export const SamplePacksView: React.FC<SamplePacksViewProps> = React.memo(
               <PackagePlus className="size-3.5" />
               New Sample Pack
             </Button>
+
+            {dockControls}
           </div>
         </div>
 

@@ -76,7 +76,7 @@ interface RemixDeckProps {
   onOpenPrep: (trackId: string) => void;
   onNotify: (msg: string) => void;
   isDropTarget?: boolean;
-  dropTargetKind?: "load" | "analyze" | "loop" | null;
+  dropTargetKind?: "load" | "pending" | "unanalyzed" | "loop" | null;
   dropTargetTitle?: string | null;
   dropTargetSlot?: { stem: StemType; slot: number } | null;
 }
@@ -431,40 +431,56 @@ export const RemixDeck: React.FC<RemixDeckProps> = React.memo(
       className={cn(
         "relative flex min-h-0 flex-col overflow-hidden rounded-xl border border-border bg-card shadow-sm transition-shadow",
         isTwoDeck ? "gap-2 p-2.5" : isShortRow ? "gap-1.5 p-1.5" : "gap-1.5 p-2",
-        isDropTarget && dropStyle.ring
+        isDropTarget &&
+          (dropTargetKind === "unanalyzed"
+            ? "ring-2 ring-amber-500/60"
+            : dropStyle.ring)
       )}
     >
       {isDropTarget && dropTargetKind && !dropTargetSlot && (
         <div
           className={cn(
             "pointer-events-none absolute inset-0 z-20 flex items-center justify-center rounded-xl backdrop-blur-[2px]",
-            dropStyle.overlay
+            dropTargetKind === "unanalyzed" ? "bg-amber-500/10" : dropStyle.overlay
           )}
         >
           <div
             className={cn(
               "flex max-w-[85%] items-center gap-2.5 rounded-xl border bg-[#0e1015]/95 px-4 py-2.5 shadow-2xl",
-              dropStyle.pillBorder
+              dropTargetKind === "unanalyzed" ? "border-amber-500/50" : dropStyle.pillBorder
             )}
           >
             <span
               className={cn(
                 "inline-flex size-7 shrink-0 items-center justify-center rounded-md text-sm font-extrabold",
-                DECK_BADGE_STYLES[deck.deck_id]
+                dropTargetKind === "unanalyzed"
+                  ? "bg-amber-500/20 text-amber-300 ring-1 ring-amber-500/40"
+                  : DECK_BADGE_STYLES[deck.deck_id]
               )}
             >
-              {deck.deck_id}
+              {dropTargetKind === "unanalyzed" ? "!" : deck.deck_id}
             </span>
             <div className="min-w-0">
-              <div className="text-xs font-bold tracking-wide text-white uppercase">
-                {dropTargetKind === "analyze"
-                  ? `Analyze & Load into Deck ${deck.deck_id}`
-                  : dropTargetKind === "loop"
-                    ? `Drop Loop into Deck ${deck.deck_id}`
-                    : `Drop to Load into Deck ${deck.deck_id}`}
+              <div
+                className={cn(
+                  "text-xs font-bold tracking-wide uppercase",
+                  dropTargetKind === "unanalyzed" ? "text-amber-200" : "text-white"
+                )}
+              >
+                {dropTargetKind === "unanalyzed"
+                  ? "Extract Stems First"
+                  : dropTargetKind === "pending"
+                    ? `Load into Deck ${deck.deck_id} When Ready`
+                    : dropTargetKind === "loop"
+                      ? `Drop Loop into Deck ${deck.deck_id}`
+                      : `Drop to Load into Deck ${deck.deck_id}`}
               </div>
               {dropTargetTitle && (
-                <div className="truncate text-[11px] text-zinc-300">{dropTargetTitle}</div>
+                <div className="truncate text-[11px] text-zinc-300">
+                  {dropTargetKind === "unanalyzed"
+                    ? `${dropTargetTitle} — click Analyze in Library`
+                    : dropTargetTitle}
+                </div>
               )}
             </div>
           </div>

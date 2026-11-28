@@ -302,3 +302,30 @@ def test_cli_test_musicai_json(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) 
     parsed = json.loads(res.stdout)
     assert parsed["ok"] is True
     assert parsed["workflow_found"] is True
+
+
+def test_cli_analyze_emits_unwrapped_error_line_on_musicai_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    audio_file = tmp_path / "song.wav"
+    sf.write(str(audio_file), np.zeros((4410, 2), dtype=np.float32), 44100, subtype="PCM_16")
+    db_path = tmp_path / "cli_err.db"
+
+    expected_msg = (
+        "No Music.ai workflow slug configured and no 4-stem/6-stem workflow could be "
+        "auto-detected (available: none found). Create a 4-stem or 6-stem workflow "
+        "in Music.ai Studio and set its slug in Settings."
+    )
+
+    def _boom(**kwargs: Any) -> Any:
+        raise MusicAiError(expected_msg)
+
+    monkeypatch.setattr("mashedup_ingest.cli.run_ingest_pipeline", _boom)
+    runner = CliRunner()
+    res = runner.invoke(
+        app,
+        ["analyze", str(audio_file), "--db", str(db_path), "--no-report"],
+    )
+    assert res.exit_code == 1
+    combined = res.stderr if hasattr(res, "stderr") and res.stderr else res.output
+    assert f"ERROR: {expected_msg}" in combined

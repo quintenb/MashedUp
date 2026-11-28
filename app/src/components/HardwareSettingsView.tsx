@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useState } from "react";
 import {
+  AlertTriangle,
   AudioWaveform,
   Check,
   CheckCircle2,
@@ -208,18 +209,29 @@ function SettingRow({
   );
 }
 
-function TestResultBanner({ ok, message }: { ok: boolean; message: string }) {
+function TestResultBanner({
+  ok,
+  message,
+  tone,
+}: {
+  ok: boolean;
+  message: string;
+  tone?: "success" | "warn" | "error";
+}) {
+  const resolvedTone = tone ?? (ok ? "success" : "error");
   return (
     <div
       className={cn(
         "flex items-start gap-2 rounded-lg border px-3 py-2 text-xs leading-relaxed",
-        ok
-          ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-200"
-          : "border-destructive/50 bg-destructive/10 text-red-200"
+        resolvedTone === "success" && "border-emerald-500/40 bg-emerald-500/10 text-emerald-200",
+        resolvedTone === "warn" && "border-amber-500/40 bg-amber-500/10 text-amber-200",
+        resolvedTone === "error" && "border-destructive/50 bg-destructive/10 text-red-200"
       )}
     >
-      {ok ? (
+      {resolvedTone === "success" ? (
         <CheckCircle2 className="mt-0.5 size-3.5 shrink-0 text-emerald-400" />
+      ) : resolvedTone === "warn" ? (
+        <AlertTriangle className="mt-0.5 size-3.5 shrink-0 text-amber-400" />
       ) : (
         <XCircle className="mt-0.5 size-3.5 shrink-0 text-destructive" />
       )}
@@ -1230,6 +1242,17 @@ export const HardwareSettingsView: React.FC<HardwareSettingsViewProps> = React.m
                                 Needs key
                               </Badge>
                             )}
+                            {musicAiConfigured &&
+                              musicAiTestResult?.ok &&
+                              !stemSettings.musicai_workflow.trim() &&
+                              musicAiTestResult.available_workflows.length === 0 && (
+                                <Badge
+                                  variant="outline"
+                                  className="border-amber-500/50 bg-amber-500/10 font-mono text-[10px] text-amber-200"
+                                >
+                                  Needs workflow
+                                </Badge>
+                              )}
                           </CardTitle>
                           <CardDescription className="text-xs">
                             Connect your studio.music.ai account and select a 4-stem or 6-stem
@@ -1321,13 +1344,13 @@ export const HardwareSettingsView: React.FC<HardwareSettingsViewProps> = React.m
 
                             <SettingRow
                               label="Workflow Slug"
-                              description="Leave blank to auto-detect, or test your key to pick one below."
+                              description="Requires a 4-stem (Vocals, Drums, Bass, Other) or 6-stem workflow in studio.music.ai. Leave blank to auto-detect once created, or click Test & Fetch Workflows to pick one."
                               align="start"
                             >
                               <div className="flex flex-col gap-2">
                                 <Input
                                   className="h-8 bg-background/80 font-mono text-xs"
-                                  placeholder="Auto-detect (or e.g. my-4-stem-workflow)"
+                                  placeholder="e.g. my-4-stem-workflow (or auto-detect)"
                                   value={stemSettings.musicai_workflow}
                                   onChange={(e) =>
                                     setStemSettings((prev) =>
@@ -1366,6 +1389,16 @@ export const HardwareSettingsView: React.FC<HardwareSettingsViewProps> = React.m
                                       })}
                                     </div>
                                   )}
+                                {musicAiTestResult?.ok &&
+                                  musicAiTestResult.available_workflows.length === 0 && (
+                                    <p className="text-[11px] leading-relaxed text-amber-200/90">
+                                      No workflows found in your account yet. In{" "}
+                                      <span className="font-mono">studio.music.ai</span>, open{" "}
+                                      <span className="font-medium">Workflows → New Workflow</span>,
+                                      add a 4-stem or 6-stem separation module, save it, then click{" "}
+                                      <span className="font-medium">Test &amp; Fetch Workflows</span>.
+                                    </p>
+                                  )}
                               </div>
                             </SettingRow>
                           </div>
@@ -1373,6 +1406,15 @@ export const HardwareSettingsView: React.FC<HardwareSettingsViewProps> = React.m
                           {musicAiTestResult && (
                             <TestResultBanner
                               ok={musicAiTestResult.ok}
+                              tone={
+                                !musicAiTestResult.ok
+                                  ? "error"
+                                  : musicAiTestResult.workflow_found ||
+                                      (!stemSettings.musicai_workflow.trim() &&
+                                        musicAiTestResult.available_workflows.length > 0)
+                                    ? "success"
+                                    : "warn"
+                              }
                               message={musicAiTestResult.message}
                             />
                           )}

@@ -7,6 +7,7 @@ import json
 import platform
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 from typing import Optional
 
@@ -41,11 +42,12 @@ from mashedup_ingest.djay import (
     import_djay_into_library,
 )
 from mashedup_ingest.lalalai import (
+    LalalAiError,
     check_lalalai_connection,
     resolve_stem_config,
 )
 from mashedup_ingest.models import AnalysisResult, KeyResult
-from mashedup_ingest.musicai import check_musicai_connection
+from mashedup_ingest.musicai import MusicAiError, check_musicai_connection
 from mashedup_ingest.pipeline import reselect_track_loops, run_ingest_pipeline
 from mashedup_ingest.report import generate_audition_report
 from mashedup_ingest.stems import load_preseparated_stems
@@ -56,6 +58,13 @@ app = typer.Typer(
     no_args_is_help=True,
 )
 console = Console()
+
+
+def _emit_cli_error(exc: Exception) -> None:
+    """Write a single unwrapped error line to stderr so Tauri/UI never truncates wrapped tracebacks."""
+    msg = " ".join(str(exc).split()).strip() or exc.__class__.__name__
+    sys.stderr.write(f"ERROR: {msg}\n")
+    sys.stderr.flush()
 
 
 @app.command("analyze")
@@ -129,13 +138,17 @@ def analyze_cmd(
     )
 
     console.print(f"[bold cyan]MashedUp Ingest[/bold cyan] — Analyzing [bold]{audio_path.name}[/bold]")
-    result = run_ingest_pipeline(
-        audio_path=audio_path,
-        config=cfg,
-        preseparated_stems_dir=stems_dir,
-        generate_report=not no_report,
-        progress_cb=lambda msg: console.print(f"  [dim]•[/dim] {msg}"),
-    )
+    try:
+        result = run_ingest_pipeline(
+            audio_path=audio_path,
+            config=cfg,
+            preseparated_stems_dir=stems_dir,
+            generate_report=not no_report,
+            progress_cb=lambda msg: console.print(f"  [dim]•[/dim] {msg}"),
+        )
+    except (MusicAiError, LalalAiError, FileNotFoundError, ValueError, RuntimeError) as exc:
+        _emit_cli_error(exc)
+        raise typer.Exit(code=1) from None
 
     _print_analysis_summary(result)
 
@@ -431,15 +444,19 @@ def reselect_cmd(
     )
 
     results = []
-    for tid in target_ids:
-        res = reselect_track_loops(
-            track_id=tid,
-            config=cfg,
-            use_ai=use_ai,
-            preserve_pinned=not replace_pinned,
-            progress_cb=(None if json_output else lambda msg: console.print(f"  [dim]•[/dim] {msg}")),
-        )
-        results.append(res)
+    try:
+        for tid in target_ids:
+            res = reselect_track_loops(
+                track_id=tid,
+                config=cfg,
+                use_ai=use_ai,
+                preserve_pinned=not replace_pinned,
+                progress_cb=(None if json_output else lambda msg: console.print(f"  [dim]•[/dim] {msg}")),
+            )
+            results.append(res)
+    except (MusicAiError, LalalAiError, FileNotFoundError, ValueError, RuntimeError) as exc:
+        _emit_cli_error(exc)
+        raise typer.Exit(code=1) from None
 
     if json_output:
         payload = results[0].to_dict() if (len(results) == 1 and not all_tracks) else {

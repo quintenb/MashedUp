@@ -221,6 +221,7 @@ function mergeTelemetryStable(prev: EngineTelemetry, next: EngineTelemetry): Eng
 
 export default function App() {
   const [view, setView] = useState<AppView>("performance");
+  const [libraryMounted, setLibraryMounted] = useState(false);
   const [settingsSection, setSettingsSection] = useState<SettingsSection>("audio");
   const [deckCount, setDeckCount] = useState<DeckCount>(readInitialDeckCount);
   const [telemetry, setTelemetry] = useState<EngineTelemetry>(createInitialTelemetry);
@@ -265,6 +266,13 @@ export default function App() {
     } catch (e) {
       console.error("Initial refresh failed:", e);
     }
+  }, []);
+
+  const handleChangeView = useCallback((next: AppView) => {
+    if (next === "library") {
+      setLibraryMounted(true);
+    }
+    setView(next);
   }, []);
 
   const handleOpenPrep = useCallback((id: string) => {
@@ -314,7 +322,7 @@ export default function App() {
       <div className="skin-hardware flex h-screen flex-col overflow-hidden bg-background text-foreground">
         <MasterHeader
           view={view}
-          onChangeView={setView}
+          onChangeView={handleChangeView}
           onOpenHardwareSettings={handleOpenHardwareSettings}
           playing={telemetry.playing}
           masterDeck={telemetry.master_deck}
@@ -355,20 +363,23 @@ export default function App() {
             />
           </div>
 
-          {view === "library" && (
-            <LibraryView
-              tracks={tracks}
-              samplePacks={samplePacks}
-              ingestJobs={ingestJobs}
-              deckCount={deckCount}
-              masterCamelot={telemetry.master_camelot}
-              cuePreviewLoopId={telemetry.cue_preview_loop_id}
-              trackPreviewTrackId={telemetry.track_preview_track_id}
-              trackPreviewPlaying={telemetry.track_preview_playing}
-              onRefreshLibrary={refreshLibrary}
-              onOpenPrep={handleOpenPrep}
-              onNotify={notify}
-            />
+          {/* Keep LibraryView mounted after first open so returning to it is < 1 frame and preserves scroll/filter state */}
+          {(libraryMounted || view === "library") && (
+            <div className={view === "library" ? "flex min-h-0 flex-1 flex-col" : "hidden"}>
+              <LibraryView
+                tracks={tracks}
+                samplePacks={samplePacks}
+                ingestJobs={ingestJobs}
+                deckCount={deckCount}
+                masterCamelot={telemetry.master_camelot}
+                cuePreviewLoopId={telemetry.cue_preview_loop_id}
+                trackPreviewTrackId={telemetry.track_preview_track_id}
+                trackPreviewPlaying={telemetry.track_preview_playing}
+                onRefreshLibrary={refreshLibrary}
+                onOpenPrep={handleOpenPrep}
+                onNotify={notify}
+              />
+            </div>
           )}
 
           {view === "packs" && (

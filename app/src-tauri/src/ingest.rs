@@ -466,18 +466,7 @@ impl IngestManager {
 
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
-            let summary = stderr
-                .lines()
-                .rev()
-                .map(str::trim)
-                .find(|line| {
-                    !line.is_empty()
-                        && !line.starts_with('╰')
-                        && !line.starts_with('╭')
-                        && !line.starts_with('─')
-                        && !line.starts_with('│')
-                })
-                .unwrap_or("unknown error");
+            let summary = extract_stderr_summary(&stderr);
             anyhow::bail!("{summary}");
         }
 
@@ -730,21 +719,89 @@ fn run_python_ingest(
         .unwrap_or_default();
 
     if !status.success() {
-        let summary = stderr
-            .lines()
-            .rev()
-            .map(str::trim)
-            .find(|line| {
-                !line.is_empty()
-                    && !line.starts_with('╰')
-                    && !line.starts_with('╭')
-                    && !line.starts_with('─')
-                    && !line.starts_with('│')
-            })
-            .unwrap_or("unknown error");
-        anyhow::bail!("Ingest exited with {}: {}", status, summary);
+        let summary = extract_stderr_summary(&stderr);
+        if summary == "unknown error" {
+            anyhow::bail!("Ingest exited with {}", status);
+        }
+        anyhow::bail!("{}", summary);
     }
     Ok(())
+}
+
+fn is_rich_box_line(line: &str) -> bool {
+    line.starts_with('╰')
+        || line.starts_with('╭')
+        || line.starts_with('─')
+        || line.starts_with('│')
+}
+
+/// Extract a complete human-readable error message from Python worker `stderr`.
+///
+/// Prefers explicit single-line `ERROR: <msg>` output emitted by `mashedup-ingest`, and
+/// otherwise reconstructs full exception text even when Rich/Typer wraps it across
+/// multiple 80-column lines.
+fn extract_stderr_summary(stderr: &str) -> String {
+    if let Some(err_line) = stderr
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find_map(|line| line.strip_prefix("ERROR:").map(str::trim))
+        .filter(|msg| !msg.is_empty())
+    {
+        return err_line.to_string();
+    }
+
+    let lines: Vec<&str> = stderr.lines().map(str::trim).collect();
+    let mut end = lines.len();
+    while end > 0 && (lines[end - 1].is_empty() || is_rich_box_line(lines[end - 1])) {
+        end -= 1;
+    }
+    if end == 0 {
+        return "unknown error".to_string();
+    }
+
+    // Collect the trailing non-empty, non-box block (Rich puts the wrapped `Exception: ...`
+    // message right after the closing `╰───...───╯` traceback border).
+    let mut start = end;
+    while start > 0 {
+        let prev = lines[start - 1];
+        if prev.is_empty() || is_rich_box_line(prev) {
+            break;
+        }
+        start -= 1;
+    }
+
+    let block = &lines[start..end];
+    // For plain Python tracebacks (no Rich box borders), trim down to the last
+    // `SomeError: ...` line and its wrapped continuation lines.
+    let exc_offset = block.iter().rposition(|line| {
+        line.split_once(':').is_some_and(|(head, _)| {
+            !head.is_empty()
+                && !head.contains(' ')
+                && head
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.')
+                && head.chars().next().is_some_and(|c| c.is_ascii_uppercase())
+        })
+    });
+
+    let slice = match exc_offset {
+        Some(idx) => &block[idx..],
+        None => block,
+    };
+
+    let joined = slice
+        .iter()
+        .copied()
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+
+    if joined.is_empty() {
+        "unknown error".to_string()
+    } else {
+        joined
+    }
 }
 
 /// Extract compact progress like `"73% · 61/83 [03:45<02:20]"` from a tqdm progress line.
@@ -1002,4 +1059,54 @@ fn write_stereo_wav(path: &Path, interleaved: &[f32], sr: u32) -> Result<()> {
     }
     writer.finalize()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::extract_stderr_summary;
+
+    #[test]
+    fn extract_stderr_prefers_single_line_cli_error() {
+        let stderr = "some warning\nERROR: No Music.ai workflow slug configured. Create a 4-stem workflow in Music.ai Studio.\n";
+        assert_eq!(
+            extract_stderr_summary(stderr),
+            "No Music.ai workflow slug configured. Create a 4-stem workflow in Music.ai Studio."
+        );
+    }
+
+    #[test]
+    fn extract_stderr_joins_rich_wrapped_exception_lines() {
+        let stderr = "\
+╭───────────────────── Traceback (most recent call last) ──────────────────────╮
+│ /app/musicai.py:551 in separate_stems_musicai                                │
+╰──────────────────────────────────────────────────────────────────────────────╯
+MusicAiError: No Music.ai workflow slug configured and no 4-stem/6-stem workflow
+could be auto-detected (available: none found). Create a 4-stem or 6-stem
+workflow in Music.ai Studio and set its slug in Settings.
+";
+        assert_eq!(
+            extract_stderr_summary(stderr),
+            "MusicAiError: No Music.ai workflow slug configured and no 4-stem/6-stem workflow could be auto-detected (available: none found). Create a 4-stem or 6-stem workflow in Music.ai Studio and set its slug in Settings."
+        );
+    }
+
+    #[test]
+    fn extract_stderr_handles_plain_python_traceback() {
+        let stderr = "\
+Traceback (most recent call last):
+  File \"/app/cli.py\", line 132, in analyze_cmd
+    run_ingest_pipeline(...)
+RuntimeError: Stem separation failed because
+the remote API timed out.
+";
+        assert_eq!(
+            extract_stderr_summary(stderr),
+            "RuntimeError: Stem separation failed because the remote API timed out."
+        );
+    }
+
+    #[test]
+    fn extract_stderr_handles_empty() {
+        assert_eq!(extract_stderr_summary("   \n\n "), "unknown error");
+    }
 }
