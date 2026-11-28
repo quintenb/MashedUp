@@ -197,6 +197,18 @@ mod tests {
     }
 
     #[test]
+    fn quantize_mode_next_walks_all_options() {
+        let mut mode = QuantizeMode::Off;
+        let mut visited = Vec::new();
+        for _ in 0..QuantizeMode::ALL.len() {
+            visited.push(mode);
+            mode = mode.next();
+        }
+        assert_eq!(visited, QuantizeMode::ALL);
+        assert_eq!(mode, QuantizeMode::Off);
+    }
+
+    #[test]
     fn queue_replaces_same_column_and_fires_on_boundary() {
         let mut q = QuantizerQueue::with_capacity(32);
         q.schedule(

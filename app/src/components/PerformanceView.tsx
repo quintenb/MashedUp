@@ -1,9 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Music2 } from "lucide-react";
 import { api, artworkUrl } from "@/api";
-import { Fader } from "@/components/audio-ui/fader";
-import { ValueDisplay } from "@/components/audio-ui/value-display";
-import { Badge } from "@/components/ui/badge";
 import {
   hitTestDeckDropTarget,
   type ActiveLibraryDrag,
@@ -75,7 +72,6 @@ interface PerformanceViewProps {
   decks: DeckSnapshot[];
   deckCount: DeckCount;
   onChangeDeckCount: (count: DeckCount) => void;
-  crossfader: number;
   tracks: TrackDto[];
   samplePacks: SamplePackDto[];
   ingestJobs: IngestJobDto[];
@@ -93,23 +89,6 @@ interface PerformanceViewProps {
   onOpenPrep: (trackId: string) => void;
   onNotify: (msg: string) => void;
 }
-
-const CROSSFADER_MARKS = [
-  { label: "L", value: -1 },
-  -0.5,
-  { label: "C", value: 0 },
-  0.5,
-  { label: "R", value: 1 },
-] as const;
-
-const formatCrossfader = (v: number) => {
-  if (Math.abs(v) < 0.03) return "CENTER";
-  return v < 0 ? `L ${Math.round(Math.abs(v) * 100)}%` : `R ${Math.round(v * 100)}%`;
-};
-
-const handleCrossfaderChange = (v: number) => {
-  void api.setCrossfader(v);
-};
 
 const DECK_DROP_PILL_STYLES: Record<DeckId, string> = {
   A: "bg-blue-600 text-white",
@@ -272,7 +251,6 @@ export const PerformanceView: React.FC<PerformanceViewProps> = React.memo(
     decks,
     deckCount,
     onChangeDeckCount,
-    crossfader,
     tracks,
     samplePacks,
     ingestJobs,
@@ -738,7 +716,7 @@ export const PerformanceView: React.FC<PerformanceViewProps> = React.memo(
 
     return (
       <div className="flex min-h-0 flex-1 flex-col gap-1.5">
-        {/* Top Decks + Scenes + Crossfader (kept mounted while hidden in Large library mode for <1 frame toggle!) */}
+        {/* Top Decks + Scenes (kept mounted while hidden in Large library mode for <1 frame toggle!) */}
         <div className={isLargeDock ? "hidden" : "flex min-h-0 flex-1 flex-col gap-2"}>
           <ScenesBar
             scenes={scenes}
@@ -804,49 +782,6 @@ export const PerformanceView: React.FC<PerformanceViewProps> = React.memo(
                 />
               );
             })}
-          </div>
-
-          {/* Hardware Master Crossfader Console Bar */}
-          <div className="audio-body flex shrink-0 items-center justify-center gap-4 rounded-xl border border-border px-5 py-1">
-            <Badge
-              variant="outline"
-              className="border-sky-500/40 bg-sky-500/10 font-mono text-[11px] font-semibold text-sky-400"
-            >
-              LEFT (L)
-            </Badge>
-
-            <div className="w-72 px-2.5 pt-1">
-              <Fader
-                aria-label="Master Crossfader"
-                orientation="horizontal"
-                size="sm"
-                min={-1}
-                max={1}
-                step={0.01}
-                anchor={0}
-                defaultValue={0}
-                value={crossfader}
-                marks={CROSSFADER_MARKS}
-                valueLabel="auto"
-                formatValue={formatCrossfader}
-                onValueChange={handleCrossfaderChange}
-              />
-            </div>
-
-            <Badge
-              variant="outline"
-              className="border-teal-500/40 bg-teal-500/10 font-mono text-[11px] font-semibold text-teal-400"
-            >
-              RIGHT (R)
-            </Badge>
-
-            <ValueDisplay
-              kind="pan"
-              label="Crossfader"
-              size="sm"
-              value={crossfader}
-              className="w-14 text-right text-xs text-muted-foreground"
-            />
           </div>
         </div>
 

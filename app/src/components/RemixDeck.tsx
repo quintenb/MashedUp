@@ -49,6 +49,7 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip
 import { liveMeters } from "@/lib/liveMeters";
 import { partitionTracksByAnalysis } from "@/lib/tracks";
 import { cn } from "@/lib/utils";
+import { SlotWaveform } from "./SlotWaveform";
 import {
   CAMELOT_COLORS,
   CAMELOT_KEYS,
@@ -1149,7 +1150,10 @@ export const RemixDeck: React.FC<RemixDeckProps> = React.memo(
             <div
               key={col.stem_type}
               className={cn(
-                "flex min-h-0 min-w-0 flex-col gap-1 overflow-hidden rounded-lg border border-border bg-background/80",
+                "flex min-h-0 min-w-0 flex-col gap-1 overflow-hidden rounded-lg border transition-colors",
+                col.muted
+                  ? "border-destructive/60 bg-destructive/[0.04]"
+                  : "border-border bg-background/80",
                 isTwoDeck ? "p-2" : "p-1.5"
               )}
               style={
@@ -1166,10 +1170,15 @@ export const RemixDeck: React.FC<RemixDeckProps> = React.memo(
                   <Led
                     size="sm"
                     label={`${meta.label} active`}
-                    on={isColPlaying}
+                    on={isColPlaying && !col.muted}
                     style={{ color: meta.color }}
                   />
                   <span style={{ color: meta.color }}>{meta.short}</span>
+                  {col.muted && (
+                    <span className="rounded bg-destructive/20 px-1 py-[1px] font-mono text-[9px] font-bold leading-none text-destructive ring-1 ring-destructive/40">
+                      MUTE
+                    </span>
+                  )}
                 </span>
                 <div className="flex shrink-0 items-center gap-0.5">
                   <Button
@@ -1217,7 +1226,12 @@ export const RemixDeck: React.FC<RemixDeckProps> = React.memo(
               </div>
 
               {/* Loop Pads: Slots 1–8 with visual separation before Page 2 (rows 5–8) */}
-              <div className="flex min-h-0 flex-1 flex-col gap-1 overflow-y-auto pr-0.5 [scrollbar-width:thin]">
+              <div
+                className={cn(
+                  "flex min-h-0 flex-1 flex-col gap-1 overflow-y-auto pr-0.5 transition-opacity [scrollbar-width:thin]",
+                  col.muted && "opacity-55"
+                )}
+              >
                 {col.slots.map((slot, slotIdx) => {
                   const lengthInfo =
                     slot.state === "empty"
@@ -1270,25 +1284,17 @@ export const RemixDeck: React.FC<RemixDeckProps> = React.memo(
                         onDrop={(e) => handleDropOnSlot(e, col.stem_type, slot.slot_order)}
                         onClick={() => {
                           if (slot.state === "empty") return;
-                          if (slot.state === "playing") {
-                            api.stopColumn(deck.deck_id, col.stem_type);
-                          } else {
-                            api.triggerSlot(deck.deck_id, col.stem_type, slot.slot_order);
-                          }
+                          api.toggleSlot(deck.deck_id, col.stem_type, slot.slot_order);
                         }}
                         onKeyDown={(e) => {
                           if (e.key !== "Enter" && e.key !== " ") return;
                           if (slot.state === "empty") return;
                           e.preventDefault();
-                          if (slot.state === "playing") {
-                            api.stopColumn(deck.deck_id, col.stem_type);
-                          } else {
-                            api.triggerSlot(deck.deck_id, col.stem_type, slot.slot_order);
-                          }
+                          api.toggleSlot(deck.deck_id, col.stem_type, slot.slot_order);
                         }}
                         className={cn(
                           "@container relative flex shrink-0 cursor-pointer flex-col gap-0.5 overflow-hidden rounded-md border px-1.5 py-1 transition-all",
-                          isShortRow ? "h-[52px]" : "h-[68px]",
+                          isShortRow ? "h-[64px]" : "h-[88px]",
                           slot.state === "empty" &&
                             "items-center justify-center border-dashed border-border/70 bg-card/30 opacity-40 hover:opacity-65",
                           slot.state === "loaded" &&
@@ -1379,10 +1385,13 @@ export const RemixDeck: React.FC<RemixDeckProps> = React.memo(
                                 )}
                               </div>
                               <div className="flex shrink-0 items-center gap-0.5">
-                                {slot.state === "playing" && (
-                                  <ProgressRing
+                                {lengthInfo && (
+                                  <SlotBeatCountdown
                                     deckIdx={deckIdx}
                                     colIdx={colIdx}
+                                    totalBeats={lengthInfo.beats}
+                                    playing={slot.state === "playing"}
+                                    queued={slot.state === "queued"}
                                     color={meta.color}
                                   />
                                 )}
@@ -1456,15 +1465,18 @@ export const RemixDeck: React.FC<RemixDeckProps> = React.memo(
                               </div>
                             )}
 
-                            <div className="mt-auto h-[3px] w-full overflow-hidden rounded-full bg-background/80">
-                              <div
-                                className="h-full rounded-full"
-                                style={{
-                                  width: `${Math.round(slot.energy_score * 100)}%`,
-                                  backgroundColor: meta.color,
-                                }}
-                              />
-                            </div>
+                            <SlotWaveform
+                              peaks={slot.waveform_peaks}
+                              deckIdx={deckIdx}
+                              colIdx={colIdx}
+                              totalBeats={lengthInfo?.beats ?? Math.max(1, slot.bar_count) * 4}
+                              effectiveBpm={deck.effective_bpm}
+                              playing={slot.state === "playing"}
+                              queued={slot.state === "queued"}
+                              color={meta.color}
+                              energyScore={slot.energy_score}
+                              compact={isShortRow}
+                            />
                           </>
                         )}
                       </div>
@@ -1759,24 +1771,76 @@ export const RemixDeck: React.FC<RemixDeckProps> = React.memo(
 const RING_R = 5.5;
 const RING_CIRC = 2 * Math.PI * RING_R;
 
-/** Zero-React-render live loop progress ring painted directly via SVG strokeDashoffset ref! */
-const ProgressRing: React.FC<{ deckIdx: number; colIdx: number; color: string }> = React.memo(
-  ({ deckIdx, colIdx, color }) => {
-    const circleRef = useRef<SVGCircleElement | null>(null);
+function computeRemainingBeats(progress: number, totalBeats: number): number {
+  const safeTotal = Math.max(1, Math.round(totalBeats));
+  const clamped = Math.max(0, Math.min(1, Number.isFinite(progress) ? progress : 0));
+  const elapsedBeats = Math.min(safeTotal - 1, Math.floor(clamped * safeTotal));
+  return Math.max(0, safeTotal - 1 - elapsedBeats);
+}
 
-    useEffect(() => {
-      const apply = (prog: number) => {
-        const el = circleRef.current;
-        if (!el) return;
-        const clamped = Math.max(0, Math.min(1, prog));
-        el.style.strokeDashoffset = String(RING_CIRC * (1 - clamped));
-      };
-      apply(liveMeters.getColProgress(deckIdx, colIdx));
-      return liveMeters.subscribeColProgress(deckIdx, colIdx, apply);
-    }, [deckIdx, colIdx]);
+/**
+ * Corner beat badge:
+ * - When not playing: displays total beats in the loop (e.g. `32`).
+ * - When playing: displays a live SVG progress ring + zero-React-render beat countdown going down to `0` on each beat.
+ */
+const SlotBeatCountdown: React.FC<{
+  deckIdx: number;
+  colIdx: number;
+  totalBeats: number;
+  playing: boolean;
+  queued: boolean;
+  color: string;
+}> = React.memo(({ deckIdx, colIdx, totalBeats, playing, queued, color }) => {
+  const circleRef = useRef<SVGCircleElement | null>(null);
+  const countRef = useRef<HTMLSpanElement | null>(null);
 
+  useEffect(() => {
+    if (!playing) return;
+    let lastShown = -1;
+    const apply = (prog: number) => {
+      const clamped = Math.max(0, Math.min(1, Number.isFinite(prog) ? prog : 0));
+      const circleEl = circleRef.current;
+      if (circleEl) {
+        circleEl.style.strokeDashoffset = String(RING_CIRC * (1 - clamped));
+      }
+      const remaining = computeRemainingBeats(clamped, totalBeats);
+      if (remaining !== lastShown) {
+        lastShown = remaining;
+        const countEl = countRef.current;
+        if (countEl) {
+          countEl.textContent = String(remaining);
+        }
+      }
+    };
+    apply(liveMeters.getColProgress(deckIdx, colIdx));
+    return liveMeters.subscribeColProgress(deckIdx, colIdx, apply);
+  }, [deckIdx, colIdx, playing, totalBeats]);
+
+  if (!playing) {
     return (
-      <svg width={13} height={13} viewBox="0 0 14 14" aria-hidden="true">
+      <span
+        className={cn(
+          "inline-flex h-4 shrink-0 items-center rounded bg-background/60 px-1 font-mono text-[10px] font-semibold leading-none tabular-nums",
+          queued ? "text-foreground/90" : "text-muted-foreground"
+        )}
+        title={`${totalBeats} ${totalBeats === 1 ? "beat" : "beats"}`}
+      >
+        {totalBeats}
+      </span>
+    );
+  }
+
+  const initialRemaining = computeRemainingBeats(
+    liveMeters.getColProgress(deckIdx, colIdx),
+    totalBeats
+  );
+
+  return (
+    <span
+      className="inline-flex h-4 shrink-0 items-center gap-1 rounded bg-background/75 px-1 font-mono text-[10px] font-bold leading-none tabular-nums ring-1 ring-white/10"
+      title={`Beats remaining (of ${totalBeats})`}
+    >
+      <svg width={11} height={11} viewBox="0 0 14 14" aria-hidden="true" className="shrink-0">
         <circle
           cx={7}
           cy={7}
@@ -1799,6 +1863,9 @@ const ProgressRing: React.FC<{ deckIdx: number; colIdx: number; color: string }>
           transform="rotate(-90 7 7)"
         />
       </svg>
-    );
-  }
-);
+      <span ref={countRef} style={{ color }}>
+        {initialRemaining}
+      </span>
+    </span>
+  );
+});

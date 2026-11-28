@@ -176,6 +176,14 @@ pub enum QuantizeMode {
 }
 
 impl QuantizeMode {
+    pub const ALL: [QuantizeMode; 5] = [
+        QuantizeMode::Off,
+        QuantizeMode::Beat1,
+        QuantizeMode::Bar1,
+        QuantizeMode::Bar4,
+        QuantizeMode::Phrase,
+    ];
+
     pub const fn beats(self) -> f64 {
         match self {
             QuantizeMode::Off => 0.0,
@@ -183,6 +191,17 @@ impl QuantizeMode {
             QuantizeMode::Bar1 => 4.0,
             QuantizeMode::Bar4 => 16.0,
             QuantizeMode::Phrase => 32.0,
+        }
+    }
+
+    /// Cycle through all quantizer modes in order: Off -> 1 Beat -> 1 Bar -> 4 Bars -> Phrase -> Off.
+    pub const fn next(self) -> Self {
+        match self {
+            QuantizeMode::Off => QuantizeMode::Beat1,
+            QuantizeMode::Beat1 => QuantizeMode::Bar1,
+            QuantizeMode::Bar1 => QuantizeMode::Bar4,
+            QuantizeMode::Bar4 => QuantizeMode::Phrase,
+            QuantizeMode::Phrase => QuantizeMode::Off,
         }
     }
 }
@@ -364,6 +383,9 @@ pub struct SlotSnapshot {
     pub auto_semitones: i32,
     pub applied_semitones: i32,
     pub key_distance_warning: bool,
+    /// Downsampled beat-aligned waveform peak envelope (`0..=255`) across the loop span for card display.
+    #[serde(default)]
+    pub waveform_peaks: Vec<u8>,
 }
 
 impl SlotSnapshot {
@@ -388,6 +410,7 @@ impl SlotSnapshot {
             auto_semitones: 0,
             applied_semitones: 0,
             key_distance_warning: false,
+            waveform_peaks: Vec::new(),
         }
     }
 }

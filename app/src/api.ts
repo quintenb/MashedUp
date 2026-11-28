@@ -32,6 +32,7 @@ import type {
   RecorderFormat,
   ReselectTrackResultDto,
   SamplePackDto,
+  SectionDto,
   StemSeparatorSettingsDto,
   StemSeparatorSettingsInput,
   StemType,
@@ -68,6 +69,8 @@ export const api = {
     invoke<void>("clear_slot", { deck, stem, slot }),
   triggerSlot: (deck: DeckId, stem: StemType, slot: number) =>
     invoke<void>("trigger_slot", { deck, stem, slot }),
+  toggleSlot: (deck: DeckId, stem: StemType, slot: number) =>
+    invoke<void>("toggle_slot", { deck, stem, slot }),
   stopColumn: (deck: DeckId, stem: StemType) =>
     invoke<void>("stop_column", { deck, stem }),
   stopDeck: (deck: DeckId) => invoke<void>("stop_deck", { deck }),
@@ -101,8 +104,8 @@ export const api = {
     invoke<void>("set_deck_crossfader_assign", { deck, assign }),
 
   // Headphone Cue Preview & Prep Whole-Track Preview
-  startCuePreview: (loopId: string, preloadAllStems = false) =>
-    invoke<void>("start_cue_preview", { loopId, preloadAllStems }),
+  startCuePreview: (loopId: string, preloadAllStems = false, syncToMaster = true) =>
+    invoke<void>("start_cue_preview", { loopId, preloadAllStems, syncToMaster }),
   setCuePreviewStems: (activeStems: StemType[]) =>
     invoke<boolean>("set_cue_preview_stems", { activeStems }),
   stopCuePreview: () => invoke<void>("stop_cue_preview"),
@@ -210,8 +213,22 @@ export const api = {
     invoke<StemWaveformsDto>("get_track_waveforms", { trackId, bins }),
   prefetchTrackStems: (trackId: string) =>
     invoke<void>("prefetch_track_stems", { trackId }),
-  updateBeatgrid: (trackId: string, beatTimes: number[], downbeatIndices: number[]) =>
-    invoke<void>("update_beatgrid", { trackId, beatTimes, downbeatIndices }),
+  updateBeatgrid: (
+    trackId: string,
+    beatTimes: number[],
+    downbeatIndices: number[],
+    options?: { avgBpm?: number; remapLoops?: boolean; sections?: SectionDto[] }
+  ) =>
+    invoke<TrackDetailDto>("update_beatgrid", {
+      trackId,
+      beatTimes,
+      downbeatIndices,
+      avgBpm: options?.avgBpm ?? null,
+      remapLoops: options?.remapLoops ?? false,
+      sections: options?.sections ?? null,
+    }),
+  updateSections: (trackId: string, sections: SectionDto[]) =>
+    invoke<TrackDetailDto>("update_sections", { trackId, sections }),
   updateLoop: (input: {
     id: string;
     label?: string;
@@ -345,6 +362,8 @@ export const api = {
     listen<MashupSceneDto[]>("mashedup://scenes-updated", (e) => cb(e.payload)),
   onMidiLearned: (cb: (b: MidiBinding) => void): Promise<UnlistenFn> =>
     listen<MidiBinding>("mashedup://midi-learned", (e) => cb(e.payload)),
+  onHardwareUpdated: (cb: () => void): Promise<UnlistenFn> =>
+    listen<boolean>("mashedup://hardware-updated", () => cb()),
   onPackProgress: (cb: (p: PackProgressEvent) => void): Promise<UnlistenFn> =>
     listen<PackProgressEvent>("mashedup://pack-progress", (e) => cb(e.payload)),
 };

@@ -105,6 +105,7 @@ impl HardwareManager {
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_default();
 
+        let existing_units = self.f1_units.lock().unwrap().clone();
         let mut units = Vec::new();
         let mut ac_taken = false;
         for (i, serial) in serials.into_iter().take(2).enumerate() {
@@ -119,7 +120,12 @@ impl HardwareManager {
             } else {
                 F1DeckPair::BD
             };
-            units.push(KontrolF1UnitState::new(serial, pair));
+            let mut unit = KontrolF1UnitState::new(serial.clone(), pair);
+            if let Some(prev) = existing_units.iter().find(|u| u.serial == serial) {
+                unit.secondary_active = prev.secondary_active;
+                unit.bank = prev.bank;
+            }
+            units.push(unit);
         }
 
         *self.f1_units.lock().unwrap() = units.clone();
@@ -145,7 +151,7 @@ impl HardwareManager {
         units.clone()
     }
 
-    /// Spawn the non-blocking Kontrol F1 HID polling + 20 Hz RGB LED feedback thread.
+    /// Spawn the low-latency Kontrol F1 HID polling (250 Hz full queue drain) + change-driven RGB LED thread.
     pub fn start_f1_background_loop(&self, app: AppHandle) {
         if self.f1_thread_running.swap(true, Ordering::SeqCst) {
             return;
@@ -161,12 +167,16 @@ impl HardwareManager {
                     std::collections::HashMap::new();
                 let mut open_devices: std::collections::HashMap<String, hidapi::HidDevice> =
                     std::collections::HashMap::new();
+                let mut last_led_reports: std::collections::HashMap<String, [u8; 81]> =
+                    std::collections::HashMap::new();
                 let mut hid_api: Option<hidapi::HidApi> = None;
                 let mut tick = 0u64;
 
                 loop {
                     tick = tick.wrapping_add(1);
-                    let blink_on = (tick / 5) % 2 == 0; // ~2 Hz queued blink
+                    // ~2 Hz queued pad blink (250 Hz loop -> toggle every 62 ticks = ~248 ms)
+                    let blink_on = (tick / 62) % 2 == 0;
+                    let force_led_keepalive = tick % 250 == 0;
 
                     let serials: Vec<(String, F1DeckPair)> = {
                         units_ref
@@ -179,20 +189,27 @@ impl HardwareManager {
 
                     if serials.is_empty() {
                         open_devices.clear();
+                        decoders.clear();
+                        last_led_reports.clear();
                         hid_api = None;
-                        thread::sleep(Duration::from_millis(500));
+                        thread::sleep(Duration::from_millis(250));
                         continue;
                     }
 
-                    // Drop devices that are no longer in the active serial list
+                    // Drop devices/caches that are no longer in the active serial list
                     open_devices.retain(|s, _| serials.iter().any(|(cur, _)| cur == s));
+                    decoders.retain(|s, _| serials.iter().any(|(cur, _)| cur == s));
+                    last_led_reports.retain(|s, _| serials.iter().any(|(cur, _)| cur == s));
 
                     if hid_api.is_none() {
                         hid_api = hidapi::HidApi::new().ok();
                     }
 
                     if let Some(api) = hid_api.as_ref() {
-                        let telemetry: EngineTelemetry = engine.telemetry();
+                        let mut any_input_dispatched = false;
+
+                        // 1. Drain ALL queued HID input reports from every connected F1 immediately
+                        // so faders, knobs, pads, and mute buttons have zero queue backlog!
                         for (serial, _) in &serials {
                             if !open_devices.contains_key(serial) {
                                 if let Ok(dev) =
@@ -200,6 +217,8 @@ impl HardwareManager {
                                 {
                                     let _ = dev.set_blocking_mode(false);
                                     open_devices.insert(serial.clone(), dev);
+                                    decoders.remove(serial);
+                                    last_led_reports.remove(serial);
                                 }
                             }
                             let Some(dev) = open_devices.get(serial) else {
@@ -207,51 +226,119 @@ impl HardwareManager {
                             };
 
                             let mut buf = [0u8; 64];
-                            match dev.read(&mut buf) {
-                                Ok(n) if n >= 22 => {
-                                    let dec = decoders.entry(serial.clone()).or_default();
-                                    let events = {
+                            let mut batch_events: Vec<F1Event> = Vec::new();
+                            let mut read_err = false;
+                            for _ in 0..64 {
+                                match dev.read(&mut buf) {
+                                    Ok(0) => break,
+                                    Ok(n) if n >= 22 => {
+                                        let dec = decoders.entry(serial.clone()).or_default();
                                         let mut guard = units_ref.lock().unwrap();
                                         if let Some(u) =
                                             guard.iter_mut().find(|u| &u.serial == serial)
                                         {
-                                            dec.decode(&buf[..n], u)
-                                        } else {
-                                            Vec::new()
+                                            batch_events.extend(dec.decode(&buf[..n], u));
                                         }
-                                    };
-                                    for ev in events {
-                                        dispatch_f1_event(&engine, &scenes, &app, ev);
+                                    }
+                                    Ok(_) => continue,
+                                    Err(_) => {
+                                        read_err = true;
+                                        break;
                                     }
                                 }
-                                Err(_) => {
-                                    open_devices.remove(serial);
-                                    continue;
-                                }
-                                _ => {}
                             }
 
-                            // Push RGB pad + 7-segment display LED output report (0x80)
-                            let unit_snap = {
-                                units_ref
-                                    .lock()
-                                    .unwrap()
-                                    .iter()
-                                    .find(|u| &u.serial == serial)
-                                    .cloned()
-                            };
-                            if let Some(unit) = unit_snap {
-                                let deck_snap = &telemetry.decks[unit.active_deck().index()];
-                                let quant_on = telemetry.quantize != QuantizeMode::Off;
-                                let report = build_f1_led_report(&unit, deck_snap, quant_on, blink_on);
-                                if dev.write(&report).is_err() {
-                                    open_devices.remove(serial);
+                            if read_err {
+                                open_devices.remove(serial);
+                                decoders.remove(serial);
+                                last_led_reports.remove(serial);
+                                continue;
+                            }
+
+                            if !batch_events.is_empty() {
+                                // Coalesce rapid analog knob/fader updates within this drained batch
+                                // to the latest value per (deck, stem) while preserving all button events!
+                                let mut latest_vol: [[Option<f32>; 4]; 4] = [[None; 4]; 4];
+                                let mut latest_flt: [[Option<f32>; 4]; 4] = [[None; 4]; 4];
+                                for ev in batch_events {
+                                    match ev {
+                                        F1Event::ColumnVolume { deck, stem, value } => {
+                                            latest_vol[deck.index()][stem.index()] = Some(value);
+                                        }
+                                        F1Event::ColumnFilter { deck, stem, value } => {
+                                            latest_flt[deck.index()][stem.index()] = Some(value);
+                                        }
+                                        other => {
+                                            dispatch_f1_event(&engine, &scenes, &app, other);
+                                            any_input_dispatched = true;
+                                        }
+                                    }
+                                }
+                                for (di, deck) in
+                                    mashedup_audio_engine::types::DeckId::ALL.into_iter().enumerate()
+                                {
+                                    for (si, stem) in
+                                        mashedup_audio_engine::types::StemType::ALL
+                                            .into_iter()
+                                            .enumerate()
+                                    {
+                                        if let Some(v) = latest_vol[di][si] {
+                                            engine.set_column_volume(deck, stem, v);
+                                            any_input_dispatched = true;
+                                        }
+                                        if let Some(f) = latest_flt[di][si] {
+                                            engine.set_column_filter(deck, stem, f);
+                                            any_input_dispatched = true;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // 2. Push fresh telemetry to UI immediately on F1 input (no waiting for 16ms timer),
+                        // and update F1 LEDs whenever visual state changed!
+                        let should_check_leds = any_input_dispatched || tick % 6 == 0 || force_led_keepalive;
+                        if should_check_leds {
+                            let telemetry: EngineTelemetry = engine.telemetry();
+                            if any_input_dispatched {
+                                let _ = app.emit("mashedup://telemetry", &telemetry);
+                            }
+                            for (serial, _) in &serials {
+                                let Some(dev) = open_devices.get(serial) else {
+                                    continue;
+                                };
+                                let unit_snap = {
+                                    units_ref
+                                        .lock()
+                                        .unwrap()
+                                        .iter()
+                                        .find(|u| &u.serial == serial)
+                                        .cloned()
+                                };
+                                if let Some(unit) = unit_snap {
+                                    let deck_snap = &telemetry.decks[unit.active_deck().index()];
+                                    let quant_on = telemetry.quantize != QuantizeMode::Off;
+                                    let report =
+                                        build_f1_led_report(&unit, deck_snap, quant_on, blink_on);
+                                    let changed = last_led_reports
+                                        .get(serial)
+                                        .map(|prev| prev != &report)
+                                        .unwrap_or(true);
+                                    if changed || force_led_keepalive {
+                                        if dev.write(&report).is_err() {
+                                            open_devices.remove(serial);
+                                            decoders.remove(serial);
+                                            last_led_reports.remove(serial);
+                                        } else {
+                                            last_led_reports.insert(serial.clone(), report);
+                                        }
+                                    }
                                 }
                             }
                         }
                     }
 
-                    thread::sleep(Duration::from_millis(50)); // 20 Hz HID loop
+                    thread::sleep(Duration::from_millis(4)); // 250 Hz low-latency HID loop
                 }
             })
             .ok();
@@ -342,7 +429,7 @@ fn dispatch_f1_event(
     ev: F1Event,
 ) {
     match ev {
-        F1Event::PadPressed { deck, stem, slot } => engine.trigger_slot(deck, stem, slot),
+        F1Event::PadPressed { deck, stem, slot } => engine.toggle_slot(deck, stem, slot),
         F1Event::ColumnMuteToggle { deck, stem } => {
             engine.toggle_column_mute(deck, stem);
         }
@@ -353,17 +440,15 @@ fn dispatch_f1_event(
             engine.set_column_filter(deck, stem, value)
         }
         F1Event::QuantToggle => {
-            let cur = engine.telemetry().quantize;
-            let next = if cur == QuantizeMode::Off {
-                QuantizeMode::Bar1
-            } else {
-                QuantizeMode::Off
-            };
+            let next = engine.telemetry().quantize.next();
             engine.set_quantize(next);
         }
         F1Event::SyncToggle { deck } => {
             let cur = engine.telemetry().decks[deck.index()].sync;
             engine.set_deck_sync(deck, !cur);
+        }
+        F1Event::SetMasterDeck { deck } => {
+            engine.set_master_deck(deck);
         }
         F1Event::CaptureScene => {
             let active = engine.capture_active_scene();

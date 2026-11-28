@@ -22,8 +22,8 @@ use tauri::{AppHandle, Emitter, State};
 
 use crate::db::{
     resolve_stem_file, CreateSamplePackInput, LoopDto, LoopFilterQuery, LoopUpdateInput,
-    MashupSceneDto, MashupSetDto, NewLoopInput, SamplePackDto, TrackDetailDto, TrackDto,
-    UpdateSamplePackInput,
+    MashupSceneDto, MashupSetDto, NewLoopInput, SamplePackDto, SectionDto, SectionStemStats,
+    TrackDetailDto, TrackDto, UpdateSamplePackInput,
 };
 use crate::hardware::HardwareStatusDto;
 use crate::ingest::{
@@ -141,6 +141,11 @@ pub fn trigger_slot(state: State<'_, AppState>, deck: DeckId, stem: StemType, sl
 }
 
 #[tauri::command]
+pub fn toggle_slot(state: State<'_, AppState>, deck: DeckId, stem: StemType, slot: usize) {
+    state.engine.toggle_slot(deck, stem, slot);
+}
+
+#[tauri::command]
 pub fn stop_column(state: State<'_, AppState>, deck: DeckId, stem: StemType) {
     state.engine.stop_column(deck, stem);
 }
@@ -253,13 +258,15 @@ pub async fn start_cue_preview(
     state: State<'_, AppState>,
     loop_id: String,
     preload_all_stems: Option<bool>,
+    sync_to_master: Option<bool>,
 ) -> Result<(), String> {
     let store = Arc::clone(&state.store);
     let engine = Arc::clone(&state.engine);
     let preload = preload_all_stems.unwrap_or(false);
+    let sync = sync_to_master.unwrap_or(true);
     blocking(move || {
         let meta = store.get_loop_slot_meta(&loop_id).map_err(err_str)?;
-        engine.start_cue_preview(meta, preload).map_err(err_str)
+        engine.start_cue_preview(meta, preload, sync).map_err(err_str)
     })
     .await
 }
@@ -558,8 +565,9 @@ pub async fn set_audio_routing(
     let engine = Arc::clone(&state.engine);
     let store = Arc::clone(&state.store);
     blocking(move || {
-        engine.set_routing(routing.clone()).map_err(err_str)?;
-        if let Ok(json) = serde_json::to_string(&routing) {
+        engine.set_routing(routing).map_err(err_str)?;
+        let effective = engine.routing_config();
+        if let Ok(json) = serde_json::to_string(&effective) {
             let _ = store.set_setting("audio_routing_v1", &json);
         }
         Ok(())
@@ -1283,17 +1291,279 @@ pub async fn prefetch_track_stems(
 #[tauri::command]
 pub async fn update_beatgrid(
     state: State<'_, AppState>,
+    app: AppHandle,
     track_id: String,
     beat_times: Vec<f64>,
     downbeat_indices: Vec<usize>,
-) -> Result<(), String> {
+    avg_bpm: Option<f64>,
+    remap_loops: Option<bool>,
+    sections: Option<Vec<SectionDto>>,
+) -> Result<TrackDetailDto, String> {
     let store = Arc::clone(&state.store);
-    blocking(move || {
+    let engine = Arc::clone(&state.engine);
+    let bpm_changed = avg_bpm.filter(|b| b.is_finite() && *b > 0.0).is_some();
+    let should_remap = remap_loops.unwrap_or(false);
+    let detail = blocking(move || {
         store
-            .update_beatgrid(&track_id, &beat_times, &downbeat_indices)
-            .map_err(err_str)
+            .update_beatgrid(
+                &track_id,
+                &beat_times,
+                &downbeat_indices,
+                avg_bpm,
+                should_remap,
+                sections.as_deref(),
+            )
+            .map_err(err_str)?;
+        if let Ok(metas) = store.get_track_loop_metas(&track_id) {
+            for meta in metas {
+                let _ = engine.refresh_loop_if_loaded(meta);
+            }
+        }
+        store.get_track_detail(&track_id).map_err(err_str)
     })
-    .await
+    .await?;
+    if bpm_changed {
+        let _ = app.emit("mashedup://library-updated", true);
+    }
+    Ok(detail)
+}
+
+fn median_beat_duration(beat_times: &[f64], avg_bpm: Option<f64>) -> f64 {
+    if beat_times.len() >= 2 {
+        let mut diffs: Vec<f64> = beat_times
+            .windows(2)
+            .map(|w| w[1] - w[0])
+            .filter(|&d| d.is_finite() && d > 0.05)
+            .collect();
+        if !diffs.is_empty() {
+            diffs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            return diffs[diffs.len() / 2];
+        }
+    }
+    60.0 / avg_bpm.unwrap_or(120.0).max(20.0)
+}
+
+fn percentile_sorted(sorted: &[f64], pct: f64) -> f64 {
+    if sorted.is_empty() {
+        return -120.0;
+    }
+    if sorted.len() == 1 {
+        return sorted[0];
+    }
+    let pos = (pct / 100.0) * (sorted.len() - 1) as f64;
+    let lo = pos.floor() as usize;
+    let hi = pos.ceil() as usize;
+    let frac = pos - lo as f64;
+    sorted[lo] + (sorted[hi] - sorted[lo]) * frac
+}
+
+/// Evaluate per-section acoustic activity for all 4 stems using the RAM `AudioBufferCache`.
+fn compute_sections_stem_activity(
+    stems_dir: &Path,
+    beat_times: &[f64],
+    duration_sec: f64,
+    avg_bpm: Option<f64>,
+    sections: &[SectionDto],
+    cache: &mashedup_audio_engine::decoder::AudioBufferCache,
+) -> Option<Vec<std::collections::HashMap<String, SectionStemStats>>> {
+    if sections.is_empty() {
+        return None;
+    }
+
+    let mut stem_buffers: [Option<Arc<mashedup_audio_engine::decoder::StereoBuffer>>; 4] =
+        [None, None, None, None];
+    let mut any_loaded = false;
+    for st in StemType::ALL {
+        if let Ok(path) = resolve_stem_file(stems_dir, st) {
+            if let Ok(buf) = cache.get_or_decode(&path) {
+                stem_buffers[st.index()] = Some(buf);
+                any_loaded = true;
+            }
+        }
+    }
+    if !any_loaded {
+        return None;
+    }
+
+    let beat_dur = median_beat_duration(beat_times, avg_bpm);
+    let mut per_section: Vec<std::collections::HashMap<String, SectionStemStats>> =
+        vec![std::collections::HashMap::new(); sections.len()];
+
+    for st in StemType::ALL {
+        let Some(buf) = stem_buffers[st.index()].as_ref() else {
+            continue;
+        };
+        let is_vocals = st == StemType::Vocals;
+        let silence_thresh = if is_vocals { -38.0_f64 } else { -40.0_f64 };
+        if buf.whole_rms_dbfs() < silence_thresh - 8.0 {
+            continue;
+        }
+        let buf_dur = buf.duration_sec().max(duration_sec);
+
+        struct RawSec {
+            idx: usize,
+            rms_db: f64,
+            rms_lin: f64,
+            act_ratio: f64,
+            max_beat_db: f64,
+            seam: f32,
+        }
+
+        let mut raw: Vec<RawSec> = Vec::with_capacity(sections.len());
+        for (idx, sec) in sections.iter().enumerate() {
+            if sec.end_beat <= sec.start_beat {
+                continue;
+            }
+            let s_sec = if sec.start_sec.is_finite() && (sec.start_sec > 0.0 || sec.start_beat == 0)
+            {
+                sec.start_sec
+            } else {
+                beat_times.get(sec.start_beat).copied().unwrap_or(0.0)
+            }
+            .clamp(0.0, buf_dur);
+            let e_sec = if sec.end_sec.is_finite() && sec.end_sec > s_sec {
+                sec.end_sec
+            } else {
+                beat_times.get(sec.end_beat).copied().unwrap_or(buf_dur)
+            }
+            .clamp(s_sec, buf_dur);
+            if e_sec <= s_sec + 0.25 {
+                continue;
+            }
+            let (rms_db, rms_lin, act_ratio, max_beat_db, seam) =
+                buf.segment_activity(s_sec, e_sec, beat_dur, silence_thresh - 4.0);
+            raw.push(RawSec {
+                idx,
+                rms_db,
+                rms_lin,
+                act_ratio,
+                max_beat_db,
+                seam,
+            });
+        }
+        if raw.is_empty() {
+            continue;
+        }
+
+        let mut above_floor: Vec<f64> = raw
+            .iter()
+            .filter(|r| r.rms_db >= silence_thresh)
+            .map(|r| r.rms_db)
+            .collect();
+        let p85 = if !above_floor.is_empty() {
+            above_floor.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            percentile_sorted(&above_floor, 85.0)
+        } else if is_vocals {
+            let mut peaks: Vec<f64> = raw
+                .iter()
+                .filter(|r| r.max_beat_db >= silence_thresh + 3.0)
+                .map(|r| r.max_beat_db)
+                .collect();
+            if peaks.is_empty() {
+                continue;
+            }
+            peaks.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            percentile_sorted(&peaks, 85.0)
+        } else {
+            continue;
+        };
+
+        let adaptive_floor = silence_thresh.max(p85 - if is_vocals { 13.0 } else { 15.0 });
+        let mut active_indices: Vec<usize> = Vec::new();
+        for (i, r) in raw.iter().enumerate() {
+            let is_active = if is_vocals {
+                (r.rms_db >= adaptive_floor && r.act_ratio >= 0.12)
+                    || (r.max_beat_db >= adaptive_floor + 3.0 && r.rms_db >= silence_thresh - 4.0)
+            } else {
+                r.rms_db >= adaptive_floor && r.act_ratio >= 0.20
+            };
+            if is_active {
+                active_indices.push(i);
+            }
+        }
+        if active_indices.is_empty() {
+            continue;
+        }
+
+        let r_lo = active_indices
+            .iter()
+            .map(|&i| raw[i].rms_lin)
+            .fold(f64::INFINITY, f64::min);
+        let r_hi = active_indices
+            .iter()
+            .map(|&i| raw[i].rms_lin)
+            .fold(0.0_f64, f64::max);
+
+        for &i in &active_indices {
+            let r = &raw[i];
+            let energy = if active_indices.len() > 1 && (r_hi - r_lo) > 1e-8 {
+                (0.15 + 0.85 * ((r.rms_lin - r_lo) / (r_hi - r_lo))).clamp(0.0, 1.0) as f32
+            } else {
+                ((r.rms_db + 38.0) / 34.0).clamp(0.20, 1.0) as f32
+            };
+            per_section[r.idx].insert(
+                st.as_str().to_string(),
+                SectionStemStats {
+                    active: true,
+                    energy_score: energy,
+                    seam_score: r.seam,
+                },
+            );
+        }
+    }
+
+    Some(per_section)
+}
+
+#[tauri::command]
+pub async fn update_sections(
+    state: State<'_, AppState>,
+    app: AppHandle,
+    track_id: String,
+    sections: Vec<SectionDto>,
+) -> Result<TrackDetailDto, String> {
+    let store = Arc::clone(&state.store);
+    let engine = Arc::clone(&state.engine);
+    let (detail, loop_count_changed) = blocking(move || {
+        let before_detail = store.get_track_detail(&track_id).map_err(err_str)?;
+        let before_count = before_detail.loops.len();
+
+        let stem_activity = before_detail.track.stems_dir.as_deref().and_then(|dir| {
+            let dir_path = Path::new(dir);
+            if !dir_path.is_dir() {
+                return None;
+            }
+            let cache = engine.buffer_cache();
+            compute_sections_stem_activity(
+                dir_path,
+                &before_detail.beat_times,
+                before_detail.track.duration_sec,
+                before_detail.track.avg_bpm,
+                &sections,
+                &cache,
+            )
+        });
+
+        store
+            .update_sections_and_sync_loops(&track_id, &sections, stem_activity.as_deref())
+            .map_err(err_str)?;
+
+        if let Ok(metas) = store.get_track_loop_metas(&track_id) {
+            for meta in metas {
+                let _ = engine.refresh_loop_if_loaded(meta);
+            }
+        }
+
+        let after_detail = store.get_track_detail(&track_id).map_err(err_str)?;
+        let changed = after_detail.loops.len() != before_count;
+        Ok((after_detail, changed))
+    })
+    .await?;
+
+    if loop_count_changed {
+        let _ = app.emit("mashedup://library-updated", true);
+    }
+    Ok(detail)
 }
 
 #[tauri::command]

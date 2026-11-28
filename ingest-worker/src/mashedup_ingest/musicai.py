@@ -407,7 +407,12 @@ def poll_job_until_done(
         if status == "SUCCEEDED":
             result = data.get("result")
             if not isinstance(result, dict) or not result:
-                raise MusicAiError(f"Music.ai job {job_id} succeeded with empty result: {data}")
+                wf_name = str(data.get("workflow") or stage_label)
+                raise MusicAiError(
+                    f"Music.ai workflow '{wf_name}' finished with empty outputs (job {job_id}). "
+                    "Open the workflow in studio.music.ai, make sure the separated stems "
+                    "(vocals, drums, bass, other) are connected to the Output node, and click Save."
+                )
             return result
 
         if status in _TERMINAL_FAILURE_STATUSES:

@@ -132,13 +132,14 @@ const LALALAI_EXTRACTION_LEVELS: { id: LalalAiExtractionLevel; label: string }[]
 ];
 
 const F1_MAPPING_ITEMS: { control: string; action: string }[] = [
-  { control: "4×4 RGB Pads", action: "4 stem columns × 4 visible slots" },
+  { control: "4×4 RGB Pads", action: "Toggle loop play / stop (4 columns × 4 slots)" },
   { control: "Browse Encoder", action: "Switch Bank 1 (1–4) / Bank 2 (5–8)" },
-  { control: "Browse Push", action: "Toggle Deck A↔C or B↔D" },
-  { control: "4 Faders", action: "Stem column volumes" },
-  { control: "4 Knobs", action: "Bipolar HP / LP filters" },
-  { control: "4 Stop Buttons", action: "Column mute / punch-in" },
-  { control: "Quant / Sync / Capture", action: "Global quantize, sync & scene capture" },
+  { control: "Browse / Push", action: "Toggle Deck A↔C or B↔D" },
+  { control: "4 Faders", action: "Direct stem column volumes" },
+  { control: "4 Knobs", action: "Direct bipolar HP / LP filters" },
+  { control: "4 Stop Buttons", action: "Toggle column mute (syncs UI & LED)" },
+  { control: "Quant / Sync / Capture", action: "Cycle quantize, deck sync & scene capture" },
+  { control: "Shift + Sync", action: "Set active deck as Master" },
 ];
 
 const STEM_PROVIDERS: {
@@ -304,6 +305,21 @@ export const HardwareSettingsView: React.FC<HardwareSettingsViewProps> = React.m
       loadSettings();
     }, []);
 
+    // Keep device list & sample rate in sync when macOS switches output devices or headphones connect
+    useEffect(() => {
+      let cancelled = false;
+      Promise.all([api.listAudioDevices(), api.getAudioRouting()])
+        .then(([devs, r]) => {
+          if (cancelled) return;
+          setDevices(devs);
+          setRouting(r);
+        })
+        .catch(() => {});
+      return () => {
+        cancelled = true;
+      };
+    }, [activeDevice, audioRunning]);
+
     const saveAiSettings = async (next: AiSelectorSettingsDto, quiet = false) => {
       setAiSettings(next);
       setSavingAi(true);
@@ -433,8 +449,20 @@ export const HardwareSettingsView: React.FC<HardwareSettingsViewProps> = React.m
       setRouting(next);
       try {
         await api.setAudioRouting(next);
-        onNotify("Updated CoreAudio routing");
+        const [devs, effective] = await Promise.all([
+          api.listAudioDevices(),
+          api.getAudioRouting(),
+        ]);
+        setDevices(devs);
+        setRouting(effective);
+        onNotify(
+          effective.device_name
+            ? `Audio output switched to ${effective.device_name}`
+            : "Audio output set to System Default (follows macOS Sound Output)"
+        );
       } catch (e) {
+        const current = await api.getAudioRouting().catch(() => null);
+        if (current) setRouting(current);
         onNotify(`Audio routing error: ${String(e)}`);
       }
     };
@@ -474,7 +502,10 @@ export const HardwareSettingsView: React.FC<HardwareSettingsViewProps> = React.m
     }, [aiSettings, savedAiSettings]);
 
     const selectedDevice =
-      devices.find((d) => d.name === routing?.device_name) ?? devices.find((d) => d.is_default);
+      (routing?.device_name
+        ? devices.find((d) => d.name === routing.device_name)
+        : devices.find((d) => d.name === activeDevice) ?? devices.find((d) => d.is_default)) ??
+      devices.find((d) => d.is_default);
     const deviceChannels = selectedDevice?.channels ?? 4;
     const maxPairs = Math.max(2, Math.floor(deviceChannels / 2));
     const pairOptions = Array.from(
@@ -676,9 +707,15 @@ export const HardwareSettingsView: React.FC<HardwareSettingsViewProps> = React.m
                         <SettingRow
                           label="Audio Interface"
                           description={
-                            selectedDevice
-                              ? `${selectedDevice.channels} output channels · ${selectedDevice.default_sample_rate} Hz default`
-                              : "CoreAudio output device"
+                            routing.device_name === null
+                              ? activeDevice
+                                ? `Follows macOS Sound Output automatically · Active: ${activeDevice} (${selectedDevice?.channels ?? 2} ch · ${routing.sample_rate || selectedDevice?.default_sample_rate || 48000} Hz)`
+                                : "Follows macOS Sound Output automatically (Speakers, Headphones, AirPods)."
+                              : activeDevice && activeDevice !== routing.device_name
+                                ? `Waiting for ${routing.device_name} · Fallback active: ${activeDevice}`
+                                : selectedDevice
+                                  ? `Pinned to ${selectedDevice.name} · ${selectedDevice.channels} output channels · ${selectedDevice.default_sample_rate} Hz`
+                                  : "CoreAudio output device"
                           }
                         >
                           <Select

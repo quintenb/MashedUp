@@ -115,6 +115,7 @@ function createInitialTelemetry(): EngineTelemetry {
           auto_semitones: 0,
           applied_semitones: 0,
           key_distance_warning: false,
+          waveform_peaks: [],
         })),
       })),
     })),
@@ -173,7 +174,13 @@ function deckStructurallyEqual(a: DeckSnapshot, b: DeckSnapshot): boolean {
         sa.bar_count !== sb.bar_count ||
         sa.beat_count !== sb.beat_count ||
         sa.pickup_ms !== sb.pickup_ms ||
-        (sa.active_stems?.join(",") ?? "") !== (sb.active_stems?.join(",") ?? "")
+        (sa.active_stems?.join(",") ?? "") !== (sb.active_stems?.join(",") ?? "") ||
+        (sa.waveform_peaks?.length ?? 0) !== (sb.waveform_peaks?.length ?? 0) ||
+        Boolean(
+          sa.waveform_peaks &&
+            sb.waveform_peaks &&
+            sa.waveform_peaks.some((v, idx) => v !== sb.waveform_peaks![idx])
+        )
       ) {
         return false;
       }
@@ -306,6 +313,9 @@ export default function App() {
         notify(`MIDI Learned: ${binding.label} (Ch ${binding.channel + 1} #${binding.number})`);
         api.getHardwareStatus().then(setHardware).catch(() => {});
       }),
+      api.onHardwareUpdated(() => {
+        api.getHardwareStatus().then(setHardware).catch(() => {});
+      }),
     ];
 
     return () => {
@@ -343,7 +353,6 @@ export default function App() {
               decks={telemetry.decks}
               deckCount={deckCount}
               onChangeDeckCount={handleChangeDeckCount}
-              crossfader={telemetry.crossfader}
               tracks={tracks}
               samplePacks={samplePacks}
               ingestJobs={ingestJobs}

@@ -32,6 +32,9 @@ pub struct LoopWarper {
     pickup_sec: f64,
     preserve_formants: bool,
     semitones: i32,
+    /// Bypass Signalsmith Stretch and play raw samples at native speed & original pitch
+    /// (used by Prep Editor sample auditioning so loops match whole-track playback 1:1).
+    native_playback: bool,
 
     /// Current read cursor in source audio frames.
     read_pos_frames: f64,
@@ -66,6 +69,7 @@ impl LoopWarper {
             pickup_sec: 0.0,
             preserve_formants: false,
             semitones: 0,
+            native_playback: false,
             read_pos_frames: 0.0,
             frac_in_frames: 0.0,
             loop_beat_pos: 0.0,
@@ -82,7 +86,23 @@ impl LoopWarper {
             self.output_sample_rate = sr as f64;
             self.stretch = Stretch::preset_default(2, sr);
             self.fade_in_frames = ((sr as f64) * 0.005).round().max(32.0) as usize;
+            self.fade_in_pos = 0;
             self.apply_pitch_settings();
+            if self.buffer.is_some() && !self.native_playback {
+                let latency_in = self.stretch.input_latency().min(MAX_SCRATCH_FRAMES);
+                if latency_in > 0 {
+                    self.fill_preroll_chunk(self.read_pos_frames, latency_in);
+                    self.stretch.seek(&self.in_scratch[..latency_in * 2], 1.0);
+                }
+                let latency_out = self.stretch.output_latency().min(MAX_SCRATCH_FRAMES);
+                if latency_out > 0 {
+                    self.fill_source_chunk(latency_out);
+                    self.stretch.process(
+                        &self.in_scratch[..latency_out * 2],
+                        &mut self.out_scratch[..latency_out * 2],
+                    );
+                }
+            }
         }
     }
 
@@ -108,6 +128,7 @@ impl LoopWarper {
         self.pickup_sec = (pickup_ms / 1000.0).clamp(0.0, 0.75);
         self.semitones = semitones;
         self.preserve_formants = preserve_formants;
+        self.native_playback = false;
 
         self.stretch.reset();
         self.apply_pitch_settings();
@@ -150,6 +171,51 @@ impl LoopWarper {
                 &mut self.out_scratch[..latency_out * 2],
             );
         }
+
+        (prev, prev_grid)
+    }
+
+    /// Configure this warper for unwarped, unshifted native playback (original tempo & pitch,
+    /// bypassing Signalsmith Stretch completely while keeping click-free loop wrap & startup ramp).
+    pub fn trigger_loop_native(
+        &mut self,
+        buffer: Arc<StereoBuffer>,
+        beatgrid: Arc<BeatGridData>,
+        start_beat: usize,
+        end_beat: usize,
+        pickup_ms: f64,
+    ) -> (Option<Arc<StereoBuffer>>, Option<Arc<BeatGridData>>) {
+        let prev = self.buffer.replace(buffer);
+        let prev_grid = self.beatgrid.replace(beatgrid);
+        self.start_beat = start_beat;
+        self.end_beat = end_beat.max(start_beat + 1);
+        self.pickup_sec = (pickup_ms / 1000.0).clamp(0.0, 0.75);
+        self.semitones = 0;
+        self.preserve_formants = false;
+        self.native_playback = true;
+
+        self.stretch.reset();
+
+        let start_sec = self.loop_start_sec();
+        let trigger_sec = (start_sec - self.pickup_sec).max(0.0);
+        let src_sr = self
+            .buffer
+            .as_ref()
+            .map(|b| b.sample_rate as f64)
+            .unwrap_or(self.output_sample_rate);
+        self.read_pos_frames = trigger_sec * src_sr;
+        self.frac_in_frames = 0.0;
+        self.loop_beat_pos = if self.pickup_sec > 0.001 {
+            let bdur = self
+                .beatgrid
+                .as_ref()
+                .map(|g| g.median_beat_duration())
+                .unwrap_or(0.5);
+            -(self.pickup_sec / bdur.max(0.1))
+        } else {
+            0.0
+        };
+        self.fade_in_pos = 0;
 
         (prev, prev_grid)
     }
@@ -223,6 +289,11 @@ impl LoopWarper {
             return;
         }
 
+        if self.native_playback {
+            self.render_native(out_frames, out_interleaved);
+            return;
+        }
+
         let src_sr = self
             .buffer
             .as_ref()
@@ -267,6 +338,73 @@ impl LoopWarper {
         self.loop_beat_pos += beats_advanced;
         if self.loop_beat_pos >= loop_beats {
             self.loop_beat_pos %= loop_beats;
+        }
+    }
+
+    /// Render `out_frames` at original tempo & pitch directly from the stereo buffer with
+    /// linear sample-rate conversion, 6ms equal-power loop wrap crossfade, and 5ms startup ramp.
+    fn render_native(&mut self, out_frames: usize, out_interleaved: &mut [f32]) {
+        let Some(buf) = &self.buffer else {
+            out_interleaved[..out_frames * 2].fill(0.0);
+            return;
+        };
+
+        let src_sr = buf.sample_rate.max(1) as f64;
+        let max_frame = buf.num_frames().saturating_sub(1) as f64;
+        if max_frame <= 1.0 {
+            out_interleaved[..out_frames * 2].fill(0.0);
+            return;
+        }
+
+        let start_f = (self.loop_start_sec() * src_sr).clamp(0.0, max_frame - 1.0);
+        let end_f = (self.loop_end_sec() * src_sr).clamp(start_f + 64.0, max_frame);
+        let loop_len = (end_f - start_f).max(64.0);
+        let xfade_frames = (0.006 * src_sr).min(loop_len * 0.15).max(8.0);
+        let step = src_sr / self.output_sample_rate;
+        let fade_total = self.fade_in_frames.max(1) as f32;
+
+        for i in 0..out_frames {
+            let pos = self.read_pos_frames;
+            let (mut l, mut r) = buf.sample_lerp(pos);
+
+            if pos >= end_f - xfade_frames && pos < end_f {
+                let u = ((pos - (end_f - xfade_frames)) / xfade_frames).clamp(0.0, 1.0) as f32;
+                let fade_out = (u * FRAC_PI_2).cos();
+                let fade_in = (u * FRAC_PI_2).sin();
+                let wrap_pos = start_f + (pos - (end_f - xfade_frames));
+                let (wl, wr) = buf.sample_lerp(wrap_pos);
+                l = l * fade_out + wl * fade_in;
+                r = r * fade_out + wr * fade_in;
+            }
+
+            if self.fade_in_pos < self.fade_in_frames {
+                let u = self.fade_in_pos as f32 / fade_total;
+                let gain = 0.5 - 0.5 * (std::f32::consts::PI * u).cos();
+                l *= gain;
+                r *= gain;
+                self.fade_in_pos += 1;
+            }
+
+            out_interleaved[i * 2] = l;
+            out_interleaved[i * 2 + 1] = r;
+
+            self.read_pos_frames += step;
+            if self.read_pos_frames >= end_f {
+                self.read_pos_frames = start_f + ((self.read_pos_frames - end_f) % loop_len);
+            }
+        }
+
+        let loop_beats = (self.end_beat.saturating_sub(self.start_beat)).max(1) as f64;
+        if self.read_pos_frames >= start_f {
+            self.loop_beat_pos =
+                (((self.read_pos_frames - start_f) / loop_len) * loop_beats).clamp(0.0, loop_beats);
+        } else {
+            let bdur = self
+                .beatgrid
+                .as_ref()
+                .map(|g| g.median_beat_duration())
+                .unwrap_or(0.5);
+            self.loop_beat_pos = -(((start_f - self.read_pos_frames) / src_sr) / bdur.max(0.1));
         }
     }
 
@@ -451,5 +589,49 @@ mod tests {
             .iter()
             .fold(0.0_f32, |acc, &v| acc.max(v.abs()));
         assert!(tail_peak > 0.2, "Signal should reach full level after ramp: peak={tail_peak}");
+    }
+
+    #[test]
+    fn native_playback_bypasses_stretch_and_matches_original_speed_and_pitch() {
+        let sr = 44100;
+        let mut samples = Vec::with_capacity(sr * 4 * 2);
+        for i in 0..sr * 4 {
+            let s = (2.0 * std::f32::consts::PI * 440.0 * i as f32 / sr as f32).sin() * 0.7;
+            samples.push(s);
+            samples.push(s);
+        }
+        let buf = Arc::new(StereoBuffer::new(samples.clone(), sr as u32));
+        // Source grid is 100 BPM (0.6s per beat), loop starts at beat 2 (1.2s)
+        let grid = Arc::new(BeatGridData {
+            beat_times: (0..8).map(|i| i as f64 * 0.6).collect(),
+            downbeat_indices: vec![0, 4],
+            avg_bpm: 100.0,
+        });
+
+        let mut warper = LoopWarper::new(sr as u32);
+        warper.trigger_loop_native(buf, grid, 2, 6, 0.0);
+
+        // Render with a drastically different master BPM (160 BPM) — native mode must ignore it!
+        let mut out = vec![0.0_f32; 1024 * 2];
+        warper.render(160.0, &mut out);
+
+        // Position should advance by exactly 1024 / 44100 s from 1.2s (1.0x speed, zero stretch!)
+        let expected_sec = 1.2 + (1024.0 / sr as f64);
+        assert!(
+            (warper.position_sec() - expected_sec).abs() < 1e-5,
+            "Expected native position {expected_sec}, got {}",
+            warper.position_sec()
+        );
+
+        // After the 5ms startup fade-in (~221 frames), output samples must match raw source 1:1
+        let start_frame = (1.2 * sr as f64).round() as usize;
+        for i in 400..1024 {
+            let expected = samples[(start_frame + i) * 2];
+            assert!(
+                (out[i * 2] - expected).abs() < 1e-4,
+                "Sample mismatch at frame {i}: got {}, expected {expected}",
+                out[i * 2]
+            );
+        }
     }
 }

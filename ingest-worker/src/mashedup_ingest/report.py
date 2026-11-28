@@ -13,6 +13,7 @@ from pathlib import Path
 
 from mashedup_ingest.audio_io import export_loop_clip
 from mashedup_ingest.models import AnalysisResult, LoopRecord, StemPaths
+from mashedup_ingest.section_loops import format_section_display_labels
 
 STEM_META: dict[str, dict[str, str]] = {
     "drums": {"title": "DRUMS", "accent": "#3b82f6", "surface": "rgba(59,130,246,0.14)"},
@@ -104,15 +105,16 @@ def _render_html(result: AnalysisResult) -> str:
 
     # Build section timeline segments
     total_dur = max(track.duration_sec, bg.beat_times[-1] if bg.beat_times else 1.0, 1.0)
+    section_display_labels = format_section_display_labels(bg.sections)
     timeline_parts: list[str] = []
-    for sec in bg.sections:
+    for sec, disp_label in zip(bg.sections, section_display_labels):
         s_t = sec.start_sec if sec.start_sec > 0 or sec.start_beat == 0 else bg.beat_time(sec.start_beat)
         e_t = sec.end_sec if sec.end_sec > s_t else bg.beat_time(sec.end_beat)
         width_pct = max(2.0, ((e_t - s_t) / total_dur) * 100.0)
         color = SECTION_COLORS.get(sec.label.lower(), "#64748b")
-        label_esc = html.escape(sec.label.upper())
+        label_esc = html.escape(disp_label.upper())
         tip = html.escape(
-            f"{sec.label} ({_fmt_time(s_t)} - {_fmt_time(e_t)} · beats {sec.start_beat}-{sec.end_beat})"
+            f"{disp_label} ({_fmt_time(s_t)} - {_fmt_time(e_t)} · beats {sec.start_beat}-{sec.end_beat})"
         )
         timeline_parts.append(
             f'<div class="sec-seg" style="width:{width_pct:.2f}%;background:{color}" title="{tip}">'

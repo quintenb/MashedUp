@@ -170,6 +170,18 @@ pub fn run() {
                     .ok();
             }
 
+            // CoreAudio output device monitor: automatically follows macOS System Default Output
+            // changes (e.g. MacBook Pro Speakers <-> External Headphones / AirPods) and recovers
+            // seamlessly from disconnects/reconnects while preserving all loaded decks & playback!
+            let engine_monitor = Arc::clone(&engine);
+            thread::Builder::new()
+                .name("mashedup-audio-monitor".into())
+                .spawn(move || loop {
+                    thread::sleep(Duration::from_millis(250));
+                    engine_monitor.sync_output_device();
+                })
+                .ok();
+
             // Split telemetry emitter:
             // - Structural state (`mashedup://telemetry`): emitted ONLY when state actually changes (0 Hz idle!)
             // - Live meters & clock (`mashedup://meters`): ~200B payload at ~30 Hz ONLY when values change!
@@ -212,6 +224,7 @@ pub fn run() {
             commands::load_track_to_deck,
             commands::clear_slot,
             commands::trigger_slot,
+            commands::toggle_slot,
             commands::stop_column,
             commands::stop_deck,
             commands::set_column_volume,
@@ -279,6 +292,7 @@ pub fn run() {
             commands::get_track_waveforms,
             commands::prefetch_track_stems,
             commands::update_beatgrid,
+            commands::update_sections,
             commands::update_loop,
             commands::create_custom_loop,
             commands::delete_loop,

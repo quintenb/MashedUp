@@ -52,6 +52,8 @@ pub struct PackLoopEntry {
     pub is_pinned: bool,
     #[serde(default)]
     pub is_hidden: bool,
+    #[serde(default)]
+    pub section_index: Option<usize>,
 }
 
 fn default_warp_mode() -> String {
@@ -489,6 +491,7 @@ fn prepare_pack_bundle(
                 warp_mode: l.warp_mode,
                 is_pinned: l.is_pinned,
                 is_hidden: l.is_hidden,
+                section_index: l.section_index,
             })
             .collect();
 
@@ -1616,6 +1619,7 @@ fn persist_installed_track(
             warp_mode: lp.warp_mode.clone(),
             is_pinned: lp.is_pinned,
             is_hidden: lp.is_hidden,
+            section_index: lp.section_index,
             semitone_distance: None,
             key_compatible: true,
         })

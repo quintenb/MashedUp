@@ -42,6 +42,7 @@ from mashedup_ingest.config import (
 from mashedup_ingest.db import LibraryDB
 from mashedup_ingest.loop_extractor import _compute_seam_score
 from mashedup_ingest.models import BeatGrid, LoopRecord, Section, StemPaths, WordToken
+from mashedup_ingest.section_loops import extract_section_loops
 from mashedup_ingest.vocal_extractor import (
     _canonical_bar_downbeats,
     _compute_vocal_seam_score,
@@ -77,57 +78,33 @@ _VALID_SECTION_LABELS: dict[str, str] = {
 _TRAILING_BAR_TAG_RE = re.compile(r"\s*[·•|-]\s*\d+\s*(?:b|bars?)\s*$", re.IGNORECASE)
 _CODE_FENCE_RE = re.compile(r"```(?:json)?\s*(.*?)\s*```", re.DOTALL | re.IGNORECASE)
 
-SYSTEM_PROMPT = """You are a world-class live DJ, remix deck programmer, and stem mashup producer.
+SYSTEM_PROMPT = """You are a world-class live DJ, music arranger, and stem mashup producer.
 You are listening to an audio track AND given its exact beatgrid bar map + per-bar isolated stem activity levels (Drums, Bass, Melody, Vocals) + optional rough Whisper lyrics.
 
-Your job is to pick the BEST, most iconic, cleanest-looping samples for each of the 4 Remix Deck stem columns (drums, bass, melody, vocals) AND identify the song's musical sections.
+Your job is to accurately segment the track into its clean musical sections (`intro`, `verse`, `break`, `chorus`, `drop`, `bridge`, `outro`).
+MashedUp automatically creates DJ Remix Deck samples for every active stem directly from the exact boundaries of each section you identify!
 
-CRITICAL RULES FOR GREAT LIVE MASHUP LOOPS:
-1. QUALITY OVER QUANTITY:
-   - Select 3 to 8 distinct, genuinely useful loops per stem (NEVER pad with boring filler or near-duplicates!).
-   - If a stem is absent (e.g. instrumental track with no vocals), return an empty list `[]` for that stem.
-   - NEVER pick bars where that stem is marked `-` (silent) in the bar map!
-2. EXACT MUSICAL PHRASING & LOOPABILITY:
-   - Every loop is specified by integer `start_bar` (0-indexed from the bar map) and `bar_count`.
-   - Use ONLY musical power-of-2 bar lengths: `4`, `8`, or `16` for drums/bass/melody; `2`, `4`, `8`, `16`, or `32` for vocals.
-   - Prefer phrase-aligned starts (multiples of 4 or 8 bars, or exact section/hook entry bars).
-   - Loops MUST loop cleanly! Avoid trapping sudden breakdown drop-outs, huge crash-cymbal transitions, or risers inside a steady groove loop (unless you explicitly label a 4b/8b loop as a Build/Riser).
-   - Double-check timestamps in the bar map! Match what you HEAR in the audio to the exact timestamp (`mm:ss.t`) in the bar map to get the exact `start_bar`.
-3. STEM-SPECIFIC CURATION (ordered minimal -> peak energy via `energy` 0.1..1.0):
-   - **drums**: Progress from minimal/sparse (`Kick & Rim`, `Intro Groove`, `Stripped Beat`) -> mid (`Open Hat Groove`, `Verse Drums`, `Build Roll`) -> peak (`Full Drop Drums`, `Peak Groove`). Pick clean, tight percussion grooves DJs love layering under other tracks.
-   - **bass**: Pick the track's actual distinct basslines (`Warm Sub Pulse`, `Funky Bass Riff`, `Drop Bassline`, `Breakdown Bass`). Check the `Bass` column in the bar map so the bass is genuinely playing!
-   - **melody**: Pick the track's signature hooks, chords, synth leads, brass/horn stabs, guitar/piano riffs, and atmospheric pads (`Warm Pad`, `Piano Chords`, `Horn Riff`, `Main Synth Hook`). Check the `Mel` column so melody is actually active!
-   - **vocals**: THIS IS THE MOST IMPORTANT COLUMN FOR MASHUPS!
-     - Trust YOUR OWN EARS on the audio over the rough Whisper column (Whisper often hallucinates "Thank you" / "Transcribed by" or misses stylized singing).
-     - Pick the track's iconic FULL CHORUS (8b/16b/32b), memorable verse/bridge phrases (8b/16b), AND punchy repeatable vocal hooks/chants (2b/4b) that sound killer looped over another track's drop!
-     - Start on the exact bar where the vocal phrase enters (no multi-bar dead air at the start or end!).
-     - Provide accurate `lyrics_text` for what is actually sung in that loop (or `null` if wordless vocalise/oohs/chops).
-4. CONCISE DJ PAD LABELS:
-   - Keep `label` crisp and descriptive (max ~28 chars), WITHOUT appending bar length (we append `· 8b` automatically).
-   - Good examples: `Kick + Hats Intro`, `Slap Bass Groove`, `Funky Horn Riff`, `Chorus: Ain't Nobody`, `Hook: Put Your Hands Up`.
-   - Bad examples: `Variation`, `Loop 1`, `Break Pad #2`.
-5. SONG SECTIONS:
-   - Identify clean musical sections covering the track (`intro`, `verse`, `break`, `chorus`, `drop`, `bridge`, `outro`) using exact `start_bar` and `end_bar`.
+CRITICAL RULES FOR GREAT SECTION DETECTION:
+1. EXACT MUSICAL SECTION BOUNDARIES:
+   - Every section is specified by integer `start_bar` and `end_bar` (0-indexed from the bar map, contiguous across the track).
+   - Double-check timestamps in the bar map! Match what you HEAR in the audio (drum entries, bass drops, vocal chorus entries, breakdowns, bridges) to the exact timestamp (`mm:ss.t`) in the bar map to get exact phrase-aligned `start_bar` and `end_bar`.
+   - Avoid splitting mid-phrase or leaving awkward 1–2 bar fragments; align boundaries cleanly to real musical downbeats (typically 4, 8, 16, or 32 bar phrases).
+2. DJ-USEFUL SECTION GRANULARITY:
+   - Aim for 4 to 8 distinct, meaningful sections covering the track cleanly (never pad with tiny micro-slices).
+   - Use ONLY these canonical labels: `intro`, `verse`, `break`, `chorus`, `drop`, `bridge`, `outro`.
+   - Repeated sections of the same type (e.g., two breaks or two choruses) should use the same base label (`break`, `chorus`) — MashedUp automatically numbers them (`Break`, `Break 2`, `Chorus`, `Chorus 2`).
+3. ACCURATE VOCAL LYRICS PER SECTION (OPTIONAL):
+   - For sections where vocals are sung, include concise accurate `lyrics_text` for the main hook/phrase sung in that section (trust YOUR OWN EARS over rough Whisper lyrics; use `null` if instrumental or wordless).
 
 Respond with ONLY valid JSON matching this exact schema (no markdown commentary outside JSON):
 {
   "sections": [
-    {"label": "intro", "start_bar": 0, "end_bar": 16}
-  ],
-  "loops": {
-    "drums": [
-      {"start_bar": 0, "bar_count": 8, "label": "Kick & Rim Intro", "energy": 0.25}
-    ],
-    "bass": [
-      {"start_bar": 16, "bar_count": 8, "label": "Funky Bass Riff", "energy": 0.70}
-    ],
-    "melody": [
-      {"start_bar": 32, "bar_count": 8, "label": "Bright Piano Chords", "energy": 0.80}
-    ],
-    "vocals": [
-      {"start_bar": 32, "bar_count": 16, "label": "Chorus: Main Hook", "lyrics_text": "exact sung lyrics here", "energy": 0.95}
-    ]
-  }
+    {"label": "intro", "start_bar": 0, "end_bar": 16, "lyrics_text": null},
+    {"label": "chorus", "start_bar": 16, "end_bar": 32, "lyrics_text": "exact sung hook here"},
+    {"label": "break", "start_bar": 32, "end_bar": 48, "lyrics_text": null},
+    {"label": "bridge", "start_bar": 48, "end_bar": 64, "lyrics_text": "bridge lyric here"},
+    {"label": "chorus", "start_bar": 64, "end_bar": 80, "lyrics_text": "exact sung hook here"}
+  ]
 }"""
 
 
@@ -296,37 +273,42 @@ def select_loops_with_openrouter(
         timeout_sec=cfg.timeout_sec,
     )
 
-    # 6. Ground, snap, validate, and score returned sections & loops on actual stems + beatgrid
-    sections = _parse_and_validate_sections(
+    # 6. Ground returned sections on the exact beatgrid and derive section-based samples for all active stems
+    sections, section_lyrics = _parse_and_validate_sections_with_lyrics(
         raw_sections=payload.get("sections"),
         beatgrid=beatgrid,
         downbeats=downbeats,
     )
 
+    use_ai_sections = bool(cfg.update_sections and sections)
+    effective_sections = sections if use_ai_sections else list(beatgrid.sections)
+    effective_lyrics = section_lyrics if use_ai_sections else {}
+
     effective_bg = BeatGrid(
         beat_times=beatgrid.beat_times,
         downbeat_indices=downbeats,
-        sections=sections if (cfg.update_sections and sections) else beatgrid.sections,
+        sections=effective_sections,
         avg_bpm=beatgrid.avg_bpm,
         bpm_std=beatgrid.bpm_std,
         is_variable_bpm=beatgrid.is_variable_bpm,
         tracker_backend=beatgrid.tracker_backend,
-        structure_backend=f"openrouter:{cfg.model}" if (cfg.update_sections and sections) else beatgrid.structure_backend,
+        structure_backend=f"openrouter:{cfg.model}" if use_ai_sections else beatgrid.structure_backend,
     )
 
-    loops, stem_counts = _ground_ai_loops(
-        raw_loops=payload.get("loops"),
-        loaded_stems=loaded_stems,
-        bar_db=bar_db,
-        bar_active=bar_active,
+    loops = extract_section_loops(
+        sections=effective_sections,
+        stem_audios=loaded_stems,
         beatgrid=effective_bg,
-        downbeats=downbeats,
-        clean_words=clean_words,
         track_id=track_id,
+        words=clean_words,
+        inst_config=inst_cfg,
+        vocal_config=voc_cfg,
+        section_lyrics=effective_lyrics,
         max_loops_per_stem=cfg.max_loops_per_stem,
-        inst_cfg=inst_cfg,
-        voc_cfg=voc_cfg,
     )
+    stem_counts = {st: 0 for st in STEM_TYPES}
+    for lp in loops:
+        stem_counts[lp.stem_type] = stem_counts.get(lp.stem_type, 0) + 1
 
     return AISelectionResult(
         loops=loops,
@@ -767,7 +749,7 @@ def _build_user_prompt(
     lines.append("")
     lines.append(
         "Listen carefully to the full attached audio, cross-reference timestamps with the Bar Map above, "
-        "and return ONLY the JSON object with `sections` and `loops` (`drums`, `bass`, `melody`, `vocals`)."
+        "and return ONLY the JSON object with `sections` (`label`, `start_bar`, `end_bar`, optional `lyrics_text`)."
     )
     return "\n".join(lines)
 
@@ -782,11 +764,20 @@ def _parse_and_validate_sections(
     beatgrid: BeatGrid,
     downbeats: list[int],
 ) -> list[Section]:
+    sections, _ = _parse_and_validate_sections_with_lyrics(raw_sections, beatgrid, downbeats)
+    return sections
+
+
+def _parse_and_validate_sections_with_lyrics(
+    raw_sections: Any,
+    beatgrid: BeatGrid,
+    downbeats: list[int],
+) -> tuple[list[Section], dict[int, str]]:
     n_bars = len(downbeats) - 1
     if not isinstance(raw_sections, list) or n_bars < 1:
-        return []
+        return [], {}
 
-    parsed: list[tuple[int, int, str]] = []
+    parsed: list[tuple[int, int, str, str | None]] = []
     for item in raw_sections:
         if not isinstance(item, dict):
             continue
@@ -801,16 +792,18 @@ def _parse_and_validate_sections(
             continue
         s_bar = max(0, min(n_bars - 1, s_bar))
         e_bar = max(s_bar + 1, min(n_bars, e_bar))
-        parsed.append((s_bar, e_bar, label))
+        raw_lyr = item.get("lyrics_text")
+        lyr = raw_lyr.strip() if isinstance(raw_lyr, str) and raw_lyr.strip() else None
+        parsed.append((s_bar, e_bar, label, lyr))
 
     if not parsed:
-        return []
+        return [], {}
 
     parsed.sort(key=lambda x: (x[0], x[1]))
 
     # Resolve overlaps cleanly and merge adjacent same-label sections
     cleaned: list[list[Any]] = []
-    for s_bar, e_bar, label in parsed:
+    for s_bar, e_bar, label, lyr in parsed:
         if cleaned:
             prev = cleaned[-1]
             if s_bar < prev[1]:
@@ -823,11 +816,13 @@ def _parse_and_validate_sections(
                 continue
             if prev[2] == label and s_bar <= prev[1] + 2:
                 prev[1] = max(prev[1], e_bar)
+                if lyr and not prev[3]:
+                    prev[3] = lyr
                 continue
-        cleaned.append([s_bar, e_bar, label])
+        cleaned.append([s_bar, e_bar, label, lyr])
 
     if not cleaned:
-        return []
+        return [], {}
 
     # Extend first/last section slightly if within 2 bars of track boundaries
     if cleaned[0][0] <= 2:
@@ -836,11 +831,13 @@ def _parse_and_validate_sections(
         cleaned[-1][1] = n_bars
 
     sections: list[Section] = []
-    for s_bar, e_bar, label in cleaned:
+    section_lyrics: dict[int, str] = {}
+    for s_bar, e_bar, label, lyr in cleaned:
         sb = downbeats[s_bar]
         eb = downbeats[e_bar]
         if eb <= sb:
             continue
+        sec_idx = len(sections)
         sections.append(
             Section(
                 label=label,
@@ -850,7 +847,9 @@ def _parse_and_validate_sections(
                 end_sec=round(beatgrid.beat_time(eb), 4),
             )
         )
-    return sections
+        if lyr:
+            section_lyrics[sec_idx] = lyr
+    return sections, section_lyrics
 
 
 def _coerce_bar_index(

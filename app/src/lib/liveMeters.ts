@@ -46,11 +46,13 @@ let latestPlayhead: PlayheadSnapshot = {
 };
 
 const latestColProgress: number[][] = Array.from({ length: 4 }, () => [0, 0, 0, 0]);
+const latestColProgressAtMs: number[][] = Array.from({ length: 4 }, () => [0, 0, 0, 0]);
 
 const clockListeners = new Set<(snap: ClockSnapshot) => void>();
 const playheadListeners = new Set<(snap: PlayheadSnapshot) => void>();
-const colProgressListeners: Set<(progress: number) => void>[][] = Array.from({ length: 4 }, () =>
-  Array.from({ length: 4 }, () => new Set())
+const colProgressListeners: Set<(progress: number, atMs: number) => void>[][] = Array.from(
+  { length: 4 },
+  () => Array.from({ length: 4 }, () => new Set())
 );
 
 // Track last pushed dB per source so idle meters do zero DOM writes
@@ -95,11 +97,12 @@ function flushFrame(frame: LiveMeterFrame) {
         colSources[di][si].set({ levels: [cDb] });
       }
       const prog = colProgs?.[si] ?? 0;
-      if (Math.abs(prog - latestColProgress[di][si]) > 0.002) {
+      if (Math.abs(prog - latestColProgress[di][si]) > 0.0001) {
         latestColProgress[di][si] = prog;
+        latestColProgressAtMs[di][si] = now;
         const subs = colProgressListeners[di][si];
         if (subs.size > 0) {
-          for (const cb of subs) cb(prog);
+          for (const cb of subs) cb(prog, now);
         }
       }
     }
@@ -217,10 +220,14 @@ export const liveMeters = {
 
   getColProgress: (deckIdx: number, colIdx: number): number =>
     latestColProgress[deckIdx]?.[colIdx] ?? 0,
+  getColProgressSample: (deckIdx: number, colIdx: number): { progress: number; atMs: number } => ({
+    progress: latestColProgress[deckIdx]?.[colIdx] ?? 0,
+    atMs: latestColProgressAtMs[deckIdx]?.[colIdx] ?? 0,
+  }),
   subscribeColProgress(
     deckIdx: number,
     colIdx: number,
-    cb: (progress: number) => void
+    cb: (progress: number, atMs: number) => void
   ): () => void {
     const set = colProgressListeners[deckIdx]?.[colIdx];
     if (!set) return () => {};

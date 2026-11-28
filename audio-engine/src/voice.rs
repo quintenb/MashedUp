@@ -167,6 +167,9 @@ impl StemVoice {
             self.stem_gains[si] = GainSmoother::new(target, sr, 6.0);
         }
         self.env_step = 1.0 / (0.006 * sr).max(32.0);
+        if self.active_slot.is_some() && !self.stopping {
+            self.env_gain = 0.0;
+        }
     }
 
     /// Load a decoded loop into `slot_idx` (`0..8`), returning any replaced buffers/grid for off-thread drop.
@@ -200,6 +203,18 @@ impl StemVoice {
         master_camelot: &str,
         auto_key_sync: bool,
     ) -> DroppedVoiceResources {
+        self.trigger_slot_with_mode(slot_idx, master_camelot, auto_key_sync, false)
+    }
+
+    /// Trigger `slot_idx` immediately, optionally bypassing time-stretch & pitch-shift (`native_playback`)
+    /// so Prep Editor auditioning plays at original speed & pitch.
+    pub fn trigger_slot_with_mode(
+        &mut self,
+        slot_idx: usize,
+        master_camelot: &str,
+        auto_key_sync: bool,
+        native_playback: bool,
+    ) -> DroppedVoiceResources {
         let mut dropped_bufs: [Option<Arc<StereoBuffer>>; 4] = [None, None, None, None];
         let mut dropped_grid: Option<Arc<BeatGridData>> = None;
 
@@ -229,23 +244,33 @@ impl StemVoice {
 
             if should_run {
                 if let Some(buf) = slot.stem_buffers[si].clone() {
-                    let decision = compute_key_sync(
-                        stem,
-                        slot.camelot_str(),
-                        master_camelot,
-                        auto_key_sync,
-                        slot.semitone_override,
-                    );
-                    let (old_b, old_g) = self.warpers[si].trigger_loop(
-                        buf,
-                        Arc::clone(&slot.beatgrid),
-                        slot.start_beat,
-                        slot.end_beat,
-                        slot.warp_mode,
-                        slot.pickup_ms,
-                        decision.total_semitones,
-                        decision.preserve_formants,
-                    );
+                    let (old_b, old_g) = if native_playback {
+                        self.warpers[si].trigger_loop_native(
+                            buf,
+                            Arc::clone(&slot.beatgrid),
+                            slot.start_beat,
+                            slot.end_beat,
+                            slot.pickup_ms,
+                        )
+                    } else {
+                        let decision = compute_key_sync(
+                            stem,
+                            slot.camelot_str(),
+                            master_camelot,
+                            auto_key_sync,
+                            slot.semitone_override,
+                        );
+                        self.warpers[si].trigger_loop(
+                            buf,
+                            Arc::clone(&slot.beatgrid),
+                            slot.start_beat,
+                            slot.end_beat,
+                            slot.warp_mode,
+                            slot.pickup_ms,
+                            decision.total_semitones,
+                            decision.preserve_formants,
+                        )
+                    };
                     dropped_bufs[si] = old_b;
                     if dropped_grid.is_none() {
                         dropped_grid = old_g;
@@ -318,9 +343,19 @@ impl StemVoice {
         }
     }
 
+    #[inline]
+    pub fn is_stopping(&self) -> bool {
+        self.stopping
+    }
+
     pub fn set_volume(&mut self, vol: f32) {
         self.volume = vol.clamp(0.0, 1.0);
         self.vol_smoother.set_target(self.effective_target_gain());
+    }
+
+    pub fn set_volume_immediate(&mut self, vol: f32) {
+        self.volume = vol.clamp(0.0, 1.0);
+        self.vol_smoother.set_immediate(self.effective_target_gain());
     }
 
     pub fn set_muted(&mut self, muted: bool) {

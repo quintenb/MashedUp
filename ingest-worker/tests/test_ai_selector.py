@@ -121,45 +121,21 @@ def test_select_loops_with_openrouter_grounds_snaps_and_filters_silent(
         return (
             {
                 "sections": [
-                    {"label": "intro", "start_bar": 0, "end_bar": 8},
-                    {"label": "chorus", "start_bar": 8, "end_bar": 16},
-                    {"label": "break", "start_bar": 16, "end_bar": 24},
-                    {"label": "drop", "start_bar": 24, "end_bar": 32},
+                    {"label": "intro", "start_bar": 0, "end_bar": 8, "lyrics_text": None},
+                    {
+                        "label": "chorus",
+                        "start_bar": 8,
+                        "end_bar": 16,
+                        "lyrics_text": "Feel the sun all night",
+                    },
+                    {"label": "break", "start_bar": 16, "end_bar": 24, "lyrics_text": None},
+                    {
+                        "label": "chorus",
+                        "start_bar": 24,
+                        "end_bar": 32,
+                        "lyrics_text": "Feel the sun all night",
+                    },
                 ],
-                "loops": {
-                    "drums": [
-                        {"start_bar": 0, "bar_count": 4, "label": "Kick Intro", "energy": 0.25},
-                        # Break bars 16..20 have silent drums -> must be rejected!
-                        {"start_bar": 18, "bar_count": 4, "label": "Silent Break Drums", "energy": 0.1},
-                        {"start_bar": 24, "bar_count": 8, "label": "Full Drop Groove · 8b", "energy": 0.95},
-                    ],
-                    "bass": [
-                        {"start_bar": 0, "bar_count": 4, "label": "Warm Sub Bass", "energy": 0.35},
-                        {"start_bar": 24, "bar_count": 8, "label": "Driving Drop Bass", "energy": 0.92},
-                    ],
-                    "melody": [
-                        {"start_bar": 0, "bar_count": 8, "label": "Warm Synth Pad", "energy": 0.40},
-                        {"start_bar": 24, "bar_count": 8, "label": "Peak Synth Hook", "energy": 0.95},
-                    ],
-                    "vocals": [
-                        # Bar 0..4 vocals are silent -> must be rejected!
-                        {"start_bar": 0, "bar_count": 4, "label": "Silent Intro Vocal", "energy": 0.1},
-                        {
-                            "start_bar": 8,
-                            "bar_count": 8,
-                            "label": "Chorus: Feel The Sun",
-                            "lyrics_text": "Feel the sun all night",
-                            "energy": 0.78,
-                        },
-                        {
-                            "start_bar": 24,
-                            "bar_count": 8,
-                            "label": "Drop Hook: Feel The Sun",
-                            "lyrics_text": "Feel the sun all night",
-                            "energy": 0.95,
-                        },
-                    ],
-                },
             },
             {"prompt_tokens": 1234, "completion_tokens": 256},
         )
@@ -184,27 +160,33 @@ def test_select_loops_with_openrouter_grounds_snaps_and_filters_silent(
     assert captured_request["audio_len"] > 100
     assert len(res.sections) == 4
     assert res.sections[0].label == "intro"
-    assert res.sections[3].label == "drop"
+    assert res.sections[3].label == "chorus"
 
     by_stem: dict[str, list[Any]] = {}
     for lp in res.loops:
         by_stem.setdefault(lp.stem_type, []).append(lp)
 
-    # Silent break drums & silent intro vocals should be rejected!
-    assert len(by_stem["drums"]) == 2
-    assert by_stem["drums"][0].label == "Kick Intro · 4b"
-    assert by_stem["drums"][1].label == "Full Drop Groove · 8b"  # No duplicate "· 8b · 8b"
-    assert by_stem["drums"][0].energy_score < by_stem["drums"][1].energy_score
+    # Drums & bass are silent during Break (bars 16..24), so only Intro, Chorus, Chorus 2 are active!
+    assert [lp.label for lp in by_stem["drums"]] == ["Intro", "Chorus", "Chorus 2"]
+    assert [lp.section_index for lp in by_stem["drums"]] == [0, 1, 3]
+    assert [lp.label for lp in by_stem["bass"]] == ["Intro", "Chorus", "Chorus 2"]
+    # Melody is active in all 4 sections
+    assert [lp.label for lp in by_stem["melody"]] == ["Intro", "Chorus", "Break", "Chorus 2"]
+    # Vocals are silent during Intro (bars 0..8), so Intro must be skipped!
+    assert "Intro" not in [lp.label for lp in by_stem["vocals"]]
+    assert "Chorus" in [lp.label for lp in by_stem["vocals"]]
+    assert "Chorus 2" in [lp.label for lp in by_stem["vocals"]]
+    assert any("Feel the sun" in (lp.lyrics_text or "") for lp in by_stem["vocals"])
 
-    # Every loop is snapped cleanly to 4-beat bars
+    # Every loop matches its exact section boundaries
     for lp in res.loops:
+        assert lp.section_index is not None
+        sec = res.sections[lp.section_index]
+        assert lp.start_beat == sec.start_beat
+        assert lp.end_beat == sec.end_beat
         assert (lp.end_beat - lp.start_beat) == lp.bar_count * 4
         assert 0.0 <= lp.energy_score <= 1.0
         assert 0.0 <= lp.seam_score <= 1.0
-
-    assert len(by_stem["vocals"]) == 2
-    assert all("Silent" not in lp.label for lp in by_stem["vocals"])
-    assert any("Feel the sun" in (lp.lyrics_text or "") for lp in by_stem["vocals"])
 
 
 def test_pipeline_and_reselect_with_openrouter_and_cli(
@@ -241,23 +223,12 @@ def test_pipeline_and_reselect_with_openrouter_and_cli(
         return (
             {
                 "sections": [
-                    {"label": "intro", "start_bar": 0, "end_bar": 8},
-                    {"label": "drop", "start_bar": 8, "end_bar": 32},
+                    {"label": "intro", "start_bar": 0, "end_bar": 8, "lyrics_text": None},
+                    {"label": "chorus", "start_bar": 8, "end_bar": 16, "lyrics_text": "Feel the sun all night"},
+                    {"label": "break", "start_bar": 16, "end_bar": 20, "lyrics_text": None},
+                    {"label": "bridge", "start_bar": 20, "end_bar": 24, "lyrics_text": None},
+                    {"label": "chorus", "start_bar": 24, "end_bar": 32, "lyrics_text": "Feel the sun all night"},
                 ],
-                "loops": {
-                    "drums": [{"start_bar": 0, "bar_count": 4, "label": "AI Kick Loop", "energy": 0.4}],
-                    "bass": [{"start_bar": 8, "bar_count": 4, "label": "AI Bassline", "energy": 0.8}],
-                    "melody": [{"start_bar": 8, "bar_count": 4, "label": "AI Synth Lead", "energy": 0.9}],
-                    "vocals": [
-                        {
-                            "start_bar": 8,
-                            "bar_count": 8,
-                            "label": "AI Vocal Hook",
-                            "lyrics_text": "Feel the sun all night",
-                            "energy": 0.85,
-                        }
-                    ],
-                },
             },
             {"prompt_tokens": 500, "completion_tokens": 120},
         )
@@ -277,14 +248,19 @@ def test_pipeline_and_reselect_with_openrouter_and_cli(
         precomputed_words=synthetic_track.words,
     )
     assert res.backend == "openrouter:google/gemini-2.5-flash"
-    assert res.loop_count == 4
-    assert res.sections_updated == 2
+    assert res.sections_updated == 5
+    assert res.loop_count >= 10
 
     with LibraryDB(db_path) as db:
         loops = db.get_loops(track_id)
-        labels = {lp.label for lp in loops}
-        assert "AI Kick Loop · 4b" in labels
-        assert "AI Vocal Hook · 8b" in labels
+        drum_labels = [lp.label for lp in loops if lp.stem_type == "drums"]
+        melody_labels = [lp.label for lp in loops if lp.stem_type == "melody"]
+        vocal_labels = [lp.label for lp in loops if lp.stem_type == "vocals"]
+        assert drum_labels == ["Intro", "Chorus", "Chorus 2"]
+        assert melody_labels == ["Intro", "Chorus", "Break", "Bridge", "Chorus 2"]
+        assert "Chorus" in vocal_labels and "Chorus 2" in vocal_labels
+        assert "Intro" not in vocal_labels
+        assert all(lp.section_index is not None for lp in loops)
 
     # CLI smoke test for `reselect --json`
     runner = CliRunner()
@@ -296,7 +272,7 @@ def test_pipeline_and_reselect_with_openrouter_and_cli(
     parsed = json.loads(cli_res.output)
     assert parsed["track_id"] == track_id
     assert parsed["backend"] == "openrouter:google/gemini-2.5-flash"
-    assert parsed["loop_count"] == 4
+    assert parsed["loop_count"] == res.loop_count
 
 
 def test_check_openrouter_connection_rejects_empty_key() -> None:

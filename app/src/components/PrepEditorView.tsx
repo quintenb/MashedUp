@@ -6,6 +6,7 @@ import {
   GripVertical,
   Headphones,
   Loader2,
+  LocateFixed,
   MoreHorizontal,
   Pause,
   Pin,
@@ -13,7 +14,6 @@ import {
   Play,
   Plus,
   RefreshCw,
-  Save,
   SkipBack,
   Sparkles,
   Square,
@@ -49,6 +49,27 @@ import {
 import { Toggle } from "@/components/ui/toggle";
 import { liveMeters } from "@/lib/liveMeters";
 import {
+  canDoubleBeatgrid,
+  canHalveBeatgrid,
+  doubleBeatgrid,
+  halveBeatgrid,
+  nudgeBeatgrid,
+  nudgeSectionsForBeatgrid,
+  remapLoopsForBeatgrid,
+  remapSectionsForBeatgrid,
+  shiftDownbeats,
+  shiftSectionsByBeats,
+} from "@/lib/beatgrid";
+import {
+  applySectionBoundaryDrag,
+  applySectionMoveDrag,
+  computeSectionBoundaries,
+  formatSectionDisplayLabels,
+  getSectionTimeBounds,
+  sectionsEqual,
+  type SectionBoundaryHandle,
+} from "@/lib/sections";
+import {
   getTrackAnalysisBucket,
   isTrackAnalyzed,
   partitionTracksByAnalysis,
@@ -62,6 +83,7 @@ import {
   isMultiStemSelection,
   type IngestJobDto,
   type LoopDto,
+  type SectionDto,
   type StemType,
   type StemWaveformsDto,
   type TrackDetailDto,
@@ -184,6 +206,26 @@ interface LoopEdgeDragState {
   endBeat: number;
 }
 
+interface SectionDragState {
+  kind: "boundary" | "move";
+  handleKey: string;
+  leftIdx: number | null;
+  rightIdx: number | null;
+  moveIdx: number | null;
+  origSections: SectionDto[];
+  draftSections: SectionDto[];
+  startClientX: number;
+  startPointerSec: number;
+  activeBeat: number;
+  activeSec: number;
+  activeEndBeat?: number;
+  activeEndSec?: number;
+  snapMode: "bar" | "beat";
+  activated: boolean;
+}
+
+const SECTION_MOVE_ACTIVATION_PX = 4;
+
 const CANVAS_HEIGHT = 220;
 const CANVAS_HEADER_H = 24;
 const LANE_HEIGHT = (CANVAS_HEIGHT - CANVAS_HEADER_H) / 4;
@@ -191,16 +233,79 @@ const MIN_ZOOM = 1;
 const MAX_ZOOM = 32;
 const ZOOM_PRESETS = [1, 2, 4, 8, 16, 32] as const;
 const HI_RES_WAVEFORM_BINS = 8192;
+const CENTER_PLAYHEAD_STORAGE_KEY = "mashedup.prepCenterPlayhead";
+
+function readInitialCenterPlayhead(): boolean {
+  try {
+    return window.localStorage.getItem(CENTER_PLAYHEAD_STORAGE_KEY) === "true";
+  } catch {
+    return false;
+  }
+}
 
 function clampZoom(z: number): number {
   if (!Number.isFinite(z)) return MIN_ZOOM;
   return Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, z));
 }
 
-function clampViewStart(startSec: number, zoom: number, durSec: number): number {
+function clampViewStart(
+  startSec: number,
+  zoom: number,
+  durSec: number,
+  allowCenterOverscroll = false
+): number {
   if (zoom <= 1.0001 || durSec <= 0) return 0;
-  const maxStart = Math.max(0, durSec - durSec / zoom);
-  return Math.max(0, Math.min(maxStart, Number.isFinite(startSec) ? startSec : 0));
+  const visDur = durSec / zoom;
+  const minStart = allowCenterOverscroll ? -visDur * 0.5 : 0;
+  const maxStart = allowCenterOverscroll
+    ? durSec - visDur * 0.5
+    : Math.max(0, durSec - visDur);
+  const safe = Number.isFinite(startSec) ? startSec : 0;
+  return Math.max(minStart, Math.min(maxStart, safe));
+}
+
+function computeHandleLayout(
+  sSec: number,
+  eSec: number,
+  vStart: number,
+  vDur: number,
+  width: number,
+  activeEdge: "start" | "end" | null
+) {
+  const leftPx = ((sSec - vStart) / vDur) * width;
+  const rightPx = ((eSec - vStart) / vDur) * width;
+  const widthPx = Math.max(2, rightPx - leftPx);
+  const innerReach = Math.min(6, Math.floor(widthPx / 2));
+  const outerReach = 10;
+
+  const showLeftHandle =
+    activeEdge === "start" || (leftPx >= -outerReach && leftPx <= width + outerReach);
+  const showRightHandle =
+    activeEdge === "end" || (rightPx >= -outerReach && rightPx <= width + outerReach);
+
+  const leftHitStart = Math.max(0, Math.min(width - 8, leftPx - outerReach));
+  const leftHitEnd = Math.min(width, Math.max(leftHitStart + 8, leftPx + innerReach));
+  const leftHandleW = Math.max(8, leftHitEnd - leftHitStart);
+
+  const rightHitEnd = Math.max(8, Math.min(width, rightPx + outerReach));
+  const rightHitStart = Math.max(
+    showLeftHandle ? leftHitEnd : 0,
+    Math.min(rightPx - innerReach, rightHitEnd - 8)
+  );
+  const rightHandleW = Math.max(8, rightHitEnd - rightHitStart);
+
+  return {
+    leftPx,
+    rightPx,
+    showLeftHandle,
+    showRightHandle,
+    leftHitStart,
+    leftHandleW,
+    leftVisualOffset: Math.max(0, Math.min(leftHandleW, leftPx - leftHitStart)),
+    rightHitStart,
+    rightHandleW,
+    rightVisualOffset: Math.max(0, Math.min(rightHandleW, rightPx - rightHitStart)),
+  };
 }
 
 function formatZoomLabel(zoom: number): string {
@@ -306,10 +411,12 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
     const [canvasWidth, setCanvasWidth] = useState(1000);
     const [zoomLevel, setZoomLevel] = useState(1);
     const [viewStartSec, setViewStartSec] = useState(0);
-    const [gridOffsetMs, setGridOffsetMs] = useState(0);
+    const [centerPlayhead, setCenterPlayhead] = useState<boolean>(readInitialCenterPlayhead);
+    const [gridNudgeBadgeMs, setGridNudgeBadgeMs] = useState<number | null>(null);
     const [syncingDjay, setSyncingDjay] = useState(false);
     const [reselectingAi, setReselectingAi] = useState(false);
     const [edgeDrag, setEdgeDrag] = useState<LoopEdgeDragState | null>(null);
+    const [sectionDrag, setSectionDrag] = useState<SectionDragState | null>(null);
     const [slotDrag, setSlotDrag] = useState<SlotDragState | null>(null);
     const cleanupSlotDragRef = useRef<(() => void) | null>(null);
     const lastSlotDragEndAtRef = useRef(0);
@@ -332,18 +439,51 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
     const hoverLabelRef = useRef<HTMLDivElement | null>(null);
     const minimapTrackRef = useRef<HTMLDivElement | null>(null);
     const minimapPlayheadRef = useRef<HTMLDivElement | null>(null);
+    const minimapThumbRef = useRef<HTMLDivElement | null>(null);
+    const minimapStartLabelRef = useRef<HTMLSpanElement | null>(null);
+    const minimapEndLabelRef = useRef<HTMLSpanElement | null>(null);
+    const leftHandleRef = useRef<HTMLDivElement | null>(null);
+    const rightHandleRef = useRef<HTMLDivElement | null>(null);
+    const sectionOverlayRef = useRef<HTMLDivElement | null>(null);
     const timeReadoutRef = useRef<HTMLSpanElement | null>(null);
     const beatReadoutRef = useRef<HTMLSpanElement | null>(null);
     const sectionReadoutRef = useRef<HTMLSpanElement | null>(null);
+    const renderTimelineRef = useRef<((vStart: number, skipStaticCache?: boolean) => void) | null>(
+      null
+    );
+    const selectionBoundsRef = useRef<{
+      sSec: number;
+      eSec: number;
+      activeEdge: "start" | "end" | null;
+    } | null>(null);
 
     const detailReqRef = useRef(0);
     const waveformReqRef = useRef(0);
     const auditionReqRef = useRef(0);
     const trackReqRef = useRef(0);
     const labelSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+    const detailRef = useRef<TrackDetailDto | null>(detail);
+    detailRef.current = detail;
+    const cuePreviewLoopIdRef = useRef<string | null>(cuePreviewLoopId);
+    cuePreviewLoopIdRef.current = cuePreviewLoopId;
+    const beatgridSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+    const gridBadgeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+    const gridNudgeAccumRef = useRef(0);
+    const nudgeRepeatDelayRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+    const nudgeRepeatIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
+    const pendingBeatgridRef = useRef<{
+      trackId: string;
+      beatTimes: number[];
+      downbeatIndices: number[];
+      sections: SectionDto[];
+      affectsAudio: boolean;
+    } | null>(null);
+    const beatgridSaveChainRef = useRef<Promise<void>>(Promise.resolve());
+    const beatgridReqGenRef = useRef(0);
     const lastPlaybackModeRef = useRef<"track" | "loop">("track");
     const isScrubbingRef = useRef(false);
     const edgeDragRef = useRef<LoopEdgeDragState | null>(null);
+    const sectionDragRef = useRef<SectionDragState | null>(null);
     const minimapDragRef = useRef<{ offsetSec: number } | null>(null);
     const lastSeekSentAtRef = useRef(0);
     const seekGuardUntilRef = useRef(0);
@@ -355,6 +495,11 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
     const zoomLevelRef = useRef(1);
     const viewStartRef = useRef(0);
     const trackDurationRef = useRef(1);
+    const canvasWidthRef = useRef(1000);
+    canvasWidthRef.current = canvasWidth;
+    const centerPlayheadRef = useRef(centerPlayhead);
+    centerPlayheadRef.current = centerPlayhead;
+    const activeAuditionLoopRef = useRef<LoopDto | null>(null);
     const lastPointerClientXRef = useRef<number | null>(null);
     const gestureActiveRef = useRef(false);
     const hiResRequestedTracksRef = useRef<Set<string>>(new Set());
@@ -375,39 +520,186 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
       1
     );
     const visibleDurationSec = trackDurationSec / zoomLevel;
-    const clampedViewStartSec = clampViewStart(viewStartSec, zoomLevel, trackDurationSec);
+    const clampedViewStartSec = clampViewStart(
+      viewStartRef.current,
+      zoomLevel,
+      trackDurationSec,
+      centerPlayhead
+    );
     trackDurationRef.current = trackDurationSec;
     zoomLevelRef.current = zoomLevel;
     viewStartRef.current = clampedViewStartSec;
+    void viewStartSec;
 
-    const setViewport = useCallback((rawZoom: number, rawStartSec: number) => {
-      const dur = trackDurationRef.current;
-      const clampedZ = clampZoom(rawZoom);
-      const normalizedZ = clampedZ < 1.005 ? 1 : clampedZ;
-      const clampedS = clampViewStart(rawStartSec, normalizedZ, dur);
-      zoomLevelRef.current = normalizedZ;
-      viewStartRef.current = clampedS;
-      setZoomLevel(normalizedZ);
-      setViewStartSec(clampedS);
+    const setCenterPlayheadPersisted = useCallback((next: boolean) => {
+      centerPlayheadRef.current = next;
+      setCenterPlayhead(next);
+      try {
+        window.localStorage.setItem(CENTER_PLAYHEAD_STORAGE_KEY, String(next));
+      } catch {
+        // Ignore storage errors
+      }
     }, []);
+
+    const setViewport = useCallback(
+      (rawZoom: number, rawStartSec: number, allowOverscroll?: boolean) => {
+        const dur = trackDurationRef.current;
+        const clampedZ = clampZoom(rawZoom);
+        const normalizedZ = clampedZ < 1.005 ? 1 : clampedZ;
+        const overscroll = allowOverscroll ?? centerPlayheadRef.current;
+        const clampedS = clampViewStart(rawStartSec, normalizedZ, dur, overscroll);
+        zoomLevelRef.current = normalizedZ;
+        viewStartRef.current = clampedS;
+        setZoomLevel(normalizedZ);
+        setViewStartSec(clampedS);
+      },
+      []
+    );
+
+    const handleToggleCenterPlayhead = useCallback(
+      (pressed: boolean) => {
+        setCenterPlayheadPersisted(pressed);
+        const z = zoomLevelRef.current;
+        if (z <= 1.005) return;
+        if (pressed) {
+          const activeSec = activeAuditionLoopRef.current
+            ? lastLoopSecRef.current
+            : lastTrackSecRef.current;
+          const vDur = trackDurationRef.current / z;
+          setViewport(z, activeSec - vDur * 0.5, true);
+        } else {
+          setViewport(z, viewStartRef.current, false);
+        }
+      },
+      [setCenterPlayheadPersisted, setViewport]
+    );
 
     const zoomAroundFraction = useCallback(
       (rawNextZoom: number, anchorFrac: number, anchorSecOverride?: number) => {
         const dur = trackDurationRef.current;
         const curZoom = zoomLevelRef.current;
         const curStart = viewStartRef.current;
+        const nextZoom = clampZoom(rawNextZoom);
+        const normalizedZoom = nextZoom < 1.005 ? 1 : nextZoom;
+        const nextVisibleDur = dur / normalizedZoom;
+        if (centerPlayheadRef.current && normalizedZoom > 1.005) {
+          const activeSec = activeAuditionLoopRef.current
+            ? lastLoopSecRef.current
+            : lastTrackSecRef.current;
+          setViewport(normalizedZoom, activeSec - nextVisibleDur * 0.5, true);
+          return;
+        }
         const clampedFrac = Math.max(0, Math.min(1, anchorFrac));
         const anchorSec =
           anchorSecOverride !== undefined
             ? anchorSecOverride
             : curStart + clampedFrac * (dur / curZoom);
-        const nextZoom = clampZoom(rawNextZoom);
-        const normalizedZoom = nextZoom < 1.005 ? 1 : nextZoom;
-        const nextVisibleDur = dur / normalizedZoom;
         const nextStart = anchorSec - clampedFrac * nextVisibleDur;
-        setViewport(normalizedZoom, nextStart);
+        setViewport(normalizedZoom, nextStart, false);
       },
       [setViewport]
+    );
+
+    const positionSelectionHandlesDom = useCallback((vStart: number) => {
+      const bounds = selectionBoundsRef.current;
+      const leftEl = leftHandleRef.current;
+      const rightEl = rightHandleRef.current;
+      if (!bounds || (!leftEl && !rightEl)) return;
+      const dur = trackDurationRef.current;
+      const vDur = dur / zoomLevelRef.current;
+      const width = canvasRef.current?.clientWidth || canvasWidthRef.current || 1000;
+      const layout = computeHandleLayout(
+        bounds.sSec,
+        bounds.eSec,
+        vStart,
+        vDur,
+        width,
+        bounds.activeEdge
+      );
+      if (leftEl) {
+        leftEl.style.display = layout.showLeftHandle ? "" : "none";
+        leftEl.style.left = `${layout.leftHitStart}px`;
+        leftEl.style.width = `${layout.leftHandleW}px`;
+        leftEl.style.setProperty("--handle-offset", `${layout.leftVisualOffset}px`);
+      }
+      if (rightEl) {
+        rightEl.style.display = layout.showRightHandle ? "" : "none";
+        rightEl.style.left = `${layout.rightHitStart}px`;
+        rightEl.style.width = `${layout.rightHandleW}px`;
+        rightEl.style.setProperty("--handle-offset", `${layout.rightVisualOffset}px`);
+      }
+    }, []);
+
+    const positionSectionHandlesDom = useCallback((vStart: number) => {
+      const overlay = sectionOverlayRef.current;
+      if (!overlay) return;
+      const dur = trackDurationRef.current;
+      const vDur = dur / zoomLevelRef.current;
+      const width = canvasRef.current?.clientWidth || canvasWidthRef.current || 1000;
+      if (vDur <= 0 || width <= 0) return;
+
+      overlay.querySelectorAll<HTMLElement>("[data-section-bar]").forEach((el) => {
+        const sSec = Number(el.dataset.startSec);
+        const eSec = Number(el.dataset.endSec);
+        if (!Number.isFinite(sSec) || !Number.isFinite(eSec)) return;
+        const rawX0 = ((sSec - vStart) / vDur) * width;
+        const rawX1 = ((eSec - vStart) / vDur) * width;
+        if (rawX1 <= 0 || rawX0 >= width) {
+          el.style.display = "none";
+        } else {
+          const drawX0 = Math.max(0, rawX0);
+          const drawX1 = Math.min(width, rawX1);
+          el.style.display = "";
+          el.style.left = `${drawX0}px`;
+          el.style.width = `${Math.max(1, drawX1 - drawX0)}px`;
+        }
+      });
+
+      overlay.querySelectorAll<HTMLElement>("[data-section-boundary]").forEach((el) => {
+        const bSec = Number(el.dataset.boundarySec);
+        if (!Number.isFinite(bSec)) return;
+        const x = ((bSec - vStart) / vDur) * width;
+        if (x < -10 || x > width + 10) {
+          el.style.display = "none";
+        } else {
+          const hitW = Number(el.dataset.hitWidth) || 14;
+          const left = Math.max(0, Math.min(width - hitW, x - hitW / 2));
+          el.style.display = "";
+          el.style.left = `${left}px`;
+          el.style.width = `${hitW}px`;
+          el.style.setProperty("--handle-offset", `${Math.max(0, Math.min(hitW, x - left))}px`);
+        }
+      });
+    }, []);
+
+    const applyScrollViewportDom = useCallback(
+      (rawStartSec: number) => {
+        const dur = trackDurationRef.current;
+        const z = zoomLevelRef.current;
+        if (z <= 1.005 || dur <= 0) return;
+        const nextStart = clampViewStart(rawStartSec, z, dur, centerPlayheadRef.current);
+        if (Math.abs(nextStart - viewStartRef.current) < 1e-6) return;
+        viewStartRef.current = nextStart;
+        renderTimelineRef.current?.(nextStart, true);
+
+        const vDur = dur / z;
+        if (minimapThumbRef.current) {
+          minimapThumbRef.current.style.left = `${(nextStart / dur) * 100}%`;
+          minimapThumbRef.current.style.width = `${(vDur / dur) * 100}%`;
+        }
+        if (minimapStartLabelRef.current) {
+          minimapStartLabelRef.current.textContent = formatTrackTime(Math.max(0, nextStart), true);
+        }
+        if (minimapEndLabelRef.current) {
+          minimapEndLabelRef.current.textContent = formatTrackTime(
+            Math.min(dur, Math.max(0, nextStart + vDur)),
+            true
+          );
+        }
+        positionSelectionHandlesDom(nextStart);
+        positionSectionHandlesDom(nextStart);
+      },
+      [positionSelectionHandlesDom, positionSectionHandlesDom]
     );
 
     const positionPlayheadEl = useCallback((el: HTMLDivElement | null, sec: number) => {
@@ -440,6 +732,7 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
           : null,
       [detail, cuePreviewLoopId]
     );
+    activeAuditionLoopRef.current = activeAuditionLoop;
 
     // Sync local label input draft & waveform stem checkboxes whenever the selected loop changes
     const selectedLoopActiveStemsKey = selectedLoop
@@ -474,6 +767,7 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
         try {
           const d = await api.getTrackDetail(id);
           if (detailReqRef.current !== reqId) return null;
+          detailRef.current = d;
           cacheSetBounded(detailCache, id, d);
           setDetail(d);
           setSelectedLoopId((prev) =>
@@ -501,12 +795,14 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
       // 1. Instant frame-0 hydration from client cache if available
       const cachedDetail = detailCache.get(activeTrackId);
       if (cachedDetail) {
+        detailRef.current = cachedDetail;
         setDetail(cachedDetail);
         setSelectedLoopId((prev) =>
           cachedDetail.loops.some((l) => l.id === prev) ? prev : cachedDetail.loops[0]?.id ?? null
         );
       }
-      setGridOffsetMs(0);
+      gridNudgeAccumRef.current = 0;
+      setGridNudgeBadgeMs(null);
 
       // 2. Refresh latest SQLite detail in background (fast < 1ms async)
       void refreshDetailOnly(activeTrackId);
@@ -551,6 +847,8 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
     useEffect(() => {
       setLocalPlayheadSec(0);
       setScrubSec(null);
+      sectionDragRef.current = null;
+      setSectionDrag(null);
       setViewport(1, 0);
       lastTrackSecRef.current = 0;
       lastLoopSecRef.current = 0;
@@ -648,7 +946,10 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
         if (rect.width <= 0) return;
         const visibleDur = trackDurationRef.current / zoomLevelRef.current;
         const deltaSec = (deltaPx / rect.width) * visibleDur;
-        setViewport(zoomLevelRef.current, viewStartRef.current + deltaSec);
+        if (centerPlayheadRef.current) {
+          setCenterPlayheadPersisted(false);
+        }
+        setViewport(zoomLevelRef.current, viewStartRef.current + deltaSec, false);
       };
 
       const onGestureStart = (raw: Event) => {
@@ -731,12 +1032,25 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
         el.removeEventListener("touchend", onTouchEnd);
         el.removeEventListener("touchcancel", onTouchEnd);
       };
-    }, [hasTimeline, setViewport, zoomAroundFraction]);
+    }, [hasTimeline, setViewport, zoomAroundFraction, setCenterPlayheadPersisted]);
 
-    // Pause whole-track preview when leaving the Prep Editor view
+    // Pause whole-track preview and flush any pending beatgrid edit when leaving the Prep Editor view
     useEffect(() => {
       return () => {
         if (labelSaveTimerRef.current) clearTimeout(labelSaveTimerRef.current);
+        if (beatgridSaveTimerRef.current) clearTimeout(beatgridSaveTimerRef.current);
+        if (gridBadgeTimerRef.current) clearTimeout(gridBadgeTimerRef.current);
+        if (nudgeRepeatDelayRef.current) clearTimeout(nudgeRepeatDelayRef.current);
+        if (nudgeRepeatIntervalRef.current) clearInterval(nudgeRepeatIntervalRef.current);
+        const pending = pendingBeatgridRef.current;
+        if (pending) {
+          pendingBeatgridRef.current = null;
+          void api
+            .updateBeatgrid(pending.trackId, pending.beatTimes, pending.downbeatIndices, {
+              sections: pending.sections,
+            })
+            .catch(() => {});
+        }
         void api.pauseTrackPreview().catch(() => {});
       };
     }, []);
@@ -767,13 +1081,23 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
             beatReadoutRef.current.textContent = bIdx >= 0 ? `b${bIdx}` : "";
           }
           if (sectionReadoutRef.current) {
-            const activeSecObj = detail.sections.find((s) => {
-              const sSec = s.start_sec || detail.beat_times[s.start_beat] || 0;
-              const eSec = s.end_sec || detail.beat_times[s.end_beat] || trackDurationSec;
+            const sectionsSource = sectionDragRef.current?.activated
+              ? sectionDragRef.current.draftSections
+              : detail.sections;
+            const displayLabels = formatSectionDisplayLabels(sectionsSource);
+            const activeSecIdx = sectionsSource.findIndex((s) => {
+              const { startSec: sSec, endSec: eSec } = getSectionTimeBounds(
+                s,
+                detail.beat_times,
+                trackDurationSec
+              );
               return sec >= sSec && sec <= eSec;
             });
-            if (activeSecObj) {
-              sectionReadoutRef.current.textContent = activeSecObj.label.toUpperCase();
+            if (activeSecIdx >= 0) {
+              const activeSecObj = sectionsSource[activeSecIdx];
+              sectionReadoutRef.current.textContent = (
+                displayLabels[activeSecIdx] ?? activeSecObj.label
+              ).toUpperCase();
               sectionReadoutRef.current.style.background =
                 SECTION_COLORS[activeSecObj.label.toLowerCase()] ?? "#334155";
               sectionReadoutRef.current.style.display = "inline-flex";
@@ -850,6 +1174,10 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
         if (isTrackLoadedForActive && performance.now() >= seekGuardUntilRef.current) {
           trackAnchorRef.current = { sec: next.track_preview_position_sec, atMs: next.atMs };
           if (!isScrubbingRef.current && !isTrackPlaying) {
+            if (centerPlayheadRef.current && zoomLevelRef.current > 1.005 && !activeAuditionLoopRef.current) {
+              const vDur = trackDurationRef.current / zoomLevelRef.current;
+              applyScrollViewportDom(next.track_preview_position_sec - vDur * 0.5);
+            }
             applyTrackPosition(next.track_preview_position_sec);
           }
         }
@@ -869,21 +1197,22 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
           const dt = Math.min(0.12, Math.max(0, (now - trackAnchorRef.current.atMs) / 1000));
           const pred = Math.min(trackDurationSec, trackAnchorRef.current.sec + dt);
           if (zoomLevelRef.current > 1.005) {
-            const vStart = viewStartRef.current;
             const vDur = trackDurationSec / zoomLevelRef.current;
-            const vEnd = vStart + vDur;
-            const prevSec = lastTrackSecRef.current;
-            if (prevSec >= vStart - 0.15 && prevSec <= vEnd + 0.15 && pred > vEnd) {
-              setViewport(zoomLevelRef.current, pred - vDur * 0.15);
+            if (centerPlayheadRef.current && !edgeDragRef.current && !sectionDragRef.current) {
+              applyScrollViewportDom(pred - vDur * 0.5);
+            } else {
+              const vStart = viewStartRef.current;
+              const vEnd = vStart + vDur;
+              const prevSec = lastTrackSecRef.current;
+              if (prevSec >= vStart - 0.15 && prevSec <= vEnd + 0.15 && pred > vEnd) {
+                setViewport(zoomLevelRef.current, pred - vDur * 0.15, false);
+              }
             }
           }
           applyTrackPosition(pred);
         }
         if (activeAuditionLoop && detail) {
           const dt = Math.min(0.12, Math.max(0, (now - loopAnchorRef.current.atMs) / 1000));
-          const srcBpm =
-            detail.track.avg_bpm && detail.track.avg_bpm > 20 ? detail.track.avg_bpm : masterBpm;
-          const speed = masterBpm / srcBpm;
           const loopStart = Math.max(
             0,
             (detail.beat_times[activeAuditionLoop.start_beat] ?? 0) -
@@ -891,9 +1220,19 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
           );
           const loopEnd = detail.beat_times[activeAuditionLoop.end_beat] ?? trackDurationSec;
           const span = Math.max(0.05, loopEnd - loopStart);
-          let pred = loopAnchorRef.current.sec + dt * speed;
+          let pred = loopAnchorRef.current.sec + dt;
           if (pred > loopEnd) {
             pred = loopStart + ((pred - loopStart) % span);
+          }
+          if (
+            centerPlayheadRef.current &&
+            zoomLevelRef.current > 1.005 &&
+            !isTrackPlaying &&
+            !edgeDragRef.current &&
+            !sectionDragRef.current
+          ) {
+            const vDur = trackDurationSec / zoomLevelRef.current;
+            applyScrollViewportDom(pred - vDur * 0.5);
           }
           applyLoopPosition(pred);
         }
@@ -903,6 +1242,9 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
       return () => {
         unsub();
         cancelAnimationFrame(rafId);
+        if (centerPlayheadRef.current && zoomLevelRef.current > 1.005) {
+          setViewStartSec(viewStartRef.current);
+        }
       };
     }, [
       isTrackLoadedForActive,
@@ -917,6 +1259,7 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
       paintReadoutDom,
       positionPlayheadEl,
       setViewport,
+      applyScrollViewportDom,
     ]);
 
     const handleReanalyzeTrack = async () => {
@@ -987,7 +1330,8 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
       trackAnchorRef.current = { sec: 0, atMs: now };
       lastTrackSecRef.current = 0;
       if (zoomLevelRef.current > 1.005) {
-        setViewport(zoomLevelRef.current, 0);
+        const vDur = trackDurationRef.current / zoomLevelRef.current;
+        setViewport(zoomLevelRef.current, centerPlayheadRef.current ? -vDur * 0.5 : 0);
       }
       positionPlayheadEl(trackPlayheadRef.current, 0);
       if (minimapPlayheadRef.current) {
@@ -1026,18 +1370,26 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
           liveMeters.setCuePlayheadPosition(startSec);
           loopAnchorRef.current = { sec: startSec, atMs: now };
           lastLoopSecRef.current = startSec;
+          if (centerPlayheadRef.current && zoomLevelRef.current > 1.005) {
+            const vDur = trackDurationRef.current / zoomLevelRef.current;
+            setViewport(zoomLevelRef.current, startSec - vDur * 0.5, true);
+          }
           positionPlayheadEl(loopPlayheadRef.current, startSec);
           paintReadoutDom(startSec);
         }
 
         try {
-          await api.startCuePreview(loopId, true);
+          await api.startCuePreview(loopId, true, false);
           if (auditionReqRef.current === reqId && startSec !== undefined) {
             const now = performance.now();
             loopSeekGuardUntilRef.current = now + 80;
             liveMeters.setCuePlayheadPosition(startSec);
             loopAnchorRef.current = { sec: startSec, atMs: now };
             lastLoopSecRef.current = startSec;
+            if (centerPlayheadRef.current && zoomLevelRef.current > 1.005) {
+              const vDur = trackDurationRef.current / zoomLevelRef.current;
+              setViewport(zoomLevelRef.current, startSec - vDur * 0.5, true);
+            }
             positionPlayheadEl(loopPlayheadRef.current, startSec);
             paintReadoutDom(startSec);
           }
@@ -1049,18 +1401,22 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
           }
         }
       },
-      [detail, paintReadoutDom, positionPlayheadEl, onNotify]
+      [detail, paintReadoutDom, positionPlayheadEl, setViewport, onNotify]
     );
 
     const stopAudition = useCallback(async () => {
       auditionReqRef.current += 1;
       setPendingAuditionId(null);
+      if (centerPlayheadRef.current && zoomLevelRef.current > 1.005) {
+        const vDur = trackDurationRef.current / zoomLevelRef.current;
+        setViewport(zoomLevelRef.current, lastTrackSecRef.current - vDur * 0.5, true);
+      }
       try {
         await api.stopCuePreview();
       } catch (e) {
         onNotify(`Failed to stop audition: ${String(e)}`);
       }
-    }, [onNotify]);
+    }, [onNotify, setViewport]);
 
     const handleSelectLoop = useCallback(
       (loopId: string) => {
@@ -1077,13 +1433,19 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
     );
 
     // Spacebar toggles whole-track play/pause or active loop audition (when not typing in a control);
-    // Escape cancels an active loop-edge resize drag; Cmd/Ctrl + (=/-/0) zooms the timeline.
+    // Escape cancels an active loop-edge or section drag; Cmd/Ctrl + (=/-/0) zooms the timeline.
     useEffect(() => {
       const onKeyDown = (e: KeyboardEvent) => {
-        if (e.key === "Escape" && edgeDragRef.current) {
+        if (e.key === "Escape" && (edgeDragRef.current || sectionDragRef.current)) {
           e.preventDefault();
-          edgeDragRef.current = null;
-          setEdgeDrag(null);
+          if (edgeDragRef.current) {
+            edgeDragRef.current = null;
+            setEdgeDrag(null);
+          }
+          if (sectionDragRef.current) {
+            sectionDragRef.current = null;
+            setSectionDrag(null);
+          }
           return;
         }
         const target = e.target as HTMLElement | null;
@@ -1163,7 +1525,13 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
     const paintHoverDom = (sec: number | null) => {
       const marker = hoverMarkerRef.current;
       if (!marker) return;
-      if (sec === null || isScrubbingRef.current || edgeDragRef.current || !detail) {
+      if (
+        sec === null ||
+        isScrubbingRef.current ||
+        edgeDragRef.current ||
+        sectionDragRef.current?.activated ||
+        !detail
+      ) {
         marker.style.display = "none";
         return;
       }
@@ -1190,8 +1558,46 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
       }
     };
 
+    const seekTrackToSec = (sec: number) => {
+      if (!detail) return;
+      if (cuePreviewLoopId || pendingAuditionId) {
+        void stopAudition();
+      }
+      const now = performance.now();
+      lastPlaybackModeRef.current = "track";
+      seekGuardUntilRef.current = now + 100;
+      liveMeters.setTrackPlayheadPosition(sec);
+      setLocalPlayheadSec(sec);
+      trackAnchorRef.current = { sec, atMs: now };
+      lastTrackSecRef.current = sec;
+      if (centerPlayheadRef.current && zoomLevelRef.current > 1.005) {
+        const vDur = trackDurationRef.current / zoomLevelRef.current;
+        setViewport(zoomLevelRef.current, sec - vDur * 0.5, true);
+      }
+      positionPlayheadEl(trackPlayheadRef.current, sec);
+      if (minimapPlayheadRef.current) {
+        minimapPlayheadRef.current.style.left = `${Math.max(
+          0,
+          Math.min(100, (sec / trackDurationSec) * 100)
+        )}%`;
+      }
+      paintReadoutDom(sec);
+      void api.seekTrackPreview(detail.track.id, sec, activeStemsRef.current).catch((err) => {
+        onNotify(`Seek failed: ${String(err)}`);
+      });
+    };
+
     const handleWaveformPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
-      if (!detail || !waveforms || e.button !== 0 || !e.isPrimary || edgeDragRef.current) return;
+      if (
+        !detail ||
+        !waveforms ||
+        e.button !== 0 ||
+        !e.isPrimary ||
+        edgeDragRef.current ||
+        sectionDragRef.current
+      ) {
+        return;
+      }
       lastPointerClientXRef.current = e.clientX;
       e.currentTarget.setPointerCapture(e.pointerId);
       if (cuePreviewLoopId || pendingAuditionId) {
@@ -1223,7 +1629,7 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
     };
 
     const handleWaveformPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
-      if (!detail || !waveforms || edgeDragRef.current) return;
+      if (!detail || !waveforms || edgeDragRef.current || sectionDragRef.current) return;
       lastPointerClientXRef.current = e.clientX;
       const sec = clientXToSec(e.clientX);
       if (!isScrubbingRef.current) {
@@ -1265,6 +1671,10 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
       setLocalPlayheadSec(sec);
       trackAnchorRef.current = { sec, atMs: now };
       lastTrackSecRef.current = sec;
+      if (centerPlayheadRef.current && zoomLevelRef.current > 1.005) {
+        const vDur = trackDurationRef.current / zoomLevelRef.current;
+        setViewport(zoomLevelRef.current, sec - vDur * 0.5, true);
+      }
       positionPlayheadEl(trackPlayheadRef.current, sec);
       if (minimapPlayheadRef.current) {
         minimapPlayheadRef.current.style.left = `${Math.max(
@@ -1278,277 +1688,397 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
       });
     };
 
-    // Render 4-stem waveform (cached to offscreen bitmap!) + sections + beatgrid + selected loop highlight
+    // Render 4-stem waveform (cached to offscreen bitmap when static, direct 60fps draw when scrolling!)
+    // + sections + beatgrid + selected loop highlight
     useEffect(() => {
-      const canvas = canvasRef.current;
-      if (!canvas || !detail || !waveforms) return;
-      const ctx = canvas.getContext("2d");
-      if (!ctx) return;
-
-      const dpr = window.devicePixelRatio || 1;
-      const width = canvas.clientWidth || canvasWidth || 1000;
-      const height = CANVAS_HEIGHT;
-      const pxW = Math.round(width * dpr);
-      const pxH = Math.round(height * dpr);
-
-      if (canvas.width !== pxW || canvas.height !== pxH) {
-        canvas.width = pxW;
-        canvas.height = pxH;
+      if (!detail || !waveforms) {
+        renderTimelineRef.current = null;
+        return;
       }
 
-      const dur = trackDurationSec;
-      const vStart = clampedViewStartSec;
-      const vDur = visibleDurationSec;
-      const vEnd = vStart + vDur;
-
-      // Build or reuse the cached offscreen static 4-stem waveform bitmap for the current viewport!
       const activeStemSet = new Set<StemType>(activeStems);
-      let layer = staticLayerRef.current;
-      if (
-        !layer ||
-        layer.waveforms !== waveforms ||
-        layer.width !== width ||
-        layer.dpr !== dpr ||
-        layer.zoomLevel !== zoomLevel ||
-        layer.viewStartSec !== vStart ||
-        layer.trackDurationSec !== dur ||
-        layer.activeStemsKey !== activeStemsKey
-      ) {
-        const off = document.createElement("canvas");
-        off.width = pxW;
-        off.height = pxH;
-        const octx = off.getContext("2d");
-        if (octx) {
-          octx.scale(dpr, dpr);
-          octx.fillStyle = "#080c13";
-          octx.fillRect(0, 0, width, height);
+      const dbSet = new Set(detail.downbeat_indices);
+      const dur = trackDurationSec;
+      const vDur = visibleDurationSec;
 
-          const laneH = (height - CANVAS_HEADER_H) / 4;
-          const stemArrays: [StemType, number[]][] = [
-            ["drums", waveforms.drums],
-            ["bass", waveforms.bass],
-            ["melody", waveforms.melody],
-            ["vocals", waveforms.vocals],
-          ];
-          stemArrays.forEach(([stem, peaks], laneIdx) => {
-            const yTop = Math.round(CANVAS_HEADER_H + laneIdx * laneH);
-            const yMid = yTop + laneH / 2;
-            const meta = STEM_META[stem];
-            const isStemActive = activeStemSet.has(stem);
+      const drawWaveformsLayer = (
+        targetCtx: CanvasRenderingContext2D,
+        width: number,
+        height: number,
+        vStart: number,
+        vEnd: number
+      ) => {
+        targetCtx.fillStyle = "#080c13";
+        targetCtx.fillRect(0, 0, width, height);
 
-            if (!isStemActive) {
-              octx.fillStyle = "rgba(3, 6, 11, 0.48)";
-              octx.fillRect(0, yTop, width, laneH);
-            }
+        const secToX = (s: number) => ((s - vStart) / vDur) * width;
 
-            octx.strokeStyle = "#162033";
-            octx.lineWidth = 1;
-            octx.beginPath();
-            octx.moveTo(0, yTop + 0.5);
-            octx.lineTo(width, yTop + 0.5);
-            octx.stroke();
+        // Subtle darkened lead-in / lead-out shading when center-locked near track start or end
+        if (vStart < 0) {
+          const trackStartX = Math.max(0, Math.min(width, secToX(0)));
+          targetCtx.fillStyle = "rgba(2, 4, 9, 0.62)";
+          targetCtx.fillRect(0, 0, trackStartX, height);
+        }
+        if (vEnd > dur) {
+          const trackEndX = Math.max(0, Math.min(width, secToX(dur)));
+          targetCtx.fillStyle = "rgba(2, 4, 9, 0.62)";
+          targetCtx.fillRect(trackEndX, 0, width - trackEndX, height);
+        }
 
-            octx.save();
-            octx.globalAlpha = isStemActive ? 1.0 : 0.22;
-            octx.fillStyle = meta.color;
-            const n = peaks.length;
-            if (n > 0 && dur > 0) {
-              const startBinF = (vStart / dur) * n;
-              const endBinF = (vEnd / dur) * n;
-              const visibleBins = Math.max(0.0001, endBinF - startBinF);
-              octx.beginPath();
-              if (visibleBins > width) {
-                const cols = Math.ceil(width);
-                for (let px = 0; px < cols; px++) {
-                  const b0 = Math.max(0, Math.floor(startBinF + (px / width) * visibleBins));
-                  const b1 = Math.min(
-                    n,
-                    Math.max(b0 + 1, Math.ceil(startBinF + ((px + 1) / width) * visibleBins))
-                  );
-                  let mx = 0;
-                  for (let b = b0; b < b1; b++) {
-                    if (peaks[b] > mx) mx = peaks[b];
-                  }
-                  const amp = mx * (laneH * 0.44);
-                  octx.rect(px, yMid - amp, 1, Math.max(1, amp * 2));
+        const laneH = (height - CANVAS_HEADER_H) / 4;
+        const stemArrays: [StemType, number[]][] = [
+          ["drums", waveforms.drums],
+          ["bass", waveforms.bass],
+          ["melody", waveforms.melody],
+          ["vocals", waveforms.vocals],
+        ];
+        stemArrays.forEach(([stem, peaks], laneIdx) => {
+          const yTop = Math.round(CANVAS_HEADER_H + laneIdx * laneH);
+          const yMid = yTop + laneH / 2;
+          const meta = STEM_META[stem];
+          const isStemActive = activeStemSet.has(stem);
+
+          if (!isStemActive) {
+            targetCtx.fillStyle = "rgba(3, 6, 11, 0.48)";
+            targetCtx.fillRect(0, yTop, width, laneH);
+          }
+
+          targetCtx.strokeStyle = "#162033";
+          targetCtx.lineWidth = 1;
+          targetCtx.beginPath();
+          targetCtx.moveTo(0, yTop + 0.5);
+          targetCtx.lineTo(width, yTop + 0.5);
+          targetCtx.stroke();
+
+          targetCtx.save();
+          targetCtx.globalAlpha = isStemActive ? 1.0 : 0.22;
+          targetCtx.fillStyle = meta.color;
+          const n = peaks.length;
+          if (n > 0 && dur > 0) {
+            const startBinF = (vStart / dur) * n;
+            const endBinF = (vEnd / dur) * n;
+            const visibleBins = Math.max(0.0001, endBinF - startBinF);
+            targetCtx.beginPath();
+            if (visibleBins > width) {
+              // Fixed bin-bucket stride per column prevents peak shimmer during sub-pixel scrolling
+              const binsPerPx = visibleBins / width;
+              const firstCol = Math.max(0, Math.floor(startBinF / binsPerPx));
+              const lastCol = Math.min(
+                Math.ceil(n / binsPerPx) - 1,
+                Math.ceil(endBinF / binsPerPx)
+              );
+              for (let col = firstCol; col <= lastCol; col++) {
+                const b0 = Math.max(0, Math.floor(col * binsPerPx));
+                const b1 = Math.min(n, Math.max(b0 + 1, Math.ceil((col + 1) * binsPerPx)));
+                if (b0 >= n) break;
+                let mx = 0;
+                for (let b = b0; b < b1; b++) {
+                  if (peaks[b] > mx) mx = peaks[b];
                 }
-              } else {
-                const firstBin = Math.max(0, Math.floor(startBinF));
-                const lastBin = Math.min(n - 1, Math.ceil(endBinF));
-                const binPxW = width / visibleBins;
-                const barW = Math.max(1, binPxW);
-                for (let i = firstBin; i <= lastBin; i++) {
-                  const x = (i - startBinF) * binPxW;
-                  const amp = peaks[i] * (laneH * 0.44);
-                  octx.rect(x, yMid - amp, barW, Math.max(1, amp * 2));
-                }
+                const x = col - startBinF / binsPerPx;
+                const amp = mx * (laneH * 0.44);
+                targetCtx.rect(x, yMid - amp, 1.05, Math.max(1, amp * 2));
               }
-              octx.fill();
+            } else {
+              const firstBin = Math.max(0, Math.floor(startBinF));
+              const lastBin = Math.min(n - 1, Math.ceil(endBinF));
+              const binPxW = width / visibleBins;
+              const barW = Math.max(1, binPxW + 0.05);
+              for (let i = firstBin; i <= lastBin; i++) {
+                const x = (i - startBinF) * binPxW;
+                const amp = peaks[i] * (laneH * 0.44);
+                targetCtx.rect(x, yMid - amp, barW, Math.max(1, amp * 2));
+              }
             }
-            octx.restore();
-          });
-        }
-        layer = {
-          canvas: off,
-          waveforms,
-          width,
-          dpr,
-          zoomLevel,
-          viewStartSec: vStart,
-          trackDurationSec: dur,
-          activeStemsKey,
-        };
-        staticLayerRef.current = layer;
-      }
-
-      // 1. Blit cached 4-stem waveform layer (instant GPU copy!)
-      ctx.setTransform(1, 0, 0, 1, 0, 0);
-      ctx.drawImage(layer.canvas, 0, 0);
-      ctx.scale(dpr, dpr);
-
-      const offsetSec = gridOffsetMs / 1000;
-      const secToX = (s: number) => ((s - vStart) / vDur) * width;
-
-      // 2. Phrase sections bar along top
-      for (const sec of detail.sections) {
-        const sSec = sec.start_sec || detail.beat_times[sec.start_beat] || 0;
-        const eSec = sec.end_sec || detail.beat_times[sec.end_beat] || dur;
-        if (eSec <= vStart || sSec >= vEnd) continue;
-        const rawX0 = secToX(sSec);
-        const rawX1 = secToX(eSec);
-        const drawX0 = Math.max(0, Math.round(rawX0));
-        const drawX1 = Math.min(width, Math.round(rawX1));
-        const segW = Math.max(1, drawX1 - drawX0 - (rawX1 < width ? 1 : 0));
-        ctx.fillStyle = SECTION_COLORS[sec.label.toLowerCase()] ?? "#334155";
-        ctx.fillRect(drawX0, 0, segW, CANVAS_HEADER_H - 2);
-        if (segW >= 20) {
-          ctx.save();
-          ctx.beginPath();
-          ctx.rect(drawX0, 0, segW, CANVAS_HEADER_H - 2);
-          ctx.clip();
-          ctx.fillStyle = "#fff";
-          ctx.font = "600 11px -apple-system, 'SF Pro Text', sans-serif";
-          ctx.fillText(sec.label.toUpperCase(), drawX0 + 5, 15);
-          ctx.restore();
-        }
-      }
-
-      // 3. Highlight currently selected loop window per active stem lane (using live snapped edges during resize drag)
-      if (selectedLoop && detail.beat_times.length > 0) {
-        const activeDrag =
-          edgeDrag && edgeDrag.loopId === selectedLoop.id ? edgeDrag : null;
-        const startBeat = activeDrag ? activeDrag.startBeat : selectedLoop.start_beat;
-        const endBeat = activeDrag ? activeDrag.endBeat : selectedLoop.end_beat;
-        const sSec = Math.max(
-          0,
-          (detail.beat_times[startBeat] ?? 0) + offsetSec - selectedLoop.pickup_ms / 1000
-        );
-        const eSec = Math.min(
-          dur,
-          (detail.beat_times[endBeat] ?? dur) + offsetSec
-        );
-        if (eSec > vStart && sSec < vEnd) {
-          const x0 = secToX(sSec);
-          const x1 = secToX(eSec);
-          const clipX0 = Math.max(0, x0);
-          const clipX1 = Math.min(width, x1);
-          const rectW = Math.max(2, clipX1 - clipX0);
-          const laneH = (height - CANVAS_HEADER_H) / 4;
-
-          // Subtle full-height vertical boundary guides so beat alignment stays clear across all 4 lanes
-          ctx.save();
-          ctx.strokeStyle = "rgba(226, 232, 240, 0.25)";
-          ctx.lineWidth = 1;
-          ctx.setLineDash([3, 3]);
-          ctx.beginPath();
-          if (x0 >= 0 && x0 <= width) {
-            ctx.moveTo(x0, CANVAS_HEADER_H);
-            ctx.lineTo(x0, height);
+            targetCtx.fill();
           }
-          if (x1 >= 0 && x1 <= width) {
-            ctx.moveTo(x1, CANVAS_HEADER_H);
-            ctx.lineTo(x1, height);
+          targetCtx.restore();
+        });
+
+        // Crisp track start / end boundary guides when out-of-bounds space is visible
+        if (vStart < 0 || vEnd > dur) {
+          targetCtx.strokeStyle = "rgba(148, 163, 184, 0.28)";
+          targetCtx.lineWidth = 1;
+          targetCtx.beginPath();
+          if (vStart < 0) {
+            const x0 = secToX(0);
+            targetCtx.moveTo(x0, 0);
+            targetCtx.lineTo(x0, height);
           }
-          ctx.stroke();
-          ctx.restore();
+          if (vEnd > dur) {
+            const xEnd = secToX(dur);
+            targetCtx.moveTo(xEnd, 0);
+            targetCtx.lineTo(xEnd, height);
+          }
+          targetCtx.stroke();
+        }
+      };
 
-          // Highlight ONLY checked/active stem lanes with each stem's own accent color
-          STEM_TYPES.forEach((stem, laneIdx) => {
-            if (!activeStemSet.has(stem)) return;
-            const yTop = Math.round(CANVAS_HEADER_H + laneIdx * laneH);
-            const yBot = Math.round(CANVAS_HEADER_H + (laneIdx + 1) * laneH);
-            const meta = STEM_META[stem];
-            ctx.fillStyle = meta.bg;
-            ctx.fillRect(clipX0, yTop, rectW, yBot - yTop);
+      const drawTimeline = (vStart: number, skipStaticCache = false) => {
+        const canvas = canvasRef.current;
+        if (!canvas) return;
+        const ctx = canvas.getContext("2d");
+        if (!ctx) return;
 
-            ctx.strokeStyle = meta.color;
-            ctx.lineWidth = activeDrag ? 2 : 1.5;
+        const dpr = window.devicePixelRatio || 1;
+        const width = canvas.clientWidth || canvasWidth || 1000;
+        const height = CANVAS_HEIGHT;
+        const pxW = Math.round(width * dpr);
+        const pxH = Math.round(height * dpr);
+
+        if (canvas.width !== pxW || canvas.height !== pxH) {
+          canvas.width = pxW;
+          canvas.height = pxH;
+        }
+
+        const vEnd = vStart + vDur;
+
+        // 1. Draw 4-stem waveform layer (direct fast draw during 60fps scroll, cached offscreen bitmap when static)
+        if (skipStaticCache) {
+          ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+          drawWaveformsLayer(ctx, width, height, vStart, vEnd);
+        } else {
+          let layer = staticLayerRef.current;
+          if (
+            !layer ||
+            layer.waveforms !== waveforms ||
+            layer.width !== width ||
+            layer.dpr !== dpr ||
+            layer.zoomLevel !== zoomLevel ||
+            layer.viewStartSec !== vStart ||
+            layer.trackDurationSec !== dur ||
+            layer.activeStemsKey !== activeStemsKey
+          ) {
+            const off = layer?.canvas ?? document.createElement("canvas");
+            if (off.width !== pxW || off.height !== pxH) {
+              off.width = pxW;
+              off.height = pxH;
+            }
+            const octx = off.getContext("2d");
+            if (octx) {
+              octx.setTransform(dpr, 0, 0, dpr, 0, 0);
+              drawWaveformsLayer(octx, width, height, vStart, vEnd);
+            }
+            layer = {
+              canvas: off,
+              waveforms,
+              width,
+              dpr,
+              zoomLevel,
+              viewStartSec: vStart,
+              trackDurationSec: dur,
+              activeStemsKey,
+            };
+            staticLayerRef.current = layer;
+          }
+
+          ctx.setTransform(1, 0, 0, 1, 0, 0);
+          ctx.drawImage(layer.canvas, 0, 0);
+          ctx.scale(dpr, dpr);
+        }
+
+        const secToX = (s: number) => ((s - vStart) / vDur) * width;
+
+        // 2. Phrase sections bar along top (using live draft sections during section drag)
+        const activeSections = sectionDrag?.activated ? sectionDrag.draftSections : detail.sections;
+        const activeSectionLabels = formatSectionDisplayLabels(activeSections);
+        activeSections.forEach((sec, secIdx) => {
+          const { startSec: sSec, endSec: eSec } = getSectionTimeBounds(
+            sec,
+            detail.beat_times,
+            dur
+          );
+          if (eSec <= vStart || sSec >= vEnd) return;
+          const rawX0 = secToX(sSec);
+          const rawX1 = secToX(eSec);
+          const drawX0 = Math.max(0, rawX0);
+          const drawX1 = Math.min(width, rawX1);
+          const segW = Math.max(1, drawX1 - drawX0 - (rawX1 < width ? 1 : 0));
+          ctx.fillStyle = SECTION_COLORS[sec.label.toLowerCase()] ?? "#334155";
+          ctx.fillRect(drawX0, 0, segW, CANVAS_HEADER_H - 2);
+          if (
+            sectionDrag?.activated &&
+            (sectionDrag.moveIdx === secIdx ||
+              sectionDrag.leftIdx === secIdx ||
+              sectionDrag.rightIdx === secIdx)
+          ) {
+            ctx.save();
+            ctx.fillStyle = "rgba(255, 255, 255, 0.12)";
+            ctx.fillRect(drawX0, 0, segW, CANVAS_HEADER_H - 2);
+            ctx.restore();
+          }
+          if (segW >= 20) {
+            ctx.save();
             ctx.beginPath();
-            ctx.moveTo(clipX0, yTop + 0.75);
-            ctx.lineTo(clipX1, yTop + 0.75);
-            ctx.moveTo(clipX0, yBot - 0.75);
-            ctx.lineTo(clipX1, yBot - 0.75);
+            ctx.rect(drawX0, 0, segW, CANVAS_HEADER_H - 2);
+            ctx.clip();
+            ctx.fillStyle = "#fff";
+            ctx.font = "600 11px -apple-system, 'SF Pro Text', sans-serif";
+            ctx.fillText((activeSectionLabels[secIdx] ?? sec.label).toUpperCase(), drawX0 + 5, 15);
+            ctx.restore();
+          }
+        });
+
+        // 3. Highlight currently selected loop window per active stem lane (live-tracks loop edge drag OR linked section drag)
+        if (selectedLoop && detail.beat_times.length > 0) {
+          const activeDrag =
+            edgeDrag && edgeDrag.loopId === selectedLoop.id ? edgeDrag : null;
+          const linkedDraftSec =
+            !activeDrag &&
+            sectionDrag?.activated &&
+            selectedLoop.section_index !== undefined &&
+            selectedLoop.section_index !== null
+              ? sectionDrag.draftSections[selectedLoop.section_index] ?? null
+              : null;
+          const startBeat = activeDrag
+            ? activeDrag.startBeat
+            : linkedDraftSec
+              ? linkedDraftSec.start_beat
+              : selectedLoop.start_beat;
+          const endBeat = activeDrag
+            ? activeDrag.endBeat
+            : linkedDraftSec
+              ? linkedDraftSec.end_beat
+              : selectedLoop.end_beat;
+          const sSec = Math.max(
+            0,
+            (detail.beat_times[startBeat] ?? 0) - selectedLoop.pickup_ms / 1000
+          );
+          const eSec = Math.min(dur, detail.beat_times[endBeat] ?? dur);
+          if (eSec > vStart && sSec < vEnd) {
+            const x0 = secToX(sSec);
+            const x1 = secToX(eSec);
+            const clipX0 = Math.max(0, x0);
+            const clipX1 = Math.min(width, x1);
+            const rectW = Math.max(2, clipX1 - clipX0);
+            const laneH = (height - CANVAS_HEADER_H) / 4;
+
+            // Subtle full-height vertical boundary guides so beat alignment stays clear across all 4 lanes
+            ctx.save();
+            ctx.strokeStyle = "rgba(226, 232, 240, 0.25)";
+            ctx.lineWidth = 1;
+            ctx.setLineDash([3, 3]);
+            ctx.beginPath();
             if (x0 >= 0 && x0 <= width) {
-              ctx.moveTo(x0, yTop);
-              ctx.lineTo(x0, yBot);
+              ctx.moveTo(x0, CANVAS_HEADER_H);
+              ctx.lineTo(x0, height);
             }
             if (x1 >= 0 && x1 <= width) {
-              ctx.moveTo(x1, yTop);
-              ctx.lineTo(x1, yBot);
+              ctx.moveTo(x1, CANVAS_HEADER_H);
+              ctx.lineTo(x1, height);
             }
             ctx.stroke();
-          });
+            ctx.restore();
 
-          if (activeDrag) {
-            const activeX = activeDrag.edge === "start" ? x0 : x1;
-            if (activeX >= 0 && activeX <= width) {
-              ctx.save();
-              ctx.strokeStyle = "#ffffff";
-              ctx.lineWidth = 2;
+            // Highlight ONLY checked/active stem lanes with each stem's own accent color
+            STEM_TYPES.forEach((stem, laneIdx) => {
+              if (!activeStemSet.has(stem)) return;
+              const yTop = Math.round(CANVAS_HEADER_H + laneIdx * laneH);
+              const yBot = Math.round(CANVAS_HEADER_H + (laneIdx + 1) * laneH);
+              const meta = STEM_META[stem];
+              ctx.fillStyle = meta.bg;
+              ctx.fillRect(clipX0, yTop, rectW, yBot - yTop);
+
+              ctx.strokeStyle = meta.color;
+              ctx.lineWidth = activeDrag ? 2 : 1.5;
               ctx.beginPath();
-              ctx.moveTo(activeX, CANVAS_HEADER_H);
-              ctx.lineTo(activeX, height);
+              ctx.moveTo(clipX0, yTop + 0.75);
+              ctx.lineTo(clipX1, yTop + 0.75);
+              ctx.moveTo(clipX0, yBot - 0.75);
+              ctx.lineTo(clipX1, yBot - 0.75);
+              if (x0 >= 0 && x0 <= width) {
+                ctx.moveTo(x0, yTop);
+                ctx.lineTo(x0, yBot);
+              }
+              if (x1 >= 0 && x1 <= width) {
+                ctx.moveTo(x1, yTop);
+                ctx.lineTo(x1, yBot);
+              }
               ctx.stroke();
-              ctx.restore();
+            });
+
+            if (activeDrag) {
+              const activeX = activeDrag.edge === "start" ? x0 : x1;
+              if (activeX >= 0 && activeX <= width) {
+                ctx.save();
+                ctx.strokeStyle = "#ffffff";
+                ctx.lineWidth = 2;
+                ctx.beginPath();
+                ctx.moveTo(activeX, CANVAS_HEADER_H);
+                ctx.lineTo(activeX, height);
+                ctx.stroke();
+                ctx.restore();
+              }
             }
           }
         }
-      }
 
-      // 4. Draw dynamic beatgrid markers in two batched paths (downbeats vs regular beats)
-      const dbSet = new Set(detail.downbeat_indices);
+        // 4. Draw dynamic beatgrid markers in two batched paths (downbeats vs regular beats)
+        ctx.strokeStyle = "rgba(148, 163, 184, 0.16)";
+        ctx.lineWidth = 0.7;
+        ctx.beginPath();
+        for (let idx = 0; idx < detail.beat_times.length; idx++) {
+          if (dbSet.has(idx)) continue;
+          const t = detail.beat_times[idx];
+          if (t < vStart || t > vEnd) continue;
+          const x = secToX(t);
+          ctx.moveTo(x, CANVAS_HEADER_H);
+          ctx.lineTo(x, height);
+        }
+        ctx.stroke();
 
-      ctx.strokeStyle = "rgba(148, 163, 184, 0.16)";
-      ctx.lineWidth = 0.7;
-      ctx.beginPath();
-      for (let idx = 0; idx < detail.beat_times.length; idx++) {
-        if (dbSet.has(idx)) continue;
-        const t = detail.beat_times[idx] + offsetSec;
-        if (t < vStart || t > vEnd) continue;
-        const x = secToX(t);
-        ctx.moveTo(x, CANVAS_HEADER_H);
-        ctx.lineTo(x, height);
-      }
-      ctx.stroke();
+        ctx.strokeStyle = "rgba(251, 191, 36, 0.55)";
+        ctx.lineWidth = 1.2;
+        ctx.beginPath();
+        for (let idx = 0; idx < detail.beat_times.length; idx++) {
+          if (!dbSet.has(idx)) continue;
+          const t = detail.beat_times[idx];
+          if (t < vStart || t > vEnd) continue;
+          const x = secToX(t);
+          ctx.moveTo(x, CANVAS_HEADER_H);
+          ctx.lineTo(x, height);
+        }
+        ctx.stroke();
 
-      ctx.strokeStyle = "rgba(251, 191, 36, 0.55)";
-      ctx.lineWidth = 1.2;
-      ctx.beginPath();
-      for (let idx = 0; idx < detail.beat_times.length; idx++) {
-        if (!dbSet.has(idx)) continue;
-        const t = detail.beat_times[idx] + offsetSec;
-        if (t < vStart || t > vEnd) continue;
-        const x = secToX(t);
-        ctx.moveTo(x, CANVAS_HEADER_H);
-        ctx.lineTo(x, height);
-      }
-      ctx.stroke();
+        // 5. Full-height crisp alignment guide while dragging a section boundary or bar
+        if (sectionDrag?.activated) {
+          const guideSecs =
+            sectionDrag.kind === "move" && sectionDrag.activeEndSec !== undefined
+              ? [sectionDrag.activeSec, sectionDrag.activeEndSec]
+              : [sectionDrag.activeSec];
+          ctx.save();
+          for (const gSec of guideSecs) {
+            const gx = secToX(gSec);
+            if (gx < -1 || gx > width + 1) continue;
+            // Solid bright bar in the header
+            ctx.strokeStyle = "#ffffff";
+            ctx.lineWidth = 2;
+            ctx.setLineDash([]);
+            ctx.beginPath();
+            ctx.moveTo(gx, 0);
+            ctx.lineTo(gx, CANVAS_HEADER_H);
+            ctx.stroke();
+            // Crisp vertical alignment hairline through all 4 waveform lanes
+            ctx.strokeStyle = "rgba(255, 255, 255, 0.85)";
+            ctx.lineWidth = 1.5;
+            ctx.setLineDash([4, 3]);
+            ctx.beginPath();
+            ctx.moveTo(gx, CANVAS_HEADER_H);
+            ctx.lineTo(gx, height);
+            ctx.stroke();
+          }
+          ctx.restore();
+        }
+      };
+
+      renderTimelineRef.current = drawTimeline;
+      drawTimeline(clampedViewStartSec, false);
     }, [
       detail,
       waveforms,
       selectedLoop,
       edgeDrag,
-      gridOffsetMs,
+      sectionDrag,
       canvasWidth,
       trackDurationSec,
       zoomLevel,
@@ -1560,31 +2090,281 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
 
     // Helper: optimistically mutate cached & local TrackDetailDto (NEVER clears waveforms!)
     const mutateDetail = useCallback((updater: (prev: TrackDetailDto) => TrackDetailDto) => {
+      if (detailRef.current) {
+        const next = updater(detailRef.current);
+        detailRef.current = next;
+        cacheSetBounded(detailCache, next.track.id, next);
+        setDetail(next);
+        return;
+      }
       setDetail((prev) => {
         if (!prev) return prev;
         const next = updater(prev);
+        detailRef.current = next;
         cacheSetBounded(detailCache, next.track.id, next);
         return next;
       });
     }, []);
 
-    const handleSaveBeatgridNudge = async () => {
-      if (!detail) return;
-      const offset = gridOffsetMs;
-      const shift = offset / 1000;
-      const updatedBeats = detail.beat_times.map((t) =>
-        Math.max(0, Number((t + shift).toFixed(5)))
-      );
-      setGridOffsetMs(0);
-      mutateDetail((prev) => ({ ...prev, beat_times: updatedBeats }));
-      try {
-        await api.updateBeatgrid(detail.track.id, updatedBeats, detail.downbeat_indices);
-        onNotify(`Saved nudged dynamic beatgrid (${shift >= 0 ? "+" : ""}${offset}ms)`);
-      } catch (e) {
-        onNotify(`Failed to save beatgrid: ${String(e)}`);
-        void refreshDetailOnly(detail.track.id);
+    const flushPendingBeatgridSave = useCallback(() => {
+      if (beatgridSaveTimerRef.current) {
+        clearTimeout(beatgridSaveTimerRef.current);
+        beatgridSaveTimerRef.current = null;
       }
-    };
+      const pending = pendingBeatgridRef.current;
+      if (!pending) return;
+      pendingBeatgridRef.current = null;
+
+      const latestSections =
+        detailRef.current?.track.id === pending.trackId
+          ? detailRef.current.sections
+          : pending.sections;
+
+      beatgridSaveChainRef.current = beatgridSaveChainRef.current
+        .catch(() => {})
+        .then(async () => {
+          try {
+            await api.updateBeatgrid(
+              pending.trackId,
+              pending.beatTimes,
+              pending.downbeatIndices,
+              { sections: latestSections }
+            );
+            const activeCueId = cuePreviewLoopIdRef.current;
+            if (
+              pending.affectsAudio &&
+              activeCueId &&
+              detailRef.current?.track.id === pending.trackId &&
+              detailRef.current.loops.some((lp) => lp.id === activeCueId)
+            ) {
+              void startAudition(activeCueId);
+            }
+          } catch (e) {
+            onNotify(`Failed to save beatgrid: ${String(e)}`);
+            if (detailRef.current?.track.id === pending.trackId) {
+              void refreshDetailOnly(pending.trackId);
+            }
+          }
+        });
+    }, [onNotify, refreshDetailOnly, startAudition]);
+
+    const scheduleBeatgridSave = useCallback(
+      (
+        trackId: string,
+        beatTimes: number[],
+        downbeatIndices: number[],
+        sections: SectionDto[],
+        affectsAudio: boolean
+      ) => {
+        const prev = pendingBeatgridRef.current;
+        if (prev && prev.trackId !== trackId) {
+          flushPendingBeatgridSave();
+        }
+        pendingBeatgridRef.current = {
+          trackId,
+          beatTimes,
+          downbeatIndices,
+          sections,
+          affectsAudio: affectsAudio || (prev?.trackId === trackId ? prev.affectsAudio : false),
+        };
+        if (beatgridSaveTimerRef.current) clearTimeout(beatgridSaveTimerRef.current);
+        beatgridSaveTimerRef.current = setTimeout(() => {
+          flushPendingBeatgridSave();
+        }, 220);
+      },
+      [flushPendingBeatgridSave]
+    );
+
+    // Flush any pending beatgrid save when switching away from a track
+    useEffect(() => {
+      return () => {
+        if (nudgeRepeatDelayRef.current) {
+          clearTimeout(nudgeRepeatDelayRef.current);
+          nudgeRepeatDelayRef.current = null;
+        }
+        if (nudgeRepeatIntervalRef.current) {
+          clearInterval(nudgeRepeatIntervalRef.current);
+          nudgeRepeatIntervalRef.current = null;
+        }
+        if (pendingBeatgridRef.current) {
+          flushPendingBeatgridSave();
+        }
+      };
+    }, [activeTrackId, flushPendingBeatgridSave]);
+
+    const handleShiftDownbeats = useCallback(
+      (delta: -1 | 1) => {
+        const cur = detailRef.current;
+        if (!cur || cur.beat_times.length === 0) return;
+        const nextDownbeats = shiftDownbeats(cur.beat_times.length, cur.downbeat_indices, delta);
+        const nextSections = shiftSectionsByBeats(cur.sections, cur.beat_times, delta);
+        mutateDetail((prev) => ({
+          ...prev,
+          downbeat_indices: nextDownbeats,
+          sections: nextSections,
+          loops: prev.loops.map((lp) => {
+            if (lp.section_index === undefined || lp.section_index === null) return lp;
+            const sec = nextSections[lp.section_index];
+            if (!sec || sec.end_beat <= sec.start_beat) return lp;
+            return {
+              ...lp,
+              start_beat: sec.start_beat,
+              end_beat: sec.end_beat,
+              bar_count: Math.max(1, Math.round((sec.end_beat - sec.start_beat) / 4)),
+            };
+          }),
+        }));
+        scheduleBeatgridSave(cur.track.id, cur.beat_times, nextDownbeats, nextSections, false);
+      },
+      [mutateDetail, scheduleBeatgridSave]
+    );
+
+    const handleNudgeBeatgrid = useCallback(
+      (deltaMs: number) => {
+        const cur = detailRef.current;
+        if (!cur || cur.beat_times.length === 0) return;
+        const nextBeats = nudgeBeatgrid(cur.beat_times, deltaMs);
+        const nextSections = nudgeSectionsForBeatgrid(
+          cur.sections,
+          cur.beat_times,
+          nextBeats,
+          deltaMs
+        );
+        mutateDetail((prev) => ({
+          ...prev,
+          beat_times: nextBeats,
+          sections: nextSections,
+        }));
+        gridNudgeAccumRef.current += deltaMs;
+        setGridNudgeBadgeMs(gridNudgeAccumRef.current);
+        if (gridBadgeTimerRef.current) clearTimeout(gridBadgeTimerRef.current);
+        gridBadgeTimerRef.current = setTimeout(() => {
+          gridNudgeAccumRef.current = 0;
+          setGridNudgeBadgeMs(null);
+        }, 1400);
+        scheduleBeatgridSave(cur.track.id, nextBeats, cur.downbeat_indices, nextSections, true);
+      },
+      [mutateDetail, scheduleBeatgridSave]
+    );
+
+    const stopNudgeRepeat = useCallback(() => {
+      if (nudgeRepeatDelayRef.current) {
+        clearTimeout(nudgeRepeatDelayRef.current);
+        nudgeRepeatDelayRef.current = null;
+      }
+      if (nudgeRepeatIntervalRef.current) {
+        clearInterval(nudgeRepeatIntervalRef.current);
+        nudgeRepeatIntervalRef.current = null;
+      }
+    }, []);
+
+    const startNudgeRepeat = useCallback(
+      (direction: -1 | 1, e: React.PointerEvent<HTMLButtonElement>) => {
+        if (e.button !== 0) return;
+        stopNudgeRepeat();
+        const stepMs = e.altKey ? 1 : e.shiftKey ? 20 : 5;
+        const deltaMs = direction * stepMs;
+        handleNudgeBeatgrid(deltaMs);
+        nudgeRepeatDelayRef.current = setTimeout(() => {
+          nudgeRepeatIntervalRef.current = setInterval(() => {
+            handleNudgeBeatgrid(deltaMs);
+          }, 55);
+        }, 280);
+      },
+      [handleNudgeBeatgrid, stopNudgeRepeat]
+    );
+
+    const handleScaleBeatgrid = useCallback(
+      (mode: "halve" | "double") => {
+        const cur = detailRef.current;
+        if (!cur) return;
+        const scaled =
+          mode === "halve"
+            ? halveBeatgrid(cur.beat_times, cur.downbeat_indices, cur.track.avg_bpm)
+            : doubleBeatgrid(cur.beat_times, cur.downbeat_indices, cur.track.avg_bpm);
+        if (!scaled) return;
+
+        // Flush any pending nudge/downbeat edit first so SQLite's old beat_times matches `cur`
+        if (pendingBeatgridRef.current?.trackId === cur.track.id) {
+          flushPendingBeatgridSave();
+        }
+
+        const trackId = cur.track.id;
+        const remappedLoops = remapLoopsForBeatgrid(
+          cur.loops,
+          cur.beat_times,
+          scaled.beatTimes,
+          scaled.avgBpm
+        );
+        const remappedSections = remapSectionsForBeatgrid(
+          cur.sections,
+          cur.beat_times,
+          scaled.beatTimes
+        );
+
+        mutateDetail((prev) => ({
+          ...prev,
+          track: {
+            ...prev.track,
+            avg_bpm: scaled.avgBpm ?? prev.track.avg_bpm,
+          },
+          beat_times: scaled.beatTimes,
+          downbeat_indices: scaled.downbeatIndices,
+          sections: remappedSections,
+          loops: remappedLoops,
+        }));
+
+        gridNudgeAccumRef.current = 0;
+        setGridNudgeBadgeMs(null);
+        const reqGen = ++beatgridReqGenRef.current;
+
+        beatgridSaveChainRef.current = beatgridSaveChainRef.current
+          .catch(() => {})
+          .then(async () => {
+            try {
+              const saved = await api.updateBeatgrid(
+                trackId,
+                scaled.beatTimes,
+                scaled.downbeatIndices,
+                {
+                  avgBpm: scaled.avgBpm ?? undefined,
+                  remapLoops: true,
+                  sections: remappedSections,
+                }
+              );
+              if (
+                beatgridReqGenRef.current === reqGen &&
+                detailRef.current?.track.id === trackId &&
+                !pendingBeatgridRef.current
+              ) {
+                detailRef.current = saved;
+                cacheSetBounded(detailCache, trackId, saved);
+                setDetail(saved);
+              }
+              onRefreshLibrary();
+              const bpmText = scaled.avgBpm !== null ? `${scaled.avgBpm.toFixed(1)} BPM` : "";
+              onNotify(
+                mode === "halve"
+                  ? `Halved beatgrid${bpmText ? ` (${bpmText})` : ""}`
+                  : `Doubled beatgrid${bpmText ? ` (${bpmText})` : ""}`
+              );
+              const activeCueId = cuePreviewLoopIdRef.current;
+              if (
+                activeCueId &&
+                saved.loops.some((lp) => lp.id === activeCueId)
+              ) {
+                void startAudition(activeCueId);
+              }
+            } catch (e) {
+              onNotify(`Failed to update beatgrid: ${String(e)}`);
+              if (detailRef.current?.track.id === trackId) {
+                void refreshDetailOnly(trackId);
+              }
+            }
+          });
+      },
+      [flushPendingBeatgridSave, mutateDetail, onNotify, onRefreshLibrary, refreshDetailOnly, startAudition]
+    );
 
     const handleSyncDjayGrid = async () => {
       if (!detail) return;
@@ -1595,7 +2375,13 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
           onNotify("djay Pro Metadata folder not found on this Mac");
         } else if (summary.updated > 0) {
           const item = summary.details[0];
-          setGridOffsetMs(0);
+          pendingBeatgridRef.current = null;
+          if (beatgridSaveTimerRef.current) {
+            clearTimeout(beatgridSaveTimerRef.current);
+            beatgridSaveTimerRef.current = null;
+          }
+          gridNudgeAccumRef.current = 0;
+          setGridNudgeBadgeMs(null);
           await refreshDetailOnly(detail.track.id);
           onRefreshLibrary();
           const editsNote = item?.had_manual_edits ? " + manual edits" : "";
@@ -1661,6 +2447,10 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
           loopAnchorRef.current = { sec: newStartSec, atMs: now };
           lastTrackSecRef.current = newStartSec;
           lastLoopSecRef.current = newStartSec;
+          if (centerPlayheadRef.current && zoomLevelRef.current > 1.005) {
+            const vDur = trackDurationRef.current / zoomLevelRef.current;
+            setViewport(zoomLevelRef.current, newStartSec - vDur * 0.5, true);
+          }
           positionPlayheadEl(trackPlayheadRef.current, newStartSec);
           positionPlayheadEl(loopPlayheadRef.current, newStartSec);
           if (minimapPlayheadRef.current) {
@@ -1677,10 +2467,21 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
           }
         }
 
+        const detachesSection =
+          patch.start_beat !== undefined || patch.end_beat !== undefined;
+
         // Optimistic UI update — instant feedback, ZERO waveform reload!
         mutateDetail((prev) => ({
           ...prev,
-          loops: prev.loops.map((lp) => (lp.id === targetId ? { ...lp, ...patch } : lp)),
+          loops: prev.loops.map((lp) =>
+            lp.id === targetId
+              ? {
+                  ...lp,
+                  ...patch,
+                  ...(detachesSection ? { section_index: null } : {}),
+                }
+              : lp
+          ),
         }));
         try {
           await api.updateLoop({
@@ -1716,6 +2517,7 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
         isTrackLoadedForActive,
         paintReadoutDom,
         positionPlayheadEl,
+        setViewport,
         mutateDetail,
         cuePreviewLoopId,
         startAudition,
@@ -1741,14 +2543,13 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
         }
         const focusLoop = activeAuditionLoop ?? selectedLoop;
         if (focusLoop && detail && detail.beat_times.length > 0) {
-          const offsetSec = gridOffsetMs / 1000;
           const sSec = Math.max(
             0,
-            (detail.beat_times[focusLoop.start_beat] ?? 0) + offsetSec - focusLoop.pickup_ms / 1000
+            (detail.beat_times[focusLoop.start_beat] ?? 0) - focusLoop.pickup_ms / 1000
           );
           const eSec = Math.min(
             trackDurationSec,
-            (detail.beat_times[focusLoop.end_beat] ?? trackDurationSec) + offsetSec
+            detail.beat_times[focusLoop.end_beat] ?? trackDurationSec
           );
           zoomAroundFraction(presetZoom, 0.5, (sSec + eSec) * 0.5);
           return;
@@ -1766,7 +2567,6 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
         activeAuditionLoop,
         selectedLoop,
         detail,
-        gridOffsetMs,
         trackDurationSec,
       ]
     );
@@ -1780,14 +2580,18 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
       e.currentTarget.setPointerCapture(e.pointerId);
       const rect = track.getBoundingClientRect();
       if (rect.width <= 0) return;
+      if (centerPlayheadRef.current) {
+        setCenterPlayheadPersisted(false);
+      }
       const clickSec = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width)) * trackDurationSec;
-      const vStart = viewStartRef.current;
+      const vStart = clampViewStart(viewStartRef.current, zoomLevelRef.current, trackDurationSec, false);
       const vDur = trackDurationSec / zoomLevelRef.current;
       if (clickSec >= vStart && clickSec <= vStart + vDur) {
+        setViewport(zoomLevelRef.current, vStart, false);
         minimapDragRef.current = { offsetSec: clickSec - vStart };
       } else {
         const nextStart = clickSec - vDur * 0.5;
-        setViewport(zoomLevelRef.current, nextStart);
+        setViewport(zoomLevelRef.current, nextStart, false);
         minimapDragRef.current = { offsetSec: vDur * 0.5 };
       }
     };
@@ -1800,7 +2604,7 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
       if (rect.width <= 0) return;
       const pointerSec =
         Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width)) * trackDurationSec;
-      setViewport(zoomLevelRef.current, pointerSec - drag.offsetSec);
+      setViewport(zoomLevelRef.current, pointerSec - drag.offsetSec, false);
     };
 
     const handleMinimapPointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
@@ -1818,39 +2622,41 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
       }
       const activeDrag =
         edgeDrag && edgeDrag.loopId === selectedLoop.id ? edgeDrag : null;
-      const startBeat = activeDrag ? activeDrag.startBeat : selectedLoop.start_beat;
-      const endBeat = activeDrag ? activeDrag.endBeat : selectedLoop.end_beat;
-      const offsetSec = gridOffsetMs / 1000;
+      const linkedDraftSec =
+        !activeDrag &&
+        sectionDrag?.activated &&
+        selectedLoop.section_index !== undefined &&
+        selectedLoop.section_index !== null
+          ? sectionDrag.draftSections[selectedLoop.section_index] ?? null
+          : null;
+      const startBeat = activeDrag
+        ? activeDrag.startBeat
+        : linkedDraftSec
+          ? linkedDraftSec.start_beat
+          : selectedLoop.start_beat;
+      const endBeat = activeDrag
+        ? activeDrag.endBeat
+        : linkedDraftSec
+          ? linkedDraftSec.end_beat
+          : selectedLoop.end_beat;
       const pickupSec = selectedLoop.pickup_ms / 1000;
       const sSec = Math.max(
         0,
-        Math.min(trackDurationSec, (detail.beat_times[startBeat] ?? 0) + offsetSec - pickupSec)
+        Math.min(trackDurationSec, (detail.beat_times[startBeat] ?? 0) - pickupSec)
       );
       const eSec = Math.max(
         sSec,
-        Math.min(trackDurationSec, (detail.beat_times[endBeat] ?? trackDurationSec) + offsetSec)
+        Math.min(trackDurationSec, detail.beat_times[endBeat] ?? trackDurationSec)
       );
-      const leftPx = ((sSec - clampedViewStartSec) / visibleDurationSec) * canvasWidth;
-      const rightPx = ((eSec - clampedViewStartSec) / visibleDurationSec) * canvasWidth;
-      const widthPx = Math.max(2, rightPx - leftPx);
-      const innerReach = Math.min(6, Math.floor(widthPx / 2));
-      const outerReach = 10;
-
-      const showLeftHandle =
-        activeDrag?.edge === "start" || (leftPx >= -outerReach && leftPx <= canvasWidth + outerReach);
-      const showRightHandle =
-        activeDrag?.edge === "end" || (rightPx >= -outerReach && rightPx <= canvasWidth + outerReach);
-
-      const leftHitStart = Math.max(0, Math.min(canvasWidth - 8, leftPx - outerReach));
-      const leftHitEnd = Math.min(canvasWidth, Math.max(leftHitStart + 8, leftPx + innerReach));
-      const leftHandleW = Math.max(8, leftHitEnd - leftHitStart);
-
-      const rightHitEnd = Math.max(8, Math.min(canvasWidth, rightPx + outerReach));
-      const rightHitStart = Math.max(
-        showLeftHandle ? leftHitEnd : 0,
-        Math.min(rightPx - innerReach, rightHitEnd - 8)
+      const activeEdge = activeDrag?.edge ?? null;
+      const layout = computeHandleLayout(
+        sSec,
+        eSec,
+        clampedViewStartSec,
+        visibleDurationSec,
+        canvasWidth,
+        activeEdge
       );
-      const rightHandleW = Math.max(8, rightHitEnd - rightHitStart);
 
       return {
         startBeat,
@@ -1858,29 +2664,27 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
         beatSpan: Math.max(1, endBeat - startBeat),
         sSec,
         eSec,
-        leftPx,
-        rightPx,
-        showLeftHandle,
-        showRightHandle,
-        leftHitStart,
-        leftHandleW,
-        leftVisualOffset: Math.max(0, Math.min(leftHandleW, leftPx - leftHitStart)),
-        rightHitStart,
-        rightHandleW,
-        rightVisualOffset: Math.max(0, Math.min(rightHandleW, rightPx - rightHitStart)),
-        activeEdge: activeDrag?.edge ?? null,
+        ...layout,
+        activeEdge,
       };
     }, [
       selectedLoop,
       detail,
       waveforms,
       edgeDrag,
-      gridOffsetMs,
+      sectionDrag,
       trackDurationSec,
       canvasWidth,
       clampedViewStartSec,
       visibleDurationSec,
     ]);
+    selectionBoundsRef.current = selectionGeometry
+      ? {
+          sSec: selectionGeometry.sSec,
+          eSec: selectionGeometry.eSec,
+          activeEdge: selectionGeometry.activeEdge,
+        }
+      : null;
 
     const handleEdgePointerDown = (
       edge: "start" | "end",
@@ -1915,16 +2719,17 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
         if (rect.width > 0) {
           const visDur = trackDurationRef.current / zoomLevelRef.current;
           if (e.clientX < rect.left + 8) {
-            setViewport(zoomLevelRef.current, viewStartRef.current - visDur * 0.04);
+            if (centerPlayheadRef.current) setCenterPlayheadPersisted(false);
+            setViewport(zoomLevelRef.current, viewStartRef.current - visDur * 0.04, false);
           } else if (e.clientX > rect.right - 8) {
-            setViewport(zoomLevelRef.current, viewStartRef.current + visDur * 0.04);
+            if (centerPlayheadRef.current) setCenterPlayheadPersisted(false);
+            setViewport(zoomLevelRef.current, viewStartRef.current + visDur * 0.04, false);
           }
         }
       }
       const sec = clientXToSec(e.clientX);
-      const offsetSec = gridOffsetMs / 1000;
       const pickupSec = drag.edge === "start" ? selectedLoop.pickup_ms / 1000 : 0;
-      const snapped = findNearestBeatIndex(detail.beat_times, sec + pickupSec, offsetSec);
+      const snapped = findNearestBeatIndex(detail.beat_times, sec + pickupSec);
 
       let nextStart = drag.startBeat;
       let nextEnd = drag.endBeat;
@@ -1966,6 +2771,347 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
           },
           { playFromStart: true }
         );
+      }
+    };
+
+    const handleSaveSections = useCallback(
+      async (nextSections: SectionDto[]) => {
+        const cur = detailRef.current;
+        if (!cur) return;
+        const trackId = cur.track.id;
+        const prevLoopCount = cur.loops.length;
+        const activeCueId = cuePreviewLoopIdRef.current;
+        const prevCueLoop = activeCueId
+          ? cur.loops.find((lp) => lp.id === activeCueId) ?? null
+          : null;
+
+        // Optimistically update sections + any section-linked loops immediately so there is zero flicker
+        mutateDetail((prev) => ({
+          ...prev,
+          sections: nextSections,
+          loops: prev.loops.map((lp) => {
+            if (lp.section_index === undefined || lp.section_index === null) return lp;
+            const sec = nextSections[lp.section_index];
+            if (!sec || sec.end_beat <= sec.start_beat) return lp;
+            return {
+              ...lp,
+              start_beat: sec.start_beat,
+              end_beat: sec.end_beat,
+              bar_count: Math.max(1, Math.round((sec.end_beat - sec.start_beat) / 4)),
+            };
+          }),
+        }));
+
+        try {
+          const updated = await api.updateSections(trackId, nextSections);
+          if (detailRef.current?.track.id === trackId) {
+            detailRef.current = updated;
+            cacheSetBounded(detailCache, trackId, updated);
+            setDetail(updated);
+            setSelectedLoopId((prev) =>
+              updated.loops.some((l) => l.id === prev) ? prev : updated.loops[0]?.id ?? null
+            );
+
+            // If we are currently auditioning a loop whose boundaries just moved, seamlessly restart audition
+            if (activeCueId && prevCueLoop) {
+              const updatedCue = updated.loops.find((lp) => lp.id === activeCueId);
+              if (
+                updatedCue &&
+                (updatedCue.start_beat !== prevCueLoop.start_beat ||
+                  updatedCue.end_beat !== prevCueLoop.end_beat)
+              ) {
+                void startAudition(activeCueId);
+              }
+            }
+          }
+          if (updated.loops.length !== prevLoopCount) {
+            onRefreshLibrary();
+          }
+        } catch (e) {
+          onNotify(`Failed to save sections: ${String(e)}`);
+          if (detailRef.current?.track.id === trackId) {
+            void refreshDetailOnly(trackId);
+          }
+        }
+      },
+      [mutateDetail, onNotify, onRefreshLibrary, refreshDetailOnly, startAudition]
+    );
+
+    const displaySections = useMemo(
+      () => (sectionDrag?.activated ? sectionDrag.draftSections : (detail?.sections ?? [])),
+      [sectionDrag, detail?.sections]
+    );
+
+    const displaySectionLabels = useMemo(
+      () => formatSectionDisplayLabels(displaySections),
+      [displaySections]
+    );
+
+    // Geometry for draggable phrase section bars & boundary seams in the top header strip
+    const sectionOverlayLayout = useMemo(() => {
+      if (!detail || !waveforms || displaySections.length === 0) {
+        return { bars: [], boundaries: [] };
+      }
+      const dur = trackDurationSec;
+      const vStart = clampedViewStartSec;
+      const vDur = visibleDurationSec;
+      const width = canvasWidth;
+      const secToX = (s: number) => ((s - vStart) / vDur) * width;
+
+      const bars = displaySections.map((sec, idx) => {
+        const { startSec, endSec } = getSectionTimeBounds(sec, detail.beat_times, dur);
+        const rawX0 = secToX(startSec);
+        const rawX1 = secToX(endSec);
+        const visible = rawX1 > 0 && rawX0 < width;
+        const drawX0 = Math.max(0, rawX0);
+        const drawX1 = Math.min(width, rawX1);
+        return {
+          idx,
+          sec,
+          startSec,
+          endSec,
+          visible,
+          leftPx: drawX0,
+          widthPx: Math.max(1, drawX1 - drawX0),
+        };
+      });
+
+      const rawHandles = computeSectionBoundaries(displaySections, detail.beat_times, dur);
+      const rawXs = rawHandles.map((h) => secToX(h.sec));
+      const boundaries = rawHandles.map((handle, i) => {
+        const x = rawXs[i];
+        const prevDist = i > 0 ? Math.abs(x - rawXs[i - 1]) : Infinity;
+        const nextDist = i + 1 < rawXs.length ? Math.abs(rawXs[i + 1] - x) : Infinity;
+        const minNeighborDist = Math.min(prevDist, nextDist);
+        const hitW = Math.min(14, Math.max(6, Math.floor(minNeighborDist * 0.75)));
+        const isActive = Boolean(
+          sectionDrag?.activated &&
+            sectionDrag.kind === "boundary" &&
+            sectionDrag.handleKey === handle.key
+        );
+        const visible = isActive || (x >= -10 && x <= width + 10);
+        const leftPx = Math.max(0, Math.min(width - hitW, x - hitW / 2));
+        const visualOffset = Math.max(0, Math.min(hitW, x - leftPx));
+        return {
+          handle,
+          x,
+          hitW,
+          leftPx,
+          visualOffset,
+          visible,
+          isActive,
+        };
+      });
+
+      return { bars, boundaries };
+    }, [
+      detail,
+      waveforms,
+      displaySections,
+      trackDurationSec,
+      clampedViewStartSec,
+      visibleDurationSec,
+      canvasWidth,
+      sectionDrag,
+    ]);
+
+    const autoPanViewportNearEdge = (clientX: number) => {
+      if (zoomLevelRef.current > 1.005 && waveformWrapRef.current) {
+        const rect = waveformWrapRef.current.getBoundingClientRect();
+        if (rect.width > 0) {
+          const visDur = trackDurationRef.current / zoomLevelRef.current;
+          if (clientX < rect.left + 8) {
+            if (centerPlayheadRef.current) setCenterPlayheadPersisted(false);
+            setViewport(zoomLevelRef.current, viewStartRef.current - visDur * 0.04, false);
+          } else if (clientX > rect.right - 8) {
+            if (centerPlayheadRef.current) setCenterPlayheadPersisted(false);
+            setViewport(zoomLevelRef.current, viewStartRef.current + visDur * 0.04, false);
+          }
+        }
+      }
+    };
+
+    const handleSectionBoundaryPointerDown = (
+      handle: SectionBoundaryHandle,
+      e: React.PointerEvent<HTMLDivElement>
+    ) => {
+      if (!detail || !waveforms || detail.sections.length === 0 || e.button !== 0 || !e.isPrimary) {
+        return;
+      }
+      e.stopPropagation();
+      e.preventDefault();
+      e.currentTarget.setPointerCapture(e.pointerId);
+      paintHoverDom(null);
+      const snapMode: "bar" | "beat" =
+        e.shiftKey && detail.downbeat_indices.length >= 2 ? "bar" : "beat";
+      const nextDrag: SectionDragState = {
+        kind: "boundary",
+        handleKey: handle.key,
+        leftIdx: handle.leftIdx,
+        rightIdx: handle.rightIdx,
+        moveIdx: null,
+        origSections: detail.sections,
+        draftSections: detail.sections,
+        startClientX: e.clientX,
+        startPointerSec: handle.sec,
+        activeBeat: handle.beat,
+        activeSec: handle.sec,
+        snapMode,
+        activated: true,
+      };
+      sectionDragRef.current = nextDrag;
+      setSectionDrag(nextDrag);
+    };
+
+    const handleSectionBoundaryPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+      e.stopPropagation();
+      paintHoverDom(null);
+      const drag = sectionDragRef.current;
+      if (!drag || drag.kind !== "boundary" || !detail) return;
+      autoPanViewportNearEdge(e.clientX);
+      const sec = clientXToSec(e.clientX);
+      const result = applySectionBoundaryDrag(
+        drag.origSections,
+        drag.leftIdx,
+        drag.rightIdx,
+        sec,
+        detail.beat_times,
+        detail.downbeat_indices,
+        trackDurationSec,
+        e.shiftKey
+      );
+      if (
+        result.beat !== drag.activeBeat ||
+        Math.abs(result.sec - drag.activeSec) > 1e-4 ||
+        result.snapMode !== drag.snapMode
+      ) {
+        const updated: SectionDragState = {
+          ...drag,
+          draftSections: result.sections,
+          activeBeat: result.beat,
+          activeSec: result.sec,
+          snapMode: result.snapMode,
+        };
+        sectionDragRef.current = updated;
+        setSectionDrag(updated);
+      }
+    };
+
+    const finishSectionBoundaryDrag = (
+      e: React.PointerEvent<HTMLDivElement>,
+      commit: boolean
+    ) => {
+      e.stopPropagation();
+      const drag = sectionDragRef.current;
+      if (!drag || drag.kind !== "boundary") return;
+      if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+        e.currentTarget.releasePointerCapture(e.pointerId);
+      }
+      sectionDragRef.current = null;
+      setSectionDrag(null);
+      if (commit && !sectionsEqual(drag.origSections, drag.draftSections)) {
+        void handleSaveSections(drag.draftSections);
+      }
+    };
+
+    const handleSectionBodyPointerDown = (
+      secIdx: number,
+      e: React.PointerEvent<HTMLDivElement>
+    ) => {
+      if (!detail || !waveforms || !detail.sections[secIdx] || e.button !== 0 || !e.isPrimary) {
+        return;
+      }
+      e.stopPropagation();
+      e.preventDefault();
+      e.currentTarget.setPointerCapture(e.pointerId);
+      const targetSecObj = detail.sections[secIdx];
+      const bounds = getSectionTimeBounds(targetSecObj, detail.beat_times, trackDurationSec);
+      const pointerSec = clientXToSec(e.clientX);
+      const nextDrag: SectionDragState = {
+        kind: "move",
+        handleKey: `move-${secIdx}`,
+        leftIdx: null,
+        rightIdx: null,
+        moveIdx: secIdx,
+        origSections: detail.sections,
+        draftSections: detail.sections,
+        startClientX: e.clientX,
+        startPointerSec: pointerSec,
+        activeBeat: targetSecObj.start_beat,
+        activeSec: bounds.startSec,
+        activeEndBeat: targetSecObj.end_beat,
+        activeEndSec: bounds.endSec,
+        snapMode: e.shiftKey && detail.downbeat_indices.length >= 2 ? "bar" : "beat",
+        activated: false,
+      };
+      sectionDragRef.current = nextDrag;
+    };
+
+    const handleSectionBodyPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+      e.stopPropagation();
+      const drag = sectionDragRef.current;
+      if (!drag || drag.kind !== "move" || drag.moveIdx === null || !detail) {
+        lastPointerClientXRef.current = e.clientX;
+        paintHoverDom(clientXToSec(e.clientX));
+        return;
+      }
+      if (!drag.activated) {
+        if (Math.abs(e.clientX - drag.startClientX) < SECTION_MOVE_ACTIVATION_PX) {
+          return;
+        }
+        paintHoverDom(null);
+      }
+      autoPanViewportNearEdge(e.clientX);
+      const curSec = clientXToSec(e.clientX);
+      const deltaSec = curSec - drag.startPointerSec;
+      const result = applySectionMoveDrag(
+        drag.origSections,
+        drag.moveIdx,
+        deltaSec,
+        detail.beat_times,
+        detail.downbeat_indices,
+        trackDurationSec,
+        e.shiftKey
+      );
+      if (
+        !drag.activated ||
+        result.startBeat !== drag.activeBeat ||
+        result.endBeat !== drag.activeEndBeat ||
+        Math.abs(result.startSec - drag.activeSec) > 1e-4 ||
+        result.snapMode !== drag.snapMode
+      ) {
+        const updated: SectionDragState = {
+          ...drag,
+          activated: true,
+          draftSections: result.sections,
+          activeBeat: result.startBeat,
+          activeSec: result.startSec,
+          activeEndBeat: result.endBeat,
+          activeEndSec: result.endSec,
+          snapMode: result.snapMode,
+        };
+        sectionDragRef.current = updated;
+        setSectionDrag(updated);
+      }
+    };
+
+    const finishSectionBodyDrag = (e: React.PointerEvent<HTMLDivElement>, commit: boolean) => {
+      e.stopPropagation();
+      const drag = sectionDragRef.current;
+      if (!drag || drag.kind !== "move") return;
+      if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+        e.currentTarget.releasePointerCapture(e.pointerId);
+      }
+      sectionDragRef.current = null;
+      setSectionDrag(null);
+      if (!drag.activated) {
+        if (commit) {
+          seekTrackToSec(clientXToSec(e.clientX));
+        }
+        return;
+      }
+      if (commit && !sectionsEqual(drag.origSections, drag.draftSections)) {
+        void handleSaveSections(drag.draftSections);
       }
     };
 
@@ -2070,7 +3216,7 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
       const refSec = lastTrackSecRef.current;
       let startBeat = detail.downbeat_indices[0] ?? 0;
       if (refSec > 0.1 && detail.beat_times.length > 1) {
-        const nearest = findNearestBeatIndex(detail.beat_times, refSec, gridOffsetMs / 1000);
+        const nearest = findNearestBeatIndex(detail.beat_times, refSec);
         // Snap to nearest downbeat if within 1 beat, else use nearest beat
         const nearDownbeat = detail.downbeat_indices.find((db) => Math.abs(db - nearest) <= 1);
         startBeat = Math.min(Math.max(0, maxBeat - 1), nearDownbeat ?? nearest);
@@ -2078,7 +3224,7 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
       const endBeat = Math.min(maxBeat, Math.max(startBeat + 1, startBeat + 16));
       const barCount = Math.max(1, Math.round((endBeat - startBeat) / 4));
       return { startBeat, endBeat, barCount };
-    }, [detail, gridOffsetMs]);
+    }, [detail]);
 
     const handleAddCustomLoop = async (stem: StemType, stemsOverride?: StemType[]) => {
       if (!detail) return;
@@ -2594,36 +3740,166 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
 
           {detail && (
             <div className="flex items-center gap-1.5 pl-1">
-              <ParameterField
-                label="Grid Nudge"
-                shortLabel="GRID"
-                unit="ms"
-                size="sm"
-                min={-500}
-                max={500}
-                step={2}
-                largeStep={10}
-                precision={0}
-                value={gridOffsetMs}
-                onValueChange={setGridOffsetMs}
-                className="w-36 bg-background/80"
-              />
-              {[-10, -2, 2, 10].map((d) => (
-                <Button
-                  key={d}
-                  size="xs"
-                  variant="outline"
-                  className="font-mono text-[11px]"
-                  onClick={() => setGridOffsetMs((v) => v + d)}
-                >
-                  {d > 0 ? `+${d}` : d}
-                </Button>
-              ))}
-              {gridOffsetMs !== 0 && (
-                <Button size="xs" onClick={handleSaveBeatgridNudge} className="gap-1">
-                  <Save className="size-3" />
-                  Save Grid
-                </Button>
+              <span className="audio-print">GRID</span>
+              {(() => {
+                const hasGrid = detail.beat_times.length >= 2;
+                const canHalve = canHalveBeatgrid(detail.beat_times, detail.track.avg_bpm);
+                const canDouble = canDoubleBeatgrid(detail.beat_times, detail.track.avg_bpm);
+                const segBtnClass =
+                  "group inline-flex h-full min-w-[34px] cursor-pointer items-center justify-center px-2 text-foreground transition-colors hover:bg-white/[0.08] active:bg-white/[0.15] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-30";
+
+                return (
+                  <div
+                    role="group"
+                    aria-label="Beatgrid controls"
+                    className="inline-flex h-7 items-stretch divide-x divide-black/75 overflow-hidden rounded-md border border-border/90 bg-[#1a1f26] shadow-[inset_0_1px_0_rgba(255,255,255,0.06)]"
+                  >
+                    {/* /2 Halve BPM */}
+                    <button
+                      type="button"
+                      disabled={!canHalve}
+                      onClick={() => handleScaleBeatgrid("halve")}
+                      aria-label="Halve beatgrid BPM"
+                      title="Halve beatgrid BPM (/2)"
+                      className={cn(
+                        segBtnClass,
+                        "font-sans text-[11px] font-bold tracking-tight tabular-nums text-white"
+                      )}
+                    >
+                      /2
+                    </button>
+
+                    {/* ×2 Double BPM */}
+                    <button
+                      type="button"
+                      disabled={!canDouble}
+                      onClick={() => handleScaleBeatgrid("double")}
+                      aria-label="Double beatgrid BPM"
+                      title="Double beatgrid BPM (×2)"
+                      className={cn(
+                        segBtnClass,
+                        "font-sans text-[11px] font-bold tracking-tight tabular-nums text-white"
+                      )}
+                    >
+                      ×2
+                    </button>
+
+                    {/* Move main (yellow) downbeat markers 1 beat left */}
+                    <button
+                      type="button"
+                      disabled={!hasGrid}
+                      onClick={() => handleShiftDownbeats(-1)}
+                      aria-label="Move main yellow markers 1 beat left"
+                      title="Move main yellow markers 1 beat left (-1 beat)"
+                      className={segBtnClass}
+                    >
+                      <svg
+                        viewBox="0 0 16 16"
+                        className="size-3.5 shrink-0"
+                        aria-hidden="true"
+                      >
+                        <path
+                          d="M2.4 8L7.4 4.3V11.7L2.4 8Z"
+                          className="fill-[#6e7785] transition-colors group-hover:fill-[#99a3b3]"
+                        />
+                        <rect x="9.6" y="2.2" width="2.4" height="11.6" rx="1.2" fill="#f2c40c" />
+                      </svg>
+                    </button>
+
+                    {/* Move main (yellow) downbeat markers 1 beat right */}
+                    <button
+                      type="button"
+                      disabled={!hasGrid}
+                      onClick={() => handleShiftDownbeats(1)}
+                      aria-label="Move main yellow markers 1 beat right"
+                      title="Move main yellow markers 1 beat right (+1 beat)"
+                      className={segBtnClass}
+                    >
+                      <svg
+                        viewBox="0 0 16 16"
+                        className="size-3.5 shrink-0"
+                        aria-hidden="true"
+                      >
+                        <rect x="4" y="2.2" width="2.4" height="11.6" rx="1.2" fill="#f2c40c" />
+                        <path
+                          d="M13.6 8L8.6 4.3V11.7L13.6 8Z"
+                          className="fill-[#6e7785] transition-colors group-hover:fill-[#99a3b3]"
+                        />
+                      </svg>
+                    </button>
+
+                    {/* Nudge all markers slightly left (fine tuning) */}
+                    <button
+                      type="button"
+                      disabled={!hasGrid}
+                      onPointerDown={(e) => startNudgeRepeat(-1, e)}
+                      onPointerUp={stopNudgeRepeat}
+                      onPointerCancel={stopNudgeRepeat}
+                      onPointerLeave={stopNudgeRepeat}
+                      onBlur={stopNudgeRepeat}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter" || e.key === " ") {
+                          e.preventDefault();
+                          const stepMs = e.altKey ? 1 : e.shiftKey ? 20 : 5;
+                          handleNudgeBeatgrid(-stepMs);
+                        }
+                      }}
+                      aria-label="Nudge all grid markers left"
+                      title="Nudge all grid markers left (-5ms · Hold to repeat · Shift: -20ms · Option: -1ms)"
+                      className={segBtnClass}
+                    >
+                      <svg
+                        viewBox="0 0 16 16"
+                        className="size-3.5 shrink-0"
+                        aria-hidden="true"
+                      >
+                        <path
+                          d="M2.4 8L7.4 4.3V11.7L2.4 8Z"
+                          className="fill-[#6e7785] transition-colors group-hover:fill-[#99a3b3]"
+                        />
+                        <rect x="9.8" y="2.2" width="2" height="11.6" rx="1" fill="#f1f5f9" />
+                      </svg>
+                    </button>
+
+                    {/* Nudge all markers slightly right (fine tuning) */}
+                    <button
+                      type="button"
+                      disabled={!hasGrid}
+                      onPointerDown={(e) => startNudgeRepeat(1, e)}
+                      onPointerUp={stopNudgeRepeat}
+                      onPointerCancel={stopNudgeRepeat}
+                      onPointerLeave={stopNudgeRepeat}
+                      onBlur={stopNudgeRepeat}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter" || e.key === " ") {
+                          e.preventDefault();
+                          const stepMs = e.altKey ? 1 : e.shiftKey ? 20 : 5;
+                          handleNudgeBeatgrid(stepMs);
+                        }
+                      }}
+                      aria-label="Nudge all grid markers right"
+                      title="Nudge all grid markers right (+5ms · Hold to repeat · Shift: +20ms · Option: +1ms)"
+                      className={segBtnClass}
+                    >
+                      <svg
+                        viewBox="0 0 16 16"
+                        className="size-3.5 shrink-0"
+                        aria-hidden="true"
+                      >
+                        <rect x="4.2" y="2.2" width="2" height="11.6" rx="1" fill="#f1f5f9" />
+                        <path
+                          d="M13.6 8L8.6 4.3V11.7L13.6 8Z"
+                          className="fill-[#6e7785] transition-colors group-hover:fill-[#99a3b3]"
+                        />
+                      </svg>
+                    </button>
+                  </div>
+                );
+              })()}
+              {gridNudgeBadgeMs !== null && gridNudgeBadgeMs !== 0 && (
+                <span className="rounded border border-border/80 bg-background/85 px-1.5 py-0.5 font-mono text-[10px] font-semibold tabular-nums text-sky-300">
+                  {gridNudgeBadgeMs > 0 ? `+${gridNudgeBadgeMs}` : gridNudgeBadgeMs}ms
+                </span>
               )}
               {!detail.track.id.startsWith("demo_") && (
                 <Button
@@ -2917,10 +4193,251 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
                     }}
                     className={cn(
                       "relative h-[220px] w-full select-none overflow-hidden rounded",
-                      edgeDrag ? "cursor-ew-resize" : "cursor-pointer"
+                      edgeDrag || (sectionDrag?.activated && sectionDrag.kind === "boundary")
+                        ? "cursor-ew-resize"
+                        : sectionDrag?.activated && sectionDrag.kind === "move"
+                          ? "cursor-grabbing"
+                          : "cursor-pointer"
                     )}
                   >
                     <canvas ref={canvasRef} className="block h-[220px] w-full" />
+
+                    {/* Draggable Phrase Section Bars & Boundary Handles along the top header strip */}
+                    {displaySections.length > 0 && (
+                      <div
+                        ref={sectionOverlayRef}
+                        className="pointer-events-none absolute inset-x-0 top-0 z-[18]"
+                        style={{ height: `${CANVAS_HEADER_H}px` }}
+                      >
+                        {/* Section Bodies (drag horizontally to move a section, or click to seek) */}
+                        {sectionOverlayLayout.bars.map((bar) => {
+                          const isMovingThis = Boolean(
+                            sectionDrag?.activated &&
+                              sectionDrag.kind === "move" &&
+                              sectionDrag.moveIdx === bar.idx
+                          );
+                          return (
+                            <div
+                              key={`sec-bar-${bar.idx}-${bar.sec.label}`}
+                              data-section-bar={bar.idx}
+                              data-start-sec={bar.startSec}
+                              data-end-sec={bar.endSec}
+                              title={`${(displaySectionLabels[bar.idx] ?? bar.sec.label).toUpperCase()} · Drag edges to adjust boundary or drag bar to move (snaps to beats · Shift for bars)`}
+                              onPointerDown={(e) => handleSectionBodyPointerDown(bar.idx, e)}
+                              onPointerMove={handleSectionBodyPointerMove}
+                              onPointerUp={(e) => finishSectionBodyDrag(e, true)}
+                              onPointerCancel={(e) => finishSectionBodyDrag(e, false)}
+                              style={{
+                                display: bar.visible ? undefined : "none",
+                                left: `${bar.leftPx}px`,
+                                width: `${bar.widthPx}px`,
+                                height: `${CANVAS_HEADER_H - 2}px`,
+                              }}
+                              className={cn(
+                                "pointer-events-auto absolute top-0 z-[1] touch-none transition-colors",
+                                isMovingThis
+                                  ? "cursor-grabbing ring-1 ring-inset ring-white/80"
+                                  : "cursor-grab hover:bg-white/[0.08]"
+                              )}
+                            />
+                          );
+                        })}
+
+                        {/* Section Boundary / Seam Handles (drag to resize adjacent sections) */}
+                        {sectionOverlayLayout.boundaries.map((b) => {
+                          const leftLabel =
+                            b.handle.leftIdx !== null
+                              ? (
+                                  displaySectionLabels[b.handle.leftIdx] ??
+                                  displaySections[b.handle.leftIdx]?.label ??
+                                  ""
+                                ).toUpperCase()
+                              : null;
+                          const rightLabel =
+                            b.handle.rightIdx !== null
+                              ? (
+                                  displaySectionLabels[b.handle.rightIdx] ??
+                                  displaySections[b.handle.rightIdx]?.label ??
+                                  ""
+                                ).toUpperCase()
+                              : null;
+                          const boundaryTitle =
+                            leftLabel && rightLabel
+                              ? `Drag to adjust ${leftLabel} / ${rightLabel} boundary (snaps to beats · Shift for bars)`
+                              : rightLabel
+                                ? `Drag to adjust ${rightLabel} start (snaps to beats · Shift for bars)`
+                                : `Drag to adjust ${leftLabel ?? "section"} end (snaps to beats · Shift for bars)`;
+                          return (
+                            <div
+                              key={b.handle.key}
+                              data-section-boundary={b.handle.key}
+                              data-boundary-sec={b.handle.sec}
+                              data-hit-width={b.hitW}
+                              role="slider"
+                              aria-label={boundaryTitle}
+                              aria-valuemin={0}
+                              aria-valuemax={Math.max(1, detail.beat_times.length - 1)}
+                              aria-valuenow={b.handle.beat}
+                              title={boundaryTitle}
+                              onPointerEnter={(e) => {
+                                e.stopPropagation();
+                                paintHoverDom(null);
+                              }}
+                              onPointerDown={(e) =>
+                                handleSectionBoundaryPointerDown(b.handle, e)
+                              }
+                              onPointerMove={handleSectionBoundaryPointerMove}
+                              onPointerUp={(e) => finishSectionBoundaryDrag(e, true)}
+                              onPointerCancel={(e) => finishSectionBoundaryDrag(e, false)}
+                              style={
+                                {
+                                  display: b.visible ? undefined : "none",
+                                  left: `${b.leftPx}px`,
+                                  width: `${b.hitW}px`,
+                                  height: `${CANVAS_HEADER_H - 2}px`,
+                                  "--handle-offset": `${b.visualOffset}px`,
+                                } as React.CSSProperties
+                              }
+                              className="group/sec-handle pointer-events-auto absolute top-0 z-[2] cursor-ew-resize touch-none"
+                            >
+                              <div
+                                style={{ left: "var(--handle-offset)" }}
+                                className={cn(
+                                  "pointer-events-none absolute inset-y-0 -translate-x-1/2 transition-all",
+                                  b.isActive
+                                    ? "w-[3px] bg-white opacity-100 shadow-[0_0_8px_rgba(255,255,255,0.9)]"
+                                    : "w-[2px] bg-white/80 opacity-0 group-hover/sec-handle:opacity-100"
+                                )}
+                              />
+                              <div
+                                style={{ left: "var(--handle-offset)" }}
+                                className={cn(
+                                  "pointer-events-none absolute top-1/2 flex h-3.5 w-[5px] -translate-x-1/2 -translate-y-1/2 items-center justify-center rounded-full bg-white ring-1 ring-slate-950/80 transition-all",
+                                  b.isActive
+                                    ? "scale-110 opacity-100 shadow-[0_0_8px_rgba(255,255,255,0.9)]"
+                                    : "opacity-30 group-hover/sec-handle:scale-110 group-hover/sec-handle:opacity-100"
+                                )}
+                              />
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+
+                    {/* Live Snapped Section HUD while dragging a section boundary or bar */}
+                    {sectionDrag?.activated &&
+                      (() => {
+                        const hudSec =
+                          sectionDrag.kind === "move" && sectionDrag.activeEndSec !== undefined
+                            ? (sectionDrag.activeSec + sectionDrag.activeEndSec) * 0.5
+                            : sectionDrag.activeSec;
+                        const hudX =
+                          ((hudSec - clampedViewStartSec) / visibleDurationSec) * canvasWidth;
+                        const leftSecObj =
+                          sectionDrag.leftIdx !== null
+                            ? sectionDrag.draftSections[sectionDrag.leftIdx]
+                            : null;
+                        const rightSecObj =
+                          sectionDrag.rightIdx !== null
+                            ? sectionDrag.draftSections[sectionDrag.rightIdx]
+                            : null;
+                        const moveSecObj =
+                          sectionDrag.moveIdx !== null
+                            ? sectionDrag.draftSections[sectionDrag.moveIdx]
+                            : null;
+                        const accentColor =
+                          (rightSecObj
+                            ? SECTION_COLORS[rightSecObj.label.toLowerCase()]
+                            : moveSecObj
+                              ? SECTION_COLORS[moveSecObj.label.toLowerCase()]
+                              : leftSecObj
+                                ? SECTION_COLORS[leftSecObj.label.toLowerCase()]
+                                : null) ?? "#94a3b8";
+
+                        const hudLabels = formatSectionDisplayLabels(sectionDrag.draftSections);
+                        const leftSecLabel =
+                          sectionDrag.leftIdx !== null
+                            ? (hudLabels[sectionDrag.leftIdx] ?? leftSecObj?.label ?? "SECTION")
+                            : null;
+                        const rightSecLabel =
+                          sectionDrag.rightIdx !== null
+                            ? (hudLabels[sectionDrag.rightIdx] ?? rightSecObj?.label ?? "SECTION")
+                            : null;
+                        const moveSecLabel =
+                          sectionDrag.moveIdx !== null
+                            ? (hudLabels[sectionDrag.moveIdx] ?? moveSecObj?.label ?? "SECTION")
+                            : null;
+
+                        return (
+                          <div
+                            style={{
+                              left: `${Math.max(8, Math.min(canvasWidth - 230, hudX - 95))}px`,
+                              top: `${CANVAS_HEADER_H + 5}px`,
+                              borderColor: accentColor,
+                            }}
+                            className="pointer-events-none absolute z-40 flex items-center gap-1.5 rounded border bg-slate-950/95 px-2 py-0.5 font-mono text-[11px] font-semibold whitespace-nowrap text-slate-100 shadow-lg"
+                          >
+                            {sectionDrag.kind === "boundary" ? (
+                              <>
+                                {leftSecObj && rightSecObj ? (
+                                  <span>
+                                    <span
+                                      style={{
+                                        color:
+                                          SECTION_COLORS[leftSecObj.label.toLowerCase()] ??
+                                          "#cbd5e1",
+                                      }}
+                                    >
+                                      {(leftSecLabel ?? leftSecObj.label).toUpperCase()}
+                                    </span>
+                                    <span className="mx-1 text-slate-500">|</span>
+                                    <span
+                                      style={{
+                                        color:
+                                          SECTION_COLORS[rightSecObj.label.toLowerCase()] ??
+                                          "#cbd5e1",
+                                      }}
+                                    >
+                                      {(rightSecLabel ?? rightSecObj.label).toUpperCase()}
+                                    </span>
+                                  </span>
+                                ) : rightSecObj ? (
+                                  <span style={{ color: accentColor }}>
+                                    {(rightSecLabel ?? rightSecObj.label).toUpperCase()} START
+                                  </span>
+                                ) : (
+                                  <span style={{ color: accentColor }}>
+                                    {(leftSecLabel ?? leftSecObj?.label ?? "SECTION").toUpperCase()} END
+                                  </span>
+                                )}
+                                <span className="text-slate-400">·</span>
+                                <span>{formatTrackTime(sectionDrag.activeSec, true)}</span>
+                                {detail.beat_times.length >= 2 && (
+                                  <span className="text-amber-300">b{sectionDrag.activeBeat}</span>
+                                )}
+                              </>
+                            ) : (
+                              <>
+                                <span style={{ color: accentColor }}>
+                                  {(moveSecLabel ?? moveSecObj?.label ?? "SECTION").toUpperCase()}
+                                </span>
+                                <span className="text-slate-400">·</span>
+                                {detail.beat_times.length >= 2 &&
+                                sectionDrag.activeEndBeat !== undefined ? (
+                                  <span>
+                                    b{sectionDrag.activeBeat}–b{sectionDrag.activeEndBeat}
+                                  </span>
+                                ) : (
+                                  <span>{formatTrackTime(sectionDrag.activeSec, true)}</span>
+                                )}
+                              </>
+                            )}
+                            <span className="rounded bg-white/10 px-1 text-[9px] font-bold tracking-wider text-slate-300">
+                              {sectionDrag.snapMode === "bar" ? "BAR" : "BEAT"}
+                            </span>
+                          </div>
+                        );
+                      })()}
 
                     {/* Per-Stem Interactive Checkboxes overlaid on the left edge of each waveform lane */}
                     <div
@@ -2997,8 +4514,8 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
                     {selectedLoop && selectionGeometry && (
                       <>
                         {/* Left Edge (Start Beat) Handle */}
-                        {selectionGeometry.showLeftHandle && (
                         <div
+                          ref={leftHandleRef}
                           role="slider"
                           aria-label="Resize loop start beat"
                           aria-valuemin={0}
@@ -3013,17 +4530,21 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
                           onPointerMove={handleEdgePointerMove}
                           onPointerUp={(e) => finishEdgeDrag(e, true)}
                           onPointerCancel={(e) => finishEdgeDrag(e, false)}
-                          style={{
-                            left: `${selectionGeometry.leftHitStart}px`,
-                            width: `${selectionGeometry.leftHandleW}px`,
-                            top: `${CANVAS_HEADER_H}px`,
-                            bottom: 0,
-                          }}
+                          style={
+                            {
+                              display: selectionGeometry.showLeftHandle ? undefined : "none",
+                              left: `${selectionGeometry.leftHitStart}px`,
+                              width: `${selectionGeometry.leftHandleW}px`,
+                              top: `${CANVAS_HEADER_H}px`,
+                              bottom: 0,
+                              "--handle-offset": `${selectionGeometry.leftVisualOffset}px`,
+                            } as React.CSSProperties
+                          }
                           className="group/handle absolute z-[25] cursor-ew-resize touch-none"
                         >
                           <div
                             style={{
-                              left: `${selectionGeometry.leftVisualOffset}px`,
+                              left: "var(--handle-offset)",
                               backgroundColor: STEM_META[selectedLoop.stem_type].color,
                               boxShadow:
                                 selectionGeometry.activeEdge === "start"
@@ -3039,7 +4560,7 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
                           />
                           <div
                             style={{
-                              left: `${selectionGeometry.leftVisualOffset}px`,
+                              left: "var(--handle-offset)",
                               backgroundColor: STEM_META[selectedLoop.stem_type].color,
                               boxShadow: `0 0 8px ${STEM_META[selectedLoop.stem_type].color}`,
                             }}
@@ -3053,11 +4574,10 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
                             <span className="h-3 w-[1.5px] rounded-full bg-slate-950/70" />
                           </div>
                         </div>
-                        )}
 
                         {/* Right Edge (End Beat) Handle */}
-                        {selectionGeometry.showRightHandle && (
                         <div
+                          ref={rightHandleRef}
                           role="slider"
                           aria-label="Resize loop end beat"
                           aria-valuemin={selectionGeometry.startBeat + 1}
@@ -3072,17 +4592,21 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
                           onPointerMove={handleEdgePointerMove}
                           onPointerUp={(e) => finishEdgeDrag(e, true)}
                           onPointerCancel={(e) => finishEdgeDrag(e, false)}
-                          style={{
-                            left: `${selectionGeometry.rightHitStart}px`,
-                            width: `${selectionGeometry.rightHandleW}px`,
-                            top: `${CANVAS_HEADER_H}px`,
-                            bottom: 0,
-                          }}
+                          style={
+                            {
+                              display: selectionGeometry.showRightHandle ? undefined : "none",
+                              left: `${selectionGeometry.rightHitStart}px`,
+                              width: `${selectionGeometry.rightHandleW}px`,
+                              top: `${CANVAS_HEADER_H}px`,
+                              bottom: 0,
+                              "--handle-offset": `${selectionGeometry.rightVisualOffset}px`,
+                            } as React.CSSProperties
+                          }
                           className="group/handle absolute z-[25] cursor-ew-resize touch-none"
                         >
                           <div
                             style={{
-                              left: `${selectionGeometry.rightVisualOffset}px`,
+                              left: "var(--handle-offset)",
                               backgroundColor: STEM_META[selectedLoop.stem_type].color,
                               boxShadow:
                                 selectionGeometry.activeEdge === "end"
@@ -3098,7 +4622,7 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
                           />
                           <div
                             style={{
-                              left: `${selectionGeometry.rightVisualOffset}px`,
+                              left: "var(--handle-offset)",
                               backgroundColor: STEM_META[selectedLoop.stem_type].color,
                               boxShadow: `0 0 8px ${STEM_META[selectedLoop.stem_type].color}`,
                             }}
@@ -3112,7 +4636,6 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
                             <span className="h-3 w-[1.5px] rounded-full bg-slate-950/70" />
                           </div>
                         </div>
-                        )}
 
                         {/* Live Snapped Beat Range HUD while dragging an edge */}
                         {selectionGeometry.activeEdge && (
@@ -3196,8 +4719,11 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
                   {/* Interactive Overview Scrollbar / Minimap when zoomed in */}
                   {zoomLevel > 1.005 && (
                     <div className="flex items-center gap-2">
-                      <span className="w-[46px] shrink-0 font-mono text-[10px] tabular-nums text-muted-foreground">
-                        {formatTrackTime(clampedViewStartSec, true)}
+                      <span
+                        ref={minimapStartLabelRef}
+                        className="w-[46px] shrink-0 font-mono text-[10px] tabular-nums text-muted-foreground"
+                      >
+                        {formatTrackTime(Math.max(0, clampedViewStartSec), true)}
                       </span>
                       <div
                         ref={minimapTrackRef}
@@ -3209,9 +4735,12 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
                         className="relative h-3.5 flex-1 cursor-grab overflow-hidden rounded bg-[#080c13] ring-1 ring-border/70 active:cursor-grabbing"
                       >
                         {/* Phrase section strips */}
-                        {detail.sections.map((sec, idx) => {
-                          const sSec = sec.start_sec || detail.beat_times[sec.start_beat] || 0;
-                          const eSec = sec.end_sec || detail.beat_times[sec.end_beat] || trackDurationSec;
+                        {displaySections.map((sec, idx) => {
+                          const { startSec: sSec, endSec: eSec } = getSectionTimeBounds(
+                            sec,
+                            detail.beat_times,
+                            trackDurationSec
+                          );
                           const leftPct = (sSec / trackDurationSec) * 100;
                           const widthPct = Math.max(0.4, ((eSec - sSec) / trackDurationSec) * 100);
                           return (
@@ -3261,6 +4790,7 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
 
                         {/* Visible viewport thumb */}
                         <div
+                          ref={minimapThumbRef}
                           style={{
                             left: `${(clampedViewStartSec / trackDurationSec) * 100}%`,
                             width: `${(1 / zoomLevel) * 100}%`,
@@ -3269,12 +4799,33 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
                           className="pointer-events-none absolute inset-y-0 z-20 rounded-[3px] border border-sky-300/90 bg-sky-400/20 shadow-[0_0_8px_rgba(56,189,248,0.35)]"
                         />
                       </div>
-                      <span className="w-[46px] shrink-0 text-right font-mono text-[10px] tabular-nums text-muted-foreground">
+                      <span
+                        ref={minimapEndLabelRef}
+                        className="w-[46px] shrink-0 text-right font-mono text-[10px] tabular-nums text-muted-foreground"
+                      >
                         {formatTrackTime(
-                          Math.min(trackDurationSec, clampedViewStartSec + visibleDurationSec),
+                          Math.min(
+                            trackDurationSec,
+                            Math.max(0, clampedViewStartSec + visibleDurationSec)
+                          ),
                           true
                         )}
                       </span>
+                      <Toggle
+                        size="sm"
+                        variant="outline"
+                        pressed={centerPlayhead}
+                        onPressedChange={handleToggleCenterPlayhead}
+                        aria-label="Lock playhead in center"
+                        title={
+                          centerPlayhead
+                            ? "Playhead locked in center — click to unlock"
+                            : "Lock playhead in center so waveforms scroll"
+                        }
+                        className="h-5 w-5 min-w-5 shrink-0 cursor-pointer rounded border-border/70 bg-[#080c13] p-0 text-muted-foreground hover:border-border hover:bg-muted/60 hover:text-foreground data-pressed:border-sky-400/80 data-pressed:bg-sky-500/20 data-pressed:text-sky-300 data-pressed:shadow-[0_0_8px_rgba(56,189,248,0.3)]"
+                      >
+                        <LocateFixed className="size-3" />
+                      </Toggle>
                     </div>
                   )}
             </>

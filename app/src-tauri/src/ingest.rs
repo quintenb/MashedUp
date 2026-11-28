@@ -977,7 +977,8 @@ pub fn seed_demo_tracks(store: &LibraryStore, stems_cache_dir: &Path) -> Result<
                        energy: f32,
                        seam: f32,
                        lyrics: Option<&str>,
-                       pickup_ms: f64| LoopDto {
+                       pickup_ms: f64,
+                       section_index: Option<usize>| LoopDto {
             id: format!("{id}_{stem}_{slot}"),
             track_id: id.into(),
             track_title: title.into(),
@@ -999,29 +1000,30 @@ pub fn seed_demo_tracks(store: &LibraryStore, stems_cache_dir: &Path) -> Result<
             warp_mode: "beat_lock".into(),
             is_pinned: false,
             is_hidden: false,
+            section_index,
             semitone_distance: None,
             key_compatible: true,
         };
 
-        // 4 energy-ordered loops per instrumental stem + 3 lyric vocal hooks
-        loops.push(make_lp("drums", 0, "Kick Only · 4b", 0, 16, 0.22, 0.96, None, 0.0));
-        loops.push(make_lp("drums", 1, "Build +Hats · 4b", 16, 32, 0.50, 0.94, None, 0.0));
-        loops.push(make_lp("drums", 2, "Groove +Clap · 4b", 32, 48, 0.76, 0.93, None, 0.0));
-        loops.push(make_lp("drums", 3, "Full Drop · 4b", 48, 64, 0.98, 0.95, None, 0.0));
+        // Section-aligned loops per active stem (Intro, Verse, Chorus, Drop)
+        loops.push(make_lp("drums", 0, "Intro", 0, 16, 0.22, 0.96, None, 0.0, Some(0)));
+        loops.push(make_lp("drums", 1, "Verse", 16, 32, 0.50, 0.94, None, 0.0, Some(1)));
+        loops.push(make_lp("drums", 2, "Chorus", 32, 48, 0.76, 0.93, None, 0.0, Some(2)));
+        loops.push(make_lp("drums", 3, "Drop", 48, 64, 0.98, 0.95, None, 0.0, Some(3)));
 
-        loops.push(make_lp("bass", 0, "Sub Pulse · 4b", 0, 16, 0.25, 0.95, None, 0.0));
-        loops.push(make_lp("bass", 1, "Groove Bass · 4b", 16, 32, 0.55, 0.93, None, 0.0));
-        loops.push(make_lp("bass", 2, "Drive Bass · 4b", 32, 48, 0.78, 0.94, None, 0.0));
-        loops.push(make_lp("bass", 3, "Drop Bass · 4b", 48, 64, 0.96, 0.95, None, 0.0));
+        loops.push(make_lp("bass", 0, "Intro", 0, 16, 0.25, 0.95, None, 0.0, Some(0)));
+        loops.push(make_lp("bass", 1, "Verse", 16, 32, 0.55, 0.93, None, 0.0, Some(1)));
+        loops.push(make_lp("bass", 2, "Chorus", 32, 48, 0.78, 0.94, None, 0.0, Some(2)));
+        loops.push(make_lp("bass", 3, "Drop", 48, 64, 0.96, 0.95, None, 0.0, Some(3)));
 
-        loops.push(make_lp("melody", 0, "Warm Pad · 4b", 0, 16, 0.24, 0.96, None, 0.0));
-        loops.push(make_lp("melody", 1, "Chords · 4b", 16, 32, 0.52, 0.94, None, 0.0));
-        loops.push(make_lp("melody", 2, "Synth Arp · 4b", 32, 48, 0.78, 0.92, None, 0.0));
-        loops.push(make_lp("melody", 3, "Peak Lead · 4b", 48, 64, 0.97, 0.94, None, 0.0));
+        loops.push(make_lp("melody", 0, "Intro", 0, 16, 0.24, 0.96, None, 0.0, Some(0)));
+        loops.push(make_lp("melody", 1, "Verse", 16, 32, 0.52, 0.94, None, 0.0, Some(1)));
+        loops.push(make_lp("melody", 2, "Chorus", 32, 48, 0.78, 0.92, None, 0.0, Some(2)));
+        loops.push(make_lp("melody", 3, "Drop", 48, 64, 0.97, 0.94, None, 0.0, Some(3)));
 
-        loops.push(make_lp("vocals", 0, &format!("\"{}\" · 2b", vocal_lines[0].0), 16, 24, 0.42, 0.93, Some(vocal_lines[0].0), vocal_lines[0].1));
-        loops.push(make_lp("vocals", 1, &format!("\"{}\" · 4b", vocal_lines[1].0), 32, 48, 0.74, 0.91, Some(vocal_lines[1].0), vocal_lines[1].1));
-        loops.push(make_lp("vocals", 2, &format!("Chorus: \"{}\" · 4b", vocal_lines[2].0), 48, 64, 0.95, 0.94, Some(vocal_lines[2].0), vocal_lines[2].1));
+        loops.push(make_lp("vocals", 0, "Verse", 16, 32, 0.42, 0.93, Some(vocal_lines[0].0), vocal_lines[0].1, Some(1)));
+        loops.push(make_lp("vocals", 1, "Chorus", 32, 48, 0.74, 0.91, Some(vocal_lines[1].0), vocal_lines[1].1, Some(2)));
+        loops.push(make_lp("vocals", 2, "Drop", 48, 64, 0.95, 0.94, Some(vocal_lines[2].0), vocal_lines[2].1, Some(3)));
 
         store.insert_track_bundle(
             id,

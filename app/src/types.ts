@@ -177,6 +177,7 @@ export interface SlotSnapshot {
   auto_semitones: number;
   applied_semitones: number;
   key_distance_warning: boolean;
+  waveform_peaks?: number[];
 }
 
 export interface ColumnSnapshot {
@@ -311,6 +312,7 @@ export interface LoopDto {
   warp_mode: WarpMode;
   is_pinned: boolean;
   is_hidden: boolean;
+  section_index?: number | null;
   semitone_distance: number | null;
   key_compatible: boolean;
 }

@@ -232,6 +232,93 @@ impl StereoBuffer {
         }
         peaks
     }
+
+    /// Compute mono-summed RMS (linear and dBFS) over frame range `[start_frame, end_frame)`.
+    fn mono_rms_range(&self, start_frame: usize, end_frame: usize) -> (f64, f64) {
+        let n = self.num_frames();
+        let s = start_frame.min(n);
+        let e = end_frame.min(n);
+        if e <= s {
+            return (0.0, -120.0);
+        }
+        let mut sum_sq = 0.0_f64;
+        for f in s..e {
+            let m = 0.5 * (self.samples[f * 2] as f64 + self.samples[f * 2 + 1] as f64);
+            sum_sq += m * m;
+        }
+        let rms = (sum_sq / (e - s) as f64).sqrt();
+        if rms <= 1e-10 {
+            (0.0, -120.0)
+        } else {
+            (rms, 20.0 * rms.log10())
+        }
+    }
+
+    /// Whole-buffer mono RMS in dBFS.
+    pub fn whole_rms_dbfs(&self) -> f64 {
+        self.mono_rms_range(0, self.num_frames()).1
+    }
+
+    /// Measure acoustic activity over `[start_sec, end_sec)`.
+    ///
+    /// Returns `(rms_db, rms_lin, active_beat_ratio, max_beat_db, seam_score)`.
+    pub fn segment_activity(
+        &self,
+        start_sec: f64,
+        end_sec: f64,
+        beat_dur_sec: f64,
+        beat_threshold_db: f64,
+    ) -> (f64, f64, f64, f64, f32) {
+        let frames = self.num_frames();
+        if frames == 0 || end_sec <= start_sec {
+            return (-120.0, 0.0, 0.0, -120.0, 0.5);
+        }
+        let sr = self.sample_rate as f64;
+        let s_frame = (start_sec.max(0.0) * sr).round() as usize;
+        let e_frame = (end_sec.max(start_sec) * sr).round() as usize;
+        let s = s_frame.min(frames);
+        let e = e_frame.min(frames);
+        if e <= s + 32 {
+            return (-120.0, 0.0, 0.0, -120.0, 0.5);
+        }
+
+        let (rms_lin, rms_db) = self.mono_rms_range(s, e);
+
+        let win = ((beat_dur_sec.max(0.2) * sr).round() as usize).max(512);
+        let seg_len = e - s;
+        let (active_ratio, max_beat_db) = if seg_len <= win {
+            (if rms_db >= beat_threshold_db { 1.0 } else { 0.0 }, rms_db)
+        } else {
+            let n_wins = (seg_len / win).max(1);
+            let mut active = 0usize;
+            let mut best_db = -120.0_f64;
+            for i in 0..n_wins {
+                let ws = s + i * win;
+                let we = (ws + win).min(e);
+                let (_, db) = self.mono_rms_range(ws, we);
+                if db >= beat_threshold_db {
+                    active += 1;
+                }
+                if db > best_db {
+                    best_db = db;
+                }
+            }
+            (active as f64 / n_wins as f64, best_db)
+        };
+
+        // Lightweight RMS wrap continuity at loop boundary (80ms head vs 80ms tail)
+        let seam_win = ((0.08 * sr).round() as usize).max(64).min(seg_len / 2).max(1);
+        let (head_rms, _) = self.mono_rms_range(s, s + seam_win);
+        let (tail_rms, _) = self.mono_rms_range(e.saturating_sub(seam_win), e);
+        let seam = if head_rms.max(tail_rms) <= 1e-8 {
+            0.85_f32
+        } else {
+            let ratio = (head_rms.min(tail_rms) + 1e-8) / (head_rms.max(tail_rms) + 1e-8);
+            (0.45 + 0.55 * ratio).clamp(0.0, 1.0) as f32
+        };
+
+        (rms_db, rms_lin, active_ratio, max_beat_db, seam)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]

@@ -51,7 +51,8 @@ CREATE TABLE IF NOT EXISTS loops (
     seam_score REAL NOT NULL,
     warp_mode TEXT DEFAULT 'beat_lock',
     is_pinned INTEGER DEFAULT 0,
-    is_hidden INTEGER DEFAULT 0
+    is_hidden INTEGER DEFAULT 0,
+    section_index INTEGER
 );
 
 CREATE INDEX IF NOT EXISTS idx_loops_track_stem_slot
@@ -140,6 +141,12 @@ class LibraryDB:
 
     def init_schema(self) -> None:
         self._conn.executescript(SCHEMA_SQL)
+        cols = {
+            row["name"]
+            for row in self._conn.execute("PRAGMA table_info(loops)").fetchall()
+        }
+        if "section_index" not in cols:
+            self._conn.execute("ALTER TABLE loops ADD COLUMN section_index INTEGER")
         self._conn.commit()
 
     # ------------------------------------------------------------------
@@ -312,9 +319,9 @@ class LibraryDB:
                     INSERT INTO loops (
                         id, track_id, stem_type, slot_order, label, lyrics_text,
                         start_beat, end_beat, bar_count, pickup_ms, energy_score,
-                        seam_score, warp_mode, is_pinned, is_hidden
+                        seam_score, warp_mode, is_pinned, is_hidden, section_index
                     )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         loop.id,
@@ -332,6 +339,7 @@ class LibraryDB:
                         loop.warp_mode,
                         int(loop.is_pinned),
                         int(loop.is_hidden),
+                        int(loop.section_index) if loop.section_index is not None else None,
                     ),
                 )
                 inserted.append(loop)
@@ -394,6 +402,7 @@ class LibraryDB:
 
     @staticmethod
     def _row_to_loop(row: sqlite3.Row) -> LoopRecord:
+        sec_idx_val = row["section_index"] if "section_index" in row.keys() else None
         return LoopRecord(
             id=row["id"],
             track_id=row["track_id"],
@@ -410,6 +419,7 @@ class LibraryDB:
             warp_mode=row["warp_mode"] or "beat_lock",
             is_pinned=int(row["is_pinned"] or 0),
             is_hidden=int(row["is_hidden"] or 0),
+            section_index=int(sec_idx_val) if sec_idx_val is not None else None,
         )
 
     # ------------------------------------------------------------------

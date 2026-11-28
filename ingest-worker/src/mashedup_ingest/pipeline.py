@@ -35,6 +35,7 @@ from mashedup_ingest.loop_extractor import extract_instrumental_loops
 from mashedup_ingest.models import AnalysisResult, BeatGrid, LoopRecord, StemPaths, TrackRecord, WordToken
 from mashedup_ingest.musicai import separate_stems_musicai
 from mashedup_ingest.report import generate_audition_report
+from mashedup_ingest.section_loops import extract_section_loops
 from mashedup_ingest.stems import load_preseparated_stems, separate_stems_two_stage
 from mashedup_ingest.structure import analyze_structure
 from mashedup_ingest.vocal_extractor import extract_vocal_loops
@@ -76,38 +77,20 @@ def _extract_loops_heuristic(
     log_fn: Callable[[str], None],
     stems_subset: tuple[str, ...] = STEM_TYPES,
 ) -> list[LoopRecord]:
-    loops: list[LoopRecord] = []
-    for stem_type in INSTRUMENTAL_STEM_TYPES:
-        if stem_type not in stems_subset:
-            continue
-        log_fn(
-            f"Extracting up to {cfg.instrumental_loops.max_loops_per_stem} energy-ordered {stem_type} loops..."
-        )
-        stem_y, stem_sr = stem_audios[stem_type]
-        loops.extend(
-            extract_instrumental_loops(
-                audio=stem_y,
-                sr=stem_sr,
-                beatgrid=beatgrid,
-                track_id=track_id,
-                stem_type=stem_type,
-                config=cfg.instrumental_loops,
-            )
-        )
-    if "vocals" in stems_subset:
-        log_fn(f"Extracting up to {cfg.vocal_loops.max_loops} lyric-aligned vocal loops...")
-        vocals_y, vocals_sr = stem_audios["vocals"]
-        loops.extend(
-            extract_vocal_loops(
-                audio=vocals_y,
-                sr=vocals_sr,
-                beatgrid=beatgrid,
-                words=words,
-                track_id=track_id,
-                config=cfg.vocal_loops,
-            )
-        )
-    return loops
+    log_fn(
+        f"Extracting section-based samples across {len(beatgrid.sections)} detected sections..."
+    )
+    return extract_section_loops(
+        sections=beatgrid.sections,
+        stem_audios=stem_audios,
+        beatgrid=beatgrid,
+        track_id=track_id,
+        words=words,
+        inst_config=cfg.instrumental_loops,
+        vocal_config=cfg.vocal_loops,
+        max_loops_per_stem=cfg.instrumental_loops.max_loops_per_stem,
+        stems_subset=stems_subset,
+    )
 
 
 def _select_track_loops(

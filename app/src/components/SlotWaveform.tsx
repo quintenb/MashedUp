@@ -1,0 +1,309 @@
+import React, { useEffect, useRef, useState } from "react";
+import { liveMeters } from "@/lib/liveMeters";
+import { cn } from "@/lib/utils";
+
+interface SlotWaveformProps {
+  peaks?: number[];
+  deckIdx: number;
+  colIdx: number;
+  totalBeats: number;
+  effectiveBpm: number;
+  playing: boolean;
+  queued: boolean;
+  color: string;
+  energyScore: number;
+  compact?: boolean;
+  className?: string;
+}
+
+/**
+ * Compute subtle musical bar/phrase grid positions in normalized `0..1` loop progress space.
+ * Returns normalized positions paired with whether each tick is a major 4-bar phrase boundary.
+ */
+function getGridTicks(totalBeats: number): { pos: number; major: boolean }[] {
+  const beats = Math.max(1, Math.round(totalBeats));
+  const bars = beats / 4;
+  if (bars < 2) return [];
+
+  let stepBeats = 4; // every 1 bar
+  if (bars > 16) {
+    stepBeats = 16; // every 4 bars
+  } else if (bars > 8) {
+    stepBeats = 8; // every 2 bars
+  }
+
+  const ticks: { pos: number; major: boolean }[] = [];
+  for (let b = stepBeats; b < beats; b += stepBeats) {
+    const pos = b / beats;
+    const major = b % 16 === 0;
+    ticks.push({ pos, major });
+  }
+  return ticks;
+}
+
+/**
+ * Hardware-style mini loop waveform display for Remix Deck pad cards:
+ * - Static HiDPI `<canvas>` renders the beat-aligned waveform + subtle bar ticks once per resize/load.
+ * - Live 60fps playhead needle + played/unplayed tint overlays update directly via DOM refs
+ *   (zero React re-renders and zero canvas redraws during playback).
+ */
+export const SlotWaveform: React.FC<SlotWaveformProps> = React.memo(
+  ({
+    peaks,
+    deckIdx,
+    colIdx,
+    totalBeats,
+    effectiveBpm,
+    playing,
+    queued,
+    color,
+    energyScore,
+    compact = false,
+    className,
+  }) => {
+    const wrapRef = useRef<HTMLDivElement | null>(null);
+    const canvasRef = useRef<HTMLCanvasElement | null>(null);
+    const playedOverlayRef = useRef<HTMLDivElement | null>(null);
+    const unplayedMaskRef = useRef<HTMLDivElement | null>(null);
+    const playheadRef = useRef<HTMLDivElement | null>(null);
+    const [size, setSize] = useState<{ w: number; h: number }>({ w: 0, h: 0 });
+
+    // Track actual pixel dimensions so canvas stays razor-sharp across 2-deck, 4-compact, and 4-grid layouts
+    useEffect(() => {
+      const el = wrapRef.current;
+      if (!el) return;
+      const measure = () => {
+        const rect = el.getBoundingClientRect();
+        const w = Math.round(rect.width);
+        const h = Math.round(rect.height);
+        setSize((prev) => (prev.w === w && prev.h === h ? prev : { w, h }));
+      };
+      measure();
+      if (typeof ResizeObserver === "undefined") return;
+      const ro = new ResizeObserver(measure);
+      ro.observe(el);
+      return () => ro.disconnect();
+    }, []);
+
+    // Draw static waveform + subtle bar ticks onto HiDPI canvas whenever peaks/size/color/state change
+    useEffect(() => {
+      const canvas = canvasRef.current;
+      if (!canvas || size.w <= 0 || size.h <= 0) return;
+      const ctx = canvas.getContext("2d");
+      if (!ctx) return;
+
+      const dpr = window.devicePixelRatio || 1;
+      const pxW = Math.max(1, Math.round(size.w * dpr));
+      const pxH = Math.max(1, Math.round(size.h * dpr));
+      if (canvas.width !== pxW || canvas.height !== pxH) {
+        canvas.width = pxW;
+        canvas.height = pxH;
+      }
+
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      ctx.clearRect(0, 0, size.w, size.h);
+
+      const width = size.w;
+      const height = size.h;
+      const midY = height / 2;
+
+      // 1. Subtle bar / phrase vertical guide ticks
+      const ticks = getGridTicks(totalBeats);
+      if (ticks.length > 0) {
+        for (const tick of ticks) {
+          const x = Math.round(tick.pos * width) + 0.5;
+          ctx.strokeStyle = tick.major
+            ? "rgba(255, 255, 255, 0.14)"
+            : "rgba(255, 255, 255, 0.065)";
+          ctx.lineWidth = 1;
+          ctx.beginPath();
+          ctx.moveTo(x, 1);
+          ctx.lineTo(x, height - 1);
+          ctx.stroke();
+        }
+      }
+
+      // 2. Subtle center baseline
+      ctx.fillStyle = "rgba(255, 255, 255, 0.07)";
+      ctx.fillRect(0, Math.round(midY) - 0.5, width, 1);
+
+      // 3. Waveform bars (centered mirrored peaks)
+      const hasPeaks = Array.isArray(peaks) && peaks.length > 0;
+      if (!hasPeaks) {
+        // Graceful fallback before waveform arrives: subtle energy indicator hairline
+        const fallbackW = Math.max(4, Math.round(width * Math.max(0.08, Math.min(1, energyScore))));
+        ctx.save();
+        ctx.globalAlpha = playing ? 0.85 : 0.55;
+        ctx.fillStyle = color;
+        ctx.fillRect(0, midY - 1.5, fallbackW, 3);
+        ctx.restore();
+        return;
+      }
+
+      const n = peaks.length;
+      const barStep = width < 110 ? 2 : 3;
+      const barW = width < 110 ? 1.4 : 2;
+      const numBars = Math.max(8, Math.floor((width - 2) / barStep));
+      const padX = Math.max(1, (width - numBars * barStep + (barStep - barW)) / 2);
+      const maxHalfH = Math.max(2, height * 0.44);
+
+      ctx.save();
+      ctx.fillStyle = color;
+      ctx.globalAlpha = playing ? 0.96 : queued ? 0.86 : 0.78;
+      ctx.beginPath();
+
+      for (let i = 0; i < numBars; i++) {
+        const bStart = (i / numBars) * n;
+        const bEnd = ((i + 1) / numBars) * n;
+        const i0 = Math.max(0, Math.floor(bStart));
+        const i1 = Math.min(n, Math.max(i0 + 1, Math.ceil(bEnd)));
+
+        let peak = 0;
+        if (i1 - i0 === 1 && i0 + 1 < n) {
+          // Smooth linear interpolation when wider than peak bin count
+          const frac = bStart - i0;
+          peak = peaks[i0] * (1 - frac) + peaks[i0 + 1] * frac;
+        } else {
+          for (let b = i0; b < i1; b++) {
+            if (peaks[b] > peak) peak = peaks[b];
+          }
+        }
+
+        const norm = Math.max(0, Math.min(1, peak / 255));
+        // Mild square-root lift keeps subtle transients visible in compact height without flattening drops
+        const shaped = norm > 0.005 ? Math.pow(norm, 0.82) : 0;
+        const halfH = Math.max(1, shaped * maxHalfH);
+        const x = padX + i * barStep;
+        ctx.rect(x, midY - halfH, barW, halfH * 2);
+      }
+
+      ctx.fill();
+      ctx.restore();
+    }, [peaks, size.w, size.h, color, totalBeats, playing, queued, energyScore]);
+
+    // Drive 60fps playhead needle & played/unplayed masks directly via DOM refs (zero React renders)
+    useEffect(() => {
+      if (!playing) return;
+
+      const sample = liveMeters.getColProgressSample(deckIdx, colIdx);
+      let latestProg = sample.progress;
+      let latestAtMs = sample.atMs || performance.now();
+      let rafId = 0;
+
+      const beatsPerSec = effectiveBpm > 0 ? effectiveBpm / 60 : 0;
+      const progressPerSec = totalBeats > 0 && beatsPerSec > 0 ? beatsPerSec / totalBeats : 0;
+
+      const applyProgress = (rawP: number) => {
+        const p = Math.max(0, Math.min(1, Number.isFinite(rawP) ? rawP : 0));
+        if (playedOverlayRef.current) {
+          playedOverlayRef.current.style.transform = `scaleX(${p})`;
+        }
+        if (unplayedMaskRef.current) {
+          unplayedMaskRef.current.style.transform = `scaleX(${1 - p})`;
+        }
+        if (playheadRef.current) {
+          const w = wrapRef.current?.clientWidth ?? size.w;
+          const x = Math.max(0, Math.min(Math.max(0, w - 2), p * w));
+          playheadRef.current.style.transform = `translate3d(${x.toFixed(2)}px, 0, 0)`;
+        }
+      };
+
+      applyProgress(latestProg);
+
+      const unsub = liveMeters.subscribeColProgress(deckIdx, colIdx, (prog, atMs) => {
+        latestProg = prog;
+        latestAtMs = atMs;
+        applyProgress(prog);
+      });
+
+      const tick = (now: number) => {
+        const clock = liveMeters.getClockSnapshot();
+        if (clock.playing && progressPerSec > 0) {
+          const dtSec = Math.max(0, (now - latestAtMs) / 1000);
+          // Smoothly extrapolate between ~30Hz engine ticks (capped so pauses/wraps stay dead-accurate)
+          if (dtSec > 0 && dtSec < 0.08) {
+            const extrap = Math.min(0.999, latestProg + dtSec * progressPerSec);
+            applyProgress(extrap);
+          }
+        }
+        rafId = requestAnimationFrame(tick);
+      };
+
+      rafId = requestAnimationFrame(tick);
+      return () => {
+        unsub();
+        if (rafId) cancelAnimationFrame(rafId);
+      };
+    }, [playing, deckIdx, colIdx, totalBeats, effectiveBpm, size.w]);
+
+    return (
+      <div
+        ref={wrapRef}
+        className={cn(
+          "relative mt-auto w-full shrink-0 overflow-hidden rounded-[4px] bg-[#090c12]/90 ring-1 transition-colors",
+          compact ? "h-[18px]" : "h-[24px]",
+          playing
+            ? "ring-white/15"
+            : queued
+              ? "ring-white/12"
+              : "ring-white/[0.06]",
+          className
+        )}
+        aria-hidden="true"
+      >
+        <canvas ref={canvasRef} className="block size-full" />
+
+        {playing && (
+          <>
+            {/* Subtle stem-tinted played progress wash */}
+            <div
+              ref={playedOverlayRef}
+              className="pointer-events-none absolute inset-0 origin-left will-change-transform"
+              style={{
+                background: `linear-gradient(90deg, transparent 0%, ${color}2e 100%)`,
+                transform: "scaleX(0)",
+              }}
+            />
+            {/* Gentle dimming scrim over unplayed portion so played progress pops clearly */}
+            <div
+              ref={unplayedMaskRef}
+              className="pointer-events-none absolute inset-0 origin-right bg-[#090c12]/48 will-change-transform"
+              style={{ transform: "scaleX(1)" }}
+            />
+            {/* Crisp bright vertical playhead needle + tiny top pointer cap */}
+            <div
+              ref={playheadRef}
+              className="pointer-events-none absolute inset-y-0 left-0 w-[2px] will-change-transform"
+              style={{
+                backgroundColor: "#ffffff",
+                boxShadow: `0 0 6px rgba(255,255,255,0.9), 0 0 8px ${color}`,
+                transform: "translate3d(0px, 0, 0)",
+              }}
+            >
+              <span
+                className="absolute top-0 left-1/2 -translate-x-1/2"
+                style={{
+                  width: 0,
+                  height: 0,
+                  borderLeft: "3px solid transparent",
+                  borderRight: "3px solid transparent",
+                  borderTop: "3.5px solid #ffffff",
+                }}
+              />
+            </div>
+          </>
+        )}
+
+        {queued && !playing && (
+          <div
+            className="pointer-events-none absolute inset-y-0 left-0 w-[2px] animate-pulse"
+            style={{
+              backgroundColor: color,
+              boxShadow: `0 0 6px ${color}`,
+            }}
+          />
+        )}
+      </div>
+    );
+  }
+);

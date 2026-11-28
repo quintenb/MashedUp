@@ -9,12 +9,12 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, Weak};
 
 use anyhow::{anyhow, Context, Result};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use cpal::{SampleFormat, Stream, StreamConfig};
+use cpal::{Device, SampleFormat, Stream, StreamConfig, SupportedBufferSize};
 use rtrb::{Consumer, Producer, RingBuffer};
 
 use crate::camelot::compute_key_sync;
@@ -51,6 +51,11 @@ pub enum AudioCommand {
         slot: usize,
     },
     TriggerSlot {
+        deck: DeckId,
+        stem: StemType,
+        slot: usize,
+    },
+    ToggleSlot {
         deck: DeckId,
         stem: StemType,
         slot: usize,
@@ -150,10 +155,12 @@ pub enum AudioCommand {
         cue_mix: f32,
         split_cue: bool,
     },
-    /// Audition any library loop in the Headphone Cue bus beat-synced & key-matched!
+    /// Audition any library loop in the Headphone Cue bus (optionally beat-synced & key-matched,
+    /// or at native original speed & pitch when `sync_to_master` is `false` for Prep Editor).
     StartCuePreview {
         stem_type: StemType,
         audio: LoadedSlotAudio,
+        sync_to_master: bool,
     },
     /// Smoothly toggle active stems on the currently auditioning Cue Preview loop (6ms ramp).
     SetCuePreviewStemMask(u8),
@@ -326,6 +333,7 @@ pub struct AudioKernel {
 
     decks: [RtDeck; 4],
     cue_preview: StemVoice,
+    cue_preview_sync_to_master: bool,
     cue_preview_buf: Vec<f32>,
     track_preview_buf: Option<Arc<StereoBuffer>>,
     track_preview_stems: [Option<Arc<StereoBuffer>>; 4],
@@ -378,6 +386,7 @@ impl AudioKernel {
                 RtDeck::new(sr, true),
             ],
             cue_preview: StemVoice::new_cue_preview(StemType::Melody, sr),
+            cue_preview_sync_to_master: true,
             cue_preview_buf: vec![0.0; MAX_CALLBACK_FRAMES * 2],
             track_preview_buf: None,
             track_preview_stems: [None, None, None, None],
@@ -399,6 +408,55 @@ impl AudioKernel {
             garbage_tx,
             recorder_tap: None,
             frames_since_telemetry: 0,
+        }
+    }
+
+    /// Reconfigure this live kernel for a newly opened CoreAudio stream (e.g. switching from
+    /// MacBook Pro Speakers to External Headphones or changing buffer size / sample rate) while
+    /// preserving ALL loaded slots, active playing loops, mixer state, previews, and recorder tap!
+    pub fn reconfigure(&mut self, sample_rate: u32, routing: &AudioRoutingConfig) {
+        // Apply any commands already queued before the device switch so routing/SR overrides them cleanly.
+        self.drain_commands();
+
+        self.master_channels = routing.master_channels;
+        self.cue_channels = routing.cue_channels;
+        self.cue_mix = routing.cue_mix.clamp(0.0, 1.0);
+        self.split_cue = routing.split_cue;
+
+        let sr = sample_rate.max(8000);
+        if sr != self.sample_rate {
+            self.sample_rate = sr;
+            self.clock.set_sample_rate(sr as f64);
+            for deck in &mut self.decks {
+                deck.clock.set_sample_rate(sr as f64);
+                deck.vol_smoother = GainSmoother::new(deck.effective_gain(), sr as f32, 6.0);
+                deck.eq.set_sample_rate(sr as f32);
+                deck.filter.set_sample_rate(sr as f32);
+                deck.peak_l = PeakMeter::new(sr as f32);
+                deck.peak_r = PeakMeter::new(sr as f32);
+                for voice in &mut deck.voices {
+                    voice.set_sample_rate(sr);
+                }
+            }
+            self.cue_preview.set_sample_rate(sr);
+            self.track_preview_env_step = 1.0 / (0.006 * sr as f32).max(32.0);
+            for si in 0..4 {
+                let target = if (self.track_preview_stem_mask & (1 << si)) != 0 {
+                    1.0
+                } else {
+                    0.0
+                };
+                self.track_preview_stem_gains[si] = GainSmoother::new(target, sr as f32, 6.0);
+            }
+            self.master_peak_l = PeakMeter::new(sr as f32);
+            self.master_peak_r = PeakMeter::new(sr as f32);
+            self.cue_peak_l = PeakMeter::new(sr as f32);
+            self.cue_peak_r = PeakMeter::new(sr as f32);
+        }
+
+        // Smooth 6ms ramp-in on the new device if whole-track preview is playing
+        if self.track_preview_playing {
+            self.track_preview_env = 0.0;
         }
     }
 
@@ -470,6 +528,47 @@ impl AudioKernel {
         }
     }
 
+    fn any_deck_active(&self) -> bool {
+        self.decks.iter().any(|d| {
+            d.voices
+                .iter()
+                .any(|v| v.active_slot.is_some() && !v.is_stopping())
+        })
+    }
+
+    fn trigger_slot_rt(&mut self, deck: DeckId, stem: StemType, slot: usize) {
+        let di = deck.index();
+        let immediate = self.quantize == QuantizeMode::Off
+            || !self.clock.playing
+            || !self.any_deck_active();
+        if immediate {
+            if !self.any_deck_active() {
+                // Align master & deck downbeat to beat 0 so the first loop starts with zero delay
+                // and all subsequent quantized loops lock cleanly to it.
+                self.clock.beat_pos = 0.0;
+                for d in &mut self.decks {
+                    d.clock.beat_pos = 0.0;
+                }
+            }
+            self.decks[di].quantizer.clear_column(deck, stem);
+            let (cam, len) = self.deck_effective_camelot(di);
+            let cam_str = std::str::from_utf8(&cam[..len as usize]).unwrap_or("8A");
+            let old = self.decks[di].voices[stem.index()].trigger_slot(slot, cam_str, true);
+            self.defer_drop(old);
+        } else {
+            let synced = di == self.master_deck.index() || self.decks[di].sync;
+            let target = if synced {
+                self.clock.next_quantized_beat(self.quantize)
+            } else {
+                self.decks[di].clock.next_quantized_beat(self.quantize)
+            };
+            self.decks[di].quantizer.schedule(
+                target,
+                QuantizedAction::TriggerSlot { deck, stem, slot },
+            );
+        }
+    }
+
     fn drain_commands(&mut self) {
         while let Ok(cmd) = self.cmd_rx.pop() {
             match cmd {
@@ -487,26 +586,22 @@ impl AudioKernel {
                     self.defer_drop(old);
                 }
                 AudioCommand::TriggerSlot { deck, stem, slot } => {
+                    self.trigger_slot_rt(deck, stem, slot);
+                }
+                AudioCommand::ToggleSlot { deck, stem, slot } => {
                     let di = deck.index();
-                    if self.quantize == QuantizeMode::Off || !self.clock.playing {
+                    let si = stem.index();
+                    if self.decks[di].quantizer.queued_slot(deck, stem) == Some(slot) {
+                        // Pressing a queued pad again cancels the queued launch immediately.
                         self.decks[di].quantizer.clear_column(deck, stem);
-                        let (cam, len) = self.deck_effective_camelot(di);
-                        let cam_str =
-                            std::str::from_utf8(&cam[..len as usize]).unwrap_or("8A");
-                        let old = self.decks[di].voices[stem.index()]
-                            .trigger_slot(slot, cam_str, true);
-                        self.defer_drop(old);
+                    } else if self.decks[di].voices[si].active_slot == Some(slot)
+                        && !self.decks[di].voices[si].is_stopping()
+                    {
+                        // Pressing the currently playing pad again stops it immediately!
+                        self.decks[di].quantizer.clear_column(deck, stem);
+                        self.decks[di].voices[si].stop();
                     } else {
-                        let synced = di == self.master_deck.index() || self.decks[di].sync;
-                        let target = if synced {
-                            self.clock.next_quantized_beat(self.quantize)
-                        } else {
-                            self.decks[di].clock.next_quantized_beat(self.quantize)
-                        };
-                        self.decks[di].quantizer.schedule(
-                            target,
-                            QuantizedAction::TriggerSlot { deck, stem, slot },
-                        );
+                        self.trigger_slot_rt(deck, stem, slot);
                     }
                 }
                 AudioCommand::StopColumn { deck, stem } => {
@@ -683,14 +778,26 @@ impl AudioKernel {
                     self.cue_mix = cue_mix.clamp(0.0, 1.0);
                     self.split_cue = split_cue;
                 }
-                AudioCommand::StartCuePreview { stem_type, audio } => {
+                AudioCommand::StartCuePreview {
+                    stem_type,
+                    audio,
+                    sync_to_master,
+                } => {
                     self.track_preview_playing = false;
+                    self.cue_preview_sync_to_master = sync_to_master;
                     self.cue_preview.stem_type = stem_type;
+                    self.cue_preview
+                        .set_volume_immediate(if sync_to_master { 0.9 } else { 1.0 });
                     let old1 = self.cue_preview.load_slot(0, audio);
                     self.defer_drop(old1);
                     let (cam, len) = self.master_camelot();
                     let cam_str = std::str::from_utf8(&cam[..len as usize]).unwrap_or("8A");
-                    let old2 = self.cue_preview.trigger_slot(0, cam_str, true);
+                    let old2 = self.cue_preview.trigger_slot_with_mode(
+                        0,
+                        cam_str,
+                        sync_to_master,
+                        !sync_to_master,
+                    );
                     self.defer_drop(old2);
                 }
                 AudioCommand::SetCuePreviewStemMask(mask) => {
@@ -821,9 +928,11 @@ impl AudioKernel {
         for di in 0..4 {
             self.refresh_deck_key_sync(di);
         }
-        let (cam, len) = self.master_camelot();
-        let cam_str = std::str::from_utf8(&cam[..len as usize]).unwrap_or("8A");
-        self.cue_preview.refresh_key_sync(cam_str, true);
+        if self.cue_preview_sync_to_master {
+            let (cam, len) = self.master_camelot();
+            let cam_str = std::str::from_utf8(&cam[..len as usize]).unwrap_or("8A");
+            self.cue_preview.refresh_key_sync(cam_str, true);
+        }
     }
 
     /// Process one multi-channel CoreAudio output buffer (`output_channels >= 2`).
@@ -1046,8 +1155,13 @@ impl AudioKernel {
             && self.cue_channels[1] < out_ch
             && self.cue_channels != self.master_channels;
 
-        let ml_ch = self.master_channels[0].min(out_ch - 1);
-        let mr_ch = self.master_channels[1].min(out_ch - 1);
+        // If saved master_channels are out of bounds for this device (e.g. switching from a 4-ch
+        // interface on Ch 3–4 down to 2-ch Headphones), safely fall back to stereo pair Ch 1–2!
+        let (ml_ch, mr_ch) = if self.master_channels[0] < out_ch && self.master_channels[1] < out_ch {
+            (self.master_channels[0], self.master_channels[1])
+        } else {
+            (0, 1usize.min(out_ch - 1))
+        };
         let cl_ch = self.cue_channels[0].min(out_ch - 1);
         let cr_ch = self.cue_channels[1].min(out_ch - 1);
 
@@ -1085,13 +1199,20 @@ impl AudioKernel {
                 out[base + cl_ch] = soft_clip(hp_l);
                 out[base + cr_ch] = soft_clip(hp_r);
             } else {
-                // 2-channel output (e.g. MacBook speakers): audition Cue preview directly when active
-                if self.cue_preview.active_slot.is_some() || track_preview_audible {
-                    out[base + ml_ch] = soft_clip(m_l * 0.35 + raw_c_l);
-                    out[base + mr_ch] = soft_clip(m_r * 0.35 + raw_c_r);
+                // 1- or 2-channel output (e.g. MacBook speakers / Headphones): audition Cue preview directly when active
+                let (out_l, out_r) = if self.cue_preview.active_slot.is_some() || track_preview_audible {
+                    (
+                        soft_clip(m_l * 0.35 + raw_c_l),
+                        soft_clip(m_r * 0.35 + raw_c_r),
+                    )
                 } else {
-                    out[base + ml_ch] = m_l;
-                    out[base + mr_ch] = m_r;
+                    (m_l, m_r)
+                };
+                if out_ch == 1 || ml_ch == mr_ch {
+                    out[base + ml_ch] = (out_l + out_r) * 0.5;
+                } else {
+                    out[base + ml_ch] = out_l;
+                    out[base + mr_ch] = out_r;
                 }
             }
         }
@@ -1156,6 +1277,19 @@ struct MirrorColumn {
     muted: bool,
     cue: bool,
     slots: [Option<LoopSlotMeta>; 8],
+    slot_waveforms: [Vec<u8>; 8],
+}
+
+impl MirrorColumn {
+    fn set_slot(&mut self, slot: usize, meta: LoopSlotMeta, waveform: Vec<u8>) {
+        self.slots[slot] = Some(meta);
+        self.slot_waveforms[slot] = waveform;
+    }
+
+    fn clear_slot(&mut self, slot: usize) {
+        self.slots[slot] = None;
+        self.slot_waveforms[slot].clear();
+    }
 }
 
 struct MirrorDeck {
@@ -1195,13 +1329,36 @@ impl MirrorDeck {
                 muted: false,
                 cue: false,
                 slots: std::array::from_fn(|_| None),
+                slot_waveforms: std::array::from_fn(|_| Vec::new()),
             }),
         }
     }
 }
 
+/// RAII wrapper around `cpal::Stream` that ALWAYS pauses CoreAudio before dropping.
+///
+/// Workaround for a known `cpal 0.15` macOS CoreAudio reference cycle where non-default streams'
+/// `AudioObjectPropertyListener` clones `Stream` into itself: without calling `stream.pause()` first,
+/// dropping `Stream` leaves the old CoreAudio `AudioUnit` running forever!
+struct ActiveStream {
+    stream: Stream,
+    active: Arc<AtomicBool>,
+    errored: Arc<AtomicBool>,
+    device_name: String,
+    sample_rate: u32,
+    channels: usize,
+}
+
+impl Drop for ActiveStream {
+    fn drop(&mut self) {
+        self.active.store(false, Ordering::Release);
+        let _ = self.stream.pause();
+    }
+}
+
 struct EngineInner {
-    stream: Option<Stream>,
+    stream: Option<ActiveStream>,
+    kernel: Arc<Mutex<AudioKernel>>,
     active_device: Option<String>,
     routing: AudioRoutingConfig,
     cmd_tx: Producer<AudioCommand>,
@@ -1253,15 +1410,25 @@ unsafe impl Send for AudioEngine {}
 unsafe impl Sync for AudioEngine {}
 
 impl AudioEngine {
-    /// Initialize the engine and attempt to open the default CoreAudio output stream.
+    /// Initialize the engine and attempt to open the configured/default CoreAudio output stream.
     /// If no audio output device exists (e.g. headless CI), runs cleanly in offline/standby mode.
     pub fn new(routing: AudioRoutingConfig) -> Self {
         let (cmd_tx, cmd_rx) = RingBuffer::<AudioCommand>::new(1024);
         let (telemetry_tx, telemetry_rx) = RingBuffer::<AudioStateFrame>::new(64);
         let (garbage_tx, garbage_rx) = RingBuffer::<DeferredDrop>::new(1024);
 
+        let initial_sr = routing.sample_rate.max(44100);
+        let kernel = Arc::new(Mutex::new(AudioKernel::new(
+            initial_sr,
+            &routing,
+            cmd_rx,
+            telemetry_tx,
+            garbage_tx,
+        )));
+
         let mut inner = EngineInner {
             stream: None,
+            kernel: Arc::clone(&kernel),
             active_device: None,
             routing: routing.clone(),
             cmd_tx,
@@ -1289,12 +1456,10 @@ impl AudioEngine {
             last_recording_path: None,
         };
 
-        if let Ok((stream, device_name, sr)) =
-            open_cpal_stream(&routing, cmd_rx, telemetry_tx, garbage_tx)
-        {
-            inner.stream = Some(stream);
-            inner.active_device = Some(device_name);
-            inner.routing.sample_rate = sr;
+        if let Ok(active_stream) = open_cpal_stream(&routing, &kernel) {
+            inner.active_device = Some(active_stream.device_name.clone());
+            inner.routing.sample_rate = active_stream.sample_rate;
+            inner.stream = Some(active_stream);
         }
 
         Self {
@@ -1340,14 +1505,38 @@ impl AudioEngine {
     }
 
     /// Reconfigure CoreAudio device / Master & Headphone Cue channel routing live.
+    ///
+    /// Preserves the entire live `AudioKernel` (all loaded slots, active playback, mixer settings,
+    /// track/cue previews, and active recorder tap) across device or buffer-size switches!
     pub fn set_routing(&self, routing: AudioRoutingConfig) -> Result<()> {
         let mut inner = self.inner.lock().unwrap();
-        let device_changed = inner.routing.device_name != routing.device_name
-            || inner.routing.buffer_size != routing.buffer_size;
+        let stream_errored = inner
+            .stream
+            .as_ref()
+            .map(|s| s.errored.load(Ordering::Acquire))
+            .unwrap_or(true);
+        let default_drifted = routing.device_name.is_none()
+            && cpal::default_host()
+                .default_output_device()
+                .and_then(|d| d.name().ok())
+                .as_deref()
+                != inner.active_device.as_deref();
+        let needs_rebuild = inner.routing.device_name != routing.device_name
+            || inner.routing.buffer_size != routing.buffer_size
+            || inner.stream.is_none()
+            || stream_errored
+            || default_drifted;
 
-        inner.routing = routing.clone();
-
-        if !device_changed && inner.stream.is_some() {
+        if !needs_rebuild {
+            let actual_sr = inner
+                .stream
+                .as_ref()
+                .map(|s| s.sample_rate)
+                .unwrap_or(inner.routing.sample_rate);
+            inner.routing = AudioRoutingConfig {
+                sample_rate: actual_sr,
+                ..routing.clone()
+            };
             let _ = inner.cmd_tx.push(AudioCommand::SetCueRouting {
                 master_channels: routing.master_channels,
                 cue_channels: routing.cue_channels,
@@ -1358,61 +1547,148 @@ impl AudioEngine {
             return Ok(());
         }
 
-        // Rebuild CoreAudio stream cleanly on the newly selected device
+        let prev_routing = inner.routing.clone();
+        // Pause & drop the previous CoreAudio stream cleanly before switching devices
         inner.stream.take();
-        let (cmd_tx, cmd_rx) = RingBuffer::<AudioCommand>::new(1024);
-        let (telemetry_tx, telemetry_rx) = RingBuffer::<AudioStateFrame>::new(64);
-        let (garbage_tx, garbage_rx) = RingBuffer::<DeferredDrop>::new(1024);
 
-        let (stream, device_name, sr) =
-            open_cpal_stream(&routing, cmd_rx, telemetry_tx, garbage_tx)?;
-        inner.stream = Some(stream);
-        inner.active_device = Some(device_name);
-        inner.routing.sample_rate = sr;
-        inner.cmd_tx = cmd_tx;
-        inner.telemetry_rx = telemetry_rx;
-        inner.garbage_rx = garbage_rx;
-        inner.last_frame = AudioStateFrame::default();
-        inner.cue_preview_loop_id = None;
-        inner.cue_preview_loaded_mask = 0;
-        inner.track_preview_track_id = None;
-        inner.track_preview_playing = false;
-        inner.track_preview_position_sec = 0.0;
-        inner.track_preview_duration_sec = 0.0;
-        inner.track_preview_seq = 0;
-
-        // Re-sync master & per-deck parameters into the fresh stream
-        let quant = inner.quantize;
-        let playing = inner.playing;
-        let xf = inner.crossfader;
-        let master_deck = inner.master_deck;
-        let _ = inner.cmd_tx.push(AudioCommand::SetQuantize(quant));
-        let _ = inner.cmd_tx.push(AudioCommand::SetPlaying(playing));
-        let _ = inner.cmd_tx.push(AudioCommand::SetCrossfader(xf));
-        let _ = inner.cmd_tx.push(AudioCommand::SetMasterDeck(master_deck));
-        for deck in DeckId::ALL {
-            let di = deck.index();
-            let bpm = inner.decks[di].bpm;
-            let sync = inner.decks[di].sync;
-            let key_sync = inner.decks[di].key_sync;
-            let (bytes, len) = encode_camelot_bytes(&inner.decks[di].camelot_key);
-            let _ = inner.cmd_tx.push(AudioCommand::SetDeckBpm {
-                deck,
-                bpm,
-                unlock_sync: false,
-            });
-            let _ = inner.cmd_tx.push(AudioCommand::SetDeckKey {
-                deck,
-                camelot_bytes: bytes,
-                camelot_len: len,
-                unlock_key_sync: false,
-            });
-            let _ = inner.cmd_tx.push(AudioCommand::SetDeckSync { deck, sync });
-            let _ = inner.cmd_tx.push(AudioCommand::SetDeckKeySync { deck, key_sync });
+        let kernel = Arc::clone(&inner.kernel);
+        match open_cpal_stream(&routing, &kernel) {
+            Ok(active_stream) => {
+                inner.active_device = Some(active_stream.device_name.clone());
+                inner.routing = AudioRoutingConfig {
+                    sample_rate: active_stream.sample_rate,
+                    ..routing
+                };
+                inner.stream = Some(active_stream);
+                self.bump_rev();
+                Ok(())
+            }
+            Err(err) => {
+                // Roll back to the previous working device (or System Default) so audio doesn't die!
+                if let Ok(restored) = open_cpal_stream(&prev_routing, &kernel) {
+                    inner.active_device = Some(restored.device_name.clone());
+                    inner.routing = AudioRoutingConfig {
+                        sample_rate: restored.sample_rate,
+                        ..prev_routing
+                    };
+                    inner.stream = Some(restored);
+                } else {
+                    inner.active_device = None;
+                }
+                self.bump_rev();
+                Err(err)
+            }
         }
-        self.bump_rev();
+    }
 
-        Ok(())
+    /// Check for macOS System Default Output switches (e.g. MacBook Pro Speakers <-> External Headphones),
+    /// device disconnects (`StreamError::DeviceNotAvailable`), or preferred-device reconnects, and
+    /// seamlessly migrate the CoreAudio stream while keeping the live `AudioKernel` 100% intact!
+    ///
+    /// Returns `true` if the CoreAudio stream was reopened.
+    pub fn sync_output_device(&self) -> bool {
+        let (configured_device, active_snapshot) = {
+            let inner = self.inner.lock().unwrap();
+            let snap = inner.stream.as_ref().map(|s| {
+                (
+                    s.device_name.clone(),
+                    s.sample_rate,
+                    s.channels,
+                    s.errored.load(Ordering::Acquire),
+                )
+            });
+            (inner.routing.device_name.clone(), snap)
+        };
+
+        let host = cpal::default_host();
+        let needs_reopen = match (configured_device.as_deref(), active_snapshot) {
+            // Stream died or disconnected: reopen if any output device is available
+            (_, Some((_, _, _, true))) | (_, None) => host.default_output_device().is_some(),
+
+            // "System Default Output": follow macOS Sound Output device, sample rate, and channel changes
+            (None, Some((active_name, active_sr, active_ch, false))) => {
+                match host.default_output_device() {
+                    Some(dev) => {
+                        let def_name = dev.name().ok();
+                        let def_cfg = dev.default_output_config().ok();
+                        let name_changed = def_name.as_deref() != Some(active_name.as_str());
+                        let fmt_changed = def_cfg
+                            .map(|c| {
+                                c.sample_rate().0 != active_sr || c.channels() as usize != active_ch
+                            })
+                            .unwrap_or(false);
+                        name_changed || fmt_changed
+                    }
+                    None => false,
+                }
+            }
+
+            // Explicit device selected:
+            // - If we're currently on a fallback device, switch onto the preferred device as soon as it appears.
+            // - If the active device disappeared from CoreAudio, fall back to System Default so audio continues!
+            (Some(target_name), Some((active_name, active_sr, active_ch, false))) => {
+                let mut target_present = false;
+                let mut active_present = false;
+                let mut active_fmt_changed = false;
+                if let Ok(devs) = host.output_devices() {
+                    for d in devs {
+                        let Ok(name) = d.name() else { continue };
+                        if name == target_name && d.default_output_config().is_ok() {
+                            target_present = true;
+                        }
+                        if name == active_name {
+                            if let Ok(cfg) = d.default_output_config() {
+                                active_present = true;
+                                if cfg.sample_rate().0 != active_sr
+                                    || cfg.channels() as usize != active_ch
+                                {
+                                    active_fmt_changed = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                if active_name != target_name {
+                    // On fallback: switch if preferred device came back, or if fallback itself vanished/drifted
+                    if target_present || !active_present || active_fmt_changed {
+                        true
+                    } else {
+                        // Also follow System Default while on fallback so switching macOS output works
+                        host.default_output_device()
+                            .and_then(|d| d.name().ok())
+                            .as_deref()
+                            != Some(active_name.as_str())
+                    }
+                } else {
+                    // On preferred device: recover if it vanished or its hardware format changed
+                    !active_present || active_fmt_changed
+                }
+            }
+        };
+
+        if !needs_reopen {
+            return false;
+        }
+
+        let mut inner = self.inner.lock().unwrap();
+        let routing = inner.routing.clone();
+        inner.stream.take();
+        let kernel = Arc::clone(&inner.kernel);
+        match open_cpal_stream(&routing, &kernel) {
+            Ok(active_stream) => {
+                inner.active_device = Some(active_stream.device_name.clone());
+                inner.routing.sample_rate = active_stream.sample_rate;
+                inner.stream = Some(active_stream);
+                self.bump_rev();
+                true
+            }
+            Err(err) => {
+                eprintln!("CoreAudio stream reopen failed: {err}");
+                inner.active_device = None;
+                self.bump_rev();
+                false
+            }
+        }
     }
 
     pub fn routing_config(&self) -> AudioRoutingConfig {
@@ -1430,7 +1706,16 @@ impl AudioEngine {
         meta.active_stems = canonicalize_active_stems(stem, &meta.active_stems);
 
         let stem_buffers = decode_meta_stem_buffers(&self.buffer_cache, &meta, false)?;
-        let audio = build_loaded_slot_audio(stem_buffers, Arc::new(meta.beatgrid.clone()), &meta);
+        let grid = Arc::new(meta.beatgrid.clone());
+        let audio = build_loaded_slot_audio(stem_buffers, grid, &meta);
+        let waveform = compute_slot_waveform_peaks(
+            &audio.stem_buffers,
+            audio.active_stem_mask,
+            &audio.beatgrid,
+            audio.start_beat,
+            audio.end_beat,
+            SLOT_WAVEFORM_BINS,
+        );
         let loop_bpm = meta.beatgrid.avg_bpm;
         let loop_cam = meta.camelot_key.clone();
 
@@ -1440,7 +1725,7 @@ impl AudioEngine {
             .columns
             .iter()
             .all(|c| c.slots.iter().all(|s| s.is_none()));
-        inner.decks[deck.index()].columns[stem.index()].slots[slot] = Some(meta);
+        inner.decks[deck.index()].columns[stem.index()].set_slot(slot, meta, waveform);
         let _ = inner.cmd_tx.push(AudioCommand::LoadSlot {
             deck,
             stem,
@@ -1481,6 +1766,15 @@ impl AudioEngine {
 
         let stem_buffers = decode_meta_stem_buffers(&self.buffer_cache, &meta, false)?;
         let grid = Arc::new(meta.beatgrid.clone());
+        let active_stem_mask = stems_to_mask(&meta.active_stems);
+        let waveform = compute_slot_waveform_peaks(
+            &stem_buffers,
+            active_stem_mask,
+            &grid,
+            meta.start_beat,
+            meta.end_beat,
+            SLOT_WAVEFORM_BINS,
+        );
 
         let mut inner = self.inner.lock().unwrap();
         drain_garbage(&mut inner);
@@ -1489,7 +1783,11 @@ impl AudioEngine {
             slot_meta.slot_order = slot;
             slot_meta.semitone_override = semitone_override;
             let audio = build_loaded_slot_audio(stem_buffers.clone(), Arc::clone(&grid), &slot_meta);
-            inner.decks[deck.index()].columns[stem.index()].slots[slot] = Some(slot_meta);
+            inner.decks[deck.index()].columns[stem.index()].set_slot(
+                slot,
+                slot_meta,
+                waveform.clone(),
+            );
             let _ = inner.cmd_tx.push(AudioCommand::LoadSlot {
                 deck,
                 stem,
@@ -1564,31 +1862,9 @@ impl AudioEngine {
             .first()
             .and_then(|m| m.camelot_key.clone());
 
-        let mut inner = self.inner.lock().unwrap();
-        drain_garbage(&mut inner);
-        drain_telemetry(&mut inner);
-        if clear_first {
-            // If replacing the active Master Deck while another deck is playing, smoothly hand off
-            // Master to that playing deck first so live synced audio never jumps tempo or key!
-            if deck == inner.master_deck {
-                if let Some(next_master) = DeckId::ALL.into_iter().find(|&d| {
-                    d != deck
-                        && inner.last_frame.active_slots[d.index()]
-                            .iter()
-                            .any(|s| s.is_some())
-                }) {
-                    promote_master_deck_locked(&mut inner, next_master);
-                }
-            }
-            for stem in StemType::ALL {
-                for slot in 0..8 {
-                    inner.decks[deck.index()].columns[stem.index()].slots[slot] = None;
-                    let _ = inner.cmd_tx.push(AudioCommand::ClearSlot { deck, stem, slot });
-                }
-            }
-        }
-
-        let mut loaded = 0usize;
+        // Pre-build LoadedSlotAudio + waveform envelopes off-lock so the engine mutex is held minimally.
+        let mut prepared: Vec<(StemType, usize, LoopSlotMeta, LoadedSlotAudio, Vec<u8>)> =
+            Vec::with_capacity(metas.len());
         for mut meta in metas {
             let slot = meta.slot_order;
             if slot >= 8 {
@@ -1617,14 +1893,50 @@ impl AudioEngine {
             let stem = meta.stem_type;
             meta.slot_order = slot;
             let audio = build_loaded_slot_audio(stem_buffers, grid, &meta);
-            inner.decks[deck.index()].columns[stem.index()].slots[slot] = Some(meta);
+            let waveform = compute_slot_waveform_peaks(
+                &audio.stem_buffers,
+                audio.active_stem_mask,
+                &audio.beatgrid,
+                audio.start_beat,
+                audio.end_beat,
+                SLOT_WAVEFORM_BINS,
+            );
+            prepared.push((stem, slot, meta, audio, waveform));
+        }
+
+        let mut inner = self.inner.lock().unwrap();
+        drain_garbage(&mut inner);
+        drain_telemetry(&mut inner);
+        if clear_first {
+            // If replacing the active Master Deck while another deck is playing, smoothly hand off
+            // Master to that playing deck first so live synced audio never jumps tempo or key!
+            if deck == inner.master_deck {
+                if let Some(next_master) = DeckId::ALL.into_iter().find(|&d| {
+                    d != deck
+                        && inner.last_frame.active_slots[d.index()]
+                            .iter()
+                            .any(|s| s.is_some())
+                }) {
+                    promote_master_deck_locked(&mut inner, next_master);
+                }
+            }
+            for stem in StemType::ALL {
+                for slot in 0..8 {
+                    inner.decks[deck.index()].columns[stem.index()].clear_slot(slot);
+                    let _ = inner.cmd_tx.push(AudioCommand::ClearSlot { deck, stem, slot });
+                }
+            }
+        }
+
+        let loaded = prepared.len();
+        for (stem, slot, meta, audio, waveform) in prepared {
+            inner.decks[deck.index()].columns[stem.index()].set_slot(slot, meta, waveform);
             let _ = inner.cmd_tx.push(AudioCommand::LoadSlot {
                 deck,
                 stem,
                 slot,
                 audio,
             });
-            loaded += 1;
         }
         if loaded > 0 {
             adopt_deck_native_tempo_key(&mut inner, deck, track_bpm, track_cam.as_deref());
@@ -1639,7 +1951,7 @@ impl AudioEngine {
         }
         let mut inner = self.inner.lock().unwrap();
         drain_garbage(&mut inner);
-        inner.decks[deck.index()].columns[stem.index()].slots[slot] = None;
+        inner.decks[deck.index()].columns[stem.index()].clear_slot(slot);
         let _ = inner.cmd_tx.push(AudioCommand::ClearSlot { deck, stem, slot });
         self.bump_rev();
     }
@@ -1649,6 +1961,15 @@ impl AudioEngine {
         drain_garbage(&mut inner);
         if slot < 8 && inner.decks[deck.index()].columns[stem.index()].slots[slot].is_some() {
             let _ = inner.cmd_tx.push(AudioCommand::TriggerSlot { deck, stem, slot });
+            self.bump_rev();
+        }
+    }
+
+    pub fn toggle_slot(&self, deck: DeckId, stem: StemType, slot: usize) {
+        let mut inner = self.inner.lock().unwrap();
+        drain_garbage(&mut inner);
+        if slot < 8 && inner.decks[deck.index()].columns[stem.index()].slots[slot].is_some() {
+            let _ = inner.cmd_tx.push(AudioCommand::ToggleSlot { deck, stem, slot });
             self.bump_rev();
         }
     }
@@ -1957,12 +2278,18 @@ impl AudioEngine {
         self.bump_rev();
     }
 
-    /// Pre-listen any library loop in the Headphone Cue bus, beat-synced & key-matched!
+    /// Pre-listen any library loop in the Headphone Cue bus, optionally beat-synced & key-matched
+    /// (`sync_to_master = true` for Performance/Library) or at original pitch & tempo (`false` for Prep).
     /// Uses `AudioBufferCache` (0ms on cache hit!) and generation cancellation so rapid clicks
     /// never stomp each other or restart after `stop_cue_preview`.
     /// When `preload_all_stems` is true (Prep Editor), all available track stems are loaded into
     /// lockstep warpers so `set_cue_preview_stems` toggles stems live with a 6ms ramp & zero restart!
-    pub fn start_cue_preview(&self, mut meta: LoopSlotMeta, preload_all_stems: bool) -> Result<()> {
+    pub fn start_cue_preview(
+        &self,
+        mut meta: LoopSlotMeta,
+        preload_all_stems: bool,
+        sync_to_master: bool,
+    ) -> Result<()> {
         let gen = self.cue_preview_gen.fetch_add(1, Ordering::SeqCst) + 1;
         meta.active_stems = canonicalize_active_stems(meta.stem_type, &meta.active_stems);
         let stem_buffers = decode_meta_stem_buffers(&self.buffer_cache, &meta, preload_all_stems)?;
@@ -1994,6 +2321,7 @@ impl AudioEngine {
         let _ = inner.cmd_tx.push(AudioCommand::StartCuePreview {
             stem_type: meta.stem_type,
             audio,
+            sync_to_master,
         });
         self.bump_rev();
         Ok(())
@@ -2333,7 +2661,7 @@ fn quantize_meter(v: f32) -> f32 {
 
 #[inline]
 fn quantize_progress(v: f32) -> f32 {
-    (v * 120.0).round() / 120.0
+    (v.clamp(0.0, 1.0) * 8192.0).floor() / 8192.0
 }
 
 fn decode_meta_stem_buffers(
@@ -2385,6 +2713,159 @@ fn decode_meta_stem_buffers(
     }
     Ok(decoded)
 }
+
+const SLOT_WAVEFORM_BINS: usize = 96;
+
+/// Linearly interpolate source timestamp (seconds) for a fractional absolute beat index.
+#[inline]
+fn beat_to_sec_lerp(beatgrid: &BeatGridData, beat_f: f64) -> f64 {
+    let clamped = beat_f.max(0.0);
+    let b0 = clamped.floor() as usize;
+    let frac = clamped - b0 as f64;
+    let t0 = beatgrid.beat_time(b0);
+    if frac <= 1e-6 {
+        t0
+    } else {
+        let t1 = beatgrid.beat_time(b0 + 1);
+        t0 + (t1 - t0) * frac
+    }
+}
+
+/// Compute a beat-aligned `0..=255` peak envelope across `[start_beat, end_beat)` from the slot's
+/// active stem buffer(s) so the Remix Deck card waveform aligns 1:1 with the warped loop playhead.
+fn compute_slot_waveform_peaks(
+    stem_buffers: &[Option<Arc<StereoBuffer>>; 4],
+    active_stem_mask: u8,
+    beatgrid: &BeatGridData,
+    start_beat: usize,
+    end_beat: usize,
+    num_bins: usize,
+) -> Vec<u8> {
+    if num_bins == 0 {
+        return Vec::new();
+    }
+
+    let mut active: [&StereoBuffer; 4] = [&EMPTY_STEREO_BUF; 4];
+    let mut active_count = 0usize;
+    for stem in StemType::ALL {
+        if (active_stem_mask & stem.bit()) != 0 {
+            if let Some(buf) = stem_buffers[stem.index()].as_deref() {
+                if buf.num_frames() > 0 {
+                    active[active_count] = buf;
+                    active_count += 1;
+                }
+            }
+        }
+    }
+    if active_count == 0 {
+        // Fallback to any loaded stem buffer if mask was empty
+        for buf in stem_buffers.iter().flatten() {
+            if buf.num_frames() > 0 {
+                active[active_count] = buf;
+                active_count += 1;
+            }
+        }
+    }
+    if active_count == 0 {
+        return Vec::new();
+    }
+
+    let len_beats = end_beat.saturating_sub(start_beat).max(1) as f64;
+    let mut raw_peaks = vec![0.0_f32; num_bins];
+    let mut max_peak = 0.0_f32;
+
+    if active_count == 1 {
+        let buf = active[0];
+        let sr = buf.sample_rate.max(1) as f64;
+        let total_frames = buf.num_frames();
+        for (bin, slot) in raw_peaks.iter_mut().enumerate() {
+            let b0 = start_beat as f64 + (bin as f64 / num_bins as f64) * len_beats;
+            let b1 = start_beat as f64 + ((bin + 1) as f64 / num_bins as f64) * len_beats;
+            let t0 = beat_to_sec_lerp(beatgrid, b0).max(0.0);
+            let t1 = beat_to_sec_lerp(beatgrid, b1).max(t0);
+            let f0 = ((t0 * sr).floor() as usize).min(total_frames.saturating_sub(1));
+            let f1 = (((t1 * sr).ceil() as usize).max(f0 + 1)).min(total_frames);
+            let span = f1.saturating_sub(f0);
+            let step = (span / 1024).max(1);
+            let mut mx = 0.0_f32;
+            let mut f = f0;
+            while f < f1 {
+                let l = buf.samples[f * 2].abs();
+                let r = buf.samples[f * 2 + 1].abs();
+                mx = mx.max(l).max(r);
+                f += step;
+            }
+            *slot = mx;
+            if mx > max_peak {
+                max_peak = mx;
+            }
+        }
+    } else {
+        let ref_buf = active[0];
+        let ref_sr = ref_buf.sample_rate.max(1) as f64;
+        let ref_frames = ref_buf.num_frames();
+        let same_sr = active[..active_count]
+            .iter()
+            .all(|b| b.sample_rate == ref_buf.sample_rate);
+
+        for (bin, slot) in raw_peaks.iter_mut().enumerate() {
+            let b0 = start_beat as f64 + (bin as f64 / num_bins as f64) * len_beats;
+            let b1 = start_beat as f64 + ((bin + 1) as f64 / num_bins as f64) * len_beats;
+            let t0 = beat_to_sec_lerp(beatgrid, b0).max(0.0);
+            let t1 = beat_to_sec_lerp(beatgrid, b1).max(t0);
+            let f0 = ((t0 * ref_sr).floor() as usize).min(ref_frames.saturating_sub(1));
+            let f1 = (((t1 * ref_sr).ceil() as usize).max(f0 + 1)).min(ref_frames);
+            let span = f1.saturating_sub(f0);
+            let step = (span / 768).max(1);
+            let mut mx = 0.0_f32;
+            let mut f = f0;
+            while f < f1 {
+                let mut sum_l = 0.0_f32;
+                let mut sum_r = 0.0_f32;
+                if same_sr {
+                    for b in &active[..active_count] {
+                        if f < b.num_frames() {
+                            sum_l += b.samples[f * 2];
+                            sum_r += b.samples[f * 2 + 1];
+                        }
+                    }
+                } else {
+                    let t = f as f64 / ref_sr;
+                    for b in &active[..active_count] {
+                        let bf = (t * b.sample_rate.max(1) as f64).floor() as usize;
+                        if bf < b.num_frames() {
+                            sum_l += b.samples[bf * 2];
+                            sum_r += b.samples[bf * 2 + 1];
+                        }
+                    }
+                }
+                mx = mx.max(sum_l.abs()).max(sum_r.abs());
+                f += step;
+            }
+            *slot = mx;
+            if mx > max_peak {
+                max_peak = mx;
+            }
+        }
+    }
+
+    if max_peak <= 0.002 {
+        return vec![0u8; num_bins];
+    }
+
+    // Gentle capped normalization: loud drops reach full height while quiet loops stay legible
+    // and genuinely near-silent stems remain visibly low.
+    let gain = (1.0 / max_peak.max(0.28)).min(3.5);
+    raw_peaks
+        .into_iter()
+        .map(|p| ((p * gain).clamp(0.0, 1.0) * 255.0).round() as u8)
+        .collect()
+}
+
+static EMPTY_STEREO_BUF: StereoBuffer = StereoBuffer {
+    samples: Vec::new(),
+    sample_rate: 44100,
+};
 
 fn build_loaded_slot_audio(
     stem_buffers: [Option<Arc<StereoBuffer>>; 4],
@@ -2544,6 +3025,7 @@ fn build_telemetry_locked(inner: &mut EngineInner) -> EngineTelemetry {
                     auto_semitones: decision.auto_semitones,
                     applied_semitones: decision.total_semitones,
                     key_distance_warning: decision.amber_warning,
+                    waveform_peaks: mc.slot_waveforms[slot_idx].clone(),
                 }
             });
 
@@ -2656,17 +3138,137 @@ fn encode_camelot_bytes(s: &str) -> ([u8; 4], u8) {
     (bytes, len as u8)
 }
 
+fn build_stream_for_config(
+    device: &Device,
+    config: &StreamConfig,
+    sample_format: SampleFormat,
+    channels: usize,
+    kernel_weak: Weak<Mutex<AudioKernel>>,
+    stream_active: Arc<AtomicBool>,
+    stream_errored: Arc<AtomicBool>,
+) -> Result<Stream> {
+    let err_flag = Arc::clone(&stream_errored);
+    let err_fn = move |err| {
+        eprintln!("CoreAudio stream error: {err}");
+        err_flag.store(true, Ordering::Release);
+    };
+
+    let stream = match sample_format {
+        SampleFormat::F32 => device.build_output_stream(
+            config,
+            move |data: &mut [f32], _| {
+                if stream_active.load(Ordering::Acquire) {
+                    if let Some(kernel_arc) = kernel_weak.upgrade() {
+                        if let Ok(mut kernel) = kernel_arc.try_lock() {
+                            kernel.process_output(data, channels);
+                            return;
+                        }
+                    }
+                }
+                data.fill(0.0);
+            },
+            err_fn,
+            None,
+        )?,
+        SampleFormat::I16 => {
+            let chunk_samples = MAX_CALLBACK_FRAMES * channels.max(1);
+            let mut tmp = vec![0.0_f32; chunk_samples];
+            device.build_output_stream(
+                config,
+                move |data: &mut [i16], _| {
+                    if stream_active.load(Ordering::Acquire) {
+                        if let Some(kernel_arc) = kernel_weak.upgrade() {
+                            if let Ok(mut kernel) = kernel_arc.try_lock() {
+                                for slice in data.chunks_mut(chunk_samples) {
+                                    let n = slice.len();
+                                    kernel.process_output(&mut tmp[..n], channels);
+                                    for (dst, &src) in slice.iter_mut().zip(tmp[..n].iter()) {
+                                        *dst = (src.clamp(-1.0, 1.0) * i16::MAX as f32) as i16;
+                                    }
+                                }
+                                return;
+                            }
+                        }
+                    }
+                    data.fill(0);
+                },
+                err_fn,
+                None,
+            )?
+        }
+        SampleFormat::I32 => {
+            let chunk_samples = MAX_CALLBACK_FRAMES * channels.max(1);
+            let mut tmp = vec![0.0_f32; chunk_samples];
+            device.build_output_stream(
+                config,
+                move |data: &mut [i32], _| {
+                    if stream_active.load(Ordering::Acquire) {
+                        if let Some(kernel_arc) = kernel_weak.upgrade() {
+                            if let Ok(mut kernel) = kernel_arc.try_lock() {
+                                for slice in data.chunks_mut(chunk_samples) {
+                                    let n = slice.len();
+                                    kernel.process_output(&mut tmp[..n], channels);
+                                    for (dst, &src) in slice.iter_mut().zip(tmp[..n].iter()) {
+                                        *dst = (src.clamp(-1.0, 1.0) * i32::MAX as f32) as i32;
+                                    }
+                                }
+                                return;
+                            }
+                        }
+                    }
+                    data.fill(0);
+                },
+                err_fn,
+                None,
+            )?
+        }
+        SampleFormat::U16 => {
+            let chunk_samples = MAX_CALLBACK_FRAMES * channels.max(1);
+            let mut tmp = vec![0.0_f32; chunk_samples];
+            device.build_output_stream(
+                config,
+                move |data: &mut [u16], _| {
+                    if stream_active.load(Ordering::Acquire) {
+                        if let Some(kernel_arc) = kernel_weak.upgrade() {
+                            if let Ok(mut kernel) = kernel_arc.try_lock() {
+                                for slice in data.chunks_mut(chunk_samples) {
+                                    let n = slice.len();
+                                    kernel.process_output(&mut tmp[..n], channels);
+                                    for (dst, &src) in slice.iter_mut().zip(tmp[..n].iter()) {
+                                        let norm = (src.clamp(-1.0, 1.0) * 0.5 + 0.5) * u16::MAX as f32;
+                                        *dst = norm.round() as u16;
+                                    }
+                                }
+                                return;
+                            }
+                        }
+                    }
+                    data.fill(u16::MAX / 2);
+                },
+                err_fn,
+                None,
+            )?
+        }
+        other => return Err(anyhow!("Unsupported CoreAudio sample format: {:?}", other)),
+    };
+
+    Ok(stream)
+}
+
 fn open_cpal_stream(
     routing: &AudioRoutingConfig,
-    cmd_rx: Consumer<AudioCommand>,
-    telemetry_tx: Producer<AudioStateFrame>,
-    garbage_tx: Producer<DeferredDrop>,
-) -> Result<(Stream, String, u32)> {
+    kernel: &Arc<Mutex<AudioKernel>>,
+) -> Result<ActiveStream> {
     let host = cpal::default_host();
     let device = if let Some(target_name) = &routing.device_name {
         host.output_devices()
             .ok()
-            .and_then(|mut devs| devs.find(|d| d.name().ok().as_deref() == Some(target_name.as_str())))
+            .and_then(|mut devs| {
+                devs.find(|d| {
+                    d.name().ok().as_deref() == Some(target_name.as_str())
+                        && d.default_output_config().is_ok()
+                })
+            })
             .or_else(|| host.default_output_device())
     } else {
         host.default_output_device()
@@ -2680,41 +3282,63 @@ fn open_cpal_stream(
     let channels = supported.channels() as usize;
     let sample_rate = supported.sample_rate().0;
     let sample_format = supported.sample_format();
+    let supported_buf_range = *supported.buffer_size();
     let mut config: StreamConfig = supported.into();
-    if let Some(buf) = routing.buffer_size {
+
+    if let Some(req_buf) = routing.buffer_size {
+        let buf = match supported_buf_range {
+            SupportedBufferSize::Range { min, max } => req_buf.clamp(min, max),
+            SupportedBufferSize::Unknown => req_buf,
+        };
         config.buffer_size = cpal::BufferSize::Fixed(buf);
     }
 
-    let mut kernel = AudioKernel::new(sample_rate, routing, cmd_rx, telemetry_tx, garbage_tx);
-    let err_fn = |err| eprintln!("CoreAudio stream error: {err}");
+    // Reconfigure the preserved AudioKernel for the new device BEFORE starting the callback
+    {
+        let mut guard = kernel.lock().unwrap();
+        guard.reconfigure(sample_rate, routing);
+    }
 
-    let stream = match sample_format {
-        SampleFormat::F32 => device.build_output_stream(
-            &config,
-            move |data: &mut [f32], _| kernel.process_output(data, channels),
-            err_fn,
-            None,
-        )?,
-        SampleFormat::I16 => {
-            let mut tmp = vec![0.0_f32; 4096 * channels.max(2)];
-            device.build_output_stream(
+    let stream_active = Arc::new(AtomicBool::new(true));
+    let stream_errored = Arc::new(AtomicBool::new(false));
+
+    let stream = match build_stream_for_config(
+        &device,
+        &config,
+        sample_format,
+        channels,
+        Arc::downgrade(kernel),
+        Arc::clone(&stream_active),
+        Arc::clone(&stream_errored),
+    ) {
+        Ok(s) => s,
+        Err(_) if !matches!(config.buffer_size, cpal::BufferSize::Default) => {
+            // Some headphones / Bluetooth / virtual devices reject Fixed buffer sizes: fall back cleanly!
+            config.buffer_size = cpal::BufferSize::Default;
+            build_stream_for_config(
+                &device,
                 &config,
-                move |data: &mut [i16], _| {
-                    let len = data.len().min(tmp.len());
-                    kernel.process_output(&mut tmp[..len], channels);
-                    for (dst, &src) in data[..len].iter_mut().zip(tmp[..len].iter()) {
-                        *dst = (src.clamp(-1.0, 1.0) * i16::MAX as f32) as i16;
-                    }
-                },
-                err_fn,
-                None,
+                sample_format,
+                channels,
+                Arc::downgrade(kernel),
+                Arc::clone(&stream_active),
+                Arc::clone(&stream_errored),
             )?
         }
-        other => return Err(anyhow!("Unsupported CoreAudio sample format: {:?}", other)),
+        Err(e) => return Err(e),
     };
 
-    stream.play().context("Failed to start CoreAudio output stream")?;
-    Ok((stream, device_name, sample_rate))
+    stream
+        .play()
+        .context("Failed to start CoreAudio output stream")?;
+    Ok(ActiveStream {
+        stream,
+        active: stream_active,
+        errored: stream_errored,
+        device_name,
+        sample_rate,
+        channels,
+    })
 }
 
 #[cfg(test)]
@@ -2797,6 +3421,7 @@ mod tests {
                     cam_b_len,
                     0,
                 ),
+                sync_to_master: true,
             })
             .unwrap();
 
@@ -3163,6 +3788,7 @@ mod tests {
                     camelot_len: cam_len,
                     semitone_override: 0,
                 },
+                sync_to_master: true,
             })
             .unwrap();
 
@@ -3215,5 +3841,370 @@ mod tests {
         }
         let tp_muted: f32 = out.iter().map(|v| v.abs()).sum();
         assert!(tp_muted < 1e-2, "Track preview should mute unchecked stems smoothly");
+    }
+
+    #[test]
+    fn toggle_slot_starts_from_silence_immediately_and_stops_on_second_press() {
+        let routing = AudioRoutingConfig::default();
+        let (mut cmd_tx, cmd_rx) = RingBuffer::<AudioCommand>::new(64);
+        let (tel_tx, mut tel_rx) = RingBuffer::<AudioStateFrame>::new(64);
+        let (g_tx, _g_rx) = RingBuffer::<DeferredDrop>::new(16);
+
+        let mut kernel = AudioKernel::new(44100, &routing, cmd_rx, tel_tx, g_tx);
+
+        // Keep default QuantizeMode::Bar1 active — first toggle from silence must still start immediately!
+        let mut samples = Vec::with_capacity(44100 * 4 * 2);
+        for i in 0..44100 * 4 {
+            let s = (2.0 * std::f32::consts::PI * 330.0 * i as f32 / 44100.0).sin() * 0.6;
+            samples.push(s);
+            samples.push(s);
+        }
+        let buf = Arc::new(StereoBuffer::new(samples, 44100));
+        let grid = Arc::new(BeatGridData {
+            beat_times: (0..16).map(|i| i as f64 * 0.5).collect(),
+            downbeat_indices: vec![0, 4, 8, 12],
+            avg_bpm: 120.0,
+        });
+        let (cam, cam_len) = LoadedSlotAudio::encode_camelot(Some("8A"));
+
+        for slot in 0..2 {
+            cmd_tx
+                .push(AudioCommand::LoadSlot {
+                    deck: DeckId::A,
+                    stem: StemType::Drums,
+                    slot,
+                    audio: LoadedSlotAudio::single_stem(
+                        StemType::Drums,
+                        buf.clone(),
+                        grid.clone(),
+                        0,
+                        4,
+                        0.0,
+                        WarpMode::BeatLock,
+                        cam,
+                        cam_len,
+                        0,
+                    ),
+                })
+                .unwrap();
+        }
+
+        // Advance the idle clock slightly so we are NOT on a bar boundary
+        let mut out = vec![0.0_f32; 2048 * 2];
+        kernel.process_output(&mut out, 2);
+
+        // 1st ToggleSlot on slot 0 from complete silence -> starts IMMEDIATELY!
+        cmd_tx
+            .push(AudioCommand::ToggleSlot {
+                deck: DeckId::A,
+                stem: StemType::Drums,
+                slot: 0,
+            })
+            .unwrap();
+        kernel.process_output(&mut out, 2);
+        let mut last = None;
+        while let Ok(f) = tel_rx.pop() {
+            last = Some(f);
+        }
+        assert_eq!(last.unwrap().active_slots[0][0], Some(0));
+
+        // While slot 0 is playing with Bar1 quantize, toggling slot 1 queues it;
+        // pressing slot 1 again cancels the queued launch!
+        cmd_tx
+            .push(AudioCommand::ToggleSlot {
+                deck: DeckId::A,
+                stem: StemType::Drums,
+                slot: 1,
+            })
+            .unwrap();
+        kernel.process_output(&mut out, 2);
+        while let Ok(f) = tel_rx.pop() {
+            last = Some(f);
+        }
+        assert_eq!(last.unwrap().queued_slots[0][0], Some(1));
+
+        cmd_tx
+            .push(AudioCommand::ToggleSlot {
+                deck: DeckId::A,
+                stem: StemType::Drums,
+                slot: 1,
+            })
+            .unwrap();
+        kernel.process_output(&mut out, 2);
+        while let Ok(f) = tel_rx.pop() {
+            last = Some(f);
+        }
+        assert_eq!(last.unwrap().queued_slots[0][0], None);
+
+        // 2nd ToggleSlot on playing slot 0 -> stops immediately (6ms click-free fade)!
+        cmd_tx
+            .push(AudioCommand::ToggleSlot {
+                deck: DeckId::A,
+                stem: StemType::Drums,
+                slot: 0,
+            })
+            .unwrap();
+        for _ in 0..4 {
+            kernel.process_output(&mut out, 2);
+        }
+        while let Ok(f) = tel_rx.pop() {
+            last = Some(f);
+        }
+        assert_eq!(last.unwrap().active_slots[0][0], None);
+    }
+
+    #[test]
+    fn kernel_reconfigure_preserves_loaded_slots_active_playback_and_track_preview() {
+        let routing_4ch = AudioRoutingConfig {
+            master_channels: [2, 3],
+            cue_channels: [0, 1],
+            cue_mix: 0.25,
+            split_cue: false,
+            sample_rate: 44100,
+            ..Default::default()
+        };
+        let (mut cmd_tx, cmd_rx) = RingBuffer::<AudioCommand>::new(64);
+        let (tel_tx, mut tel_rx) = RingBuffer::<AudioStateFrame>::new(32);
+        let (g_tx, _g_rx) = RingBuffer::<DeferredDrop>::new(32);
+
+        let mut kernel = AudioKernel::new(44100, &routing_4ch, cmd_rx, tel_tx, g_tx);
+
+        let mut samples = Vec::with_capacity(44100 * 4 * 2);
+        for i in 0..44100 * 4 {
+            let s = (2.0 * std::f32::consts::PI * 330.0 * i as f32 / 44100.0).sin() * 0.6;
+            samples.push(s);
+            samples.push(s);
+        }
+        let buf = Arc::new(StereoBuffer::new(samples, 44100));
+        let grid = Arc::new(BeatGridData {
+            beat_times: (0..16).map(|i| i as f64 * 0.5).collect(),
+            downbeat_indices: vec![0, 4, 8, 12],
+            avg_bpm: 120.0,
+        });
+        let (cam, cam_len) = LoadedSlotAudio::encode_camelot(Some("8A"));
+
+        cmd_tx.push(AudioCommand::SetQuantize(QuantizeMode::Off)).unwrap();
+        for slot in 0..2 {
+            cmd_tx
+                .push(AudioCommand::LoadSlot {
+                    deck: DeckId::A,
+                    stem: StemType::Drums,
+                    slot,
+                    audio: LoadedSlotAudio::single_stem(
+                        StemType::Drums,
+                        buf.clone(),
+                        grid.clone(),
+                        0,
+                        4,
+                        0.0,
+                        WarpMode::BeatLock,
+                        cam,
+                        cam_len,
+                        0,
+                    ),
+                })
+                .unwrap();
+        }
+        cmd_tx
+            .push(AudioCommand::TriggerSlot {
+                deck: DeckId::A,
+                stem: StemType::Drums,
+                slot: 0,
+            })
+            .unwrap();
+
+        let mut out_4ch = vec![0.0_f32; 2048 * 4];
+        kernel.process_output(&mut out_4ch, 4);
+
+        // Simulate switching from a 4ch 44.1 kHz interface to 2ch 48 kHz External Headphones
+        // even with out-of-range saved master_channels [2, 3]!
+        let routing_2ch = AudioRoutingConfig {
+            device_name: Some("External Headphones".into()),
+            master_channels: [2, 3],
+            cue_channels: [0, 1],
+            sample_rate: 48000,
+            ..Default::default()
+        };
+        kernel.reconfigure(48000, &routing_2ch);
+
+        // 1. Currently playing slot 0 must continue producing stereo audio on BOTH L and R channels!
+        let mut out_2ch = vec![0.0_f32; 2048 * 2];
+        kernel.process_output(&mut out_2ch, 2);
+        let energy_l: f32 = out_2ch.chunks_exact(2).map(|f| f[0].abs()).sum();
+        let energy_r: f32 = out_2ch.chunks_exact(2).map(|f| f[1].abs()).sum();
+        assert!(energy_l > 15.0, "Left channel should keep playing after device switch: {energy_l}");
+        assert!(energy_r > 15.0, "Right channel should keep playing after device switch: {energy_r}");
+
+        // 2. Pre-loaded slot 1 (loaded BEFORE device switch) must still trigger & produce audio!
+        cmd_tx
+            .push(AudioCommand::TriggerSlot {
+                deck: DeckId::A,
+                stem: StemType::Drums,
+                slot: 1,
+            })
+            .unwrap();
+        kernel.process_output(&mut out_2ch, 2);
+        let mut last = None;
+        while let Ok(f) = tel_rx.pop() {
+            last = Some(f);
+        }
+        assert_eq!(last.unwrap().active_slots[0][0], Some(1));
+        let slot1_energy: f32 = out_2ch.iter().map(|v| v.abs()).sum();
+        assert!(slot1_energy > 20.0, "Pre-loaded slot 1 should remain playable after device switch");
+
+        // 3. Whole-track preview must also survive reconfigure across sample rate changes!
+        cmd_tx.push(AudioCommand::StopAll).unwrap();
+        cmd_tx
+            .push(AudioCommand::LoadTrackPreview {
+                buffer: buf,
+                start_sec: 0.1,
+                autoplay: true,
+                seq: 7,
+            })
+            .unwrap();
+        kernel.process_output(&mut out_2ch, 2);
+        kernel.reconfigure(44100, &AudioRoutingConfig::default());
+        kernel.process_output(&mut out_2ch, 2);
+        let tp_energy: f32 = out_2ch.iter().map(|v| v.abs()).sum();
+        assert!(tp_energy > 20.0, "Whole-track preview should keep playing after device switch");
+    }
+
+    #[test]
+    fn unsynced_prep_cue_preview_matches_whole_track_preview_speed_and_pitch() {
+        let routing = AudioRoutingConfig::default();
+        let (mut cmd_tx, cmd_rx) = RingBuffer::<AudioCommand>::new(64);
+        let (tel_tx, mut tel_rx) = RingBuffer::<AudioStateFrame>::new(32);
+        let (g_tx, _g_rx) = RingBuffer::<DeferredDrop>::new(16);
+
+        let mut kernel = AudioKernel::new(44100, &routing, cmd_rx, tel_tx, g_tx);
+
+        // Source track is 96 BPM in 11A, while Master Deck is 140 BPM in 8A!
+        let sr = 44100;
+        let mut samples = Vec::with_capacity(sr * 6 * 2);
+        for i in 0..sr * 6 {
+            let s = (2.0 * std::f32::consts::PI * 330.0 * i as f32 / sr as f32).sin() * 0.5;
+            samples.push(s);
+            samples.push(s);
+        }
+        let buf = Arc::new(StereoBuffer::new(samples.clone(), sr as u32));
+        let grid = Arc::new(BeatGridData {
+            beat_times: (0..10).map(|i| i as f64 * (60.0 / 96.0)).collect(),
+            downbeat_indices: vec![0, 4, 8],
+            avg_bpm: 96.0,
+        });
+        let (cam, cam_len) = LoadedSlotAudio::encode_camelot(Some("11A"));
+
+        cmd_tx
+            .push(AudioCommand::SetDeckBpm {
+                deck: DeckId::A,
+                bpm: 140.0,
+                unlock_sync: false,
+            })
+            .unwrap();
+        cmd_tx
+            .push(AudioCommand::StartCuePreview {
+                stem_type: StemType::Vocals,
+                audio: LoadedSlotAudio::single_stem(
+                    StemType::Vocals,
+                    buf,
+                    grid,
+                    0,
+                    4,
+                    0.0,
+                    WarpMode::BeatLock,
+                    cam,
+                    cam_len,
+                    0,
+                ),
+                sync_to_master: false,
+            })
+            .unwrap();
+
+        let mut out = vec![0.0_f32; 2048 * 2];
+        kernel.process_output(&mut out, 2);
+
+        let mut last = None;
+        while let Ok(f) = tel_rx.pop() {
+            last = Some(f);
+        }
+        let frame = last.expect("Expected telemetry frame");
+        assert!(frame.cue_preview_active);
+        let expected_sec = 2048.0 / sr as f64;
+        assert!(
+            (frame.cue_preview_position_sec - expected_sec).abs() < 1e-4,
+            "Unsynced Prep audition should advance at 1.0x native speed: got {}, expected {expected_sec}",
+            frame.cue_preview_position_sec
+        );
+
+        // After startup ramp (~265 frames), output must match raw source samples (original pitch & gain)!
+        for i in 600..2048 {
+            let expected = samples[i * 2];
+            assert!(
+                (out[i * 2] - expected).abs() < 1e-3,
+                "Unsynced Prep audition deviated from raw source at frame {i}: got {}, expected {expected}",
+                out[i * 2]
+            );
+        }
+    }
+
+    #[test]
+    fn slot_waveform_peaks_track_beat_aligned_dynamics_and_multistem() {
+        let sr = 44100u32;
+        // 4 beats at 120 BPM = 2.0 seconds total
+        let total_frames = sr as usize * 2;
+        let mut drums_samples = vec![0.0_f32; total_frames * 2];
+        let mut vocals_samples = vec![0.0_f32; total_frames * 2];
+
+        // Drums loud on beats 0..2 (0.0..1.0s), silent on beats 2..4 (1.0..2.0s)
+        for i in 0..(sr as usize) {
+            drums_samples[i * 2] = 0.8;
+            drums_samples[i * 2 + 1] = 0.8;
+        }
+        // Vocals loud on beats 2..4 (1.0..2.0s), silent on beats 0..2
+        for i in (sr as usize)..total_frames {
+            vocals_samples[i * 2] = 0.4;
+            vocals_samples[i * 2 + 1] = 0.4;
+        }
+
+        let drums_buf = Arc::new(StereoBuffer::new(drums_samples, sr));
+        let vocals_buf = Arc::new(StereoBuffer::new(vocals_samples, sr));
+        let grid = BeatGridData {
+            beat_times: (0..=4).map(|b| b as f64 * 0.5).collect(),
+            downbeat_indices: vec![0, 4],
+            avg_bpm: 120.0,
+        };
+
+        // 1. Single-stem drums: first half loud, second half silent
+        let mut buffers: [Option<Arc<StereoBuffer>>; 4] = [None, None, None, None];
+        buffers[StemType::Drums.index()] = Some(Arc::clone(&drums_buf));
+        let single_peaks = compute_slot_waveform_peaks(
+            &buffers,
+            StemType::Drums.bit(),
+            &grid,
+            0,
+            4,
+            32,
+        );
+        assert_eq!(single_peaks.len(), 32);
+        assert!(single_peaks[..16].iter().all(|&p| p >= 240));
+        assert!(single_peaks[16..].iter().all(|&p| p == 0));
+
+        // 2. Multi-stem (drums + vocals): first half full (0.8), second half half-amplitude (~0.4 -> ~128)
+        buffers[StemType::Vocals.index()] = Some(Arc::clone(&vocals_buf));
+        let multi_peaks = compute_slot_waveform_peaks(
+            &buffers,
+            StemType::Drums.bit() | StemType::Vocals.bit(),
+            &grid,
+            0,
+            4,
+            32,
+        );
+        assert_eq!(multi_peaks.len(), 32);
+        assert!(multi_peaks[..16].iter().all(|&p| p >= 240));
+        assert!(
+            multi_peaks[16..].iter().all(|&p| (115..=140).contains(&p)),
+            "Expected multi-stem second half around ~128, got {:?}",
+            &multi_peaks[16..]
+        );
     }
 }

@@ -61,7 +61,8 @@ CREATE TABLE IF NOT EXISTS loops (
     warp_mode TEXT DEFAULT 'beat_lock',
     is_pinned INTEGER DEFAULT 0,
     is_hidden INTEGER DEFAULT 0,
-    active_stems_json TEXT
+    active_stems_json TEXT,
+    section_index INTEGER
 );
 
 CREATE INDEX IF NOT EXISTS idx_loops_track_stem_slot
@@ -261,8 +262,17 @@ pub struct LoopDto {
     pub warp_mode: String,
     pub is_pinned: bool,
     pub is_hidden: bool,
+    #[serde(default)]
+    pub section_index: Option<usize>,
     pub semitone_distance: Option<i32>,
     pub key_compatible: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct SectionStemStats {
+    pub active: bool,
+    pub energy_score: f32,
+    pub seam_score: f32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -509,7 +519,7 @@ impl LibraryStore {
         let mut stmt = conn.prepare_cached(
             "SELECT id, track_id, stem_type, slot_order, label, lyrics_text, start_beat,
                     end_beat, bar_count, pickup_ms, energy_score, seam_score, warp_mode,
-                    is_pinned, is_hidden, active_stems_json
+                    is_pinned, is_hidden, active_stems_json, section_index
              FROM loops
              WHERE track_id = ?1
              ORDER BY stem_type ASC, slot_order ASC",
@@ -519,6 +529,9 @@ impl LibraryStore {
                 let stem_type: String = r.get(2)?;
                 let active_json: Option<String> = r.get(15)?;
                 let active_stems = parse_active_stems_strings(&stem_type, active_json.as_deref());
+                let section_index = r
+                    .get::<_, Option<i64>>(16)?
+                    .and_then(|v| usize::try_from(v).ok());
                 Ok(LoopDto {
                     id: r.get(0)?,
                     track_id: r.get(1)?,
@@ -541,6 +554,7 @@ impl LibraryStore {
                     warp_mode: r.get::<_, Option<String>>(12)?.unwrap_or_else(|| "beat_lock".into()),
                     is_pinned: r.get::<_, Option<i32>>(13)?.unwrap_or(0) != 0,
                     is_hidden: r.get::<_, Option<i32>>(14)?.unwrap_or(0) != 0,
+                    section_index,
                     semitone_distance: None,
                     key_compatible: true,
                 })
@@ -728,7 +742,8 @@ impl LibraryStore {
                     "SELECT l.id, l.track_id, t.title, t.artist, t.avg_bpm, t.camelot_key,
                             t.musical_key, l.stem_type, l.slot_order, l.label, l.lyrics_text,
                             l.start_beat, l.end_beat, l.bar_count, l.pickup_ms, l.energy_score,
-                            l.seam_score, l.warp_mode, l.is_pinned, l.is_hidden, l.active_stems_json
+                            l.seam_score, l.warp_mode, l.is_pinned, l.is_hidden, l.active_stems_json,
+                            l.section_index
                      FROM loops_fts
                      JOIN loops l ON l.rowid = loops_fts.rowid
                      JOIN tracks t ON t.id = l.track_id
@@ -749,7 +764,8 @@ impl LibraryStore {
                         "SELECT l.id, l.track_id, t.title, t.artist, t.avg_bpm, t.camelot_key,
                                 t.musical_key, l.stem_type, l.slot_order, l.label, l.lyrics_text,
                                 l.start_beat, l.end_beat, l.bar_count, l.pickup_ms, l.energy_score,
-                                l.seam_score, l.warp_mode, l.is_pinned, l.is_hidden, l.active_stems_json
+                                l.seam_score, l.warp_mode, l.is_pinned, l.is_hidden, l.active_stems_json,
+                                l.section_index
                          FROM loops l
                          JOIN tracks t ON t.id = l.track_id
                          WHERE l.is_hidden = 0
@@ -769,7 +785,8 @@ impl LibraryStore {
                 "SELECT l.id, l.track_id, t.title, t.artist, t.avg_bpm, t.camelot_key,
                         t.musical_key, l.stem_type, l.slot_order, l.label, l.lyrics_text,
                         l.start_beat, l.end_beat, l.bar_count, l.pickup_ms, l.energy_score,
-                        l.seam_score, l.warp_mode, l.is_pinned, l.is_hidden, l.active_stems_json
+                        l.seam_score, l.warp_mode, l.is_pinned, l.is_hidden, l.active_stems_json,
+                        l.section_index
                  FROM loops l
                  JOIN tracks t ON t.id = l.track_id
                  WHERE l.is_hidden = 0
@@ -947,14 +964,522 @@ impl LibraryStore {
         track_id: &str,
         beat_times: &[f64],
         downbeat_indices: &[usize],
+        avg_bpm: Option<f64>,
+        remap_loops: bool,
+        sections_override: Option<&[SectionDto]>,
     ) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+
+        let existing: Option<(String, Option<String>)> = tx
+            .query_row(
+                "SELECT beat_times_json, sections_json FROM beatgrids WHERE track_id = ?1",
+                params![track_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+
+        let old_beats: Vec<f64> = existing
+            .as_ref()
+            .and_then(|(bt, _)| serde_json::from_str(bt).ok())
+            .unwrap_or_default();
+        let mut sections: Vec<SectionDto> = if let Some(override_secs) = sections_override {
+            override_secs.to_vec()
+        } else {
+            existing
+                .as_ref()
+                .and_then(|(_, sec)| sec.as_deref().and_then(|s| serde_json::from_str(s).ok()))
+                .unwrap_or_default()
+        };
+
+        if remap_loops && !old_beats.is_empty() && beat_times.len() >= 2 {
+            let max_new = beat_times.len() - 1;
+            let loop_rows: Vec<(String, usize, usize)> = {
+                let mut stmt = tx.prepare(
+                    "SELECT id, start_beat, end_beat FROM loops WHERE track_id = ?1",
+                )?;
+                let rows = stmt.query_map(params![track_id], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, i64>(1)?.max(0) as usize,
+                        r.get::<_, i64>(2)?.max(1) as usize,
+                    ))
+                })?;
+                rows.filter_map(Result::ok).collect()
+            };
+
+            for (loop_id, old_sb, old_eb) in loop_rows {
+                let start_sec = old_beats
+                    .get(old_sb.min(old_beats.len() - 1))
+                    .copied()
+                    .unwrap_or(0.0);
+                let end_sec = old_beats
+                    .get(old_eb.min(old_beats.len() - 1))
+                    .copied()
+                    .unwrap_or(start_sec);
+                let new_sb = nearest_beat_index_f64(beat_times, start_sec).min(max_new - 1);
+                let new_eb = nearest_beat_index_f64(beat_times, end_sec)
+                    .max(new_sb + 1)
+                    .min(max_new);
+                let new_bars = (((new_eb - new_sb) as f64) / 4.0).round().max(1.0) as i64;
+                tx.execute(
+                    "UPDATE loops SET start_beat = ?2, end_beat = ?3, bar_count = ?4 WHERE id = ?1",
+                    params![loop_id, new_sb as i64, new_eb as i64, new_bars],
+                )?;
+            }
+
+            if sections_override.is_none() {
+                for sec in &mut sections {
+                    let s_sec = if sec.start_sec > 0.0 || sec.start_beat == 0 {
+                        sec.start_sec
+                    } else {
+                        old_beats
+                            .get(sec.start_beat.min(old_beats.len() - 1))
+                            .copied()
+                            .unwrap_or(0.0)
+                    };
+                    let e_sec = if sec.end_sec > s_sec {
+                        sec.end_sec
+                    } else {
+                        old_beats
+                            .get(sec.end_beat.min(old_beats.len() - 1))
+                            .copied()
+                            .unwrap_or(s_sec)
+                    };
+                    let new_sb = nearest_beat_index_f64(beat_times, s_sec).min(max_new - 1);
+                    let new_eb = nearest_beat_index_f64(beat_times, e_sec)
+                        .max(new_sb + 1)
+                        .min(max_new);
+                    sec.start_beat = new_sb;
+                    sec.end_beat = new_eb;
+                    if let Some(&t) = beat_times.get(new_sb) {
+                        sec.start_sec = t;
+                    }
+                    if let Some(&t) = beat_times.get(new_eb) {
+                        sec.end_sec = t;
+                    }
+                }
+            }
+        }
+
         let bt_json = serde_json::to_string(beat_times)?;
         let db_json = serde_json::to_string(downbeat_indices)?;
-        conn.execute(
-            "UPDATE beatgrids SET beat_times_json = ?2, downbeat_indices_json = ?3 WHERE track_id = ?1",
-            params![track_id, bt_json, db_json],
+        let sec_json = if sections_override.is_some()
+            || existing.as_ref().and_then(|(_, s)| s.as_ref()).is_some()
+        {
+            Some(serde_json::to_string(&sections)?)
+        } else {
+            None
+        };
+
+        tx.execute(
+            "INSERT INTO beatgrids (track_id, beat_times_json, downbeat_indices_json, sections_json)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(track_id) DO UPDATE SET
+               beat_times_json = excluded.beat_times_json,
+               downbeat_indices_json = excluded.downbeat_indices_json,
+               sections_json = COALESCE(excluded.sections_json, beatgrids.sections_json)",
+            params![track_id, bt_json, db_json, sec_json],
         )?;
+
+        if !remap_loops {
+            if let Some(override_secs) = sections_override {
+                let linked_rows: Vec<(String, usize)> = {
+                    let mut stmt = tx.prepare(
+                        "SELECT id, section_index FROM loops WHERE track_id = ?1 AND section_index IS NOT NULL",
+                    )?;
+                    let rows = stmt.query_map(params![track_id], |r| {
+                        Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?.max(0) as usize))
+                    })?;
+                    rows.filter_map(Result::ok).collect()
+                };
+                for (loop_id, sec_idx) in linked_rows {
+                    if let Some(sec) = override_secs.get(sec_idx) {
+                        if sec.end_beat > sec.start_beat {
+                            let new_bars =
+                                (((sec.end_beat - sec.start_beat) as f64) / 4.0).round().max(1.0)
+                                    as i64;
+                            tx.execute(
+                                "UPDATE loops SET start_beat = ?2, end_beat = ?3, bar_count = ?4 WHERE id = ?1",
+                                params![loop_id, sec.start_beat as i64, sec.end_beat as i64, new_bars],
+                            )?;
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some(bpm) = avg_bpm.filter(|b| b.is_finite() && *b > 0.0) {
+            tx.execute(
+                "UPDATE tracks SET avg_bpm = ?2 WHERE id = ?1",
+                params![track_id, bpm],
+            )?;
+        }
+
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn update_sections(&self, track_id: &str, sections: &[SectionDto]) -> Result<()> {
+        self.update_sections_and_sync_loops(track_id, sections, None)
+    }
+
+    /// Persist edited section boundaries and automatically keep section-based samples in sync.
+    ///
+    /// - Updates existing section-linked loops in-place (preserving their IDs so UI selection &
+    ///   loaded Remix Deck slots update seamlessly).
+    /// - When `stem_activity` is provided, creates automatic samples for newly active stems and
+    ///   removes unpinned auto-samples for stems that became silent in a moved section, while
+    ///   never deleting user-created custom loops (`_custom_`) or pinned non-section loops.
+    pub fn update_sections_and_sync_loops(
+        &self,
+        track_id: &str,
+        sections: &[SectionDto],
+        stem_activity: Option<&[HashMap<String, SectionStemStats>]>,
+    ) -> Result<()> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+
+        let old_sections: Vec<SectionDto> = tx
+            .query_row(
+                "SELECT sections_json FROM beatgrids WHERE track_id = ?1",
+                params![track_id],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .optional()?
+            .flatten()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default();
+
+        let cleaned: Vec<SectionDto> = sections
+            .iter()
+            .map(|s| {
+                let label = s.label.trim();
+                let start_sec = if s.start_sec.is_finite() && s.start_sec >= 0.0 {
+                    s.start_sec
+                } else {
+                    0.0
+                };
+                let end_sec = if s.end_sec.is_finite() && s.end_sec >= start_sec {
+                    s.end_sec
+                } else {
+                    start_sec
+                };
+                SectionDto {
+                    label: if label.is_empty() {
+                        "section".to_string()
+                    } else {
+                        label.to_string()
+                    },
+                    start_beat: s.start_beat,
+                    end_beat: s.end_beat.max(s.start_beat),
+                    start_sec,
+                    end_sec,
+                }
+            })
+            .collect();
+
+        let sec_json = serde_json::to_string(&cleaned)?;
+        let updated = tx.execute(
+            "UPDATE beatgrids SET sections_json = ?2 WHERE track_id = ?1",
+            params![track_id, sec_json],
+        )?;
+        if updated == 0 {
+            tx.execute(
+                "INSERT INTO beatgrids (track_id, beat_times_json, downbeat_indices_json, sections_json)
+                 VALUES (?1, '[]', '[]', ?2)",
+                params![track_id, sec_json],
+            )?;
+        }
+
+        if cleaned.is_empty() {
+            tx.commit()?;
+            return Ok(());
+        }
+
+        let new_display_labels = format_section_display_labels(&cleaned);
+        let old_display_labels = format_section_display_labels(&old_sections);
+
+        #[derive(Clone)]
+        struct ExistingLoopRow {
+            id: String,
+            stem_type: String,
+            slot_order: usize,
+            label: String,
+            start_beat: usize,
+            end_beat: usize,
+            is_pinned: bool,
+            section_index: Option<usize>,
+        }
+
+        let existing_loops: Vec<ExistingLoopRow> = {
+            let mut stmt = tx.prepare(
+                "SELECT id, stem_type, slot_order, label, start_beat, end_beat, is_pinned, section_index
+                 FROM loops
+                 WHERE track_id = ?1
+                 ORDER BY stem_type ASC, slot_order ASC, rowid ASC",
+            )?;
+            let rows = stmt.query_map(params![track_id], |r| {
+                Ok(ExistingLoopRow {
+                    id: r.get(0)?,
+                    stem_type: r.get(1)?,
+                    slot_order: r.get::<_, i64>(2)?.max(0) as usize,
+                    label: r.get(3)?,
+                    start_beat: r.get::<_, i64>(4)?.max(0) as usize,
+                    end_beat: r.get::<_, i64>(5)?.max(0) as usize,
+                    is_pinned: r.get::<_, Option<i32>>(6)?.unwrap_or(0) != 0,
+                    section_index: r
+                        .get::<_, Option<i64>>(7)?
+                        .and_then(|v| usize::try_from(v).ok()),
+                })
+            })?;
+            rows.filter_map(Result::ok).collect()
+        };
+
+        let any_linked = existing_loops.iter().any(|l| l.section_index.is_some());
+
+        for stem in ["drums", "bass", "melody", "vocals"] {
+            let stem_rows: Vec<&ExistingLoopRow> = existing_loops
+                .iter()
+                .filter(|l| l.stem_type == stem)
+                .collect();
+
+            // Manual custom loops and pinned non-section loops are always preserved untouched.
+            let mut preserved_manual: Vec<&ExistingLoopRow> = Vec::new();
+            let mut linked_by_sec: HashMap<usize, &ExistingLoopRow> = HashMap::new();
+            let mut unlinked_auto_ids: Vec<String> = Vec::new();
+
+            for &row in &stem_rows {
+                let is_manual =
+                    row.id.contains("_custom_") || (row.is_pinned && row.section_index.is_none());
+                if is_manual {
+                    preserved_manual.push(row);
+                    continue;
+                }
+                if let Some(sec_idx) = row.section_index {
+                    if sec_idx < cleaned.len() && !linked_by_sec.contains_key(&sec_idx) {
+                        linked_by_sec.insert(sec_idx, row);
+                    } else if !row.is_pinned {
+                        unlinked_auto_ids.push(row.id.clone());
+                    } else {
+                        preserved_manual.push(row);
+                    }
+                    continue;
+                }
+                // Legacy unpinned auto-loop (section_index IS NULL): try matching old section exact bounds
+                if !any_linked {
+                    let matched_old_idx = old_sections.iter().position(|os| {
+                        os.start_beat == row.start_beat && os.end_beat == row.end_beat
+                    });
+                    if let Some(sec_idx) = matched_old_idx {
+                        if sec_idx < cleaned.len() && !linked_by_sec.contains_key(&sec_idx) {
+                            linked_by_sec.insert(sec_idx, row);
+                            continue;
+                        }
+                    }
+                }
+                unlinked_auto_ids.push(row.id.clone());
+            }
+
+            // Decide which sections should have an automatic sample for this stem
+            let mut target_sec_indices: Vec<usize> = if let Some(activity_list) = stem_activity {
+                let mut active: Vec<usize> = cleaned
+                    .iter()
+                    .enumerate()
+                    .filter(|(idx, sec)| {
+                        sec.end_beat > sec.start_beat
+                            && activity_list
+                                .get(*idx)
+                                .and_then(|m| m.get(stem))
+                                .map(|st| st.active)
+                                .unwrap_or(false)
+                    })
+                    .map(|(idx, _)| idx)
+                    .collect();
+
+                // Always keep pinned section-linked loops even if audio dipped quiet
+                for (&sec_idx, row) in &linked_by_sec {
+                    if row.is_pinned
+                        && cleaned[sec_idx].end_beat > cleaned[sec_idx].start_beat
+                        && !active.contains(&sec_idx)
+                    {
+                        active.push(sec_idx);
+                    }
+                }
+
+                let max_auto = 8usize.saturating_sub(preserved_manual.len());
+                if active.len() > max_auto {
+                    active.sort_by(|&a, &b| {
+                        let a_pin = linked_by_sec.get(&a).map(|r| r.is_pinned).unwrap_or(false);
+                        let b_pin = linked_by_sec.get(&b).map(|r| r.is_pinned).unwrap_or(false);
+                        let a_pri = section_priority(&cleaned[a].label);
+                        let b_pri = section_priority(&cleaned[b].label);
+                        let a_e = activity_list
+                            .get(a)
+                            .and_then(|m| m.get(stem))
+                            .map(|s| s.energy_score)
+                            .unwrap_or(0.5);
+                        let b_e = activity_list
+                            .get(b)
+                            .and_then(|m| m.get(stem))
+                            .map(|s| s.energy_score)
+                            .unwrap_or(0.5);
+                        b_pin
+                            .cmp(&a_pin)
+                            .then_with(|| b_pri.cmp(&a_pri))
+                            .then_with(|| {
+                                b_e.partial_cmp(&a_e)
+                                    .unwrap_or(std::cmp::Ordering::Equal)
+                            })
+                            .then_with(|| a.cmp(&b))
+                    });
+                    active.truncate(max_auto);
+                }
+                active.sort_unstable();
+                active
+            } else {
+                // Without audio buffers (e.g. unit tests / missing files), keep and update linked loops
+                let mut linked_indices: Vec<usize> = linked_by_sec
+                    .keys()
+                    .copied()
+                    .filter(|&idx| cleaned[idx].end_beat > cleaned[idx].start_beat)
+                    .collect();
+                linked_indices.sort_unstable();
+                linked_indices
+            };
+
+            let should_prune_unlinked = stem_activity.is_some();
+
+            // Delete unpinned auto-loops that are no longer active
+            if should_prune_unlinked {
+                for id in &unlinked_auto_ids {
+                    tx.execute("DELETE FROM loops WHERE id = ?1", params![id])?;
+                }
+                for (&sec_idx, row) in &linked_by_sec {
+                    if !target_sec_indices.contains(&sec_idx) && !row.is_pinned {
+                        tx.execute("DELETE FROM loops WHERE id = ?1", params![row.id])?;
+                    }
+                }
+            }
+
+            // Upsert every target active section loop
+            let mut ordered_final_ids: Vec<String> = Vec::new();
+            for sec_idx in target_sec_indices.drain(..) {
+                let sec = &cleaned[sec_idx];
+                let sb = sec.start_beat;
+                let eb = sec.end_beat;
+                let bars = (((eb.saturating_sub(sb)) as f64) / 4.0).round().max(1.0) as i64;
+                let new_label = &new_display_labels[sec_idx];
+                let stats = stem_activity
+                    .and_then(|list| list.get(sec_idx))
+                    .and_then(|m| m.get(stem))
+                    .copied();
+
+                if let Some(existing) = linked_by_sec.get(&sec_idx) {
+                    let old_auto_label = old_display_labels.get(sec_idx).map(String::as_str);
+                    let old_raw_label = old_sections.get(sec_idx).map(|s| s.label.as_str());
+                    let cur_trimmed = existing.label.trim();
+                    let keep_custom_label = !cur_trimmed.is_empty()
+                        && !old_auto_label
+                            .map(|o| o.eq_ignore_ascii_case(cur_trimmed))
+                            .unwrap_or(false)
+                        && !old_raw_label
+                            .map(|o| o.eq_ignore_ascii_case(cur_trimmed))
+                            .unwrap_or(false)
+                        && !new_label.eq_ignore_ascii_case(cur_trimmed);
+                    let final_label = if keep_custom_label {
+                        existing.label.as_str()
+                    } else {
+                        new_label.as_str()
+                    };
+
+                    if let Some(st) = stats {
+                        tx.execute(
+                            "UPDATE loops
+                             SET start_beat = ?2, end_beat = ?3, bar_count = ?4, label = ?5,
+                                 energy_score = ?6, seam_score = ?7, section_index = ?8
+                             WHERE id = ?1",
+                            params![
+                                existing.id,
+                                sb as i64,
+                                eb as i64,
+                                bars,
+                                final_label,
+                                st.energy_score as f64,
+                                st.seam_score as f64,
+                                sec_idx as i64,
+                            ],
+                        )?;
+                    } else {
+                        tx.execute(
+                            "UPDATE loops
+                             SET start_beat = ?2, end_beat = ?3, bar_count = ?4, label = ?5,
+                                 section_index = ?6
+                             WHERE id = ?1",
+                            params![
+                                existing.id,
+                                sb as i64,
+                                eb as i64,
+                                bars,
+                                final_label,
+                                sec_idx as i64,
+                            ],
+                        )?;
+                    }
+                    ordered_final_ids.push(existing.id.clone());
+                } else {
+                    let new_id = format!(
+                        "{track_id}_{stem}_sec{sec_idx}_{}",
+                        &uuid::Uuid::new_v4().simple().to_string()[..6]
+                    );
+                    let (energy, seam) = stats
+                        .map(|s| (s.energy_score as f64, s.seam_score as f64))
+                        .unwrap_or((0.5, 0.85));
+                    tx.execute(
+                        "INSERT INTO loops (
+                            id, track_id, stem_type, slot_order, label, lyrics_text,
+                            start_beat, end_beat, bar_count, pickup_ms, energy_score,
+                            seam_score, warp_mode, is_pinned, is_hidden, section_index
+                        ) VALUES (?1, ?2, ?3, ?4, ?5, NULL, ?6, ?7, ?8, 0.0, ?9, ?10, 'beat_lock', 0, 0, ?11)",
+                        params![
+                            new_id,
+                            track_id,
+                            stem,
+                            ordered_final_ids.len() as i64,
+                            new_label,
+                            sb as i64,
+                            eb as i64,
+                            bars,
+                            energy,
+                            seam,
+                            sec_idx as i64,
+                        ],
+                    )?;
+                    ordered_final_ids.push(new_id);
+                }
+            }
+
+            // Append preserved manual/custom loops (and any untouched legacy loops when no audio activity)
+            if !should_prune_unlinked {
+                for id in &unlinked_auto_ids {
+                    ordered_final_ids.push(id.clone());
+                }
+            }
+            preserved_manual.sort_by_key(|r| r.slot_order);
+            for row in preserved_manual {
+                ordered_final_ids.push(row.id.clone());
+            }
+
+            // Assign clean contiguous slot_order (0..N-1)
+            for (slot_idx, loop_id) in ordered_final_ids.iter().enumerate() {
+                tx.execute(
+                    "UPDATE loops SET slot_order = ?2 WHERE id = ?1",
+                    params![loop_id, slot_idx as i64],
+                )?;
+            }
+        }
+
+        tx.commit()?;
         Ok(())
     }
 
@@ -968,6 +1493,10 @@ impl LibraryStore {
         }
         if let Some(eb) = input.end_beat {
             conn.execute("UPDATE loops SET end_beat = ?2 WHERE id = ?1", params![input.id, eb as i64])?;
+        }
+        if input.start_beat.is_some() || input.end_beat.is_some() {
+            // Manual edge trim detaches the loop from automatic section-boundary syncing
+            conn.execute("UPDATE loops SET section_index = NULL WHERE id = ?1", params![input.id])?;
         }
         if let Some(bc) = input.bar_count {
             conn.execute("UPDATE loops SET bar_count = ?2 WHERE id = ?1", params![input.id, bc as i64])?;
@@ -1379,8 +1908,9 @@ impl LibraryStore {
                 "INSERT INTO loops (
                     id, track_id, stem_type, slot_order, label, lyrics_text,
                     start_beat, end_beat, bar_count, pickup_ms, energy_score,
-                    seam_score, warp_mode, is_pinned, is_hidden, active_stems_json
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+                    seam_score, warp_mode, is_pinned, is_hidden, active_stems_json,
+                    section_index
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
                 params![
                     lp.id,
                     id,
@@ -1398,6 +1928,7 @@ impl LibraryStore {
                     if lp.is_pinned { 1 } else { 0 },
                     if lp.is_hidden { 1 } else { 0 },
                     active_json,
+                    lp.section_index.map(|v| v as i64),
                 ],
             )?;
         }
@@ -1960,6 +2491,29 @@ impl LibraryStore {
     }
 }
 
+fn nearest_beat_index_f64(beat_times: &[f64], target_sec: f64) -> usize {
+    let n = beat_times.len();
+    if n <= 1 {
+        return 0;
+    }
+    if target_sec <= beat_times[0] {
+        return 0;
+    }
+    if target_sec >= beat_times[n - 1] {
+        return n - 1;
+    }
+    let idx = beat_times.partition_point(|&t| t < target_sec);
+    if idx == 0 {
+        0
+    } else if idx >= n {
+        n - 1
+    } else if (target_sec - beat_times[idx - 1]).abs() <= (beat_times[idx] - target_sec).abs() {
+        idx - 1
+    } else {
+        idx
+    }
+}
+
 fn dir_stems_size_bytes(stems_dir: &Path) -> u64 {
     let mut total = 0u64;
     for st in StemType::ALL {
@@ -2022,7 +2576,77 @@ fn ensure_loops_active_stems_column(conn: &Connection) -> Result<()> {
     if !cols.iter().any(|c| c == "active_stems_json") {
         conn.execute("ALTER TABLE loops ADD COLUMN active_stems_json TEXT", [])?;
     }
+    if !cols.iter().any(|c| c == "section_index") {
+        conn.execute("ALTER TABLE loops ADD COLUMN section_index INTEGER", [])?;
+    }
     Ok(())
+}
+
+fn title_case_section_label(raw: &str) -> String {
+    let words: Vec<String> = raw
+        .split_whitespace()
+        .map(|w| {
+            w.split('-')
+                .map(|part| {
+                    let mut chars = part.chars();
+                    match chars.next() {
+                        Some(first) => {
+                            let mut out = first.to_uppercase().to_string();
+                            out.push_str(&chars.as_str().to_lowercase());
+                            out
+                        }
+                        None => String::new(),
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join("-")
+        })
+        .collect();
+    if words.is_empty() {
+        "Section".to_string()
+    } else {
+        words.join(" ")
+    }
+}
+
+fn strip_trailing_section_number(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if let Some((head, tail)) = trimmed.rsplit_once(char::is_whitespace) {
+        if !head.trim().is_empty() && !tail.is_empty() && tail.chars().all(|c| c.is_ascii_digit()) {
+            return head.trim();
+        }
+    }
+    trimmed
+}
+
+/// Produce numbered section display labels (`Intro`, `Chorus`, `Break 2`, `Bridge`, `Chorus 2`, ...).
+pub fn format_section_display_labels(sections: &[SectionDto]) -> Vec<String> {
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    let mut labels = Vec::with_capacity(sections.len());
+    for sec in sections {
+        let base = strip_trailing_section_number(&sec.label);
+        let base_or_default = if base.is_empty() { "section" } else { base };
+        let key = base_or_default.to_lowercase();
+        let n = counts.entry(key).and_modify(|c| *c += 1).or_insert(1);
+        let pretty = title_case_section_label(base_or_default);
+        if *n == 1 {
+            labels.push(pretty);
+        } else {
+            labels.push(format!("{pretty} {}", *n));
+        }
+    }
+    labels
+}
+
+fn section_priority(label: &str) -> u8 {
+    match strip_trailing_section_number(label).to_lowercase().as_str() {
+        "chorus" | "drop" => 6,
+        "bridge" => 5,
+        "intro" | "break" => 4,
+        "verse" => 3,
+        "outro" => 2,
+        _ => 3,
+    }
 }
 
 fn parse_active_stems_strings(primary: &str, raw_json: Option<&str>) -> Vec<String> {
@@ -2059,6 +2683,9 @@ fn map_loop_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<LoopDto> {
     let stem_type: String = r.get(7)?;
     let active_json: Option<String> = r.get(20)?;
     let active_stems = parse_active_stems_strings(&stem_type, active_json.as_deref());
+    let section_index = r
+        .get::<_, Option<i64>>(21)?
+        .and_then(|v| usize::try_from(v).ok());
     Ok(LoopDto {
         id: r.get(0)?,
         track_id: r.get(1)?,
@@ -2081,6 +2708,7 @@ fn map_loop_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<LoopDto> {
         warp_mode: r.get::<_, Option<String>>(17)?.unwrap_or_else(|| "beat_lock".into()),
         is_pinned: r.get::<_, Option<i32>>(18)?.unwrap_or(0) != 0,
         is_hidden: r.get::<_, Option<i32>>(19)?.unwrap_or(0) != 0,
+        section_index,
         semitone_distance: None,
         key_compatible: true,
     })
@@ -2217,6 +2845,366 @@ mod tests {
         assert_eq!(multi.active_stems, vec!["drums".to_string(), "melody".to_string()]);
         assert_eq!(multi.semitone_distance, Some(-5));
         assert!(!multi.key_compatible);
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn update_beatgrid_updates_bpm_and_remaps_loops_and_sections() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "mashedup_db_grid_test_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let db_path = tmp_dir.join("library.db");
+        let store = LibraryStore::open(db_path).unwrap();
+
+        {
+            let conn = store.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO tracks (id, file_path, title, duration_sec, avg_bpm, analysis_status)
+                 VALUES ('tg1', '/tmp/tg1.wav', 'Grid Test', 20.0, 120.0, 'ready')",
+                [],
+            )
+            .unwrap();
+            let orig_beats: Vec<f64> = (0..17).map(|i| i as f64 * 0.5).collect();
+            let orig_db: Vec<usize> = vec![0, 4, 8, 12, 16];
+            let orig_sections = vec![SectionDto {
+                label: "drop".into(),
+                start_beat: 4,
+                end_beat: 12,
+                start_sec: 2.0,
+                end_sec: 6.0,
+            }];
+            conn.execute(
+                "INSERT INTO beatgrids (track_id, beat_times_json, downbeat_indices_json, sections_json)
+                 VALUES ('tg1', ?1, ?2, ?3)",
+                params![
+                    serde_json::to_string(&orig_beats).unwrap(),
+                    serde_json::to_string(&orig_db).unwrap(),
+                    serde_json::to_string(&orig_sections).unwrap(),
+                ],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO loops (id, track_id, stem_type, slot_order, label, start_beat, end_beat, bar_count, energy_score, seam_score)
+                 VALUES ('lg1', 'tg1', 'drums', 0, 'Drop', 4, 12, 2, 0.8, 0.9)",
+                [],
+            )
+            .unwrap();
+        }
+
+        // Double beatgrid (120 -> 240 BPM): loop 4..12 (2s..6s) should remap to 8..24 (4 bars)
+        let doubled_beats: Vec<f64> = (0..33).map(|i| i as f64 * 0.25).collect();
+        let doubled_db: Vec<usize> = (0..33).step_by(4).collect();
+        store
+            .update_beatgrid("tg1", &doubled_beats, &doubled_db, Some(240.0), true, None)
+            .unwrap();
+
+        let after_double = store.get_track_detail("tg1").unwrap();
+        assert_eq!(after_double.track.avg_bpm, Some(240.0));
+        assert_eq!(after_double.beat_times.len(), 33);
+        assert_eq!(after_double.loops[0].start_beat, 8);
+        assert_eq!(after_double.loops[0].end_beat, 24);
+        assert_eq!(after_double.loops[0].bar_count, 4);
+        assert_eq!(after_double.sections[0].start_beat, 8);
+        assert_eq!(after_double.sections[0].end_beat, 24);
+
+        // Halve back (240 -> 120 BPM): loop remaps cleanly back to 4..12 (2 bars)
+        let halved_beats: Vec<f64> = (0..17).map(|i| i as f64 * 0.5).collect();
+        let halved_db: Vec<usize> = vec![0, 4, 8, 12, 16];
+        store
+            .update_beatgrid("tg1", &halved_beats, &halved_db, Some(120.0), true, None)
+            .unwrap();
+
+        let after_halve = store.get_track_detail("tg1").unwrap();
+        assert_eq!(after_halve.track.avg_bpm, Some(120.0));
+        assert_eq!(after_halve.loops[0].start_beat, 4);
+        assert_eq!(after_halve.loops[0].end_beat, 12);
+        assert_eq!(after_halve.loops[0].bar_count, 2);
+
+        // Downbeat shift + nudge with moved sections persists updated sections
+        let nudged_beats: Vec<f64> = halved_beats.iter().map(|t| t + 0.015).collect();
+        let shifted_db = vec![1, 5, 9, 13];
+        let moved_sections = vec![SectionDto {
+            label: "drop".into(),
+            start_beat: 5,
+            end_beat: 13,
+            start_sec: nudged_beats[5],
+            end_sec: nudged_beats[13],
+        }];
+        store
+            .update_beatgrid(
+                "tg1",
+                &nudged_beats,
+                &shifted_db,
+                None,
+                false,
+                Some(&moved_sections),
+            )
+            .unwrap();
+
+        let after_shift = store.get_track_detail("tg1").unwrap();
+        assert_eq!(after_shift.track.avg_bpm, Some(120.0));
+        assert_eq!(after_shift.downbeat_indices, shifted_db);
+        assert!((after_shift.beat_times[0] - 0.015).abs() < 1e-6);
+        assert_eq!(after_shift.sections[0].start_beat, 5);
+        assert_eq!(after_shift.sections[0].end_beat, 13);
+        assert!((after_shift.sections[0].start_sec - nudged_beats[5]).abs() < 1e-6);
+        assert_eq!(after_shift.loops[0].start_beat, 4);
+        assert_eq!(after_shift.loops[0].end_beat, 12);
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn update_sections_persists_edited_boundaries() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "mashedup_db_sections_test_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let db_path = tmp_dir.join("library.db");
+        let store = LibraryStore::open(db_path).unwrap();
+
+        {
+            let conn = store.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO tracks (id, file_path, title, duration_sec, avg_bpm, analysis_status)
+                 VALUES ('ts1', '/tmp/ts1.wav', 'Section Test', 60.0, 120.0, 'ready')",
+                [],
+            )
+            .unwrap();
+            let beats: Vec<f64> = (0..33).map(|i| i as f64 * 0.5).collect();
+            let dbs: Vec<usize> = (0..33).step_by(4).collect();
+            let orig_sections = vec![
+                SectionDto {
+                    label: "chorus".into(),
+                    start_beat: 0,
+                    end_beat: 12,
+                    start_sec: 0.0,
+                    end_sec: 6.0,
+                },
+                SectionDto {
+                    label: "break".into(),
+                    start_beat: 12,
+                    end_beat: 32,
+                    start_sec: 6.0,
+                    end_sec: 16.0,
+                },
+            ];
+            conn.execute(
+                "INSERT INTO beatgrids (track_id, beat_times_json, downbeat_indices_json, sections_json)
+                 VALUES ('ts1', ?1, ?2, ?3)",
+                params![
+                    serde_json::to_string(&beats).unwrap(),
+                    serde_json::to_string(&dbs).unwrap(),
+                    serde_json::to_string(&orig_sections).unwrap(),
+                ],
+            )
+            .unwrap();
+        }
+
+        // Move the shared chorus/break boundary from beat 12 (6.0s) to beat 16 (8.0s)
+        let edited_sections = vec![
+            SectionDto {
+                label: "chorus".into(),
+                start_beat: 0,
+                end_beat: 16,
+                start_sec: 0.0,
+                end_sec: 8.0,
+            },
+            SectionDto {
+                label: "break".into(),
+                start_beat: 16,
+                end_beat: 32,
+                start_sec: 8.0,
+                end_sec: 16.0,
+            },
+        ];
+        store.update_sections("ts1", &edited_sections).unwrap();
+
+        let detail = store.get_track_detail("ts1").unwrap();
+        // Beatgrid itself is untouched
+        assert_eq!(detail.beat_times.len(), 33);
+        assert_eq!(detail.downbeat_indices.len(), 9);
+        // Sections reflect updated boundary
+        assert_eq!(detail.sections.len(), 2);
+        assert_eq!(detail.sections[0].end_beat, 16);
+        assert!((detail.sections[0].end_sec - 8.0).abs() < 1e-6);
+        assert_eq!(detail.sections[1].start_beat, 16);
+        assert!((detail.sections[1].start_sec - 8.0).abs() < 1e-6);
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn update_sections_syncs_exact_section_loops_and_preserves_custom_loops() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "mashedup_db_sec_sync_test_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let db_path = tmp_dir.join("library.db");
+        let store = LibraryStore::open(db_path).unwrap();
+
+        let beats: Vec<f64> = (0..65).map(|i| i as f64 * 0.5).collect();
+        let dbs: Vec<usize> = (0..65).step_by(4).collect();
+        let orig_sections = vec![
+            SectionDto {
+                label: "intro".into(),
+                start_beat: 0,
+                end_beat: 16,
+                start_sec: 0.0,
+                end_sec: 8.0,
+            },
+            SectionDto {
+                label: "chorus".into(),
+                start_beat: 16,
+                end_beat: 32,
+                start_sec: 8.0,
+                end_sec: 16.0,
+            },
+            SectionDto {
+                label: "break".into(),
+                start_beat: 32,
+                end_beat: 40,
+                start_sec: 16.0,
+                end_sec: 20.0,
+            },
+            SectionDto {
+                label: "bridge".into(),
+                start_beat: 40,
+                end_beat: 48,
+                start_sec: 20.0,
+                end_sec: 24.0,
+            },
+            SectionDto {
+                label: "chorus".into(),
+                start_beat: 48,
+                end_beat: 64,
+                start_sec: 24.0,
+                end_sec: 32.0,
+            },
+        ];
+
+        {
+            let conn = store.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO tracks (id, file_path, title, duration_sec, avg_bpm, analysis_status)
+                 VALUES ('ts2', '/tmp/ts2.wav', 'Section Sync Test', 32.0, 120.0, 'ready')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO beatgrids (track_id, beat_times_json, downbeat_indices_json, sections_json)
+                 VALUES ('ts2', ?1, ?2, ?3)",
+                params![
+                    serde_json::to_string(&beats).unwrap(),
+                    serde_json::to_string(&dbs).unwrap(),
+                    serde_json::to_string(&orig_sections).unwrap(),
+                ],
+            )
+            .unwrap();
+            // Seed section-linked drums loops + one custom user loop
+            conn.execute(
+                "INSERT INTO loops (id, track_id, stem_type, slot_order, label, start_beat, end_beat, bar_count, energy_score, seam_score, is_pinned, section_index)
+                 VALUES ('ts2_drums_sec0', 'ts2', 'drums', 0, 'Intro', 0, 16, 4, 0.3, 0.9, 0, 0)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO loops (id, track_id, stem_type, slot_order, label, start_beat, end_beat, bar_count, energy_score, seam_score, is_pinned, section_index)
+                 VALUES ('ts2_drums_sec1', 'ts2', 'drums', 1, 'Chorus', 16, 32, 4, 0.9, 0.9, 0, 1)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO loops (id, track_id, stem_type, slot_order, label, start_beat, end_beat, bar_count, energy_score, seam_score, is_pinned, section_index)
+                 VALUES ('ts2_drums_custom_abc123', 'ts2', 'drums', 2, 'My Custom Fill', 28, 32, 1, 0.8, 0.9, 1, NULL)",
+                [],
+            )
+            .unwrap();
+        }
+
+        // Move Intro/Chorus seam from beat 16 to beat 20, and supply stem activity:
+        // drums active on Intro (0), Chorus (1), Chorus 2 (4); silent on Break (2) and Bridge (3).
+        // vocals active only on Chorus (1), Bridge (3), Chorus 2 (4).
+        let mut edited_sections = orig_sections.clone();
+        edited_sections[0].end_beat = 20;
+        edited_sections[0].end_sec = 10.0;
+        edited_sections[1].start_beat = 20;
+        edited_sections[1].start_sec = 10.0;
+
+        let active_stat = SectionStemStats {
+            active: true,
+            energy_score: 0.75,
+            seam_score: 0.92,
+        };
+        let mut activity: Vec<HashMap<String, SectionStemStats>> =
+            vec![HashMap::new(); edited_sections.len()];
+        activity[0].insert("drums".into(), active_stat);
+        activity[1].insert("drums".into(), active_stat);
+        activity[1].insert("vocals".into(), active_stat);
+        activity[3].insert("vocals".into(), active_stat);
+        activity[4].insert("drums".into(), active_stat);
+        activity[4].insert("vocals".into(), active_stat);
+
+        store
+            .update_sections_and_sync_loops("ts2", &edited_sections, Some(&activity))
+            .unwrap();
+
+        let detail = store.get_track_detail("ts2").unwrap();
+        let drums: Vec<&LoopDto> = detail.loops.iter().filter(|l| l.stem_type == "drums").collect();
+        let vocals: Vec<&LoopDto> = detail.loops.iter().filter(|l| l.stem_type == "vocals").collect();
+
+        // Drums: Intro (updated in-place!), Chorus (updated in-place!), Chorus 2 (created!), + custom preserved!
+        assert_eq!(drums.len(), 4);
+        assert_eq!(drums[0].id, "ts2_drums_sec0");
+        assert_eq!(drums[0].label, "Intro");
+        assert_eq!(drums[0].start_beat, 0);
+        assert_eq!(drums[0].end_beat, 20);
+        assert_eq!(drums[0].bar_count, 5);
+        assert_eq!(drums[1].id, "ts2_drums_sec1");
+        assert_eq!(drums[1].label, "Chorus");
+        assert_eq!(drums[1].start_beat, 20);
+        assert_eq!(drums[1].end_beat, 32);
+        assert_eq!(drums[1].bar_count, 3);
+        assert_eq!(drums[2].label, "Chorus 2");
+        assert_eq!(drums[2].start_beat, 48);
+        assert_eq!(drums[2].end_beat, 64);
+        assert_eq!(drums[2].section_index, Some(4));
+        assert_eq!(drums[3].id, "ts2_drums_custom_abc123");
+        assert_eq!(drums[3].start_beat, 28);
+        assert_eq!(drums[3].end_beat, 32);
+
+        // Vocals: created only for active sections Chorus, Bridge, Chorus 2 (Intro & Break skipped!)
+        assert_eq!(
+            vocals.iter().map(|v| v.label.as_str()).collect::<Vec<_>>(),
+            vec!["Chorus", "Bridge", "Chorus 2"]
+        );
+        assert_eq!(vocals[0].start_beat, 20);
+        assert_eq!(vocals[0].end_beat, 32);
+
+        // Manually trimming a loop detaches its section_index
+        store
+            .update_loop(&LoopUpdateInput {
+                id: "ts2_drums_sec0".into(),
+                label: None,
+                start_beat: Some(4),
+                end_beat: Some(20),
+                bar_count: Some(4),
+                pickup_ms: None,
+                warp_mode: None,
+                is_pinned: None,
+                is_hidden: None,
+                lyrics_text: None,
+                active_stems: None,
+            })
+            .unwrap();
+        let after_trim = store.get_track_detail("ts2").unwrap();
+        let trimmed = after_trim.loops.iter().find(|l| l.id == "ts2_drums_sec0").unwrap();
+        assert_eq!(trimmed.section_index, None);
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }

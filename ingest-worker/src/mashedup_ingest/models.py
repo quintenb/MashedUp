@@ -158,6 +158,7 @@ class LoopRecord:
     warp_mode: str = "beat_lock"
     is_pinned: int = 0
     is_hidden: int = 0
+    section_index: int | None = None
     # Transient metadata (useful for reports / debugging, not required in DB columns)
     start_sec: float = 0.0
     end_sec: float = 0.0
