@@ -1,0 +1,1308 @@
+//! Complete Tauri v2 IPC command surface connecting React UI <-> Rust Audio Engine, SQLite, Ingest & Hardware.
+//!
+//! Performance invariant:
+//! - Every command that performs disk I/O, SQLite access, audio decoding, CoreAudio/CoreMIDI/USB
+//!   enumeration, or CPU work is `async` and runs off the macOS main thread via
+//!   `tauri::async_runtime::spawn_blocking` so the UI NEVER blocks or beachballs!
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::UNIX_EPOCH;
+
+use chrono::Utc;
+use mashedup_audio_engine::decoder::StereoBuffer;
+use mashedup_audio_engine::engine::AudioEngine;
+use mashedup_audio_engine::midi::{MidiBinding, MidiTarget};
+use mashedup_audio_engine::types::{
+    AudioDeviceInfo, AudioRoutingConfig, CrossfaderAssign, DeckId, EngineTelemetry, QuantizeMode,
+    RecorderFormat, StemType, WarpMode,
+};
+use serde::Serialize;
+use tauri::{AppHandle, Emitter, State};
+
+use crate::db::{
+    resolve_stem_file, LoopDto, LoopFilterQuery, LoopUpdateInput, MashupSceneDto, MashupSetDto,
+    NewLoopInput, TrackDetailDto, TrackDto,
+};
+use crate::hardware::HardwareStatusDto;
+use crate::ingest::{
+    seed_demo_tracks, AiSelectorSettingsDto, AiSelectorSettingsInput, AiSelectorSettingsStored,
+    DjayImportSummaryDto, IngestJobDto, OpenRouterTestResultDto, ReselectTrackResultDto,
+    AI_SELECTOR_SETTINGS_KEY, DEFAULT_OPENROUTER_MODEL,
+};
+use crate::library_files::{self, FolderNodeDto, LibraryRowDto};
+use crate::AppState;
+
+fn err_str(e: impl std::fmt::Display) -> String {
+    e.to_string()
+}
+
+async fn blocking<T: Send + 'static>(
+    f: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    tauri::async_runtime::spawn_blocking(f)
+        .await
+        .map_err(|e| format!("Background task error: {e}"))?
+}
+
+// ============================================================================
+// Real-Time Engine, Transport & Deck Controls (lock-free / O(1) push)
+// ============================================================================
+
+#[tauri::command]
+pub async fn get_telemetry(state: State<'_, AppState>) -> Result<EngineTelemetry, String> {
+    let engine = Arc::clone(&state.engine);
+    blocking(move || Ok(engine.telemetry())).await
+}
+
+#[tauri::command]
+pub fn set_playing(state: State<'_, AppState>, playing: bool) {
+    state.engine.set_playing(playing);
+}
+
+#[tauri::command]
+pub fn set_master_deck(state: State<'_, AppState>, deck: DeckId) {
+    state.engine.set_master_deck(deck);
+}
+
+#[tauri::command]
+pub fn set_master_bpm(state: State<'_, AppState>, bpm: f64) {
+    state.engine.set_master_bpm(bpm);
+}
+
+#[tauri::command]
+pub fn set_master_camelot(state: State<'_, AppState>, camelot: String) {
+    state.engine.set_master_camelot(&camelot);
+}
+
+#[tauri::command]
+pub fn set_quantize(state: State<'_, AppState>, mode: QuantizeMode) {
+    state.engine.set_quantize(mode);
+}
+
+#[tauri::command]
+pub fn set_crossfader(state: State<'_, AppState>, pos: f32) {
+    state.engine.set_crossfader(pos);
+}
+
+#[tauri::command]
+pub fn stop_all(state: State<'_, AppState>) {
+    state.engine.stop_all();
+}
+
+#[tauri::command]
+pub async fn load_loop_to_slot(
+    state: State<'_, AppState>,
+    deck: DeckId,
+    slot: usize,
+    loop_id: String,
+) -> Result<(), String> {
+    let store = Arc::clone(&state.store);
+    let engine = Arc::clone(&state.engine);
+    blocking(move || {
+        let meta = store.get_loop_slot_meta(&loop_id).map_err(err_str)?;
+        engine.load_loop_into_slot(deck, slot, meta).map_err(err_str)
+    })
+    .await
+}
+
+/// Load all 4 stem columns (up to 8 energy-ordered loops each) of a track onto a Remix Deck!
+/// Uses single-query metadata lookup + parallel cached decoding (4 stems max, not 19 serial decodes).
+#[tauri::command]
+pub async fn load_track_to_deck(
+    state: State<'_, AppState>,
+    deck: DeckId,
+    track_id: String,
+) -> Result<usize, String> {
+    let store = Arc::clone(&state.store);
+    let engine = Arc::clone(&state.engine);
+    blocking(move || {
+        let metas = store.get_track_loop_metas(&track_id).map_err(err_str)?;
+        engine.load_loops_batch(deck, true, metas).map_err(err_str)
+    })
+    .await
+}
+
+#[tauri::command]
+pub fn clear_slot(state: State<'_, AppState>, deck: DeckId, stem: StemType, slot: usize) {
+    state.engine.clear_slot(deck, stem, slot);
+}
+
+#[tauri::command]
+pub fn trigger_slot(state: State<'_, AppState>, deck: DeckId, stem: StemType, slot: usize) {
+    state.engine.trigger_slot(deck, stem, slot);
+}
+
+#[tauri::command]
+pub fn stop_column(state: State<'_, AppState>, deck: DeckId, stem: StemType) {
+    state.engine.stop_column(deck, stem);
+}
+
+#[tauri::command]
+pub fn stop_deck(state: State<'_, AppState>, deck: DeckId) {
+    state.engine.stop_deck(deck);
+}
+
+#[tauri::command]
+pub fn set_column_volume(state: State<'_, AppState>, deck: DeckId, stem: StemType, volume: f32) {
+    state.engine.set_column_volume(deck, stem, volume);
+}
+
+#[tauri::command]
+pub fn set_column_filter(state: State<'_, AppState>, deck: DeckId, stem: StemType, filter: f32) {
+    state.engine.set_column_filter(deck, stem, filter);
+}
+
+#[tauri::command]
+pub fn set_column_mute(state: State<'_, AppState>, deck: DeckId, stem: StemType, muted: bool) {
+    state.engine.set_column_mute(deck, stem, muted);
+}
+
+#[tauri::command]
+pub fn set_column_cue(state: State<'_, AppState>, deck: DeckId, stem: StemType, cue: bool) {
+    state.engine.set_column_cue(deck, stem, cue);
+}
+
+#[tauri::command]
+pub fn set_slot_warp_mode(
+    state: State<'_, AppState>,
+    deck: DeckId,
+    stem: StemType,
+    slot: usize,
+    mode: WarpMode,
+) {
+    state.engine.set_slot_warp_mode(deck, stem, slot, mode);
+}
+
+#[tauri::command]
+pub fn set_slot_semitone_override(
+    state: State<'_, AppState>,
+    deck: DeckId,
+    stem: StemType,
+    slot: usize,
+    semitones: i32,
+) {
+    state
+        .engine
+        .set_slot_semitone_override(deck, stem, slot, semitones);
+}
+
+#[tauri::command]
+pub fn set_deck_volume(state: State<'_, AppState>, deck: DeckId, volume: f32) {
+    state.engine.set_deck_volume(deck, volume);
+}
+
+#[tauri::command]
+pub fn set_deck_trim(state: State<'_, AppState>, deck: DeckId, trim: f32) {
+    state.engine.set_deck_trim(deck, trim);
+}
+
+#[tauri::command]
+pub fn set_deck_eq(state: State<'_, AppState>, deck: DeckId, low: f32, mid: f32, high: f32) {
+    state.engine.set_deck_eq(deck, low, mid, high);
+}
+
+#[tauri::command]
+pub fn set_deck_filter(state: State<'_, AppState>, deck: DeckId, filter: f32) {
+    state.engine.set_deck_filter(deck, filter);
+}
+
+#[tauri::command]
+pub fn set_deck_cue(state: State<'_, AppState>, deck: DeckId, cue: bool) {
+    state.engine.set_deck_cue(deck, cue);
+}
+
+#[tauri::command]
+pub fn set_deck_bpm(state: State<'_, AppState>, deck: DeckId, bpm: f64) {
+    state.engine.set_deck_bpm(deck, bpm);
+}
+
+#[tauri::command]
+pub fn set_deck_sync(state: State<'_, AppState>, deck: DeckId, sync: bool) {
+    state.engine.set_deck_sync(deck, sync);
+}
+
+#[tauri::command]
+pub fn set_deck_camelot(state: State<'_, AppState>, deck: DeckId, camelot: String) {
+    state.engine.set_deck_camelot(deck, &camelot);
+}
+
+#[tauri::command]
+pub fn set_deck_key_sync(state: State<'_, AppState>, deck: DeckId, key_sync: bool) {
+    state.engine.set_deck_key_sync(deck, key_sync);
+}
+
+#[tauri::command]
+pub fn set_deck_crossfader_assign(
+    state: State<'_, AppState>,
+    deck: DeckId,
+    assign: CrossfaderAssign,
+) {
+    state.engine.set_deck_crossfader_assign(deck, assign);
+}
+
+#[tauri::command]
+pub async fn start_cue_preview(
+    state: State<'_, AppState>,
+    loop_id: String,
+    preload_all_stems: Option<bool>,
+) -> Result<(), String> {
+    let store = Arc::clone(&state.store);
+    let engine = Arc::clone(&state.engine);
+    let preload = preload_all_stems.unwrap_or(false);
+    blocking(move || {
+        let meta = store.get_loop_slot_meta(&loop_id).map_err(err_str)?;
+        engine.start_cue_preview(meta, preload).map_err(err_str)
+    })
+    .await
+}
+
+#[tauri::command]
+pub fn set_cue_preview_stems(state: State<'_, AppState>, active_stems: Vec<StemType>) -> bool {
+    state.engine.set_cue_preview_stems(&active_stems)
+}
+
+#[tauri::command]
+pub fn stop_cue_preview(state: State<'_, AppState>) {
+    state.engine.stop_cue_preview();
+}
+
+/// Decode all available separated stem buffers for a track in parallel via `AudioBufferCache`
+/// so Prep whole-track playback supports live 6ms per-stem checkbox mute/unmute!
+fn decode_track_stem_buffers(
+    store: &crate::db::LibraryStore,
+    engine: &AudioEngine,
+    track_id: &str,
+) -> Result<Option<[Option<Arc<StereoBuffer>>; 4]>, String> {
+    let (stems_dir_opt, _) = store.get_track_stems_info(track_id).map_err(err_str)?;
+    let Some(stems_dir) = stems_dir_opt else {
+        return Ok(None);
+    };
+    let dir_path = Path::new(&stems_dir);
+    let mut paths: [Option<PathBuf>; 4] = [None, None, None, None];
+    for st in StemType::ALL {
+        if let Ok(p) = resolve_stem_file(dir_path, st) {
+            paths[st.index()] = Some(p);
+        }
+    }
+    if paths.iter().all(|p| p.is_none()) {
+        return Ok(None);
+    }
+    let cache = engine.buffer_cache();
+    let decoded: [Option<Arc<StereoBuffer>>; 4] = std::thread::scope(|s| {
+        let handles: Vec<_> = paths
+            .iter()
+            .map(|p_opt| {
+                let c = &cache;
+                s.spawn(move || p_opt.as_ref().and_then(|p| c.get_or_decode(p).ok()))
+            })
+            .collect();
+        let mut it = handles.into_iter().map(|h| h.join().ok().flatten());
+        [
+            it.next().unwrap_or(None),
+            it.next().unwrap_or(None),
+            it.next().unwrap_or(None),
+            it.next().unwrap_or(None),
+        ]
+    });
+    if decoded.iter().any(|b| b.is_some()) {
+        Ok(Some(decoded))
+    } else {
+        Ok(None)
+    }
+}
+
+/// Decode the full-track audio buffer for Prep whole-track preview:
+/// - Prefers the cached original audio file when present and outside `stems_dir`.
+/// - Falls back to summing the 4 cached stems in parallel (e.g. demo tracks or moved source files).
+fn decode_full_track_buffer(
+    store: &crate::db::LibraryStore,
+    engine: &AudioEngine,
+    track_id: &str,
+) -> Result<Arc<StereoBuffer>, String> {
+    let detail = store.get_track_detail(track_id).map_err(err_str)?;
+    let cache = engine.buffer_cache();
+    let file_path = PathBuf::from(&detail.track.file_path);
+
+    let is_inside_stems = detail
+        .track
+        .stems_dir
+        .as_deref()
+        .map(|sd| file_path.starts_with(Path::new(sd)))
+        .unwrap_or(false);
+
+    if file_path.is_file() && !is_inside_stems {
+        if let Ok(buf) = cache.get_or_decode(&file_path) {
+            return Ok(buf);
+        }
+    }
+
+    // Sum available stems (reusing AudioBufferCache so already-warmed stems cost ~0ms decode!)
+    if let Some(stems_dir) = detail.track.stems_dir.as_deref() {
+        let dir_path = Path::new(stems_dir);
+        let stem_paths: Vec<PathBuf> = StemType::ALL
+            .into_iter()
+            .filter_map(|st| resolve_stem_file(dir_path, st).ok())
+            .collect();
+        let buffers: Vec<Arc<StereoBuffer>> = std::thread::scope(|s| {
+            let handles: Vec<_> = stem_paths
+                .iter()
+                .map(|p| {
+                    let c = &cache;
+                    s.spawn(move || c.get_or_decode(p).ok())
+                })
+                .collect();
+            handles
+                .into_iter()
+                .filter_map(|h| h.join().ok().flatten())
+                .collect()
+        });
+        if !buffers.is_empty() {
+            if buffers.len() == 1 {
+                return Ok(Arc::clone(&buffers[0]));
+            }
+            let sr = buffers[0].sample_rate;
+            let max_len = buffers.iter().map(|b| b.samples.len()).max().unwrap_or(0);
+            let mut mixed = vec![0.0_f32; max_len];
+            for buf in &buffers {
+                for (dst, &src) in mixed.iter_mut().zip(buf.samples.iter()) {
+                    *dst += src;
+                }
+            }
+            // Gentle normalize only if peaks exceed 0.98
+            let peak = mixed.iter().fold(0.0_f32, |m, &x| m.max(x.abs()));
+            if peak > 0.98 {
+                let scale = 0.96 / peak;
+                for s in &mut mixed {
+                    *s *= scale;
+                }
+            }
+            return Ok(Arc::new(StereoBuffer::new(mixed, sr)));
+        }
+    }
+
+    if file_path.is_file() {
+        return cache.get_or_decode(&file_path).map_err(err_str);
+    }
+
+    Err(format!(
+        "No playable audio file or stems found for track {}",
+        detail.track.title
+    ))
+}
+
+#[tauri::command]
+pub async fn play_track_preview(
+    state: State<'_, AppState>,
+    track_id: String,
+    start_sec: Option<f64>,
+    active_stems: Option<Vec<StemType>>,
+) -> Result<(), String> {
+    let store = Arc::clone(&state.store);
+    let engine = Arc::clone(&state.engine);
+    blocking(move || {
+        if engine.is_track_preview_loaded(&track_id) {
+            if let Some(stems) = active_stems.as_deref() {
+                engine.set_track_preview_stems(stems);
+            }
+            if let Some(pos) = start_sec {
+                engine.seek_track_preview(pos);
+            }
+            engine.set_track_preview_playing(true);
+            return Ok(());
+        }
+        if let Some(stems) = decode_track_stem_buffers(&store, &engine, &track_id)? {
+            let mask_stems = active_stems.unwrap_or_else(|| StemType::ALL.to_vec());
+            engine.load_track_preview_stems(
+                track_id,
+                stems,
+                &mask_stems,
+                start_sec.unwrap_or(0.0),
+                true,
+            );
+            return Ok(());
+        }
+        let buf = decode_full_track_buffer(&store, &engine, &track_id)?;
+        engine.load_track_preview(track_id, buf, start_sec.unwrap_or(0.0), true);
+        Ok(())
+    })
+    .await
+}
+
+#[tauri::command]
+pub fn set_track_preview_stems(state: State<'_, AppState>, active_stems: Vec<StemType>) {
+    state.engine.set_track_preview_stems(&active_stems);
+}
+
+#[tauri::command]
+pub fn pause_track_preview(state: State<'_, AppState>) {
+    state.engine.set_track_preview_playing(false);
+}
+
+#[tauri::command]
+pub async fn seek_track_preview(
+    state: State<'_, AppState>,
+    track_id: String,
+    position_sec: f64,
+    active_stems: Option<Vec<StemType>>,
+) -> Result<(), String> {
+    let store = Arc::clone(&state.store);
+    let engine = Arc::clone(&state.engine);
+    blocking(move || {
+        if engine.is_track_preview_loaded(&track_id) {
+            if let Some(stems) = active_stems.as_deref() {
+                engine.set_track_preview_stems(stems);
+            }
+            engine.seek_track_preview(position_sec);
+            return Ok(());
+        }
+        if let Some(stems) = decode_track_stem_buffers(&store, &engine, &track_id)? {
+            let mask_stems = active_stems.unwrap_or_else(|| StemType::ALL.to_vec());
+            engine.load_track_preview_stems(track_id, stems, &mask_stems, position_sec, false);
+            return Ok(());
+        }
+        let buf = decode_full_track_buffer(&store, &engine, &track_id)?;
+        engine.load_track_preview(track_id, buf, position_sec, false);
+        Ok(())
+    })
+    .await
+}
+
+#[tauri::command]
+pub fn stop_track_preview(state: State<'_, AppState>) {
+    state.engine.stop_track_preview();
+}
+
+/// Audition any local audio file directly from "My Files" (even before AI stem separation).
+#[tauri::command]
+pub async fn play_file_preview(
+    state: State<'_, AppState>,
+    file_path: String,
+    start_sec: Option<f64>,
+) -> Result<(), String> {
+    let engine = Arc::clone(&state.engine);
+    blocking(move || {
+        if engine.is_track_preview_loaded(&file_path) {
+            if let Some(pos) = start_sec {
+                engine.seek_track_preview(pos);
+            }
+            engine.set_track_preview_playing(true);
+            return Ok(());
+        }
+        let path = PathBuf::from(&file_path);
+        if !path.is_file() {
+            return Err(format!("Audio file not found: {file_path}"));
+        }
+        let buf = engine
+            .buffer_cache()
+            .get_or_decode(&path)
+            .map_err(err_str)?;
+        engine.load_track_preview(file_path, buf, start_sec.unwrap_or(0.0), true);
+        Ok(())
+    })
+    .await
+}
+
+// ============================================================================
+// Live Set Master WAV / FLAC Recorder & CoreAudio Multi-Channel Routing
+// ============================================================================
+
+#[tauri::command]
+pub async fn start_recording(
+    state: State<'_, AppState>,
+    format: RecorderFormat,
+) -> Result<String, String> {
+    let engine = Arc::clone(&state.engine);
+    let recordings_dir = state.recordings_dir.clone();
+    blocking(move || {
+        let ext = match format {
+            RecorderFormat::Wav => "wav",
+            RecorderFormat::Flac => "flac",
+        };
+        let stamp = Utc::now().format("%Y%m%d_%H%M%S");
+        let out_path = recordings_dir.join(format!("mashedup_set_{stamp}.{ext}"));
+        engine.start_recording(out_path, format).map_err(err_str)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn stop_recording(state: State<'_, AppState>) -> Result<Option<String>, String> {
+    let engine = Arc::clone(&state.engine);
+    blocking(move || engine.stop_recording().map_err(err_str)).await
+}
+
+#[tauri::command]
+pub async fn list_audio_devices() -> Result<Vec<AudioDeviceInfo>, String> {
+    blocking(|| Ok(AudioEngine::list_output_devices())).await
+}
+
+#[tauri::command]
+pub async fn get_audio_routing(state: State<'_, AppState>) -> Result<AudioRoutingConfig, String> {
+    let engine = Arc::clone(&state.engine);
+    blocking(move || Ok(engine.routing_config())).await
+}
+
+#[tauri::command]
+pub async fn set_audio_routing(
+    state: State<'_, AppState>,
+    routing: AudioRoutingConfig,
+) -> Result<(), String> {
+    let engine = Arc::clone(&state.engine);
+    let store = Arc::clone(&state.store);
+    blocking(move || {
+        engine.set_routing(routing.clone()).map_err(err_str)?;
+        if let Ok(json) = serde_json::to_string(&routing) {
+            let _ = store.set_setting("audio_routing_v1", &json);
+        }
+        Ok(())
+    })
+    .await
+}
+
+// ============================================================================
+// Global Mashup Scenes & Mashup Sets Persistence
+// ============================================================================
+
+#[tauri::command]
+pub fn get_scenes(state: State<'_, AppState>) -> Vec<MashupSceneDto> {
+    state.scenes.lock().unwrap().clone()
+}
+
+#[tauri::command]
+pub fn capture_scene(
+    state: State<'_, AppState>,
+    app: AppHandle,
+    index: usize,
+    name: Option<String>,
+) -> Result<Vec<MashupSceneDto>, String> {
+    let active = state.engine.capture_active_scene();
+    let mut guard = state.scenes.lock().unwrap();
+    let sc = guard
+        .get_mut(index)
+        .ok_or_else(|| format!("Invalid scene index {index}"))?;
+    sc.active_slots = active;
+    if let Some(n) = name.filter(|s| !s.trim().is_empty()) {
+        sc.name = n;
+    }
+    let out = guard.clone();
+    let _ = app.emit("mashedup://scenes-updated", &out);
+    Ok(out)
+}
+
+#[tauri::command]
+pub fn trigger_scene(state: State<'_, AppState>, index: usize) -> Result<(), String> {
+    let guard = state.scenes.lock().unwrap();
+    let sc = guard
+        .get(index)
+        .ok_or_else(|| format!("Invalid scene index {index}"))?;
+    state.engine.trigger_scene(&sc.active_slots);
+    Ok(())
+}
+
+#[tauri::command]
+pub fn rename_scene(
+    state: State<'_, AppState>,
+    index: usize,
+    name: String,
+) -> Result<Vec<MashupSceneDto>, String> {
+    let mut guard = state.scenes.lock().unwrap();
+    let sc = guard
+        .get_mut(index)
+        .ok_or_else(|| format!("Invalid scene index {index}"))?;
+    sc.name = name;
+    Ok(guard.clone())
+}
+
+#[tauri::command]
+pub async fn list_mashup_sets(state: State<'_, AppState>) -> Result<Vec<MashupSetDto>, String> {
+    let store = Arc::clone(&state.store);
+    blocking(move || store.list_mashup_sets().map_err(err_str)).await
+}
+
+#[tauri::command]
+pub async fn save_mashup_set(
+    state: State<'_, AppState>,
+    name: String,
+) -> Result<MashupSetDto, String> {
+    let store = Arc::clone(&state.store);
+    let engine = Arc::clone(&state.engine);
+    let scenes = Arc::clone(&state.scenes);
+    blocking(move || {
+        let tel = engine.telemetry();
+        let decks_state: Vec<Vec<Vec<Option<String>>>> = tel
+            .decks
+            .iter()
+            .map(|d| {
+                d.columns
+                    .iter()
+                    .map(|c| c.slots.iter().map(|s| s.loop_id.clone()).collect())
+                    .collect()
+            })
+            .collect();
+
+        let set = MashupSetDto {
+            id: format!("set_{}", &uuid::Uuid::new_v4().simple().to_string()[..8]),
+            name: if name.trim().is_empty() {
+                "Untitled Mashup Set".into()
+            } else {
+                name.trim().to_string()
+            },
+            master_bpm: tel.master_bpm,
+            master_camelot: tel.master_camelot,
+            decks_state: serde_json::to_value(decks_state).map_err(err_str)?,
+            scenes: scenes.lock().unwrap().clone(),
+            updated_at: Utc::now().to_rfc3339(),
+        };
+        store.save_mashup_set(&set).map_err(err_str)?;
+        Ok(set)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn load_mashup_set(
+    state: State<'_, AppState>,
+    app: AppHandle,
+    set_id: String,
+) -> Result<MashupSetDto, String> {
+    let store = Arc::clone(&state.store);
+    let engine = Arc::clone(&state.engine);
+    let scenes = Arc::clone(&state.scenes);
+    blocking(move || {
+        let sets = store.list_mashup_sets().map_err(err_str)?;
+        let set = sets
+            .into_iter()
+            .find(|s| s.id == set_id)
+            .ok_or_else(|| format!("Mashup Set not found: {set_id}"))?;
+
+        engine.stop_all();
+
+        if let Ok(decks_loops) =
+            serde_json::from_value::<Vec<Vec<Vec<Option<String>>>>>(set.decks_state.clone())
+        {
+            for (di, deck) in DeckId::ALL.into_iter().enumerate() {
+                let mut deck_metas = Vec::new();
+                for si in 0..4 {
+                    for slot in 0..8 {
+                        if let Some(lid) = decks_loops
+                            .get(di)
+                            .and_then(|d| d.get(si))
+                            .and_then(|c| c.get(slot))
+                            .and_then(|x| x.as_ref())
+                        {
+                            if let Ok(mut meta) = store.get_loop_slot_meta(lid) {
+                                meta.slot_order = slot;
+                                deck_metas.push(meta);
+                            }
+                        }
+                    }
+                }
+                let _ = engine.load_loops_batch(deck, true, deck_metas);
+            }
+        }
+
+        engine.set_master_bpm(set.master_bpm);
+        engine.set_master_camelot(&set.master_camelot);
+
+        if !set.scenes.is_empty() {
+            *scenes.lock().unwrap() = set.scenes.clone();
+            let _ = app.emit("mashedup://scenes-updated", &set.scenes);
+        }
+
+        Ok(set)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn delete_mashup_set(state: State<'_, AppState>, set_id: String) -> Result<(), String> {
+    let store = Arc::clone(&state.store);
+    blocking(move || store.delete_mashup_set(&set_id).map_err(err_str)).await
+}
+
+// ============================================================================
+// Library, FTS5 Search, Background Ingest & Prep/Loop Editor
+// ============================================================================
+
+#[tauri::command]
+pub async fn list_tracks(state: State<'_, AppState>) -> Result<Vec<TrackDto>, String> {
+    let store = Arc::clone(&state.store);
+    let art_dir = state.artwork_cache_dir.clone();
+    blocking(move || {
+        let mut tracks = store.list_tracks().map_err(err_str)?;
+        library_files::ensure_tracks_artwork_cached(&store, &art_dir, &mut tracks);
+        Ok(tracks)
+    })
+    .await
+}
+
+// ============================================================================
+// djay Pro-style "My Files" Folder Browser, Album Artwork & Color Tags
+// ============================================================================
+
+#[tauri::command]
+pub async fn list_library_folders(state: State<'_, AppState>) -> Result<Vec<FolderNodeDto>, String> {
+    let store = Arc::clone(&state.store);
+    blocking(move || library_files::list_library_folders(&store).map_err(err_str)).await
+}
+
+#[tauri::command]
+pub async fn add_library_folder(
+    state: State<'_, AppState>,
+    path: String,
+) -> Result<Vec<FolderNodeDto>, String> {
+    let store = Arc::clone(&state.store);
+    blocking(move || library_files::add_library_folder(&store, &path).map_err(err_str)).await
+}
+
+#[tauri::command]
+pub async fn remove_library_folder(
+    state: State<'_, AppState>,
+    path: String,
+) -> Result<Vec<FolderNodeDto>, String> {
+    let store = Arc::clone(&state.store);
+    blocking(move || library_files::remove_library_folder(&store, &path).map_err(err_str)).await
+}
+
+#[tauri::command]
+pub async fn list_subfolders(path: String) -> Result<Vec<FolderNodeDto>, String> {
+    blocking(move || library_files::list_subfolders(&path).map_err(err_str)).await
+}
+
+#[tauri::command]
+pub async fn scan_folder_tracks(
+    state: State<'_, AppState>,
+    folder_path: String,
+    recursive: Option<bool>,
+) -> Result<Vec<LibraryRowDto>, String> {
+    let store = Arc::clone(&state.store);
+    let art_dir = state.artwork_cache_dir.clone();
+    let rec = recursive.unwrap_or(true);
+    blocking(move || {
+        library_files::scan_folder_tracks(&store, &art_dir, &folder_path, rec).map_err(err_str)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn list_library_rows(state: State<'_, AppState>) -> Result<Vec<LibraryRowDto>, String> {
+    let store = Arc::clone(&state.store);
+    let art_dir = state.artwork_cache_dir.clone();
+    blocking(move || library_files::list_library_rows(&store, &art_dir).map_err(err_str)).await
+}
+
+#[tauri::command]
+pub async fn set_track_color(
+    state: State<'_, AppState>,
+    file_path: String,
+    color: Option<String>,
+) -> Result<(), String> {
+    let store = Arc::clone(&state.store);
+    blocking(move || store.set_track_color(&file_path, color.as_deref()).map_err(err_str)).await
+}
+
+#[tauri::command]
+pub async fn get_track_detail(
+    state: State<'_, AppState>,
+    track_id: String,
+) -> Result<TrackDetailDto, String> {
+    let store = Arc::clone(&state.store);
+    blocking(move || store.get_track_detail(&track_id).map_err(err_str)).await
+}
+
+#[tauri::command]
+pub async fn query_loops(
+    state: State<'_, AppState>,
+    query: LoopFilterQuery,
+) -> Result<Vec<LoopDto>, String> {
+    let store = Arc::clone(&state.store);
+    blocking(move || store.query_loops(&query).map_err(err_str)).await
+}
+
+#[tauri::command]
+pub async fn delete_track(state: State<'_, AppState>, track_id: String) -> Result<(), String> {
+    let store = Arc::clone(&state.store);
+    blocking(move || store.delete_track(&track_id).map_err(err_str)).await
+}
+
+#[tauri::command]
+pub async fn enqueue_ingest(
+    state: State<'_, AppState>,
+    app: AppHandle,
+    paths: Vec<String>,
+    force_stems: Option<bool>,
+) -> Result<Vec<IngestJobDto>, String> {
+    let ingest = Arc::clone(&state.ingest);
+    let force = force_stems.unwrap_or(false);
+    blocking(move || Ok(ingest.enqueue(paths, force, app))).await
+}
+
+#[tauri::command]
+pub fn get_ingest_jobs(state: State<'_, AppState>) -> Vec<IngestJobDto> {
+    state.ingest.list_jobs()
+}
+
+#[tauri::command]
+pub async fn seed_demo_library(state: State<'_, AppState>) -> Result<usize, String> {
+    let store = Arc::clone(&state.store);
+    let stems_cache_dir = state.stems_cache_dir.clone();
+    blocking(move || seed_demo_tracks(&store, &stems_cache_dir).map_err(err_str)).await
+}
+
+#[tauri::command]
+pub async fn import_djay_beatgrids(
+    state: State<'_, AppState>,
+    app: AppHandle,
+    track_id: Option<String>,
+    import_key: Option<bool>,
+) -> Result<DjayImportSummaryDto, String> {
+    let ingest = Arc::clone(&state.ingest);
+    let include_key = import_key.unwrap_or(true);
+    let summary = blocking(move || {
+        ingest
+            .import_djay_beatgrids(track_id.as_deref(), include_key)
+            .map_err(err_str)
+    })
+    .await?;
+    if summary.updated > 0 || summary.djay_files_synced > 0 {
+        let _ = app.emit("mashedup://library-updated", true);
+    }
+    Ok(summary)
+}
+
+// ============================================================================
+// OpenRouter AI Sample Selection Settings & Fast Re-Selection
+// ============================================================================
+
+#[tauri::command]
+pub async fn get_ai_selector_settings(
+    state: State<'_, AppState>,
+) -> Result<AiSelectorSettingsDto, String> {
+    let store = Arc::clone(&state.store);
+    blocking(move || {
+        let stored: AiSelectorSettingsStored = store
+            .get_setting(AI_SELECTOR_SETTINGS_KEY)
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or_default();
+        let env_key_present = std::env::var("OPENROUTER_API_KEY")
+            .map(|v| !v.trim().is_empty())
+            .unwrap_or(false);
+        Ok(AiSelectorSettingsDto {
+            enabled: stored.enabled,
+            api_key: stored.api_key,
+            model: if stored.model.trim().is_empty() {
+                DEFAULT_OPENROUTER_MODEL.to_string()
+            } else {
+                stored.model
+            },
+            update_sections: stored.update_sections,
+            env_key_present,
+        })
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn set_ai_selector_settings(
+    state: State<'_, AppState>,
+    settings: AiSelectorSettingsInput,
+) -> Result<AiSelectorSettingsDto, String> {
+    let store = Arc::clone(&state.store);
+    blocking(move || {
+        let cleaned_model = if settings.model.trim().is_empty() {
+            DEFAULT_OPENROUTER_MODEL.to_string()
+        } else {
+            settings.model.trim().to_string()
+        };
+        let stored = AiSelectorSettingsStored {
+            enabled: settings.enabled,
+            api_key: settings.api_key.trim().to_string(),
+            model: cleaned_model,
+            update_sections: settings.update_sections,
+        };
+        let json = serde_json::to_string(&stored).map_err(err_str)?;
+        store
+            .set_setting(AI_SELECTOR_SETTINGS_KEY, &json)
+            .map_err(err_str)?;
+        let env_key_present = std::env::var("OPENROUTER_API_KEY")
+            .map(|v| !v.trim().is_empty())
+            .unwrap_or(false);
+        Ok(AiSelectorSettingsDto {
+            enabled: stored.enabled,
+            api_key: stored.api_key,
+            model: stored.model,
+            update_sections: stored.update_sections,
+            env_key_present,
+        })
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn test_openrouter_connection(
+    state: State<'_, AppState>,
+    api_key: String,
+    model: String,
+) -> Result<OpenRouterTestResultDto, String> {
+    let ingest = Arc::clone(&state.ingest);
+    blocking(move || ingest.test_openrouter(&api_key, &model).map_err(err_str)).await
+}
+
+#[tauri::command]
+pub async fn reselect_track_loops(
+    state: State<'_, AppState>,
+    app: AppHandle,
+    track_id: String,
+    use_ai: Option<bool>,
+    replace_pinned: Option<bool>,
+    model: Option<String>,
+) -> Result<ReselectTrackResultDto, String> {
+    let ingest = Arc::clone(&state.ingest);
+    let ai = use_ai.unwrap_or(true);
+    let replace = replace_pinned.unwrap_or(false);
+    let result = blocking(move || {
+        ingest
+            .reselect_track_loops(&track_id, ai, replace, model.as_deref())
+            .map_err(err_str)
+    })
+    .await?;
+    let _ = app.emit("mashedup://library-updated", true);
+    Ok(result)
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct StemWaveformsDto {
+    pub drums: Vec<f32>,
+    pub bass: Vec<f32>,
+    pub melody: Vec<f32>,
+    pub vocals: Vec<f32>,
+    pub duration_sec: f64,
+}
+
+/// Fast metadata fingerprint for a track's 4 stem files so SQLite waveform cache auto-invalidates on re-analysis.
+fn stem_paths_and_fingerprint(dir_path: &Path) -> ([Option<PathBuf>; 4], String) {
+    let mut paths: [Option<PathBuf>; 4] = [None, None, None, None];
+    let mut fp = String::with_capacity(128);
+    for st in StemType::ALL {
+        if let Ok(p) = resolve_stem_file(dir_path, st) {
+            if let Ok(meta) = std::fs::metadata(&p) {
+                let mtime = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                fp.push_str(&format!("{}:{}:{};", st.as_str(), meta.len(), mtime));
+            }
+            paths[st.index()] = Some(p);
+        }
+    }
+    (paths, fp)
+}
+
+/// Fast non-blocking 4-stem waveform peak loader:
+/// 1. Checks persistent SQLite `waveform_cache` (< 1ms!) and spawns background stem prefetch into RAM.
+/// 2. On first load, decodes all 4 stems IN PARALLEL off the main thread via `AudioBufferCache`
+///    (so both waveforms AND instant Prep auditioning become warm simultaneously!), persists to SQLite,
+///    and returns.
+#[tauri::command]
+pub async fn get_track_waveforms(
+    state: State<'_, AppState>,
+    track_id: String,
+    bins: Option<usize>,
+) -> Result<StemWaveformsDto, String> {
+    let store = Arc::clone(&state.store);
+    let engine = Arc::clone(&state.engine);
+    let n_bins = bins.unwrap_or(600).clamp(64, 16000);
+
+    blocking(move || {
+        let (stems_dir_opt, db_duration) =
+            store.get_track_stems_info(&track_id).map_err(err_str)?;
+        let stems_dir = stems_dir_opt.ok_or_else(|| "Track has no stems directory".to_string())?;
+        let dir_path = Path::new(&stems_dir);
+        let (stem_paths, fingerprint) = stem_paths_and_fingerprint(dir_path);
+
+        // 1. Instant SQLite waveform cache hit (< 1ms!)
+        if let Some((drums, bass, melody, vocals, duration_sec)) =
+            store.get_cached_waveforms(&track_id, n_bins, &fingerprint)
+        {
+            // Quietly pre-warm the 4 stems into RAM AudioBufferCache on a background thread
+            // so clicking ANY sample in Prep auditions in < 1ms!
+            let cache = engine.buffer_cache();
+            let to_warm: Vec<PathBuf> = stem_paths.into_iter().flatten().collect();
+            if !to_warm.is_empty() {
+                std::thread::Builder::new()
+                    .name("mashedup-stem-prefetch".into())
+                    .spawn(move || cache.prefetch_parallel(&to_warm))
+                    .ok();
+            }
+            return Ok(StemWaveformsDto {
+                drums,
+                bass,
+                melody,
+                vocals,
+                duration_sec,
+            });
+        }
+
+        // 2. Cache miss: decode all 4 stems in PARALLEL via AudioBufferCache + compute peaks!
+        let cache = engine.buffer_cache();
+        let results: [(Vec<f32>, f64); 4] = std::thread::scope(|s| {
+            let handles: Vec<_> = stem_paths
+                .iter()
+                .map(|p_opt| {
+                    let cache_ref = &cache;
+                    s.spawn(move || {
+                        if let Some(p) = p_opt.as_ref() {
+                            if let Ok(buf) = cache_ref.get_or_decode(p) {
+                                let dur = buf.duration_sec();
+                                let peaks = buf.waveform_peaks(n_bins);
+                                return (peaks, dur);
+                            }
+                        }
+                        (vec![0.0_f32; n_bins], 0.0_f64)
+                    })
+                })
+                .collect();
+
+            let mut it = handles
+                .into_iter()
+                .map(|h| h.join().unwrap_or_else(|_| (vec![0.0; n_bins], 0.0)));
+            [
+                it.next().unwrap(),
+                it.next().unwrap(),
+                it.next().unwrap(),
+                it.next().unwrap(),
+            ]
+        });
+
+        let [drums_r, bass_r, melody_r, vocals_r] = results;
+        let duration_sec = if db_duration > 0.0 {
+            db_duration
+        } else {
+            drums_r
+                .1
+                .max(bass_r.1)
+                .max(melody_r.1)
+                .max(vocals_r.1)
+        };
+
+        // Persist computed peaks in SQLite so future opens & restarts are < 1ms!
+        let _ = store.put_cached_waveforms(
+            &track_id,
+            n_bins,
+            &fingerprint,
+            duration_sec,
+            &drums_r.0,
+            &bass_r.0,
+            &melody_r.0,
+            &vocals_r.0,
+        );
+
+        Ok(StemWaveformsDto {
+            drums: drums_r.0,
+            bass: bass_r.0,
+            melody: melody_r.0,
+            vocals: vocals_r.0,
+            duration_sec,
+        })
+    })
+    .await
+}
+
+/// Non-blocking fire-and-forget pre-warmer for a track's 4 stem buffers in RAM.
+#[tauri::command]
+pub async fn prefetch_track_stems(
+    state: State<'_, AppState>,
+    track_id: String,
+) -> Result<(), String> {
+    let store = Arc::clone(&state.store);
+    let cache = state.engine.buffer_cache();
+    blocking(move || {
+        if let Ok((Some(stems_dir), _)) = store.get_track_stems_info(&track_id) {
+            let dir_path = Path::new(&stems_dir);
+            let paths: Vec<PathBuf> = StemType::ALL
+                .into_iter()
+                .filter_map(|st| resolve_stem_file(dir_path, st).ok())
+                .collect();
+            cache.prefetch_parallel(&paths);
+        }
+        Ok(())
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn update_beatgrid(
+    state: State<'_, AppState>,
+    track_id: String,
+    beat_times: Vec<f64>,
+    downbeat_indices: Vec<usize>,
+) -> Result<(), String> {
+    let store = Arc::clone(&state.store);
+    blocking(move || {
+        store
+            .update_beatgrid(&track_id, &beat_times, &downbeat_indices)
+            .map_err(err_str)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn update_loop(
+    state: State<'_, AppState>,
+    input: LoopUpdateInput,
+) -> Result<(), String> {
+    let store = Arc::clone(&state.store);
+    let engine = Arc::clone(&state.engine);
+    blocking(move || {
+        let loop_id = input.id.clone();
+        store.update_loop(&input).map_err(err_str)?;
+        if let Ok(meta) = store.get_loop_slot_meta(&loop_id) {
+            let _ = engine.refresh_loop_if_loaded(meta);
+        }
+        Ok(())
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn create_custom_loop(
+    state: State<'_, AppState>,
+    input: NewLoopInput,
+) -> Result<String, String> {
+    let store = Arc::clone(&state.store);
+    blocking(move || store.create_custom_loop(&input).map_err(err_str)).await
+}
+
+#[tauri::command]
+pub async fn delete_loop(state: State<'_, AppState>, loop_id: String) -> Result<(), String> {
+    let store = Arc::clone(&state.store);
+    blocking(move || store.delete_loop(&loop_id).map_err(err_str)).await
+}
+
+#[tauri::command]
+pub async fn reorder_loops(
+    state: State<'_, AppState>,
+    track_id: String,
+    stem_type: String,
+    ordered_ids: Vec<String>,
+) -> Result<(), String> {
+    let store = Arc::clone(&state.store);
+    blocking(move || {
+        store
+            .reorder_loops(&track_id, &stem_type, &ordered_ids)
+            .map_err(err_str)
+    })
+    .await
+}
+
+// ============================================================================
+// Hardware Integration: 2× Kontrol F1 Native HID + Pioneer DDJ-FLX10 MIDI-Learn
+// ============================================================================
+
+#[tauri::command]
+pub async fn get_hardware_status(state: State<'_, AppState>) -> Result<HardwareStatusDto, String> {
+    let hardware = Arc::clone(&state.hardware);
+    blocking(move || Ok(hardware.status())).await
+}
+
+#[tauri::command]
+pub async fn rescan_hardware(state: State<'_, AppState>) -> Result<HardwareStatusDto, String> {
+    let hardware = Arc::clone(&state.hardware);
+    blocking(move || {
+        hardware.rescan_f1_units();
+        Ok(hardware.status())
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn swap_f1_deck_pairs(state: State<'_, AppState>) -> Result<HardwareStatusDto, String> {
+    let hardware = Arc::clone(&state.hardware);
+    blocking(move || {
+        hardware.swap_f1_deck_pairs();
+        Ok(hardware.status())
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn connect_midi_port(
+    state: State<'_, AppState>,
+    app: AppHandle,
+    port_name: String,
+) -> Result<HardwareStatusDto, String> {
+    let hardware = Arc::clone(&state.hardware);
+    blocking(move || {
+        hardware.connect_midi_port(&port_name, app).map_err(err_str)?;
+        Ok(hardware.status())
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn disconnect_midi(state: State<'_, AppState>) -> Result<HardwareStatusDto, String> {
+    let hardware = Arc::clone(&state.hardware);
+    blocking(move || {
+        hardware.disconnect_midi();
+        Ok(hardware.status())
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn arm_midi_learn(
+    state: State<'_, AppState>,
+    target: MidiTarget,
+    label: String,
+) -> Result<HardwareStatusDto, String> {
+    let hardware = Arc::clone(&state.hardware);
+    blocking(move || {
+        hardware.arm_midi_learn(target, label);
+        Ok(hardware.status())
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn cancel_midi_learn(state: State<'_, AppState>) -> Result<HardwareStatusDto, String> {
+    let hardware = Arc::clone(&state.hardware);
+    blocking(move || {
+        hardware.cancel_midi_learn();
+        Ok(hardware.status())
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn remove_midi_binding(
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<HardwareStatusDto, String> {
+    let hardware = Arc::clone(&state.hardware);
+    blocking(move || {
+        hardware.remove_midi_binding(&id);
+        Ok(hardware.status())
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn reset_ddj_flx10_preset(
+    state: State<'_, AppState>,
+) -> Result<Vec<MidiBinding>, String> {
+    let hardware = Arc::clone(&state.hardware);
+    blocking(move || Ok(hardware.reset_ddj_flx10_preset())).await
+}
+
+#[tauri::command]
+pub async fn test_midi_bytes(
+    state: State<'_, AppState>,
+    app: AppHandle,
+    bytes: Vec<u8>,
+) -> Result<String, String> {
+    let hardware = Arc::clone(&state.hardware);
+    blocking(move || Ok(hardware.inject_midi_bytes(&bytes, &app))).await
+}

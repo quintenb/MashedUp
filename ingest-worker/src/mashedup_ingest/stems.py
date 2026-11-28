@@ -1,0 +1,386 @@
+"""2-stage studio-quality stem separation + Apollo neural vocal restoration on Apple Silicon MPS.
+
+Stage 1:   Mel-Band RoFormer (`mel_band_roformer_kim_ft2_bleedless_unwa.ckpt`) -> Bleed-free Vocals + Clean Instrumental
+Stage 1.5: Apollo (Lew's Vocal Enhancer) on isolated Vocals -> Restores 10–20 kHz air & clarity while preserving stereo image
+Stage 2:   BS-RoFormer-SW (`BS-Roformer-SW.ckpt`) on the clean Stage-1 Instrumental -> Drums, Bass, Melody (other + guitar + piano)
+
+Input audio is temporarily attenuated into 32-bit float WAV headroom (`<= 0.45` peak)
+before running separation so `audio-separator` never clips or independently normalizes
+individual stems; exact unity gain and relative stem balance are restored uniformly
+before writing the final 24-bit FLAC stems.
+"""
+
+from __future__ import annotations
+
+import gc
+import logging
+import tempfile
+from collections.abc import Callable
+from pathlib import Path
+
+import librosa
+import numpy as np
+import soundfile as sf
+
+from mashedup_ingest.audio_io import ensure_soundfile_readable
+from mashedup_ingest.config import StemConfig
+from mashedup_ingest.models import StemPaths
+
+logger = logging.getLogger(__name__)
+
+
+def get_cached_stem_paths(stems_cache_dir: Path, track_id: str) -> StemPaths:
+    """Return canonical StemPaths location for a track inside `stems_cache_dir`."""
+    stems_dir = stems_cache_dir / track_id
+    return StemPaths(
+        stems_dir=stems_dir,
+        drums=stems_dir / "drums.flac",
+        bass=stems_dir / "bass.flac",
+        melody=stems_dir / "melody.flac",
+        vocals=stems_dir / "vocals.flac",
+    )
+
+
+def load_preseparated_stems(stems_dir: Path) -> StemPaths:
+    """Resolve pre-separated stems from a directory (supports .flac or .wav, other -> melody)."""
+    stems_dir = stems_dir.resolve()
+
+    def _find(names: tuple[str, ...]) -> Path:
+        for base in names:
+            for ext in (".flac", ".wav", ".aiff"):
+                p = stems_dir / f"{base}{ext}"
+                if p.is_file():
+                    return p
+        raise FileNotFoundError(
+            f"Could not find any of {names} (.flac/.wav) in stems directory: {stems_dir}"
+        )
+
+    return StemPaths(
+        stems_dir=stems_dir,
+        drums=_find(("drums", "drum")),
+        bass=_find(("bass",)),
+        melody=_find(("melody", "other", "instrumental", "synth")),
+        vocals=_find(("vocals", "vocal")),
+    )
+
+
+def separate_stems_two_stage(
+    audio_path: Path,
+    track_id: str,
+    stems_cache_dir: Path,
+    config: StemConfig | None = None,
+    progress_cb: Callable[[str], None] | None = None,
+) -> StemPaths:
+    """Run studio 2-stage Mel-Band RoFormer -> BS-RoFormer-SW separation with local 24-bit FLAC caching."""
+    cfg = config or StemConfig()
+    paths = get_cached_stem_paths(stems_cache_dir, track_id)
+
+    if paths.all_exist() and not cfg.force_reseparate:
+        if progress_cb:
+            progress_cb(f"Using cached 4-stem FLACs in {paths.stems_dir}")
+        return paths
+
+    paths.stems_dir.mkdir(parents=True, exist_ok=True)
+
+    # Lazy import so unit tests and lightweight commands stay fast
+    import torch
+    from audio_separator.separator import Separator
+
+    mps_active = cfg.use_mps and torch.backends.mps.is_available()
+
+    def _release_mps() -> None:
+        gc.collect()
+        if mps_active:
+            try:
+                torch.mps.empty_cache()
+            except Exception:
+                pass
+
+    def _make_separator(out_dir: Path) -> Separator:
+        kwargs: dict[str, object] = {
+            "log_level": logging.WARNING,
+            "output_dir": str(out_dir),
+            # Write intermediate temp stems as 32-bit float WAV (preserving input FLOAT subtype)
+            # so neither Stage 1 nor Stage 2 clips or quantizes; final stems are written as 24-bit FLAC.
+            "output_format": "WAV",
+            "sample_rate": cfg.sample_rate,
+            "normalization_threshold": 1.0,
+            "use_soundfile": True,
+            "use_autocast": False,
+            # Native FP16 + regional torch.compile on Apple Silicon MPS gives a ~3–5x speedup
+            # on RoFormer models while maintaining ~58–74 dB SNR vs FP32 (rotary freqs stay FP32).
+            "use_native_fp16": bool(cfg.use_native_fp16 and mps_active),
+            "use_torch_compile": bool(cfg.use_torch_compile and mps_active),
+            "mdxc_params": {
+                "segment_size": 256,
+                "override_model_segment_size": False,
+                "batch_size": 1,
+                "overlap": max(1, int(cfg.mdxc_overlap)),
+                "pitch_shift": 0,
+            },
+            "demucs_params": {
+                "segment_size": "Default",
+                "shifts": max(0, int(cfg.demucs_shifts)),
+                "overlap": float(cfg.demucs_overlap),
+                "segments_enabled": True,
+            },
+        }
+        if cfg.model_cache_dir is not None:
+            cfg.model_cache_dir.mkdir(parents=True, exist_ok=True)
+            kwargs["model_file_dir"] = str(cfg.model_cache_dir)
+        return Separator(**kwargs)  # type: ignore[arg-type]
+
+    stage1_model = cfg.resolved_stage1_model()
+    stage2_model = cfg.resolved_stage2_model()
+    single_stage = (not stage1_model) or (stage1_model == stage2_model)
+
+    with tempfile.TemporaryDirectory(prefix=f"mashedup_stems_{track_id}_") as tmp_root:
+        tmp_path = Path(tmp_root)
+        stage1_dir = tmp_path / "stage1"
+        stage2_dir = tmp_path / "stage2"
+        stage1_dir.mkdir()
+        stage2_dir.mkdir()
+
+        readable_audio = ensure_soundfile_readable(
+            audio_path, tmp_path / "input", sample_rate=cfg.sample_rate
+        )
+        headroom_wav, effective_gain = _prepare_headroom_wav(
+            readable_audio,
+            tmp_path / "input_headroom.wav",
+            sample_rate=cfg.sample_rate,
+            target_gain=cfg.headroom_scale,
+        )
+
+        if single_stage:
+            # Single-stage multi-stem RoFormer (e.g. BS-Roformer-SW)
+            if progress_cb:
+                progress_cb(f"Separating 4 stems in single pass ({stage2_model})...")
+            sep2 = _make_separator(stage2_dir)
+            sep2.load_model(model_filename=stage2_model)
+            stage2_outputs = [
+                _resolve_output_path(stage2_dir, p) for p in sep2.separate(str(headroom_wav))
+            ]
+            del sep2
+            _release_mps()
+            vocals_src = _match_stem_file(stage2_outputs, ("(vocals)", "_vocals", "vocals"))
+            if vocals_src is None:
+                raise RuntimeError(
+                    f"Single-stage model {stage2_model} did not produce a vocals stem. "
+                    f"Outputs: {[p.name for p in stage2_outputs]}"
+                )
+        else:
+            # ------------------------------------------------------------------
+            # Stage 1: Dedicated Vocal RoFormer -> Bleed-free Vocals + Clean Instrumental
+            # ------------------------------------------------------------------
+            if progress_cb:
+                progress_cb(f"Stage 1/2: Isolating vocals & clean instrumental ({stage1_model})...")
+            sep1 = _make_separator(stage1_dir)
+            sep1.load_model(model_filename=stage1_model)
+            stage1_outputs = [
+                _resolve_output_path(stage1_dir, p) for p in sep1.separate(str(headroom_wav))
+            ]
+            # Free Stage 1 weights from MPS memory before loading Stage 2
+            del sep1
+            _release_mps()
+
+            vocals_src = _match_stem_file(stage1_outputs, ("(vocals)", "_vocals", "vocals"))
+            inst_src = _match_stem_file(
+                stage1_outputs,
+                (
+                    "(instrumental)",
+                    "(no_vocals)",
+                    "(other)",
+                    "_instrumental",
+                    "_no_vocals",
+                    "_other",
+                    "instrumental",
+                    "no_vocals",
+                    "accompaniment",
+                    "other",
+                ),
+                exclude={vocals_src} if vocals_src is not None else None,
+            )
+            if vocals_src is None or inst_src is None:
+                raise RuntimeError(
+                    f"Stage 1 model {stage1_model} did not produce expected vocals/instrumental files. "
+                    f"Outputs: {[p.name for p in stage1_outputs]}"
+                )
+
+            # ------------------------------------------------------------------
+            # Stage 2: BS-RoFormer-SW (or HTDemucs_ft) on Clean Instrumental -> Drums / Bass / Melody
+            # ------------------------------------------------------------------
+            if progress_cb:
+                progress_cb(
+                    f"Stage 2/2: Splitting clean instrumental into drums/bass/melody ({stage2_model})..."
+                )
+            sep2 = _make_separator(stage2_dir)
+            sep2.load_model(model_filename=stage2_model)
+            stage2_outputs = [
+                _resolve_output_path(stage2_dir, p) for p in sep2.separate(str(inst_src))
+            ]
+            del sep2
+            _release_mps()
+
+        drums_src = _match_stem_file(stage2_outputs, ("(drums)", "_drums", "drums"))
+        bass_src = _match_stem_file(stage2_outputs, ("(bass)", "_bass", "bass"))
+        excluded_stage2 = {p for p in (drums_src, bass_src) if p is not None}
+        other_src = _match_stem_file(
+            stage2_outputs, ("(other)", "_other", "other", "melody"), exclude=excluded_stage2
+        )
+        guitar_src = _match_stem_file(
+            stage2_outputs, ("(guitar)", "_guitar", "guitar"), exclude=excluded_stage2
+        )
+        piano_src = _match_stem_file(
+            stage2_outputs, ("(piano)", "_piano", "piano"), exclude=excluded_stage2
+        )
+
+        if drums_src is None or bass_src is None:
+            raise RuntimeError(
+                f"Stage 2 model {stage2_model} did not produce drums/bass stems. "
+                f"Outputs: {[p.name for p in stage2_outputs]}"
+            )
+
+        melody_sources = [p for p in (other_src, guitar_src, piano_src) if p is not None]
+        if not melody_sources:
+            raise RuntimeError(
+                f"Stage 2 model {stage2_model} did not produce an 'other'/melody stem. "
+                f"Outputs: {[p.name for p in stage2_outputs]}"
+            )
+
+        # ------------------------------------------------------------------
+        # Stage 1.5 / Vocal Quality Pass: Apollo (Lew's Vocal Enhancer) on MPS
+        # ------------------------------------------------------------------
+        vocal_restore_mode = cfg.resolved_vocal_restore()
+        if vocal_restore_mode == "apollo_lew" and cfg.vocal_restore_mix > 0.0:
+            from mashedup_ingest.vocal_restore import restore_vocal_file
+
+            if progress_cb:
+                progress_cb("Restoring vocal air & clarity (Apollo · Lew Vocal Enhancer)...")
+            restored_vocals = tmp_path / "vocals_restored.wav"
+            restore_vocal_file(
+                input_path=vocals_src,
+                output_path=restored_vocals,
+                model_cache_dir=cfg.model_cache_dir,
+                use_mps=cfg.use_mps,
+                chunk_seconds=cfg.vocal_restore_chunk_seconds,
+                overlap_seconds=cfg.vocal_restore_overlap_seconds,
+                chunk_pad_seconds=cfg.vocal_restore_pad_seconds,
+                wet_mix=cfg.vocal_restore_mix,
+                # Feed Apollo at unity gain (matching training distribution), then return to
+                # headroom scale so `_write_unified_flacs` scales all 4 stems uniformly.
+                input_scale=1.0 / max(effective_gain, 1e-6),
+                output_scale=effective_gain,
+                output_format="WAV",
+                subtype="FLOAT",
+                progress_cb=progress_cb,
+            )
+            vocals_src = restored_vocals
+            _release_mps()
+
+        # Restore exact unity gain & apply one shared headroom limiter across all 4 stems
+        # so relative loudness between drums, bass, melody, and vocals stays 100% faithful.
+        _write_unified_flacs(
+            stem_sources={
+                "drums": [drums_src],
+                "bass": [bass_src],
+                "melody": melody_sources,
+                "vocals": [vocals_src],
+            },
+            paths=paths,
+            restore_gain=1.0 / max(effective_gain, 1e-6),
+            target_sr=cfg.sample_rate,
+        )
+
+    return paths
+
+
+def _prepare_headroom_wav(
+    src: Path,
+    dst: Path,
+    sample_rate: int = 44100,
+    target_gain: float = 0.5,
+) -> tuple[Path, float]:
+    """Write a 32-bit float WAV scaled down to safe headroom (`peak <= 0.45`).
+
+    Prevents `audio-separator`'s per-stem peak normalization (`<= 1.0`) from
+    independently attenuating vocals vs. instrumental or drums vs. bass/melody.
+    """
+    data, sr = sf.read(str(src), dtype="float32", always_2d=True)
+    if sr != sample_rate:
+        channels = [
+            librosa.resample(data[:, ch], orig_sr=sr, target_sr=sample_rate)
+            for ch in range(data.shape[1])
+        ]
+        data = np.stack(channels, axis=1).astype(np.float32, copy=False)
+        sr = sample_rate
+    if data.shape[1] == 1:
+        data = np.repeat(data, 2, axis=1)
+
+    peak = float(np.max(np.abs(data))) if data.size else 0.0
+    effective_gain = float(target_gain)
+    if peak > 0.0 and peak * effective_gain > 0.45:
+        effective_gain = 0.45 / peak
+
+    scaled = np.ascontiguousarray(data * effective_gain, dtype=np.float32)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    sf.write(str(dst), scaled, sr, format="WAV", subtype="FLOAT")
+    return dst, effective_gain
+
+
+def _write_unified_flacs(
+    stem_sources: dict[str, list[Path]],
+    paths: StemPaths,
+    restore_gain: float = 1.0,
+    target_sr: int = 44100,
+    max_peak: float = 0.99,
+) -> None:
+    """Sum sub-stems, restore unity gain, apply one shared peak limit, and write 24-bit FLACs."""
+    loaded: dict[str, np.ndarray] = {}
+    sr_out = target_sr
+
+    for stem_name, src_list in stem_sources.items():
+        arrays: list[np.ndarray] = []
+        for src in src_list:
+            arr, sr = sf.read(str(src), dtype="float32", always_2d=True)
+            sr_out = sr
+            arrays.append(arr)
+        min_sub = min(a.shape[0] for a in arrays)
+        combined = (
+            arrays[0][:min_sub].copy()
+            if len(arrays) == 1
+            else np.sum([a[:min_sub] for a in arrays], axis=0, dtype=np.float32)
+        )
+        loaded[stem_name] = combined
+
+    min_len = min(a.shape[0] for a in loaded.values())
+    global_peak = 0.0
+    for stem_name, arr in loaded.items():
+        trimmed = arr[:min_len] * np.float32(restore_gain)
+        loaded[stem_name] = trimmed
+        if trimmed.size:
+            global_peak = max(global_peak, float(np.max(np.abs(trimmed))))
+
+    shared_scale = (max_peak / global_peak) if global_peak > max_peak else 1.0
+    paths.stems_dir.mkdir(parents=True, exist_ok=True)
+    for stem_name, arr in loaded.items():
+        out_arr = arr if shared_scale == 1.0 else (arr * np.float32(shared_scale))
+        sf.write(str(paths.path_for(stem_name)), out_arr, sr_out, format="FLAC", subtype="PCM_24")
+
+
+def _resolve_output_path(base_dir: Path, raw_path: str | Path) -> Path:
+    p = Path(raw_path)
+    return p if p.is_absolute() else base_dir / p
+
+
+def _match_stem_file(
+    files: list[Path],
+    tokens: tuple[str, ...],
+    exclude: set[Path] | None = None,
+) -> Path | None:
+    excluded = exclude or set()
+    lower_map = [(p, p.name.lower()) for p in files if p not in excluded]
+    for token in tokens:
+        for p, lname in lower_map:
+            if token in lname:
+                return p
+    return None

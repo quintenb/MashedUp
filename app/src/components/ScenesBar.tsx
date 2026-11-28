@@ -1,0 +1,280 @@
+import React, { useState } from "react";
+import { Camera, Columns2, FolderOpen, LayoutGrid, Save, Trash2, Zap } from "lucide-react";
+import { api } from "@/api";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
+import { Input } from "@/components/ui/input";
+import { ScrollArea } from "@/components/ui/scroll-area";
+import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import { cn } from "@/lib/utils";
+import type { DeckCount, MashupSceneDto, MashupSetDto } from "@/types";
+
+interface ScenesBarProps {
+  scenes: MashupSceneDto[];
+  sets: MashupSetDto[];
+  deckCount: DeckCount;
+  onChangeDeckCount: (count: DeckCount) => void;
+  hiddenActiveCount: number;
+  compactMode: boolean;
+  onToggleCompact: () => void;
+  onScenesChanged: (s: MashupSceneDto[]) => void;
+  onSetsChanged: () => void;
+  onNotify: (msg: string) => void;
+}
+
+export const ScenesBar: React.FC<ScenesBarProps> = React.memo(({
+  scenes,
+  sets,
+  deckCount,
+  onChangeDeckCount,
+  hiddenActiveCount,
+  compactMode,
+  onToggleCompact,
+  onScenesChanged,
+  onSetsChanged,
+  onNotify,
+}) => {
+  const [modalOpen, setModalOpen] = useState(false);
+  const [setName, setSetName] = useState("");
+
+  const handleCapture = async (idx: number) => {
+    try {
+      const updated = await api.captureScene(idx);
+      onScenesChanged(updated);
+      onNotify(`Captured active stems into ${updated[idx]?.name ?? `Scene ${idx + 1}`}`);
+    } catch (e) {
+      onNotify(`Capture failed: ${String(e)}`);
+    }
+  };
+
+  const handleTrigger = async (idx: number) => {
+    try {
+      await api.triggerScene(idx);
+    } catch (e) {
+      onNotify(`Trigger failed: ${String(e)}`);
+    }
+  };
+
+  const handleSaveSet = async () => {
+    if (!setName.trim()) return;
+    try {
+      const saved = await api.saveMashupSet(setName.trim());
+      setSetName("");
+      onSetsChanged();
+      onNotify(`Saved Mashup Set "${saved.name}"`);
+    } catch (e) {
+      onNotify(`Save failed: ${String(e)}`);
+    }
+  };
+
+  const handleLoadSet = async (id: string) => {
+    try {
+      const loaded = await api.loadMashupSet(id);
+      onScenesChanged(loaded.scenes);
+      setModalOpen(false);
+      onNotify(
+        `Loaded Mashup Set "${loaded.name}" (${loaded.master_bpm} BPM · ${loaded.master_camelot})`
+      );
+    } catch (e) {
+      onNotify(`Load failed: ${String(e)}`);
+    }
+  };
+
+  return (
+    <>
+      <div className="audio-body flex shrink-0 flex-wrap items-center gap-2 rounded-xl border border-border px-2.5 py-1.5">
+        <span className="audio-print font-bold">SCENES</span>
+
+        <div className="flex flex-1 items-center gap-1.5 overflow-x-auto py-0.5">
+          {scenes.map((sc) => {
+            const count = sc.active_slots.flat().filter((v) => v !== null).length;
+            return (
+              <div
+                key={sc.index}
+                className={cn(
+                  "flex min-w-[104px] items-center gap-1 rounded-lg border px-1.5 py-0.5 transition-colors",
+                  count > 0
+                    ? "border-purple-500/50 bg-purple-500/12"
+                    : "border-border bg-background/60"
+                )}
+              >
+                <button
+                  type="button"
+                  onClick={() => handleTrigger(sc.index)}
+                  title={`Trigger ${sc.name} across all 4 decks (${count} active stems)`}
+                  className="flex flex-1 items-center gap-1 truncate rounded px-1 py-0.5 text-left text-xs font-semibold text-foreground transition-colors hover:text-purple-300"
+                >
+                  <Zap className="size-3 shrink-0 text-purple-400" />
+                  <span className="truncate">{sc.name}</span>
+                  {count > 0 && (
+                    <Badge
+                      variant="secondary"
+                      className="ml-auto h-4 bg-purple-500/20 px-1 font-mono text-[10px] text-purple-200"
+                    >
+                      {count}
+                    </Badge>
+                  )}
+                </button>
+                <Tooltip>
+                  <TooltipTrigger
+                    render={
+                      <Button
+                        size="icon-xs"
+                        variant="ghost"
+                        onClick={() => handleCapture(sc.index)}
+                        className="size-5 text-muted-foreground hover:text-foreground"
+                        aria-label={`Capture current 4-deck slots into ${sc.name}`}
+                      />
+                    }
+                  >
+                    <Camera className="size-3" />
+                  </TooltipTrigger>
+                  <TooltipContent>Capture active 4-deck slots into {sc.name}</TooltipContent>
+                </Tooltip>
+              </div>
+            );
+          })}
+        </div>
+
+        <div className="flex shrink-0 items-center gap-1.5">
+          <ToggleGroup
+            spacing={0}
+            variant="outline"
+            size="sm"
+            value={[String(deckCount)]}
+            onValueChange={(vals) => {
+              const next = vals[0];
+              if (next === "2" || next === "4") {
+                onChangeDeckCount(Number(next) as DeckCount);
+              }
+            }}
+            aria-label="Deck layout"
+          >
+            <ToggleGroupItem
+              value="2"
+              className="h-6 gap-1 px-2 font-mono text-[11px] font-medium data-pressed:bg-primary data-pressed:text-primary-foreground"
+              title="2-Deck Layout (Decks A & B)"
+            >
+              <Columns2 className="size-3" />
+              2 Decks
+            </ToggleGroupItem>
+            <ToggleGroupItem
+              value="4"
+              className="h-6 gap-1 px-2 font-mono text-[11px] font-medium data-pressed:bg-primary data-pressed:text-primary-foreground"
+              title={
+                hiddenActiveCount > 0
+                  ? `4-Deck Layout (${hiddenActiveCount} active stem${hiddenActiveCount === 1 ? "" : "s"} on Decks C/D)`
+                  : "4-Deck Layout (Decks A–D)"
+              }
+            >
+              <LayoutGrid className="size-3" />
+              4 Decks
+              {hiddenActiveCount > 0 && (
+                <span
+                  className="ml-0.5 inline-flex size-1.5 rounded-full bg-emerald-400"
+                  aria-label={`${hiddenActiveCount} active stem${hiddenActiveCount === 1 ? "" : "s"} on Decks C/D`}
+                />
+              )}
+            </ToggleGroupItem>
+          </ToggleGroup>
+
+          {deckCount === 4 && (
+            <Tooltip>
+              <TooltipTrigger
+                render={
+                  <Button
+                    size="xs"
+                    variant="outline"
+                    onClick={onToggleCompact}
+                    className="h-6 gap-1 px-2 font-mono text-[11px] font-medium"
+                    aria-label={compactMode ? "Switch 4-deck layout to 2×2 grid" : "Switch 4-deck layout to 4×1 row"}
+                  />
+                }
+              >
+                {compactMode ? "2×2" : "4×1"}
+              </TooltipTrigger>
+              <TooltipContent>
+                {compactMode ? "Expand 4 decks to 2×2 grid" : "Compact 4 decks to 4×1 row"}
+              </TooltipContent>
+            </Tooltip>
+          )}
+        </div>
+
+        <Button size="xs" variant="default" onClick={() => setModalOpen(true)} className="gap-1.5">
+          <FolderOpen className="size-3" />
+          Mashup Sets ({sets.length})
+        </Button>
+      </div>
+
+      <Dialog open={modalOpen} onOpenChange={setModalOpen}>
+        <DialogContent className="sm:max-w-md">
+          <DialogHeader>
+            <DialogTitle>Mashup Sets</DialogTitle>
+            <DialogDescription>
+              Save and recall all 4 Remix Decks, 8 Global Scenes, Master BPM &amp; Camelot Key.
+            </DialogDescription>
+          </DialogHeader>
+
+          <div className="flex gap-2">
+            <Input
+              placeholder="New Mashup Set name (e.g. Friday Peak Hour)..."
+              value={setName}
+              onChange={(e) => setSetName(e.target.value)}
+              onKeyDown={(e) => e.key === "Enter" && handleSaveSet()}
+            />
+            <Button onClick={handleSaveSet} className="shrink-0 gap-1.5">
+              <Save className="size-3.5" />
+              Save
+            </Button>
+          </div>
+
+          <ScrollArea className="max-h-72 pr-2">
+            <div className="flex flex-col gap-2">
+              {sets.length === 0 ? (
+                <div className="rounded-lg border border-dashed border-border p-4 text-center text-xs text-muted-foreground">
+                  No saved Mashup Sets yet. Load stems into Decks A–D, capture Scenes, and save!
+                </div>
+              ) : (
+                sets.map((s) => (
+                  <div
+                    key={s.id}
+                    className="flex items-center gap-2 rounded-lg border border-border bg-card p-2.5"
+                  >
+                    <div className="min-w-0 flex-1">
+                      <div className="truncate text-xs font-semibold text-foreground">{s.name}</div>
+                      <div className="font-mono text-[11px] text-muted-foreground">
+                        {s.master_bpm.toFixed(1)} BPM · {s.master_camelot} · {s.scenes.length} scenes
+                      </div>
+                    </div>
+                    <Button size="xs" onClick={() => handleLoadSet(s.id)}>
+                      Load
+                    </Button>
+                    <Button
+                      size="icon-xs"
+                      variant="destructive"
+                      aria-label={`Delete ${s.name}`}
+                      onClick={async () => {
+                        await api.deleteMashupSet(s.id);
+                        onSetsChanged();
+                      }}
+                    >
+                      <Trash2 className="size-3" />
+                    </Button>
+                  </div>
+                ))
+              )}
+            </div>
+          </ScrollArea>
+        </DialogContent>
+      </Dialog>
+    </>
+  );
+});

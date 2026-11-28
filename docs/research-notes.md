@@ -9,8 +9,9 @@ Summary of open-source libraries, models, and DJ standards evaluated for **Mashe
 | Library / Model | Role | Notes |
 | :--- | :--- | :--- |
 | **`audio-separator`** (`nomadkaraoke/python-audio-separator`) | Unified Python API + CLI wrapper | Runs BS-RoFormer, Mel-Band RoFormer, SCNet, MDX-Net, and Demucs with auto-download and Apple Silicon (MPS) acceleration. |
-| **BS-RoFormer / Mel-Band RoFormer** | Stage 1: Vocals vs. Instrumental | SOTA vocal isolation (e.g. `model_bs_roformer_ep_317_sdr_12.9755.ckpt`). Minimal vocal bleed or phase artifacts. Also has 6-stem variant `BS-Roformer-SW`. |
-| **HTDemucs (`htdemucs_ft`)** | Stage 2: Drums / Bass / Other | Fast, reliable 4-stem workhorse from Meta AI. Running on the clean BS-RoFormer instrumental eliminates vocal bleed in drums/synths. |
+| **BS-RoFormer / Mel-Band RoFormer** | Stage 1: Vocals vs. Instrumental | SOTA vocal isolation (`mel_band_roformer_kim_ft2_bleedless_unwa.ckpt` for zero bleed; `bs_roformer_vocals_resurrection_unwa.ckpt` also available). |
+| **Apollo (Lew's Vocal Enhancer)** | Stage 1.5: Neural Vocal Restoration | Band-sequence GAN (`apollo_lew_vocal.ckpt`, 63 MB, native MPS) run on the bleed-free vocal stem to reconstruct 10–20 kHz air & clarity while preserving stereo width and unity gain. |
+| **BS-RoFormer-SW / HTDemucs (`htdemucs_ft`)** | Stage 2: Drums / Bass / Melody | Running `BS-Roformer-SW.ckpt` on the clean Stage-1 instrumental eliminates vocal bleed in drums/synths. |
 | **SCNet XL** | Alternative Stage 2 for drums/bass | Strong transient & low-end preservation; competitive with RoFormer on percussion and basslines. |
 | **`stemgen`** | `.stem.mp4` packaging | Optional reference if ever exporting Native Instruments multi-track `.stem.mp4` containers. |
 

@@ -1,0 +1,821 @@
+//! Background AI ingest queue bridging the Tauri app to the Phase 1 Python `ingest-worker`,
+//! plus a 1-click musical demo track generator so users can immediately audition cross-song mashups.
+
+use std::collections::{HashMap, VecDeque};
+use std::f32::consts::PI;
+use std::io::{BufRead, BufReader, Read};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Instant;
+
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+use tauri::{AppHandle, Emitter};
+
+use crate::db::{LibraryStore, LoopDto, SectionDto};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IngestJobDto {
+    pub id: String,
+    pub file_path: String,
+    pub file_name: String,
+    pub status: String, // queued | processing | done | error
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DjayImportTrackResultDto {
+    pub track_id: String,
+    pub title: String,
+    pub matched: bool,
+    pub updated: bool,
+    pub match_source: Option<String>,
+    pub avg_bpm: Option<f64>,
+    pub is_variable_bpm: bool,
+    pub camelot_key: Option<String>,
+    pub musical_key: Option<String>,
+    pub num_beats: usize,
+    pub had_manual_edits: bool,
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DjayImportSummaryDto {
+    pub djay_db_found: bool,
+    pub djay_metadata_found: bool,
+    pub djay_metadata_count: usize,
+    pub total_tracks: usize,
+    pub matched: usize,
+    pub updated: usize,
+    pub skipped: usize,
+    pub manual_edits_applied: usize,
+    pub dry_run: bool,
+    #[serde(default)]
+    pub djay_files_synced: usize,
+    pub details: Vec<DjayImportTrackResultDto>,
+}
+
+pub const AI_SELECTOR_SETTINGS_KEY: &str = "ai_sample_selector_v1";
+pub const DEFAULT_OPENROUTER_MODEL: &str = "google/gemini-2.5-flash";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AiSelectorSettingsStored {
+    pub enabled: bool,
+    pub api_key: String,
+    pub model: String,
+    pub update_sections: bool,
+}
+
+impl Default for AiSelectorSettingsStored {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            api_key: String::new(),
+            model: DEFAULT_OPENROUTER_MODEL.to_string(),
+            update_sections: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AiSelectorSettingsDto {
+    pub enabled: bool,
+    pub api_key: String,
+    pub model: String,
+    pub update_sections: bool,
+    pub env_key_present: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AiSelectorSettingsInput {
+    pub enabled: bool,
+    pub api_key: String,
+    pub model: String,
+    pub update_sections: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OpenRouterTestResultDto {
+    pub ok: bool,
+    pub model: String,
+    pub supports_audio: bool,
+    #[serde(default)]
+    pub key_label: Option<String>,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReselectTrackResultDto {
+    pub track_id: String,
+    pub title: String,
+    pub backend: String,
+    pub loop_count: usize,
+    pub sections_updated: usize,
+    #[serde(default)]
+    pub stem_counts: HashMap<String, usize>,
+    #[serde(default)]
+    pub fallback_reason: Option<String>,
+}
+
+struct QueueState {
+    jobs: Vec<IngestJobDto>,
+    pending: VecDeque<(usize, bool)>,
+    running: bool,
+}
+
+pub struct IngestManager {
+    state: Arc<Mutex<QueueState>>,
+    worker_bin: PathBuf,
+    db_path: PathBuf,
+    stems_cache_dir: PathBuf,
+    reports_dir: PathBuf,
+}
+
+impl IngestManager {
+    pub fn new(
+        project_root: &Path,
+        db_path: PathBuf,
+        stems_cache_dir: PathBuf,
+        reports_dir: PathBuf,
+    ) -> Self {
+        let worker_bin = project_root
+            .join("ingest-worker")
+            .join(".venv")
+            .join("bin")
+            .join("mashedup-ingest");
+
+        Self {
+            state: Arc::new(Mutex::new(QueueState {
+                jobs: Vec::new(),
+                pending: VecDeque::new(),
+                running: false,
+            })),
+            worker_bin,
+            db_path,
+            stems_cache_dir,
+            reports_dir,
+        }
+    }
+
+    pub fn list_jobs(&self) -> Vec<IngestJobDto> {
+        self.state.lock().unwrap().jobs.clone()
+    }
+
+    /// Import beatgrids (+ manual grid edits, BPM & optionally Key) from Algoriddim djay Pro.
+    pub fn import_djay_beatgrids(
+        &self,
+        track_id: Option<&str>,
+        import_key: bool,
+    ) -> Result<DjayImportSummaryDto> {
+        if !self.worker_bin.is_file() {
+            anyhow::bail!(
+                "Python ingest worker not found at {:?}. Run `uv pip install -e .` inside `ingest-worker/`.",
+                self.worker_bin
+            );
+        }
+
+        let mut cmd = Command::new(&self.worker_bin);
+        cmd.arg("import-djay")
+            .arg("--db")
+            .arg(&self.db_path)
+            .arg("--json");
+
+        if let Some(tid) = track_id {
+            cmd.arg("--track-id").arg(tid);
+        }
+        if !import_key {
+            cmd.arg("--no-key");
+        }
+
+        let output = cmd
+            .output()
+            .context("Failed to launch mashedup-ingest import-djay")?;
+
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            anyhow::bail!("djay import failed ({}): {}", output.status, stderr.trim());
+        }
+
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let summary: DjayImportSummaryDto = serde_json::from_str(stdout.trim())
+            .context("Failed to parse JSON output from mashedup-ingest import-djay")?;
+        Ok(summary)
+    }
+
+    /// Test OpenRouter API key & verify audio-input capability for the selected model.
+    pub fn test_openrouter(
+        &self,
+        api_key: &str,
+        model: &str,
+    ) -> Result<OpenRouterTestResultDto> {
+        if !self.worker_bin.is_file() {
+            anyhow::bail!(
+                "Python ingest worker not found at {:?}. Run `uv pip install -e .` inside `ingest-worker/`.",
+                self.worker_bin
+            );
+        }
+
+        let mut cmd = Command::new(&self.worker_bin);
+        cmd.arg("test-openrouter")
+            .arg("--db")
+            .arg(&self.db_path)
+            .arg("--model")
+            .arg(model)
+            .arg("--json");
+
+        if !api_key.trim().is_empty() {
+            cmd.env("OPENROUTER_API_KEY", api_key.trim());
+        }
+
+        let output = cmd
+            .output()
+            .context("Failed to launch mashedup-ingest test-openrouter")?;
+
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        if let Ok(parsed) = serde_json::from_str::<OpenRouterTestResultDto>(stdout.trim()) {
+            return Ok(parsed);
+        }
+
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        anyhow::bail!(
+            "OpenRouter test failed ({}): {}",
+            output.status,
+            stderr.trim()
+        );
+    }
+
+    /// Fast loop-only re-selection for an already-analyzed track (skips stem separation!).
+    pub fn reselect_track_loops(
+        &self,
+        track_id: &str,
+        use_ai: bool,
+        replace_pinned: bool,
+        model_override: Option<&str>,
+    ) -> Result<ReselectTrackResultDto> {
+        if !self.worker_bin.is_file() {
+            anyhow::bail!(
+                "Python ingest worker not found at {:?}. Run `uv pip install -e .` inside `ingest-worker/`.",
+                self.worker_bin
+            );
+        }
+
+        let mut cmd = Command::new(&self.worker_bin);
+        cmd.arg("reselect")
+            .arg(track_id)
+            .arg("--db")
+            .arg(&self.db_path)
+            .arg(if use_ai { "--ai" } else { "--heuristic" })
+            .arg("--json");
+
+        if replace_pinned {
+            cmd.arg("--replace-pinned");
+        }
+        if let Some(m) = model_override.filter(|s| !s.trim().is_empty()) {
+            cmd.arg("--openrouter-model").arg(m.trim());
+        }
+
+        let output = cmd
+            .output()
+            .context("Failed to launch mashedup-ingest reselect")?;
+
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let summary = stderr
+                .lines()
+                .rev()
+                .map(str::trim)
+                .find(|line| {
+                    !line.is_empty()
+                        && !line.starts_with('╰')
+                        && !line.starts_with('╭')
+                        && !line.starts_with('─')
+                        && !line.starts_with('│')
+                })
+                .unwrap_or("unknown error");
+            anyhow::bail!("{summary}");
+        }
+
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let result: ReselectTrackResultDto = serde_json::from_str(stdout.trim())
+            .context("Failed to parse JSON output from mashedup-ingest reselect")?;
+        Ok(result)
+    }
+
+    /// Enqueue one or more audio files (or folders containing audio files) for background AI ingest.
+    pub fn enqueue(
+        &self,
+        paths: Vec<String>,
+        force_stems: bool,
+        app: AppHandle,
+    ) -> Vec<IngestJobDto> {
+        let expanded = expand_audio_paths(&paths);
+        let mut added = Vec::new();
+        let should_spawn;
+
+        {
+            let mut st = self.state.lock().unwrap();
+            for p in expanded {
+                let idx = st.jobs.len();
+                let fname = p
+                    .file_name()
+                    .map(|s| s.to_string_lossy().to_string())
+                    .unwrap_or_else(|| p.to_string_lossy().to_string());
+                let job = IngestJobDto {
+                    id: format!("job_{}", &uuid::Uuid::new_v4().simple().to_string()[..8]),
+                    file_path: p.to_string_lossy().to_string(),
+                    file_name: fname,
+                    status: "queued".into(),
+                    message: if force_stems {
+                        "Waiting in queue for fresh AI stem re-separation...".into()
+                    } else {
+                        "Waiting in background AI ingest queue...".into()
+                    },
+                };
+                st.jobs.push(job.clone());
+                st.pending.push_back((idx, force_stems));
+                added.push(job);
+            }
+            should_spawn = !st.running && !st.pending.is_empty();
+            if should_spawn {
+                st.running = true;
+            }
+        }
+
+        let _ = app.emit("mashedup://ingest-update", self.list_jobs());
+
+        if should_spawn {
+            let state = Arc::clone(&self.state);
+            let worker_bin = self.worker_bin.clone();
+            let db_path = self.db_path.clone();
+            let stems_dir = self.stems_cache_dir.clone();
+            let reports_dir = self.reports_dir.clone();
+
+            thread::Builder::new()
+                .name("mashedup-ingest-worker".into())
+                .spawn(move || {
+                    loop {
+                        let next_idx = {
+                            let mut st = state.lock().unwrap();
+                            match st.pending.pop_front() {
+                                Some((i, force)) => {
+                                    st.jobs[i].status = "processing".into();
+                                    st.jobs[i].message =
+                                        "Running 2-stage RoFormer stems, beatgrid, key & smart loop extraction..."
+                                            .into();
+                                    Some((i, st.jobs[i].file_path.clone(), force))
+                                }
+                                None => {
+                                    st.running = false;
+                                    None
+                                }
+                            }
+                        };
+
+                        let Some((job_idx, file_path, force)) = next_idx else {
+                            let _ = app.emit("mashedup://ingest-update", state.lock().unwrap().jobs.clone());
+                            break;
+                        };
+
+                        let _ = app.emit("mashedup://ingest-update", state.lock().unwrap().jobs.clone());
+
+                        let state_cb = Arc::clone(&state);
+                        let app_cb = app.clone();
+                        let result = run_python_ingest(
+                            &worker_bin,
+                            &file_path,
+                            &db_path,
+                            &stems_dir,
+                            &reports_dir,
+                            force,
+                            move |line| {
+                                let mut st = state_cb.lock().unwrap();
+                                st.jobs[job_idx].message = line.to_string();
+                                let snapshot = st.jobs.clone();
+                                drop(st);
+                                let _ = app_cb.emit("mashedup://ingest-update", snapshot);
+                            },
+                        );
+
+                        {
+                            let mut st = state.lock().unwrap();
+                            match result {
+                                Ok(()) => {
+                                    st.jobs[job_idx].status = "done".into();
+                                    st.jobs[job_idx].message = "Ready in library!".into();
+                                }
+                                Err(err) => {
+                                    st.jobs[job_idx].status = "error".into();
+                                    st.jobs[job_idx].message = format!("{err}");
+                                }
+                            }
+                        }
+
+                        let _ = app.emit("mashedup://ingest-update", state.lock().unwrap().jobs.clone());
+                        let _ = app.emit("mashedup://library-updated", true);
+                    }
+                })
+                .ok();
+        }
+
+        added
+    }
+}
+
+fn expand_audio_paths(inputs: &[String]) -> Vec<PathBuf> {
+    let valid_exts = ["wav", "flac", "aiff", "aif", "mp3", "m4a"];
+    let mut out = Vec::new();
+    for raw in inputs {
+        let p = PathBuf::from(raw);
+        if p.is_file() {
+            if let Some(ext) = p.extension().and_then(|e| e.to_str()) {
+                if valid_exts.contains(&ext.to_ascii_lowercase().as_str()) {
+                    out.push(p);
+                }
+            }
+        } else if p.is_dir() {
+            if let Ok(entries) = std::fs::read_dir(&p) {
+                for entry in entries.flatten() {
+                    let ep = entry.path();
+                    if ep.is_file() {
+                        if let Some(ext) = ep.extension().and_then(|e| e.to_str()) {
+                            if valid_exts.contains(&ext.to_ascii_lowercase().as_str()) {
+                                out.push(ep);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn run_python_ingest(
+    worker_bin: &Path,
+    audio_path: &str,
+    db_path: &Path,
+    stems_dir: &Path,
+    reports_dir: &Path,
+    force_stems: bool,
+    on_line: impl FnMut(&str) + Send + 'static,
+) -> Result<()> {
+    if !worker_bin.is_file() {
+        anyhow::bail!(
+            "Python ingest worker not found at {:?}. Run `uv pip install -e .` inside `ingest-worker/`.",
+            worker_bin
+        );
+    }
+
+    let mut cmd = Command::new(worker_bin);
+    cmd.arg("analyze")
+        .arg(audio_path)
+        .arg("--db")
+        .arg(db_path)
+        .arg("--cache-dir")
+        .arg(stems_dir)
+        .arg("--report-dir")
+        .arg(reports_dir)
+        .arg("--no-report");
+    if force_stems {
+        cmd.arg("--force-stems");
+    }
+    let mut child = cmd
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("Failed to launch mashedup-ingest worker")?;
+
+    let on_line = Arc::new(Mutex::new(on_line));
+    let current_stage = Arc::new(Mutex::new(String::from(
+        "Running 2-stage AI stem separation...",
+    )));
+
+    // Read stderr on a helper thread so tqdm `%` progress updates stream live to the UI
+    // while still capturing full stderr for error reporting.
+    let stderr_handle = child.stderr.take().map(|stderr| {
+        let on_line_err = Arc::clone(&on_line);
+        let stage_err = Arc::clone(&current_stage);
+        thread::spawn(move || {
+            let mut full_stderr = String::new();
+            let mut reader = BufReader::new(stderr);
+            let mut buf = [0u8; 512];
+            let mut pending = String::new();
+            let mut last_emit = Instant::now();
+
+            while let Ok(n) = reader.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                let chunk = String::from_utf8_lossy(&buf[..n]);
+                full_stderr.push_str(&chunk);
+                pending.push_str(&chunk);
+
+                while let Some(pos) = pending.find(['\r', '\n']) {
+                    let line = pending[..pos].trim().to_string();
+                    pending.drain(..=pos);
+                    if let Some(pct_summary) = parse_tqdm_progress(&line) {
+                        if last_emit.elapsed().as_millis() >= 600 {
+                            let stage = stage_err.lock().unwrap().clone();
+                            let msg = format!("{stage} ({pct_summary})");
+                            (on_line_err.lock().unwrap())(&msg);
+                            last_emit = Instant::now();
+                        }
+                    }
+                }
+            }
+            full_stderr
+        })
+    });
+
+    if let Some(stdout) = child.stdout.take() {
+        let reader = BufReader::new(stdout);
+        for line in reader.lines().map_while(Result::ok) {
+            let trimmed = line.trim().trim_start_matches('•').trim();
+            if !trimmed.is_empty() {
+                *current_stage.lock().unwrap() = trimmed.to_string();
+                (on_line.lock().unwrap())(trimmed);
+            }
+        }
+    }
+
+    let status = child.wait()?;
+    let stderr = stderr_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+
+    if !status.success() {
+        let summary = stderr
+            .lines()
+            .rev()
+            .map(str::trim)
+            .find(|line| {
+                !line.is_empty()
+                    && !line.starts_with('╰')
+                    && !line.starts_with('╭')
+                    && !line.starts_with('─')
+                    && !line.starts_with('│')
+            })
+            .unwrap_or("unknown error");
+        anyhow::bail!("Ingest exited with {}: {}", status, summary);
+    }
+    Ok(())
+}
+
+/// Extract compact progress like `"73% · 61/83 [03:45<02:20]"` from a tqdm progress line.
+fn parse_tqdm_progress(line: &str) -> Option<String> {
+    let pct_idx = line.find("%|")?;
+    let pct_part = line[..=pct_idx].trim();
+    let after_bar = line.rsplit('|').next()?.trim();
+    if after_bar.is_empty() {
+        Some(pct_part.to_string())
+    } else {
+        Some(format!("{pct_part} · {after_bar}"))
+    }
+}
+
+/// Generate two musical multi-stem demo tracks (Track A: `124 BPM · 8A A minor`, Track B: `128 BPM · 10A B minor`)
+/// directly in WAV stems + SQLite so you can immediately audition 4-deck mashups, Auto-Key-Sync,
+/// Beat-Lock/Bar-Lock, Global Scenes, and Prep Editor before running AI stem separation on your own tracks!
+pub fn seed_demo_tracks(store: &LibraryStore, stems_cache_dir: &Path) -> Result<usize> {
+    let specs = [
+        (
+            "demo_sunset_8a",
+            "Midnight Pulse (Demo)",
+            "MashedUp Studio",
+            124.0_f64,
+            "A minor",
+            "8A",
+            55.0_f32, // A1 bass root
+            [220.0_f32, 261.63, 329.63], // A minor triad
+            [
+                ("Feel the sun all night", 0.0_f64),
+                ("Hands up in the light", 180.0_f64),
+                ("Never let it fade away", 0.0_f64),
+            ],
+        ),
+        (
+            "demo_neon_10a",
+            "Neon Horizon (Demo)",
+            "MashedUp Studio",
+            128.0_f64,
+            "B minor",
+            "10A",
+            61.74_f32, // B1 bass root (+2 st above A -> Auto-Key-Sync shifts -2 st to match 8A!)
+            [246.94_f32, 293.66, 369.99], // B minor triad
+            [
+                ("Take me to the stars", 140.0_f64),
+                ("We own the night", 0.0_f64),
+                ("Higher and higher now", 0.0_f64),
+            ],
+        ),
+    ];
+
+    let sr = 44100u32;
+    let mut created = 0usize;
+
+    for (id, title, artist, bpm, musical_key, camelot, bass_f0, chord, vocal_lines) in specs {
+        let track_stems = stems_cache_dir.join(id);
+        std::fs::create_dir_all(&track_stems)?;
+
+        let beat_dur = 60.0 / bpm;
+        let n_bars = 16usize;
+        let n_beats = n_bars * 4;
+        let dur_sec = (n_beats as f64) * beat_dur;
+        let n_frames = (dur_sec * sr as f64).round() as usize;
+
+        let beat_times: Vec<f64> = (0..=n_beats)
+            .map(|i| (i as f64 * beat_dur * 10000.0).round() / 10000.0)
+            .collect();
+        let downbeats: Vec<usize> = (0..=n_beats).step_by(4).collect();
+        let sections = vec![
+            SectionDto { label: "intro".into(), start_beat: 0, end_beat: 16, start_sec: beat_times[0], end_sec: beat_times[16] },
+            SectionDto { label: "verse".into(), start_beat: 16, end_beat: 32, start_sec: beat_times[16], end_sec: beat_times[32] },
+            SectionDto { label: "chorus".into(), start_beat: 32, end_beat: 48, start_sec: beat_times[32], end_sec: beat_times[48] },
+            SectionDto { label: "drop".into(), start_beat: 48, end_beat: 64, start_sec: beat_times[48], end_sec: beat_times[64] },
+        ];
+
+        let mut drums = vec![0.0_f32; n_frames * 2];
+        let mut bass = vec![0.0_f32; n_frames * 2];
+        let mut melody = vec![0.0_f32; n_frames * 2];
+        let mut vocals = vec![0.0_f32; n_frames * 2];
+
+        let mut noise_seed = 0x1234_5678_u32;
+        let mut next_noise = || -> f32 {
+            noise_seed = noise_seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            ((noise_seed >> 9) as f32 / (1u32 << 23) as f32) * 2.0 - 1.0
+        };
+
+        for i in 0..n_frames {
+            let t = i as f32 / sr as f32;
+            let beat_f = t / beat_dur as f32;
+            let bar = (beat_f / 4.0).floor() as usize;
+            let beat_frac = beat_f.fract();
+            let sub8_frac = (beat_f * 2.0).fract();
+            let beat_in_bar = (beat_f.floor() as usize) % 4;
+
+            // Drums: progressive build across 4 sections (Kick -> +Hats -> +Clap -> Full Drop)
+            let kick_env = (-beat_frac * 14.0).exp();
+            let kick_freq = 48.0 + 115.0 * (-beat_frac * 22.0).exp();
+            let kick = (2.0 * PI * kick_freq * beat_frac * beat_dur as f32).sin() * kick_env;
+            let mut d = kick * if bar < 4 { 0.45 } else { 0.72 };
+            if bar >= 4 {
+                let hat_env = (-sub8_frac * 45.0).exp();
+                let hat = next_noise() * hat_env * if bar >= 12 { 0.30 } else { 0.16 };
+                d += hat;
+            }
+            if bar >= 8 && (beat_in_bar == 1 || beat_in_bar == 3) {
+                let sn_env = (-beat_frac * 18.0).exp();
+                d += (next_noise() * 0.45 + (2.0 * PI * 190.0 * t).sin() * 0.25) * sn_env * 0.45;
+            }
+            drums[i * 2] = d.clamp(-0.95, 0.95);
+            drums[i * 2 + 1] = d.clamp(-0.95, 0.95);
+
+            // Bass: root -> bVI -> bIII -> bVII minor progression
+            let deg_mul = [1.0_f32, 0.7937, 1.1892, 0.8909][bar % 4];
+            let bf = bass_f0 * deg_mul;
+            let gate = if bar < 4 {
+                0.35
+            } else if bar < 8 {
+                0.55 * (0.4 + 0.6 * (-beat_frac * 4.0).exp())
+            } else {
+                0.72 * (0.25 + 0.75 * (-sub8_frac * 6.0).exp())
+            };
+            let b_sig = ((2.0 * PI * bf * t).sin() + 0.35 * (2.0 * PI * bf * 2.0 * t).sin()) * gate * 0.55;
+            bass[i * 2] = b_sig;
+            bass[i * 2 + 1] = b_sig;
+
+            // Melody: warm pad in intro/verse -> rhythmic bright synth arp in chorus/drop
+            let pad = (chord
+                .iter()
+                .map(|&f| (2.0 * PI * f * deg_mul * t).sin())
+                .sum::<f32>()
+                / 3.0)
+                * 0.28;
+            let arp_f = chord[(beat_f * 2.0).floor() as usize % 3] * 2.0 * deg_mul;
+            let arp = if bar >= 8 {
+                ((2.0 * PI * arp_f * t).sin() + 0.4 * (2.0 * PI * arp_f * 2.0 * t).sin())
+                    * (-sub8_frac * 9.0).exp()
+                    * if bar >= 12 { 0.38 } else { 0.22 }
+            } else {
+                0.0
+            };
+            melody[i * 2] = (pad + arp * 0.9).clamp(-0.9, 0.9);
+            melody[i * 2 + 1] = (pad + arp * 1.05).clamp(-0.9, 0.9);
+
+            // Vocals: formant-like sung melodic phrases with breathing room
+            let phrase_phase = (beat_f % 8.0) / 8.0;
+            let v_sig = if bar >= 4 && phrase_phase < 0.72 {
+                let syll = (beat_f * 1.5).fract();
+                let env = (PI * syll).sin().max(0.0);
+                let vf = chord[2] * if bar >= 12 { 1.5 } else { 1.0 };
+                (0.55 * (2.0 * PI * vf * t).sin()
+                    + 0.28 * (2.0 * PI * vf * 2.0 * t).sin()
+                    + 0.14 * (2.0 * PI * vf * 3.0 * t).sin())
+                    * env
+                    * if bar >= 12 { 0.52 } else { 0.36 }
+            } else {
+                0.0
+            };
+            vocals[i * 2] = v_sig;
+            vocals[i * 2 + 1] = v_sig;
+        }
+
+        write_stereo_wav(&track_stems.join("drums.wav"), &drums, sr)?;
+        write_stereo_wav(&track_stems.join("bass.wav"), &bass, sr)?;
+        write_stereo_wav(&track_stems.join("melody.wav"), &melody, sr)?;
+        write_stereo_wav(&track_stems.join("vocals.wav"), &vocals, sr)?;
+
+        let mut loops = Vec::new();
+        let make_lp = |stem: &str,
+                       slot: usize,
+                       label: &str,
+                       sb: usize,
+                       eb: usize,
+                       energy: f32,
+                       seam: f32,
+                       lyrics: Option<&str>,
+                       pickup_ms: f64| LoopDto {
+            id: format!("{id}_{stem}_{slot}"),
+            track_id: id.into(),
+            track_title: title.into(),
+            track_artist: Some(artist.into()),
+            track_bpm: Some(bpm),
+            track_camelot: Some(camelot.into()),
+            track_musical_key: Some(musical_key.into()),
+            stem_type: stem.into(),
+            active_stems: vec![stem.into()],
+            slot_order: slot,
+            label: label.into(),
+            lyrics_text: lyrics.map(str::to_string),
+            start_beat: sb,
+            end_beat: eb,
+            bar_count: (eb - sb) / 4,
+            pickup_ms,
+            energy_score: energy,
+            seam_score: seam,
+            warp_mode: "beat_lock".into(),
+            is_pinned: false,
+            is_hidden: false,
+            semitone_distance: None,
+            key_compatible: true,
+        };
+
+        // 4 energy-ordered loops per instrumental stem + 3 lyric vocal hooks
+        loops.push(make_lp("drums", 0, "Kick Only · 4b", 0, 16, 0.22, 0.96, None, 0.0));
+        loops.push(make_lp("drums", 1, "Build +Hats · 4b", 16, 32, 0.50, 0.94, None, 0.0));
+        loops.push(make_lp("drums", 2, "Groove +Clap · 4b", 32, 48, 0.76, 0.93, None, 0.0));
+        loops.push(make_lp("drums", 3, "Full Drop · 4b", 48, 64, 0.98, 0.95, None, 0.0));
+
+        loops.push(make_lp("bass", 0, "Sub Pulse · 4b", 0, 16, 0.25, 0.95, None, 0.0));
+        loops.push(make_lp("bass", 1, "Groove Bass · 4b", 16, 32, 0.55, 0.93, None, 0.0));
+        loops.push(make_lp("bass", 2, "Drive Bass · 4b", 32, 48, 0.78, 0.94, None, 0.0));
+        loops.push(make_lp("bass", 3, "Drop Bass · 4b", 48, 64, 0.96, 0.95, None, 0.0));
+
+        loops.push(make_lp("melody", 0, "Warm Pad · 4b", 0, 16, 0.24, 0.96, None, 0.0));
+        loops.push(make_lp("melody", 1, "Chords · 4b", 16, 32, 0.52, 0.94, None, 0.0));
+        loops.push(make_lp("melody", 2, "Synth Arp · 4b", 32, 48, 0.78, 0.92, None, 0.0));
+        loops.push(make_lp("melody", 3, "Peak Lead · 4b", 48, 64, 0.97, 0.94, None, 0.0));
+
+        loops.push(make_lp("vocals", 0, &format!("\"{}\" · 2b", vocal_lines[0].0), 16, 24, 0.42, 0.93, Some(vocal_lines[0].0), vocal_lines[0].1));
+        loops.push(make_lp("vocals", 1, &format!("\"{}\" · 4b", vocal_lines[1].0), 32, 48, 0.74, 0.91, Some(vocal_lines[1].0), vocal_lines[1].1));
+        loops.push(make_lp("vocals", 2, &format!("Chorus: \"{}\" · 4b", vocal_lines[2].0), 48, 64, 0.95, 0.94, Some(vocal_lines[2].0), vocal_lines[2].1));
+
+        store.insert_track_bundle(
+            id,
+            &track_stems.join("drums.wav").to_string_lossy(),
+            title,
+            artist,
+            dur_sec,
+            bpm,
+            musical_key,
+            camelot,
+            false,
+            &track_stems.to_string_lossy(),
+            &beat_times,
+            &downbeats,
+            &sections,
+            &loops,
+        )?;
+        created += 1;
+    }
+
+    Ok(created)
+}
+
+fn write_stereo_wav(path: &Path, interleaved: &[f32], sr: u32) -> Result<()> {
+    let spec = hound::WavSpec {
+        channels: 2,
+        sample_rate: sr,
+        bits_per_sample: 16,
+        sample_format: hound::SampleFormat::Int,
+    };
+    let mut writer = hound::WavWriter::create(path, spec)?;
+    for &s in interleaved {
+        let v = (s.clamp(-1.0, 1.0) * i16::MAX as f32).round() as i16;
+        writer.write_sample(v)?;
+    }
+    writer.finalize()?;
+    Ok(())
+}

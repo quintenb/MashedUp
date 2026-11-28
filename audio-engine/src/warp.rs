@@ -1,0 +1,455 @@
+//! Dynamic Beatgrid Warper (`Beat-Lock` & `Bar-Lock`) + `Signalsmith Stretch` DSP.
+//!
+//! Features:
+//! - **Beat-Lock (Default):** Computes instantaneous local BPM between beat `k` and `k+1`
+//!   so drifting live drums lock every single beat directly to the Master Clock.
+//! - **Bar-Lock (Optional per loop):** Computes one constant stretch ratio per 4-beat bar
+//!   (`downbeat[m]` -> `downbeat[m+1]`), locking Bar 1 dead-tight while preserving live swing.
+//! - **Click-Free Wrap:** Applies a `6ms` equal-power crossfade across the loop wrap boundary.
+//! - **Vocal Pickup Lead-In (`pickup_ms`):** Starts smoothly ahead of Bar 1 on initial trigger,
+//!   then wraps cleanly on beat boundaries.
+//! - **Vocal Formant Preservation:** Automatically compensates formants when pitch-shifting vocals.
+
+use std::f32::consts::FRAC_PI_2;
+use std::sync::Arc;
+
+use signalsmith_stretch::Stretch;
+
+use crate::decoder::StereoBuffer;
+use crate::types::{BeatGridData, WarpMode};
+
+const MAX_SCRATCH_FRAMES: usize = 8192;
+
+/// Active loop geometry + beatgrid warp engine backed by `Signalsmith Stretch`.
+pub struct LoopWarper {
+    stretch: Stretch,
+    output_sample_rate: f64,
+    buffer: Option<Arc<StereoBuffer>>,
+    beatgrid: Option<Arc<BeatGridData>>,
+    start_beat: usize,
+    end_beat: usize,
+    warp_mode: WarpMode,
+    pickup_sec: f64,
+    preserve_formants: bool,
+    semitones: i32,
+
+    /// Current read cursor in source audio frames.
+    read_pos_frames: f64,
+    /// Fractional input-frame remainder carried across callbacks so non-integer tempo ratios
+    /// never suffer systematic rounding drift or jitter into Signalsmith Stretch.
+    frac_in_frames: f64,
+    /// Current loop-relative musical beat offset (`0.0..(end_beat - start_beat)`).
+    /// Negative during initial vocal `pickup_ms` lead-in.
+    loop_beat_pos: f64,
+    /// Pre-allocated scratch buffers so CoreAudio callback NEVER allocates!
+    in_scratch: Vec<f32>,
+    out_scratch: Vec<f32>,
+    /// Micro raised-cosine fade-in (~5ms) on trigger so sample start NEVER produces a tick/pop.
+    fade_in_pos: usize,
+    fade_in_frames: usize,
+}
+
+impl LoopWarper {
+    pub fn new(output_sample_rate: u32) -> Self {
+        let sr = output_sample_rate.max(8000);
+        // Use Signalsmith's full-quality default preset (4x STFT overlap vs 2.5x in `preset_cheaper`)
+        // for cleaner vocal phase coherence and tighter low-end bass definition.
+        let stretch = Stretch::preset_default(2, sr);
+        Self {
+            stretch,
+            output_sample_rate: sr as f64,
+            buffer: None,
+            beatgrid: None,
+            start_beat: 0,
+            end_beat: 4,
+            warp_mode: WarpMode::BeatLock,
+            pickup_sec: 0.0,
+            preserve_formants: false,
+            semitones: 0,
+            read_pos_frames: 0.0,
+            frac_in_frames: 0.0,
+            loop_beat_pos: 0.0,
+            in_scratch: vec![0.0; MAX_SCRATCH_FRAMES * 2],
+            out_scratch: vec![0.0; MAX_SCRATCH_FRAMES * 2],
+            fade_in_pos: 0,
+            fade_in_frames: ((sr as f64) * 0.005).round().max(32.0) as usize,
+        }
+    }
+
+    pub fn set_output_sample_rate(&mut self, sr: u32) {
+        let sr = sr.max(8000);
+        if (sr as f64 - self.output_sample_rate).abs() > 1.0 {
+            self.output_sample_rate = sr as f64;
+            self.stretch = Stretch::preset_default(2, sr);
+            self.fade_in_frames = ((sr as f64) * 0.005).round().max(32.0) as usize;
+            self.apply_pitch_settings();
+        }
+    }
+
+    /// Configure this warper for a loop and return the previous `Arc<StereoBuffer>` (if any)
+    /// so the caller can drop it off the audio thread.
+    #[allow(clippy::too_many_arguments)]
+    pub fn trigger_loop(
+        &mut self,
+        buffer: Arc<StereoBuffer>,
+        beatgrid: Arc<BeatGridData>,
+        start_beat: usize,
+        end_beat: usize,
+        warp_mode: WarpMode,
+        pickup_ms: f64,
+        semitones: i32,
+        preserve_formants: bool,
+    ) -> (Option<Arc<StereoBuffer>>, Option<Arc<BeatGridData>>) {
+        let prev = self.buffer.replace(buffer);
+        let prev_grid = self.beatgrid.replace(beatgrid);
+        self.start_beat = start_beat;
+        self.end_beat = end_beat.max(start_beat + 1);
+        self.warp_mode = warp_mode;
+        self.pickup_sec = (pickup_ms / 1000.0).clamp(0.0, 0.75);
+        self.semitones = semitones;
+        self.preserve_formants = preserve_formants;
+
+        self.stretch.reset();
+        self.apply_pitch_settings();
+
+        let start_sec = self.loop_start_sec();
+        let trigger_sec = (start_sec - self.pickup_sec).max(0.0);
+        let src_sr = self
+            .buffer
+            .as_ref()
+            .map(|b| b.sample_rate as f64)
+            .unwrap_or(self.output_sample_rate);
+        self.read_pos_frames = trigger_sec * src_sr;
+        self.frac_in_frames = 0.0;
+        self.loop_beat_pos = if self.pickup_sec > 0.001 {
+            let bdur = self
+                .beatgrid
+                .as_ref()
+                .map(|g| g.median_beat_duration())
+                .unwrap_or(0.5);
+            -(self.pickup_sec / bdur.max(0.1))
+        } else {
+            0.0
+        };
+
+        self.fade_in_pos = 0;
+
+        // Prime Signalsmith Stretch with pre-roll BEFORE `trigger_sec` (windowed smoothly from 0.0)
+        // so Beat 1 is NOT skipped and the FFT window sees zero step-edge transient!
+        let latency_in = self.stretch.input_latency().min(MAX_SCRATCH_FRAMES);
+        if latency_in > 0 {
+            self.fill_preroll_chunk(trigger_sec * src_sr, latency_in);
+            self.stretch.seek(&self.in_scratch[..latency_in * 2], 1.0);
+        }
+        // Flush output latency starting at `trigger_sec` so audio emerges immediately on Beat 1
+        let latency_out = self.stretch.output_latency().min(MAX_SCRATCH_FRAMES);
+        if latency_out > 0 {
+            self.fill_source_chunk(latency_out);
+            self.stretch.process(
+                &self.in_scratch[..latency_out * 2],
+                &mut self.out_scratch[..latency_out * 2],
+            );
+        }
+
+        (prev, prev_grid)
+    }
+
+    pub fn set_pitch(&mut self, semitones: i32, preserve_formants: bool) {
+        if self.semitones != semitones || self.preserve_formants != preserve_formants {
+            self.semitones = semitones;
+            self.preserve_formants = preserve_formants;
+            self.apply_pitch_settings();
+        }
+    }
+
+    pub fn set_warp_mode(&mut self, warp_mode: WarpMode) {
+        self.warp_mode = warp_mode;
+    }
+
+    pub fn stop(&mut self) {
+        self.frac_in_frames = 0.0;
+        self.stretch.reset();
+    }
+
+    /// Loop progress in `0.0..1.0` for live UI progress rings.
+    pub fn progress(&self) -> f32 {
+        let len_beats = (self.end_beat.saturating_sub(self.start_beat)).max(1) as f64;
+        (self.loop_beat_pos.max(0.0) / len_beats).clamp(0.0, 1.0) as f32
+    }
+
+    /// Current source playhead position in seconds within the stem file.
+    pub fn position_sec(&self) -> f64 {
+        let Some(buf) = &self.buffer else {
+            return 0.0;
+        };
+        self.read_pos_frames / (buf.sample_rate.max(1) as f64)
+    }
+
+    /// Compute instantaneous local BPM at the current loop beat position according to `WarpMode`.
+    pub fn local_bpm_at_current_pos(&self) -> f64 {
+        let Some(grid) = &self.beatgrid else {
+            return 120.0;
+        };
+        let rel_beat = self.loop_beat_pos.max(0.0).floor() as usize;
+        let abs_beat = (self.start_beat + rel_beat).min(self.end_beat.saturating_sub(1));
+
+        match self.warp_mode {
+            WarpMode::BeatLock => {
+                // Exact beat-to-beat duration: 60 / (beat_times[k+1] - beat_times[k])
+                let t0 = grid.beat_time(abs_beat);
+                let t1 = grid.beat_time(abs_beat + 1);
+                let dt = (t1 - t0).clamp(0.18, 2.0);
+                60.0 / dt
+            }
+            WarpMode::BarLock => {
+                // Constant stretch ratio across each 4-beat bar (preserves live drummer swing inside bar)
+                let bar_offset = (abs_beat - self.start_beat) / 4;
+                let bar_start_beat = self.start_beat + bar_offset * 4;
+                let bar_end_beat = (bar_start_beat + 4).min(self.end_beat);
+                let beats_in_span = (bar_end_beat - bar_start_beat).max(1) as f64;
+                let t0 = grid.beat_time(bar_start_beat);
+                let t1 = grid.beat_time(bar_end_beat);
+                let dt_per_beat = ((t1 - t0) / beats_in_span).clamp(0.18, 2.0);
+                60.0 / dt_per_beat
+            }
+        }
+    }
+
+    /// Render `out_frames` warped & pitch-shifted stereo frames into `out_interleaved`.
+    pub fn render(&mut self, master_bpm: f64, out_interleaved: &mut [f32]) {
+        let out_frames = (out_interleaved.len() / 2).min(MAX_SCRATCH_FRAMES);
+        if out_frames == 0 || self.buffer.is_none() {
+            out_interleaved.fill(0.0);
+            return;
+        }
+
+        let src_sr = self
+            .buffer
+            .as_ref()
+            .map(|b| b.sample_rate as f64)
+            .unwrap_or(self.output_sample_rate);
+
+        // Ratio of source audio speed needed to match Master Clock BPM
+        let local_bpm = self.local_bpm_at_current_pos().clamp(40.0, 240.0);
+        let tempo_ratio = (master_bpm / local_bpm).clamp(0.4, 2.5);
+        let sr_ratio = src_sr / self.output_sample_rate;
+
+        let exact_in = out_frames as f64 * tempo_ratio * sr_ratio + self.frac_in_frames;
+        let in_frames = (exact_in.floor() as usize).clamp(1, MAX_SCRATCH_FRAMES);
+        self.frac_in_frames = (exact_in - in_frames as f64).clamp(0.0, 1.0);
+
+        self.fill_source_chunk(in_frames);
+        self.stretch.process(
+            &self.in_scratch[..in_frames * 2],
+            &mut self.out_scratch[..out_frames * 2],
+        );
+
+        // Apply smooth 5ms raised-cosine micro fade-in on loop start to eliminate any startup tick
+        if self.fade_in_pos < self.fade_in_frames {
+            let total = self.fade_in_frames as f32;
+            for i in 0..out_frames {
+                if self.fade_in_pos >= self.fade_in_frames {
+                    break;
+                }
+                let u = self.fade_in_pos as f32 / total;
+                let gain = 0.5 - 0.5 * (std::f32::consts::PI * u).cos();
+                self.out_scratch[i * 2] *= gain;
+                self.out_scratch[i * 2 + 1] *= gain;
+                self.fade_in_pos += 1;
+            }
+        }
+
+        out_interleaved[..out_frames * 2].copy_from_slice(&self.out_scratch[..out_frames * 2]);
+
+        // Advance musical beat counter smoothly locked to Master BPM
+        let beats_advanced = (master_bpm / 60.0) * (out_frames as f64 / self.output_sample_rate);
+        let loop_beats = (self.end_beat.saturating_sub(self.start_beat)).max(1) as f64;
+        self.loop_beat_pos += beats_advanced;
+        if self.loop_beat_pos >= loop_beats {
+            self.loop_beat_pos %= loop_beats;
+        }
+    }
+
+    fn apply_pitch_settings(&mut self) {
+        // Keep high-frequency air/sibilance above ~8 kHz natural when pitch-shifting vocals/melody
+        let tonality_limit = if self.semitones != 0 {
+            Some((8000.0 / self.output_sample_rate as f32).clamp(0.05, 0.45))
+        } else {
+            None
+        };
+        self.stretch
+            .set_transpose_factor_semitones(self.semitones as f32, tonality_limit);
+        if self.preserve_formants && self.semitones != 0 {
+            // Compensate pitch shift so vocal formants remain natural!
+            self.stretch.set_formant_factor_semitones(0.0, true);
+        } else {
+            self.stretch.set_formant_factor(1.0, false);
+        }
+    }
+
+    fn loop_start_sec(&self) -> f64 {
+        self.beatgrid
+            .as_ref()
+            .map(|g| g.beat_time(self.start_beat))
+            .unwrap_or(0.0)
+    }
+
+    fn loop_end_sec(&self) -> f64 {
+        self.beatgrid
+            .as_ref()
+            .map(|g| g.beat_time(self.end_beat))
+            .unwrap_or(2.0)
+    }
+
+    /// Fill `len` frames of smoothly faded pre-roll immediately BEFORE `trigger_frame` for `seek()`.
+    /// When `trigger_frame` is near the start of the file (e.g. Beat 0), wraps seamlessly into
+    /// the tail of the loop so Signalsmith Stretch receives valid harmonic/rhythmic pre-roll.
+    fn fill_preroll_chunk(&mut self, trigger_frame: f64, len: usize) {
+        let Some(buf) = &self.buffer else {
+            self.in_scratch[..len * 2].fill(0.0);
+            return;
+        };
+        let src_sr = buf.sample_rate as f64;
+        let max_frame = buf.num_frames().saturating_sub(1) as f64;
+        if max_frame <= 1.0 {
+            self.in_scratch[..len * 2].fill(0.0);
+            return;
+        }
+        let start_f = (self.loop_start_sec() * src_sr).clamp(0.0, max_frame - 1.0);
+        let end_f = (self.loop_end_sec() * src_sr).clamp(start_f + 64.0, max_frame);
+        let loop_len = (end_f - start_f).max(64.0);
+        let denom = (len.max(1)) as f32;
+
+        for i in 0..len {
+            let offset_back = (len - i) as f64;
+            let mut pos = trigger_frame - offset_back;
+            if pos < 0.0 {
+                // Wrap into the loop's tail (which naturally precedes Beat 1 on every loop wrap)
+                let rem = (-pos) % loop_len;
+                pos = (end_f - rem).clamp(start_f, max_frame);
+            } else {
+                pos = pos.clamp(0.0, max_frame);
+            }
+            let ramp = (i as f32 / denom).clamp(0.0, 1.0);
+            let (l, r) = buf.sample_lerp(pos);
+            self.in_scratch[i * 2] = l * ramp;
+            self.in_scratch[i * 2 + 1] = r * ramp;
+        }
+    }
+
+    /// Read `in_frames` stereo samples from the loop region with a **6ms equal-power wrap crossfade**.
+    fn fill_source_chunk(&mut self, in_frames: usize) {
+        let Some(buf) = &self.buffer else {
+            self.in_scratch[..in_frames * 2].fill(0.0);
+            return;
+        };
+
+        let src_sr = buf.sample_rate as f64;
+        let max_frame = buf.num_frames().saturating_sub(1) as f64;
+        if max_frame <= 1.0 {
+            self.in_scratch[..in_frames * 2].fill(0.0);
+            return;
+        }
+
+        let start_f = (self.loop_start_sec() * src_sr).clamp(0.0, max_frame - 1.0);
+        let end_f = (self.loop_end_sec() * src_sr).clamp(start_f + 64.0, max_frame);
+        let loop_len = (end_f - start_f).max(64.0);
+        let xfade_frames = (0.006 * src_sr).min(loop_len * 0.15).max(8.0); // 6ms equal-power wrap crossfade
+
+        for i in 0..in_frames {
+            let pos = self.read_pos_frames;
+            let (mut l, mut r) = buf.sample_lerp(pos);
+
+            // Equal-power 6ms wrap crossfade near loop end into loop start
+            if pos >= end_f - xfade_frames && pos < end_f {
+                let u = ((pos - (end_f - xfade_frames)) / xfade_frames).clamp(0.0, 1.0) as f32;
+                let fade_out = (u * FRAC_PI_2).cos();
+                let fade_in = (u * FRAC_PI_2).sin();
+                let wrap_pos = start_f + (pos - (end_f - xfade_frames));
+                let (wl, wr) = buf.sample_lerp(wrap_pos);
+                l = l * fade_out + wl * fade_in;
+                r = r * fade_out + wr * fade_in;
+            }
+
+            self.in_scratch[i * 2] = l;
+            self.in_scratch[i * 2 + 1] = r;
+
+            self.read_pos_frames += 1.0;
+            if self.read_pos_frames >= end_f {
+                self.read_pos_frames = start_f + (self.read_pos_frames - end_f);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn beat_lock_vs_bar_lock_compute_accurate_local_bpm() {
+        // Bar 0 has swinging beat durations: 0.45s, 0.55s, 0.45s, 0.55s (total bar = 2.0s => 120 BPM bar avg!)
+        let grid = Arc::new(BeatGridData {
+            beat_times: vec![0.0, 0.45, 1.0, 1.45, 2.0],
+            downbeat_indices: vec![0, 4],
+            avg_bpm: 120.0,
+        });
+        let buf = Arc::new(StereoBuffer::new(vec![0.1; 44100 * 4 * 2], 44100));
+
+        let mut warper = LoopWarper::new(44100);
+        warper.trigger_loop(buf.clone(), grid.clone(), 0, 4, WarpMode::BeatLock, 0.0, 0, false);
+        // Beat 0 duration = 0.45s => local BPM ~ 133.33
+        assert!((warper.local_bpm_at_current_pos() - (60.0 / 0.45)).abs() < 0.01);
+
+        // Bar-Lock uses constant bar average = 120.0 BPM across the whole bar, preserving internal swing!
+        warper.set_warp_mode(WarpMode::BarLock);
+        assert!((warper.local_bpm_at_current_pos() - 120.0).abs() < 0.01);
+
+        // Render warped + formant-preserved output without NaNs
+        warper.set_pitch(2, true);
+        let mut out = vec![0.0_f32; 512 * 2];
+        warper.render(128.0, &mut out);
+        assert!(out.iter().all(|v| v.is_finite()));
+    }
+
+    #[test]
+    fn trigger_loop_starts_at_zero_with_no_startup_tick() {
+        // Loud full-scale DC/sine waveform starting right at beat 0 (worst case for startup pop!)
+        let mut samples = Vec::with_capacity(44100 * 4 * 2);
+        for i in 0..44100 * 4 {
+            let s = (2.0 * std::f32::consts::PI * 110.0 * i as f32 / 44100.0 + 1.2).sin() * 0.9;
+            samples.push(s);
+            samples.push(s);
+        }
+        let buf = Arc::new(StereoBuffer::new(samples, 44100));
+        let grid = Arc::new(BeatGridData {
+            beat_times: (0..16).map(|i| i as f64 * 0.5).collect(),
+            downbeat_indices: vec![0, 4, 8, 12],
+            avg_bpm: 120.0,
+        });
+
+        let mut warper = LoopWarper::new(44100);
+        warper.trigger_loop(buf, grid, 4, 8, WarpMode::BeatLock, 0.0, 0, false);
+
+        let mut out = vec![0.0_f32; 1024 * 2];
+        warper.render(120.0, &mut out);
+
+        // Frame 0 MUST start at exact 0.0 (no vertical step discontinuity / tick!)
+        assert!(out[0].abs() < 1e-4, "Startup tick detected at frame 0: {}", out[0]);
+        assert!(out[1].abs() < 1e-4, "Startup tick detected at frame 0 R: {}", out[1]);
+
+        // Check max sample-to-sample jump across the first 512 frames is smooth
+        let mut max_delta = 0.0_f32;
+        for i in 1..512 {
+            let dl = (out[i * 2] - out[(i - 1) * 2]).abs();
+            max_delta = max_delta.max(dl);
+        }
+        assert!(max_delta < 0.08, "Abrupt discontinuity detected on start: max_delta={max_delta}");
+
+        // Signal should still reach healthy amplitude right after the 5ms ramp
+        let tail_peak = out[600..1024 * 2]
+            .iter()
+            .fold(0.0_f32, |acc, &v| acc.max(v.abs()));
+        assert!(tail_peak > 0.2, "Signal should reach full level after ramp: peak={tail_peak}");
+    }
+}

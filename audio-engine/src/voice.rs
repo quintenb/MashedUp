@@ -1,0 +1,497 @@
+//! Real-time Stem Column Voice (one of 16 Remix Deck voices or the Headphone Cue Preview voice).
+//!
+//! Supports both classic single-stem loops and **multi-stem loops** (1..4 active stems playing
+//! sample-accurately in sync), with per-stem harmonic rules (Drums unpitched, Bass/Melody pitched,
+//! Vocals pitched + formant-preserved) and zero allocations on the CoreAudio callback thread.
+
+use std::sync::Arc;
+
+use crate::camelot::compute_key_sync;
+use crate::decoder::StereoBuffer;
+use crate::dsp::{BipolarFilter, GainSmoother, PeakMeter};
+use crate::types::{BeatGridData, StemType, WarpMode};
+use crate::warp::LoopWarper;
+
+/// Up to 4 `Arc<StereoBuffer>`s and 1 `Arc<BeatGridData>` returned for off-thread drop.
+pub type DroppedVoiceResources = ([Option<Arc<StereoBuffer>>; 4], Option<Arc<BeatGridData>>);
+
+/// Pre-loaded slot audio + warp parameters stored on the audio thread (up to 8 slots per column).
+/// Cloning is zero-allocation (`Arc::clone` + stack `Copy` fields) so triggering never allocates on CoreAudio!
+#[derive(Clone)]
+pub struct LoadedSlotAudio {
+    /// Per-stem stereo buffers (`[drums, bass, melody, vocals]`).
+    pub stem_buffers: [Option<Arc<StereoBuffer>>; 4],
+    /// Bitmask of active stems (`1 << stem.index()`).
+    pub active_stem_mask: u8,
+    pub beatgrid: Arc<BeatGridData>,
+    pub start_beat: usize,
+    pub end_beat: usize,
+    pub pickup_ms: f64,
+    pub warp_mode: WarpMode,
+    pub camelot_bytes: [u8; 4],
+    pub camelot_len: u8,
+    pub semitone_override: i32,
+}
+
+impl LoadedSlotAudio {
+    /// Convenience constructor for a single-stem slot (used by tests & legacy callers).
+    #[allow(clippy::too_many_arguments)]
+    pub fn single_stem(
+        stem: StemType,
+        buffer: Arc<StereoBuffer>,
+        beatgrid: Arc<BeatGridData>,
+        start_beat: usize,
+        end_beat: usize,
+        pickup_ms: f64,
+        warp_mode: WarpMode,
+        camelot_bytes: [u8; 4],
+        camelot_len: u8,
+        semitone_override: i32,
+    ) -> Self {
+        let mut stem_buffers: [Option<Arc<StereoBuffer>>; 4] = [None, None, None, None];
+        stem_buffers[stem.index()] = Some(buffer);
+        Self {
+            stem_buffers,
+            active_stem_mask: stem.bit(),
+            beatgrid,
+            start_beat,
+            end_beat,
+            pickup_ms,
+            warp_mode,
+            camelot_bytes,
+            camelot_len,
+            semitone_override,
+        }
+    }
+
+    pub fn camelot_str(&self) -> Option<&str> {
+        if self.camelot_len == 0 {
+            None
+        } else {
+            std::str::from_utf8(&self.camelot_bytes[..self.camelot_len as usize]).ok()
+        }
+    }
+
+    pub fn encode_camelot(s: Option<&str>) -> ([u8; 4], u8) {
+        let mut bytes = [0u8; 4];
+        if let Some(text) = s {
+            let b = text.trim().as_bytes();
+            let len = b.len().min(4);
+            bytes[..len].copy_from_slice(&b[..len]);
+            (bytes, len as u8)
+        } else {
+            (bytes, 0)
+        }
+    }
+}
+
+/// Real-time audio voice owning one Stem Column (e.g. Deck A -> Drums) or the Cue Preview voice.
+pub struct StemVoice {
+    pub stem_type: StemType,
+    pub slots: [Option<LoadedSlotAudio>; 8],
+    pub active_slot: Option<usize>,
+    pub volume: f32,
+    pub muted: bool,
+    pub cue: bool,
+    pub filter_val: f32,
+
+    /// When `true` (used by Prep Cue Preview), warpers run for all loaded stem buffers in lockstep
+    /// so `set_live_stem_mask` can smoothly fade individual stems in/out in 6ms without restarting!
+    /// When `false` (all 16 Remix Deck voices), ONLY warpers in `active_stem_mask` run.
+    keep_inactive_synced: bool,
+    /// Bitmask of stems currently running their warper for the active slot.
+    running_stem_mask: u8,
+    /// Bitmask of stems currently audible (ramped via `stem_gains`).
+    audible_stem_mask: u8,
+    stem_gains: [GainSmoother; 4],
+
+    vol_smoother: GainSmoother,
+    filter: BipolarFilter,
+    peak: PeakMeter,
+    warpers: [LoopWarper; 4],
+    scratch: Vec<f32>,
+    stem_scratch: Vec<f32>,
+    /// Click-free start/stop envelope (`0.0..=1.0`, ~6ms ramp).
+    env_gain: f32,
+    env_step: f32,
+    stopping: bool,
+}
+
+impl StemVoice {
+    pub fn new(stem_type: StemType, sample_rate: u32) -> Self {
+        Self::new_with_sync(stem_type, sample_rate, false)
+    }
+
+    pub fn new_cue_preview(stem_type: StemType, sample_rate: u32) -> Self {
+        Self::new_with_sync(stem_type, sample_rate, true)
+    }
+
+    fn new_with_sync(stem_type: StemType, sample_rate: u32, keep_inactive_synced: bool) -> Self {
+        let sr = sample_rate as f32;
+        Self {
+            stem_type,
+            slots: std::array::from_fn(|_| None),
+            active_slot: None,
+            volume: 0.9,
+            muted: false,
+            cue: false,
+            filter_val: 0.0,
+            keep_inactive_synced,
+            running_stem_mask: 0,
+            audible_stem_mask: 0,
+            stem_gains: std::array::from_fn(|_| GainSmoother::new(1.0, sr, 6.0)),
+            vol_smoother: GainSmoother::new(0.9, sr, 6.0),
+            filter: BipolarFilter::new(sr),
+            peak: PeakMeter::new(sr),
+            warpers: std::array::from_fn(|_| LoopWarper::new(sample_rate)),
+            scratch: vec![0.0; 4096 * 2],
+            stem_scratch: vec![0.0; 4096 * 2],
+            env_gain: 0.0,
+            env_step: 1.0 / (0.006 * sr).max(32.0),
+            stopping: false,
+        }
+    }
+
+    pub fn set_sample_rate(&mut self, sample_rate: u32) {
+        let sr = sample_rate as f32;
+        self.vol_smoother = GainSmoother::new(self.effective_target_gain(), sr, 6.0);
+        self.filter.set_sample_rate(sr);
+        self.peak = PeakMeter::new(sr);
+        for (si, w) in self.warpers.iter_mut().enumerate() {
+            w.set_output_sample_rate(sample_rate);
+            let target = if (self.audible_stem_mask & (1 << si)) != 0 {
+                1.0
+            } else {
+                0.0
+            };
+            self.stem_gains[si] = GainSmoother::new(target, sr, 6.0);
+        }
+        self.env_step = 1.0 / (0.006 * sr).max(32.0);
+    }
+
+    /// Load a decoded loop into `slot_idx` (`0..8`), returning any replaced buffers/grid for off-thread drop.
+    pub fn load_slot(&mut self, slot_idx: usize, audio: LoadedSlotAudio) -> DroppedVoiceResources {
+        if slot_idx >= 8 {
+            return (audio.stem_buffers, Some(audio.beatgrid));
+        }
+        match self.slots[slot_idx].replace(audio) {
+            Some(old) => (old.stem_buffers, Some(old.beatgrid)),
+            None => ([None, None, None, None], None),
+        }
+    }
+
+    pub fn clear_slot(&mut self, slot_idx: usize) -> DroppedVoiceResources {
+        if slot_idx >= 8 {
+            return ([None, None, None, None], None);
+        }
+        if self.active_slot == Some(slot_idx) {
+            self.stop();
+        }
+        match self.slots[slot_idx].take() {
+            Some(old) => (old.stem_buffers, Some(old.beatgrid)),
+            None => ([None, None, None, None], None),
+        }
+    }
+
+    /// Trigger `slot_idx` immediately on this voice, applying per-stem Auto-Key-Sync + vocal formant preservation.
+    pub fn trigger_slot(
+        &mut self,
+        slot_idx: usize,
+        master_camelot: &str,
+        auto_key_sync: bool,
+    ) -> DroppedVoiceResources {
+        let mut dropped_bufs: [Option<Arc<StereoBuffer>>; 4] = [None, None, None, None];
+        let mut dropped_grid: Option<Arc<BeatGridData>> = None;
+
+        if slot_idx >= 8 {
+            return (dropped_bufs, dropped_grid);
+        }
+        let Some(slot) = self.slots[slot_idx].clone() else {
+            return (dropped_bufs, dropped_grid);
+        };
+
+        if self.active_slot.is_none() {
+            self.filter.reset();
+        }
+        self.active_slot = Some(slot_idx);
+        self.stopping = false;
+        self.env_gain = 0.0;
+
+        let mut running_mask = 0u8;
+        let mut audible_mask = 0u8;
+
+        for stem in StemType::ALL {
+            let si = stem.index();
+            let bit = stem.bit();
+            let is_active = (slot.active_stem_mask & bit) != 0;
+            let should_run = slot.stem_buffers[si].is_some()
+                && (is_active || self.keep_inactive_synced);
+
+            if should_run {
+                if let Some(buf) = slot.stem_buffers[si].clone() {
+                    let decision = compute_key_sync(
+                        stem,
+                        slot.camelot_str(),
+                        master_camelot,
+                        auto_key_sync,
+                        slot.semitone_override,
+                    );
+                    let (old_b, old_g) = self.warpers[si].trigger_loop(
+                        buf,
+                        Arc::clone(&slot.beatgrid),
+                        slot.start_beat,
+                        slot.end_beat,
+                        slot.warp_mode,
+                        slot.pickup_ms,
+                        decision.total_semitones,
+                        decision.preserve_formants,
+                    );
+                    dropped_bufs[si] = old_b;
+                    if dropped_grid.is_none() {
+                        dropped_grid = old_g;
+                    }
+                    running_mask |= bit;
+                    if is_active {
+                        audible_mask |= bit;
+                    }
+                    let target = if is_active { 1.0 } else { 0.0 };
+                    self.stem_gains[si].set_immediate(target);
+                }
+            } else {
+                self.warpers[si].stop();
+                self.stem_gains[si].set_immediate(0.0);
+            }
+        }
+
+        // Safety fallback: if audible_mask is 0 (e.g. a stem file was missing), enable the first running stem
+        if audible_mask == 0 && running_mask != 0 {
+            for stem in StemType::ALL {
+                if (running_mask & stem.bit()) != 0 {
+                    audible_mask = stem.bit();
+                    self.stem_gains[stem.index()].set_immediate(1.0);
+                    break;
+                }
+            }
+        }
+
+        self.running_stem_mask = running_mask;
+        self.audible_stem_mask = audible_mask;
+
+        (dropped_bufs, dropped_grid)
+    }
+
+    /// Smoothly update which stems are audible on the currently playing slot (click-free 6ms ramp).
+    /// Returns `true` if all requested stems were already running and synced; `false` if a re-trigger is needed.
+    pub fn set_live_stem_mask(&mut self, mask: u8) -> bool {
+        if self.active_slot.is_none() {
+            return false;
+        }
+        let valid_mask = mask & 0b1111;
+        if valid_mask == 0 {
+            return false;
+        }
+        // Only succeeds seamlessly if every requested stem is already running in lockstep!
+        if (valid_mask & !self.running_stem_mask) != 0 {
+            return false;
+        }
+        self.audible_stem_mask = valid_mask;
+        for stem in StemType::ALL {
+            let si = stem.index();
+            let target = if (valid_mask & stem.bit()) != 0 {
+                1.0
+            } else {
+                0.0
+            };
+            self.stem_gains[si].set_target(target);
+        }
+        if let Some(active_idx) = self.active_slot {
+            if let Some(slot) = self.slots[active_idx].as_mut() {
+                slot.active_stem_mask = valid_mask;
+            }
+        }
+        true
+    }
+
+    pub fn stop(&mut self) {
+        if self.active_slot.is_some() {
+            self.stopping = true;
+        }
+    }
+
+    pub fn set_volume(&mut self, vol: f32) {
+        self.volume = vol.clamp(0.0, 1.0);
+        self.vol_smoother.set_target(self.effective_target_gain());
+    }
+
+    pub fn set_muted(&mut self, muted: bool) {
+        self.muted = muted;
+        self.vol_smoother.set_target(self.effective_target_gain());
+    }
+
+    pub fn set_filter(&mut self, val: f32) {
+        self.filter_val = val.clamp(-1.0, 1.0);
+        self.filter.set_param(self.filter_val);
+    }
+
+    pub fn set_slot_warp_mode(&mut self, slot_idx: usize, mode: WarpMode) {
+        if let Some(slot) = self.slots.get_mut(slot_idx).and_then(|s| s.as_mut()) {
+            slot.warp_mode = mode;
+            if self.active_slot == Some(slot_idx) {
+                for (si, w) in self.warpers.iter_mut().enumerate() {
+                    if (self.running_stem_mask & (1 << si)) != 0 {
+                        w.set_warp_mode(mode);
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn set_slot_semitone_override(
+        &mut self,
+        slot_idx: usize,
+        semitones: i32,
+        master_camelot: &str,
+        auto_key_sync: bool,
+    ) {
+        if let Some(slot) = self.slots.get_mut(slot_idx).and_then(|s| s.as_mut()) {
+            slot.semitone_override = semitones.clamp(-24, 24);
+            if self.active_slot == Some(slot_idx) {
+                let cam = slot.camelot_str();
+                let ov = slot.semitone_override;
+                for stem in StemType::ALL {
+                    let si = stem.index();
+                    if (self.running_stem_mask & stem.bit()) != 0 {
+                        let d = compute_key_sync(stem, cam, master_camelot, auto_key_sync, ov);
+                        self.warpers[si].set_pitch(d.total_semitones, d.preserve_formants);
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn refresh_key_sync(&mut self, master_camelot: &str, auto_key_sync: bool) {
+        if let Some(active) = self.active_slot {
+            if let Some(slot) = &self.slots[active] {
+                let cam = slot.camelot_str();
+                let ov = slot.semitone_override;
+                for stem in StemType::ALL {
+                    let si = stem.index();
+                    if (self.running_stem_mask & stem.bit()) != 0 {
+                        let d = compute_key_sync(stem, cam, master_camelot, auto_key_sync, ov);
+                        self.warpers[si].set_pitch(d.total_semitones, d.preserve_formants);
+                    }
+                }
+            }
+        }
+    }
+
+    fn primary_running_warper(&self) -> Option<&LoopWarper> {
+        let mask = if self.audible_stem_mask != 0 {
+            self.audible_stem_mask
+        } else {
+            self.running_stem_mask
+        };
+        for stem in StemType::ALL {
+            if (mask & stem.bit()) != 0 {
+                return Some(&self.warpers[stem.index()]);
+            }
+        }
+        None
+    }
+
+    pub fn progress(&self) -> f32 {
+        if self.active_slot.is_some() {
+            self.primary_running_warper().map(|w| w.progress()).unwrap_or(0.0)
+        } else {
+            0.0
+        }
+    }
+
+    pub fn position_sec(&self) -> f64 {
+        if self.active_slot.is_some() {
+            self.primary_running_warper()
+                .map(|w| w.position_sec())
+                .unwrap_or(0.0)
+        } else {
+            0.0
+        }
+    }
+
+    pub fn peak_level(&self) -> f32 {
+        self.peak.level()
+    }
+
+    fn effective_target_gain(&self) -> f32 {
+        if self.muted {
+            0.0
+        } else {
+            self.volume
+        }
+    }
+
+    /// Render this stem column (summing all active stems in lockstep) and accumulate into deck mix buffers
+    /// (plus cue buffer if column cue is on).
+    pub fn render_into(
+        &mut self,
+        master_bpm: f64,
+        frames: usize,
+        deck_out: &mut [f32],
+        col_cue_out: &mut [f32],
+    ) {
+        if self.active_slot.is_none() || self.running_stem_mask == 0 {
+            self.peak.decay_frames(frames);
+            return;
+        }
+        let n = frames.min(self.scratch.len() / 2);
+        self.scratch[..n * 2].fill(0.0);
+
+        for stem in StemType::ALL {
+            let si = stem.index();
+            if (self.running_stem_mask & stem.bit()) == 0 {
+                continue;
+            }
+            self.warpers[si].render(master_bpm, &mut self.stem_scratch[..n * 2]);
+            let sg = &mut self.stem_gains[si];
+            for i in 0..n {
+                let g = sg.next();
+                if g > 1e-6 {
+                    self.scratch[i * 2] += self.stem_scratch[i * 2] * g;
+                    self.scratch[i * 2 + 1] += self.stem_scratch[i * 2 + 1] * g;
+                }
+            }
+        }
+
+        for i in 0..n {
+            if self.stopping {
+                self.env_gain = (self.env_gain - self.env_step).max(0.0);
+            } else if self.env_gain < 1.0 {
+                self.env_gain = (self.env_gain + self.env_step).min(1.0);
+            }
+            let raw_l = self.scratch[i * 2];
+            let raw_r = self.scratch[i * 2 + 1];
+            let (fl, fr) = self.filter.process_stereo(raw_l, raw_r);
+            let gain = self.vol_smoother.next() * self.env_gain;
+            let l = fl * gain;
+            let r = fr * gain;
+
+            self.peak.observe(l.abs().max(r.abs()));
+            deck_out[i * 2] += l;
+            deck_out[i * 2 + 1] += r;
+            if self.cue {
+                col_cue_out[i * 2] += l;
+                col_cue_out[i * 2 + 1] += r;
+            }
+        }
+
+        if self.stopping && self.env_gain <= 1e-5 {
+            self.active_slot = None;
+            self.stopping = false;
+            self.env_gain = 0.0;
+            self.running_stem_mask = 0;
+            self.audible_stem_mask = 0;
+            for w in &mut self.warpers {
+                w.stop();
+            }
+        }
+    }
+}

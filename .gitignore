@@ -16,6 +16,7 @@ build/
 # Rust / Tauri
 target/
 Cargo.lock
+app/src-tauri/gen/
 
 # Node / Frontend
 node_modules/

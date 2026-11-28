@@ -1,0 +1,3800 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  AlertTriangle,
+  Check,
+  Disc3,
+  GripVertical,
+  Headphones,
+  Loader2,
+  MoreHorizontal,
+  Pause,
+  Pin,
+  PinOff,
+  Play,
+  Plus,
+  RefreshCw,
+  Save,
+  SkipBack,
+  Sparkles,
+  Square,
+  Trash2,
+  ZoomIn,
+} from "lucide-react";
+import { api } from "@/api";
+import { Lcd } from "@/components/audio-ui/lcd";
+import { Led } from "@/components/audio-ui/led";
+import { ParameterField } from "@/components/audio-ui/parameter-field";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import { Card, CardAction, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
+import { Input } from "@/components/ui/input";
+import { ScrollArea } from "@/components/ui/scroll-area";
+import {
+  Select,
+  SelectContent,
+  SelectGroup,
+  SelectItem,
+  SelectLabel,
+  SelectSeparator,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
+import { Toggle } from "@/components/ui/toggle";
+import { liveMeters } from "@/lib/liveMeters";
+import {
+  getTrackAnalysisBucket,
+  isTrackAnalyzed,
+  partitionTracksByAnalysis,
+} from "@/lib/tracks";
+import { cn } from "@/lib/utils";
+import {
+  STEM_META,
+  STEM_TYPES,
+  canonicalizeActiveStems,
+  formatActiveStemsShort,
+  isMultiStemSelection,
+  type IngestJobDto,
+  type LoopDto,
+  type StemType,
+  type StemWaveformsDto,
+  type TrackDetailDto,
+  type TrackDto,
+  type WarpMode,
+} from "@/types";
+
+interface PrepEditorViewProps {
+  tracks: TrackDto[];
+  ingestJobs: IngestJobDto[];
+  selectedTrackId: string | null;
+  masterBpm: number;
+  cuePreviewLoopId: string | null;
+  trackPreviewTrackId: string | null;
+  trackPreviewPlaying: boolean;
+  trackPreviewDurationSec: number;
+  onSelectTrack: (id: string) => void;
+  onRefreshLibrary: () => void;
+  onNotify: (msg: string) => void;
+}
+
+const SECTION_COLORS: Record<string, string> = {
+  intro: "#475569",
+  verse: "#2563eb",
+  chorus: "#9333ea",
+  drop: "#dc2626",
+  break: "#0d9488",
+  bridge: "#d97706",
+  outro: "#334155",
+};
+
+/**
+ * Module-level client caches so switching Performance <-> Prep or revisiting tracks
+ * hydrates instantaneously on frame 0 with ZERO loading spinner!
+ */
+const detailCache = new Map<string, TrackDetailDto>();
+const waveformCache = new Map<string, StemWaveformsDto>();
+
+function cacheSetBounded<K, V>(map: Map<K, V>, key: K, val: V, limit = 12) {
+  if (map.has(key)) map.delete(key);
+  map.set(key, val);
+  if (map.size > limit) {
+    const oldest = map.keys().next().value;
+    if (oldest !== undefined) map.delete(oldest);
+  }
+}
+
+function formatTrackTime(sec: number, showTenths = true): string {
+  const clamped = Math.max(0, Number.isFinite(sec) ? sec : 0);
+  const mins = Math.floor(clamped / 60);
+  const secs = Math.floor(clamped % 60);
+  const tenths = Math.floor((clamped - Math.floor(clamped)) * 10);
+  const base = `${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}`;
+  return showTenths ? `${base}.${tenths}` : base;
+}
+
+function findBeatIndexAtTime(beatTimes: number[], sec: number): number {
+  if (beatTimes.length === 0) return -1;
+  let lo = 0;
+  let hi = beatTimes.length - 1;
+  let ans = 0;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    if (beatTimes[mid] <= sec + 0.001) {
+      ans = mid;
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  return ans;
+}
+
+function findNearestBeatIndex(beatTimes: number[], sec: number, offsetSec = 0): number {
+  const n = beatTimes.length;
+  if (n <= 1) return 0;
+  const target = sec - offsetSec;
+  if (target <= beatTimes[0]) return 0;
+  if (target >= beatTimes[n - 1]) return n - 1;
+
+  let lo = 0;
+  let hi = n - 1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    if (beatTimes[mid] < target) {
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  const prevIdx = Math.max(0, hi);
+  const nextIdx = Math.min(n - 1, lo);
+  return Math.abs(target - beatTimes[prevIdx]) <= Math.abs(beatTimes[nextIdx] - target)
+    ? prevIdx
+    : nextIdx;
+}
+
+function formatLoopBarsShort(beatSpan: number, fallbackBarCount: number): string {
+  if (beatSpan <= 0) return `${fallbackBarCount}b`;
+  if (beatSpan % 4 === 0) return `${beatSpan / 4}b`;
+  return `${beatSpan} bt`;
+}
+
+function formatLoopLengthLong(beatSpan: number, fallbackBarCount: number): string {
+  if (beatSpan <= 0) return `${fallbackBarCount} ${fallbackBarCount === 1 ? "bar" : "bars"}`;
+  if (beatSpan % 4 === 0) {
+    const bars = beatSpan / 4;
+    return `${bars} ${bars === 1 ? "bar" : "bars"}`;
+  }
+  const bars = Number((beatSpan / 4).toFixed(2));
+  return `${beatSpan} ${beatSpan === 1 ? "beat" : "beats"} (${bars}b)`;
+}
+
+interface LoopEdgeDragState {
+  loopId: string;
+  edge: "start" | "end";
+  origStartBeat: number;
+  origEndBeat: number;
+  startBeat: number;
+  endBeat: number;
+}
+
+const CANVAS_HEIGHT = 220;
+const CANVAS_HEADER_H = 24;
+const LANE_HEIGHT = (CANVAS_HEIGHT - CANVAS_HEADER_H) / 4;
+const MIN_ZOOM = 1;
+const MAX_ZOOM = 32;
+const ZOOM_PRESETS = [1, 2, 4, 8, 16, 32] as const;
+const HI_RES_WAVEFORM_BINS = 8192;
+
+function clampZoom(z: number): number {
+  if (!Number.isFinite(z)) return MIN_ZOOM;
+  return Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, z));
+}
+
+function clampViewStart(startSec: number, zoom: number, durSec: number): number {
+  if (zoom <= 1.0001 || durSec <= 0) return 0;
+  const maxStart = Math.max(0, durSec - durSec / zoom);
+  return Math.max(0, Math.min(maxStart, Number.isFinite(startSec) ? startSec : 0));
+}
+
+function formatZoomLabel(zoom: number): string {
+  if (Math.abs(zoom - 1) < 0.01) return "1x";
+  const roundedInt = Math.round(zoom);
+  if (Math.abs(zoom - roundedInt) < 0.05) return `${roundedInt}x`;
+  return `${zoom.toFixed(1)}x`;
+}
+
+interface WebKitGestureEvent extends UIEvent {
+  scale: number;
+  clientX: number;
+  clientY: number;
+}
+
+interface SlotDragState {
+  stem: StemType;
+  loopId: string;
+  overIdx: number;
+  cardLeft: number;
+  startX: number;
+  pointerX: number;
+  pointerY: number;
+  offsetY: number;
+  width: number;
+}
+
+const SLOT_DRAG_ACTIVATION_PX = 5;
+
+function moveItem<T>(items: T[], fromIdx: number, toIdx: number): T[] {
+  if (fromIdx === toIdx || fromIdx < 0 || toIdx < 0 || fromIdx >= items.length || toIdx >= items.length) {
+    return items;
+  }
+  const copy = [...items];
+  const [moved] = copy.splice(fromIdx, 1);
+  copy.splice(toIdx, 0, moved);
+  return copy;
+}
+
+function findScrollableAncestor(el: HTMLElement | null): HTMLElement | null {
+  let cur = el?.parentElement ?? null;
+  while (cur) {
+    const style = window.getComputedStyle(cur);
+    if (
+      (style.overflowY === "auto" || style.overflowY === "scroll") &&
+      cur.scrollHeight > cur.clientHeight + 1
+    ) {
+      return cur;
+    }
+    cur = cur.parentElement;
+  }
+  return null;
+}
+
+export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
+  ({
+    tracks,
+    ingestJobs,
+    selectedTrackId,
+    masterBpm,
+    cuePreviewLoopId,
+    trackPreviewTrackId,
+    trackPreviewPlaying,
+    trackPreviewDurationSec,
+    onSelectTrack,
+    onRefreshLibrary,
+    onNotify,
+  }) => {
+    const { analyzed: analyzedTracks, toBeAnalyzed: toBeAnalyzedTracks } = useMemo(
+      () => partitionTracksByAnalysis(tracks),
+      [tracks]
+    );
+    const [analyzedOnly, setAnalyzedOnly] = useState(false);
+
+    const defaultTrack = analyzedTracks[0] ?? tracks[0];
+    const activeTrackId = selectedTrackId ?? defaultTrack?.id ?? null;
+    const activeTrackSummary = tracks.find((t) => t.id === activeTrackId) ?? null;
+
+    const [detail, setDetail] = useState<TrackDetailDto | null>(() =>
+      activeTrackId ? detailCache.get(activeTrackId) ?? null : null
+    );
+    const [waveforms, setWaveforms] = useState<StemWaveformsDto | null>(() =>
+      activeTrackId ? waveformCache.get(activeTrackId) ?? null : null
+    );
+    const [loadingWaveforms, setLoadingWaveforms] = useState(false);
+    const [waveformError, setWaveformError] = useState<string | null>(null);
+    const [selectedLoopId, setSelectedLoopId] = useState<string | null>(() => {
+      const cached = activeTrackId ? detailCache.get(activeTrackId) : null;
+      return cached?.loops[0]?.id ?? null;
+    });
+    const [activeStems, setActiveStems] = useState<StemType[]>(() => {
+      const cached = activeTrackId ? detailCache.get(activeTrackId) : null;
+      const firstLoop = cached?.loops[0] ?? null;
+      return firstLoop
+        ? canonicalizeActiveStems(firstLoop.stem_type, firstLoop.active_stems)
+        : [...STEM_TYPES];
+    });
+    const [labelDraft, setLabelDraft] = useState("");
+    const [pendingAuditionId, setPendingAuditionId] = useState<string | null>(null);
+    const [pendingTrackPlay, setPendingTrackPlay] = useState(false);
+    const [localPlayheadSec, setLocalPlayheadSec] = useState(0);
+    const [scrubSec, setScrubSec] = useState<number | null>(null);
+    const [canvasWidth, setCanvasWidth] = useState(1000);
+    const [zoomLevel, setZoomLevel] = useState(1);
+    const [viewStartSec, setViewStartSec] = useState(0);
+    const [gridOffsetMs, setGridOffsetMs] = useState(0);
+    const [syncingDjay, setSyncingDjay] = useState(false);
+    const [reselectingAi, setReselectingAi] = useState(false);
+    const [edgeDrag, setEdgeDrag] = useState<LoopEdgeDragState | null>(null);
+    const [slotDrag, setSlotDrag] = useState<SlotDragState | null>(null);
+    const cleanupSlotDragRef = useRef<(() => void) | null>(null);
+    const lastSlotDragEndAtRef = useRef(0);
+
+    const canvasRef = useRef<HTMLCanvasElement | null>(null);
+    const staticLayerRef = useRef<{
+      canvas: HTMLCanvasElement;
+      waveforms: StemWaveformsDto;
+      width: number;
+      dpr: number;
+      zoomLevel: number;
+      viewStartSec: number;
+      trackDurationSec: number;
+      activeStemsKey: string;
+    } | null>(null);
+    const waveformWrapRef = useRef<HTMLDivElement | null>(null);
+    const trackPlayheadRef = useRef<HTMLDivElement | null>(null);
+    const loopPlayheadRef = useRef<HTMLDivElement | null>(null);
+    const hoverMarkerRef = useRef<HTMLDivElement | null>(null);
+    const hoverLabelRef = useRef<HTMLDivElement | null>(null);
+    const minimapTrackRef = useRef<HTMLDivElement | null>(null);
+    const minimapPlayheadRef = useRef<HTMLDivElement | null>(null);
+    const timeReadoutRef = useRef<HTMLSpanElement | null>(null);
+    const beatReadoutRef = useRef<HTMLSpanElement | null>(null);
+    const sectionReadoutRef = useRef<HTMLSpanElement | null>(null);
+
+    const detailReqRef = useRef(0);
+    const waveformReqRef = useRef(0);
+    const auditionReqRef = useRef(0);
+    const trackReqRef = useRef(0);
+    const labelSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+    const lastPlaybackModeRef = useRef<"track" | "loop">("track");
+    const isScrubbingRef = useRef(false);
+    const edgeDragRef = useRef<LoopEdgeDragState | null>(null);
+    const minimapDragRef = useRef<{ offsetSec: number } | null>(null);
+    const lastSeekSentAtRef = useRef(0);
+    const seekGuardUntilRef = useRef(0);
+    const loopSeekGuardUntilRef = useRef(0);
+    const trackAnchorRef = useRef<{ sec: number; atMs: number }>({ sec: 0, atMs: 0 });
+    const loopAnchorRef = useRef<{ sec: number; atMs: number }>({ sec: 0, atMs: 0 });
+    const lastTrackSecRef = useRef(0);
+    const lastLoopSecRef = useRef(0);
+    const zoomLevelRef = useRef(1);
+    const viewStartRef = useRef(0);
+    const trackDurationRef = useRef(1);
+    const lastPointerClientXRef = useRef<number | null>(null);
+    const gestureActiveRef = useRef(false);
+    const hiResRequestedTracksRef = useRef<Set<string>>(new Set());
+    const trackPreviewTrackIdRef = useRef(trackPreviewTrackId);
+    trackPreviewTrackIdRef.current = trackPreviewTrackId;
+    const activeStemsRef = useRef<StemType[]>(activeStems);
+    activeStemsRef.current = activeStems;
+    const activeStemsKey = activeStems.join(",");
+
+    const activeJob = activeTrackSummary
+      ? [...ingestJobs].reverse().find((j) => j.file_path === activeTrackSummary.file_path) ?? null
+      : null;
+
+    const trackDurationSec = Math.max(
+      waveforms?.duration_sec ?? 0,
+      detail?.track.duration_sec ?? 0,
+      trackPreviewTrackId === detail?.track.id ? trackPreviewDurationSec : 0,
+      1
+    );
+    const visibleDurationSec = trackDurationSec / zoomLevel;
+    const clampedViewStartSec = clampViewStart(viewStartSec, zoomLevel, trackDurationSec);
+    trackDurationRef.current = trackDurationSec;
+    zoomLevelRef.current = zoomLevel;
+    viewStartRef.current = clampedViewStartSec;
+
+    const setViewport = useCallback((rawZoom: number, rawStartSec: number) => {
+      const dur = trackDurationRef.current;
+      const clampedZ = clampZoom(rawZoom);
+      const normalizedZ = clampedZ < 1.005 ? 1 : clampedZ;
+      const clampedS = clampViewStart(rawStartSec, normalizedZ, dur);
+      zoomLevelRef.current = normalizedZ;
+      viewStartRef.current = clampedS;
+      setZoomLevel(normalizedZ);
+      setViewStartSec(clampedS);
+    }, []);
+
+    const zoomAroundFraction = useCallback(
+      (rawNextZoom: number, anchorFrac: number, anchorSecOverride?: number) => {
+        const dur = trackDurationRef.current;
+        const curZoom = zoomLevelRef.current;
+        const curStart = viewStartRef.current;
+        const clampedFrac = Math.max(0, Math.min(1, anchorFrac));
+        const anchorSec =
+          anchorSecOverride !== undefined
+            ? anchorSecOverride
+            : curStart + clampedFrac * (dur / curZoom);
+        const nextZoom = clampZoom(rawNextZoom);
+        const normalizedZoom = nextZoom < 1.005 ? 1 : nextZoom;
+        const nextVisibleDur = dur / normalizedZoom;
+        const nextStart = anchorSec - clampedFrac * nextVisibleDur;
+        setViewport(normalizedZoom, nextStart);
+      },
+      [setViewport]
+    );
+
+    const positionPlayheadEl = useCallback((el: HTMLDivElement | null, sec: number) => {
+      if (!el) return;
+      const dur = trackDurationRef.current;
+      const z = zoomLevelRef.current;
+      const vStart = viewStartRef.current;
+      const vDur = dur / z;
+      const pct = ((sec - vStart) / vDur) * 100;
+      if (pct < -2 || pct > 102) {
+        el.style.display = "none";
+      } else {
+        el.style.display = "block";
+        el.style.left = `${pct}%`;
+      }
+    }, []);
+
+    const isTrackLoadedForActive = Boolean(detail && trackPreviewTrackId === detail.track.id);
+    const isTrackPlaying = isTrackLoadedForActive && trackPreviewPlaying;
+
+    const selectedLoop = useMemo(
+      () => detail?.loops.find((l) => l.id === selectedLoopId) ?? null,
+      [detail, selectedLoopId]
+    );
+
+    const activeAuditionLoop = useMemo(
+      () =>
+        detail && cuePreviewLoopId
+          ? detail.loops.find((l) => l.id === cuePreviewLoopId) ?? null
+          : null,
+      [detail, cuePreviewLoopId]
+    );
+
+    // Sync local label input draft & waveform stem checkboxes whenever the selected loop changes
+    const selectedLoopActiveStemsKey = selectedLoop
+      ? canonicalizeActiveStems(selectedLoop.stem_type, selectedLoop.active_stems).join(",")
+      : "";
+    useEffect(() => {
+      setLabelDraft(selectedLoop?.label ?? "");
+      edgeDragRef.current = null;
+      setEdgeDrag(null);
+      if (selectedLoop) {
+        const nextStems = canonicalizeActiveStems(
+          selectedLoop.stem_type,
+          selectedLoop.active_stems
+        );
+        setActiveStems(nextStems);
+        if (isTrackLoadedForActive) {
+          void api.setTrackPreviewStems(nextStems).catch(() => {});
+        }
+      } else {
+        const all = [...STEM_TYPES];
+        setActiveStems(all);
+        if (isTrackLoadedForActive) {
+          void api.setTrackPreviewStems(all).catch(() => {});
+        }
+      }
+    }, [selectedLoop?.id, selectedLoopActiveStemsKey, isTrackLoadedForActive]);
+
+    // Fetch SQLite track detail ONLY (never touches or clears waveforms!)
+    const refreshDetailOnly = useCallback(
+      async (id: string) => {
+        const reqId = ++detailReqRef.current;
+        try {
+          const d = await api.getTrackDetail(id);
+          if (detailReqRef.current !== reqId) return null;
+          cacheSetBounded(detailCache, id, d);
+          setDetail(d);
+          setSelectedLoopId((prev) =>
+            d.loops.some((l) => l.id === prev) ? prev : d.loops[0]?.id ?? null
+          );
+          return d;
+        } catch (e) {
+          if (detailReqRef.current === reqId) {
+            onNotify(`Failed to load track details: ${String(e)}`);
+          }
+          return null;
+        }
+      },
+      [onNotify]
+    );
+
+    // Load detail + waveforms ONLY when activeTrackId or analysis_status/stems_dir changes
+    // (NEVER triggered by loop edits, Add+, Delete, Reorder, or label typing!)
+    const activeStatus = activeTrackSummary?.analysis_status ?? null;
+    const activeStemsDir = activeTrackSummary?.stems_dir ?? null;
+
+    useEffect(() => {
+      if (!activeTrackId) return;
+
+      // 1. Instant frame-0 hydration from client cache if available
+      const cachedDetail = detailCache.get(activeTrackId);
+      if (cachedDetail) {
+        setDetail(cachedDetail);
+        setSelectedLoopId((prev) =>
+          cachedDetail.loops.some((l) => l.id === prev) ? prev : cachedDetail.loops[0]?.id ?? null
+        );
+      }
+      setGridOffsetMs(0);
+
+      // 2. Refresh latest SQLite detail in background (fast < 1ms async)
+      void refreshDetailOnly(activeTrackId);
+
+      // 3. Load waveforms (instant from client cache or SQLite cache; off-main-thread parallel decode on cold miss)
+      const wfReqId = ++waveformReqRef.current;
+      setWaveformError(null);
+
+      if (activeStatus !== "ready" || !activeStemsDir) {
+        setWaveforms(null);
+        setLoadingWaveforms(false);
+        return;
+      }
+
+      const cachedWf = waveformCache.get(activeTrackId);
+      if (cachedWf) {
+        setWaveforms(cachedWf);
+        setLoadingWaveforms(false);
+        // Quietly warm the 4 stems into Rust's AudioBufferCache so sample clicks are 0ms instant!
+        void api.prefetchTrackStems(activeTrackId).catch(() => {});
+        return;
+      }
+
+      setWaveforms(null);
+      setLoadingWaveforms(true);
+      api
+        .getTrackWaveforms(activeTrackId, 720)
+        .then((wf) => {
+          if (waveformReqRef.current !== wfReqId) return;
+          cacheSetBounded(waveformCache, activeTrackId, wf);
+          setWaveforms(wf);
+          setLoadingWaveforms(false);
+        })
+        .catch((e) => {
+          if (waveformReqRef.current !== wfReqId) return;
+          setWaveformError(String(e));
+          setLoadingWaveforms(false);
+        });
+    }, [activeTrackId, activeStatus, activeStemsDir, refreshDetailOnly]);
+
+    // Reset local playhead, zoom viewport, and stop previous track preview when switching tracks
+    useEffect(() => {
+      setLocalPlayheadSec(0);
+      setScrubSec(null);
+      setViewport(1, 0);
+      lastTrackSecRef.current = 0;
+      lastLoopSecRef.current = 0;
+      if (hoverMarkerRef.current) hoverMarkerRef.current.style.display = "none";
+      setPendingTrackPlay(false);
+      trackReqRef.current += 1;
+      lastPlaybackModeRef.current = "track";
+      trackAnchorRef.current = { sec: 0, atMs: performance.now() };
+      liveMeters.setTrackPlayheadPosition(0);
+      if (
+        activeTrackId &&
+        trackPreviewTrackIdRef.current &&
+        trackPreviewTrackIdRef.current !== activeTrackId
+      ) {
+        void api.stopTrackPreview().catch(() => {});
+      }
+    }, [activeTrackId, setViewport]);
+
+    // Lazily upgrade to high-resolution waveform peaks once the user zooms in
+    useEffect(() => {
+      if (!activeTrackId || !waveforms || zoomLevel <= 1.25) return;
+      if (waveforms.drums.length >= HI_RES_WAVEFORM_BINS) return;
+      if (hiResRequestedTracksRef.current.has(activeTrackId)) return;
+      hiResRequestedTracksRef.current.add(activeTrackId);
+
+      const wfReqId = waveformReqRef.current;
+      const targetTrackId = activeTrackId;
+      api
+        .getTrackWaveforms(targetTrackId, HI_RES_WAVEFORM_BINS)
+        .then((hiWf) => {
+          if (waveformReqRef.current !== wfReqId) return;
+          cacheSetBounded(waveformCache, targetTrackId, hiWf);
+          setWaveforms(hiWf);
+        })
+        .catch(() => {});
+    }, [activeTrackId, waveforms, zoomLevel]);
+
+    // Native pinch-to-zoom (macOS WKWebView gesture*, trackpad ctrl/meta+wheel, 2-finger touch)
+    // and horizontal panning (two-finger swipe / Shift+wheel) on the timeline viewport
+    const hasTimeline = Boolean(detail && waveforms);
+    useEffect(() => {
+      const el = waveformWrapRef.current;
+      if (!el || !hasTimeline) return;
+
+      let gestureStartZoom = 1;
+      let gestureAnchorFrac = 0.5;
+      let gestureAnchorSec = 0;
+
+      let touchPinch: {
+        startDist: number;
+        startZoom: number;
+        anchorSec: number;
+      } | null = null;
+
+      const getFractionFromClientX = (clientX: number | null | undefined): number => {
+        const rect = el.getBoundingClientRect();
+        if (rect.width <= 0) return 0.5;
+        const x =
+          typeof clientX === "number" && Number.isFinite(clientX) && clientX > 0
+            ? clientX
+            : lastPointerClientXRef.current;
+        if (x === null) return 0.5;
+        return Math.max(0, Math.min(1, (x - rect.left) / rect.width));
+      };
+
+      const onWheel = (e: WheelEvent) => {
+        if (e.ctrlKey || e.metaKey) {
+          e.preventDefault();
+          if (gestureActiveRef.current) return;
+          const rawDelta =
+            e.deltaMode === 1
+              ? e.deltaY * 16
+              : e.deltaMode === 2
+                ? e.deltaY * 120
+                : e.deltaY;
+          const clampedDelta = Math.max(-120, Math.min(120, rawDelta));
+          const factor = Math.exp(-clampedDelta * 0.012);
+          const anchorFrac = getFractionFromClientX(e.clientX);
+          zoomAroundFraction(zoomLevelRef.current * factor, anchorFrac);
+          return;
+        }
+
+        if (zoomLevelRef.current <= 1.005) return;
+        let deltaPx = 0;
+        if (Math.abs(e.deltaX) > 0.1) {
+          deltaPx = e.deltaX;
+        } else if (e.shiftKey && Math.abs(e.deltaY) > 0.1) {
+          deltaPx = e.deltaY;
+        } else {
+          return;
+        }
+
+        e.preventDefault();
+        const rect = el.getBoundingClientRect();
+        if (rect.width <= 0) return;
+        const visibleDur = trackDurationRef.current / zoomLevelRef.current;
+        const deltaSec = (deltaPx / rect.width) * visibleDur;
+        setViewport(zoomLevelRef.current, viewStartRef.current + deltaSec);
+      };
+
+      const onGestureStart = (raw: Event) => {
+        const e = raw as WebKitGestureEvent;
+        e.preventDefault();
+        gestureActiveRef.current = true;
+        gestureStartZoom = zoomLevelRef.current;
+        gestureAnchorFrac = getFractionFromClientX(e.clientX);
+        gestureAnchorSec =
+          viewStartRef.current +
+          gestureAnchorFrac * (trackDurationRef.current / gestureStartZoom);
+      };
+
+      const onGestureChange = (raw: Event) => {
+        const e = raw as WebKitGestureEvent;
+        e.preventDefault();
+        if (!gestureActiveRef.current) return;
+        if (!Number.isFinite(e.scale) || e.scale <= 0) return;
+        zoomAroundFraction(gestureStartZoom * e.scale, gestureAnchorFrac, gestureAnchorSec);
+      };
+
+      const onGestureEnd = (raw: Event) => {
+        raw.preventDefault();
+        gestureActiveRef.current = false;
+      };
+
+      const onTouchStart = (e: TouchEvent) => {
+        if (e.touches.length !== 2) {
+          touchPinch = null;
+          return;
+        }
+        e.preventDefault();
+        isScrubbingRef.current = false;
+        setScrubSec(null);
+        const t0 = e.touches[0];
+        const t1 = e.touches[1];
+        const dist = Math.hypot(t1.clientX - t0.clientX, t1.clientY - t0.clientY);
+        if (dist <= 1) return;
+        const midFrac = getFractionFromClientX((t0.clientX + t1.clientX) * 0.5);
+        const startZoom = zoomLevelRef.current;
+        const anchorSec =
+          viewStartRef.current + midFrac * (trackDurationRef.current / startZoom);
+        touchPinch = { startDist: dist, startZoom, anchorSec };
+      };
+
+      const onTouchMove = (e: TouchEvent) => {
+        if (e.touches.length !== 2 || !touchPinch) return;
+        e.preventDefault();
+        const t0 = e.touches[0];
+        const t1 = e.touches[1];
+        const dist = Math.hypot(t1.clientX - t0.clientX, t1.clientY - t0.clientY);
+        if (dist <= 1) return;
+        const midFrac = getFractionFromClientX((t0.clientX + t1.clientX) * 0.5);
+        const scale = dist / touchPinch.startDist;
+        zoomAroundFraction(touchPinch.startZoom * scale, midFrac, touchPinch.anchorSec);
+      };
+
+      const onTouchEnd = (e: TouchEvent) => {
+        if (e.touches.length < 2) {
+          touchPinch = null;
+        }
+      };
+
+      el.addEventListener("wheel", onWheel, { passive: false });
+      el.addEventListener("gesturestart", onGestureStart, { passive: false });
+      el.addEventListener("gesturechange", onGestureChange, { passive: false });
+      el.addEventListener("gestureend", onGestureEnd, { passive: false });
+      el.addEventListener("touchstart", onTouchStart, { passive: false });
+      el.addEventListener("touchmove", onTouchMove, { passive: false });
+      el.addEventListener("touchend", onTouchEnd);
+      el.addEventListener("touchcancel", onTouchEnd);
+
+      return () => {
+        el.removeEventListener("wheel", onWheel);
+        el.removeEventListener("gesturestart", onGestureStart);
+        el.removeEventListener("gesturechange", onGestureChange);
+        el.removeEventListener("gestureend", onGestureEnd);
+        el.removeEventListener("touchstart", onTouchStart);
+        el.removeEventListener("touchmove", onTouchMove);
+        el.removeEventListener("touchend", onTouchEnd);
+        el.removeEventListener("touchcancel", onTouchEnd);
+      };
+    }, [hasTimeline, setViewport, zoomAroundFraction]);
+
+    // Pause whole-track preview when leaving the Prep Editor view
+    useEffect(() => {
+      return () => {
+        if (labelSaveTimerRef.current) clearTimeout(labelSaveTimerRef.current);
+        void api.pauseTrackPreview().catch(() => {});
+      };
+    }, []);
+
+    // Keep canvas width crisp across window resizes
+    useEffect(() => {
+      const el = waveformWrapRef.current;
+      if (!el || typeof ResizeObserver === "undefined") return;
+      const updateWidth = () => {
+        const w = el.clientWidth;
+        if (w > 0) setCanvasWidth(w);
+      };
+      updateWidth();
+      const obs = new ResizeObserver(updateWidth);
+      obs.observe(el);
+      return () => obs.disconnect();
+    }, [Boolean(waveforms)]);
+
+    // Helper: paint direct DOM time/beat/section readouts without triggering React re-renders!
+    const paintReadoutDom = useCallback(
+      (sec: number) => {
+        if (timeReadoutRef.current) {
+          timeReadoutRef.current.textContent = formatTrackTime(sec, true);
+        }
+        if (detail) {
+          const bIdx = findBeatIndexAtTime(detail.beat_times, sec);
+          if (beatReadoutRef.current) {
+            beatReadoutRef.current.textContent = bIdx >= 0 ? `b${bIdx}` : "";
+          }
+          if (sectionReadoutRef.current) {
+            const activeSecObj = detail.sections.find((s) => {
+              const sSec = s.start_sec || detail.beat_times[s.start_beat] || 0;
+              const eSec = s.end_sec || detail.beat_times[s.end_beat] || trackDurationSec;
+              return sec >= sSec && sec <= eSec;
+            });
+            if (activeSecObj) {
+              sectionReadoutRef.current.textContent = activeSecObj.label.toUpperCase();
+              sectionReadoutRef.current.style.background =
+                SECTION_COLORS[activeSecObj.label.toLowerCase()] ?? "#334155";
+              sectionReadoutRef.current.style.display = "inline-flex";
+            } else {
+              sectionReadoutRef.current.style.display = "none";
+            }
+          }
+        }
+      },
+      [detail, trackDurationSec]
+    );
+
+    // Keep DOM playheads aligned immediately whenever zoom or pan changes (without re-subscribing rAF)
+    useEffect(() => {
+      positionPlayheadEl(trackPlayheadRef.current, lastTrackSecRef.current);
+      if (activeAuditionLoop) {
+        positionPlayheadEl(loopPlayheadRef.current, lastLoopSecRef.current);
+      }
+      if (minimapPlayheadRef.current) {
+        const refSec = activeAuditionLoop ? lastLoopSecRef.current : lastTrackSecRef.current;
+        minimapPlayheadRef.current.style.left = `${Math.max(
+          0,
+          Math.min(100, (refSec / trackDurationSec) * 100)
+        )}%`;
+      }
+    }, [zoomLevel, viewStartSec, trackDurationSec, activeAuditionLoop, positionPlayheadEl]);
+
+    // Subscribe to zero-render liveMeters playhead stream + smooth 60fps rAF interpolation
+    useEffect(() => {
+      const applyTrackPosition = (sec: number) => {
+        lastTrackSecRef.current = sec;
+        positionPlayheadEl(trackPlayheadRef.current, sec);
+        if (!activeAuditionLoop) {
+          if (minimapPlayheadRef.current) {
+            minimapPlayheadRef.current.style.left = `${Math.max(
+              0,
+              Math.min(100, (sec / trackDurationRef.current) * 100)
+            )}%`;
+          }
+          paintReadoutDom(sec);
+        }
+      };
+
+      const applyLoopPosition = (sec: number) => {
+        lastLoopSecRef.current = sec;
+        positionPlayheadEl(loopPlayheadRef.current, sec);
+        if (activeAuditionLoop) {
+          if (minimapPlayheadRef.current) {
+            minimapPlayheadRef.current.style.left = `${Math.max(
+              0,
+              Math.min(100, (sec / trackDurationRef.current) * 100)
+            )}%`;
+          }
+          paintReadoutDom(sec);
+        }
+      };
+
+      const snap = liveMeters.getPlayheadSnapshot();
+      if (isTrackLoadedForActive) {
+        trackAnchorRef.current = { sec: snap.track_preview_position_sec, atMs: snap.atMs || performance.now() };
+      }
+      if (activeAuditionLoop) {
+        loopAnchorRef.current = { sec: snap.cue_preview_position_sec, atMs: snap.atMs || performance.now() };
+      }
+
+      const initialTrackPos =
+        scrubSec ?? (isTrackLoadedForActive ? snap.track_preview_position_sec : localPlayheadSec);
+      applyTrackPosition(initialTrackPos);
+      if (activeAuditionLoop) {
+        applyLoopPosition(snap.cue_preview_position_sec);
+      }
+
+      const unsub = liveMeters.subscribePlayhead((next) => {
+        if (isTrackLoadedForActive && performance.now() >= seekGuardUntilRef.current) {
+          trackAnchorRef.current = { sec: next.track_preview_position_sec, atMs: next.atMs };
+          if (!isScrubbingRef.current && !isTrackPlaying) {
+            applyTrackPosition(next.track_preview_position_sec);
+          }
+        }
+        if (activeAuditionLoop && performance.now() >= loopSeekGuardUntilRef.current) {
+          loopAnchorRef.current = { sec: next.cue_preview_position_sec, atMs: next.atMs };
+        }
+      });
+
+      if ((!isTrackPlaying || scrubSec !== null) && !activeAuditionLoop) {
+        return unsub;
+      }
+
+      let rafId = 0;
+      const tick = () => {
+        const now = performance.now();
+        if (isTrackPlaying && scrubSec === null) {
+          const dt = Math.min(0.12, Math.max(0, (now - trackAnchorRef.current.atMs) / 1000));
+          const pred = Math.min(trackDurationSec, trackAnchorRef.current.sec + dt);
+          if (zoomLevelRef.current > 1.005) {
+            const vStart = viewStartRef.current;
+            const vDur = trackDurationSec / zoomLevelRef.current;
+            const vEnd = vStart + vDur;
+            const prevSec = lastTrackSecRef.current;
+            if (prevSec >= vStart - 0.15 && prevSec <= vEnd + 0.15 && pred > vEnd) {
+              setViewport(zoomLevelRef.current, pred - vDur * 0.15);
+            }
+          }
+          applyTrackPosition(pred);
+        }
+        if (activeAuditionLoop && detail) {
+          const dt = Math.min(0.12, Math.max(0, (now - loopAnchorRef.current.atMs) / 1000));
+          const srcBpm =
+            detail.track.avg_bpm && detail.track.avg_bpm > 20 ? detail.track.avg_bpm : masterBpm;
+          const speed = masterBpm / srcBpm;
+          const loopStart = Math.max(
+            0,
+            (detail.beat_times[activeAuditionLoop.start_beat] ?? 0) -
+              activeAuditionLoop.pickup_ms / 1000
+          );
+          const loopEnd = detail.beat_times[activeAuditionLoop.end_beat] ?? trackDurationSec;
+          const span = Math.max(0.05, loopEnd - loopStart);
+          let pred = loopAnchorRef.current.sec + dt * speed;
+          if (pred > loopEnd) {
+            pred = loopStart + ((pred - loopStart) % span);
+          }
+          applyLoopPosition(pred);
+        }
+        rafId = requestAnimationFrame(tick);
+      };
+      rafId = requestAnimationFrame(tick);
+      return () => {
+        unsub();
+        cancelAnimationFrame(rafId);
+      };
+    }, [
+      isTrackLoadedForActive,
+      isTrackPlaying,
+      scrubSec,
+      localPlayheadSec,
+      trackDurationSec,
+      activeAuditionLoop,
+      detail,
+      Boolean(waveforms),
+      masterBpm,
+      paintReadoutDom,
+      positionPlayheadEl,
+      setViewport,
+    ]);
+
+    const handleReanalyzeTrack = async () => {
+      if (!detail) return;
+      try {
+        await api.enqueueIngest([detail.track.file_path], true);
+        onNotify(`Queued "${detail.track.title}" for fresh AI stem separation & loop extraction`);
+      } catch (e) {
+        onNotify(`Failed to queue re-analysis: ${String(e)}`);
+      }
+    };
+
+    const playTrack = useCallback(
+      async (startSec?: number) => {
+        if (!detail) return;
+        const reqId = ++trackReqRef.current;
+        auditionReqRef.current += 1;
+        setPendingAuditionId(null);
+        lastPlaybackModeRef.current = "track";
+
+        const needsDecode = trackPreviewTrackId !== detail.track.id;
+        if (needsDecode) {
+          setPendingTrackPlay(true);
+        }
+        const targetSec =
+          startSec !== undefined ? startSec : needsDecode ? localPlayheadSec : undefined;
+        try {
+          await api.playTrackPreview(detail.track.id, targetSec, activeStemsRef.current);
+          if (trackReqRef.current !== reqId) {
+            void api.pauseTrackPreview().catch(() => {});
+          }
+        } catch (e) {
+          onNotify(`Track playback failed: ${String(e)}`);
+        } finally {
+          if (trackReqRef.current === reqId) {
+            setPendingTrackPlay(false);
+          }
+        }
+      },
+      [detail, trackPreviewTrackId, localPlayheadSec, onNotify]
+    );
+
+    const pauseTrack = useCallback(async () => {
+      trackReqRef.current += 1;
+      setPendingTrackPlay(false);
+      try {
+        await api.pauseTrackPreview();
+      } catch (e) {
+        onNotify(`Failed to pause track: ${String(e)}`);
+      }
+    }, [onNotify]);
+
+    const toggleTrackPlayback = useCallback(() => {
+      if (isTrackPlaying || pendingTrackPlay) {
+        void pauseTrack();
+      } else {
+        void playTrack();
+      }
+    }, [isTrackPlaying, pendingTrackPlay, pauseTrack, playTrack]);
+
+    const rewindTrack = useCallback(async () => {
+      if (!detail) return;
+      lastPlaybackModeRef.current = "track";
+      const now = performance.now();
+      seekGuardUntilRef.current = now + 80;
+      liveMeters.setTrackPlayheadPosition(0);
+      setLocalPlayheadSec(0);
+      trackAnchorRef.current = { sec: 0, atMs: now };
+      lastTrackSecRef.current = 0;
+      if (zoomLevelRef.current > 1.005) {
+        setViewport(zoomLevelRef.current, 0);
+      }
+      positionPlayheadEl(trackPlayheadRef.current, 0);
+      if (minimapPlayheadRef.current) {
+        minimapPlayheadRef.current.style.left = "0%";
+      }
+      paintReadoutDom(0);
+      if (trackPreviewTrackId === detail.track.id) {
+        try {
+          await api.seekTrackPreview(detail.track.id, 0, activeStemsRef.current);
+        } catch (e) {
+          onNotify(`Seek failed: ${String(e)}`);
+        }
+      }
+    }, [detail, trackPreviewTrackId, onNotify, paintReadoutDom, positionPlayheadEl, setViewport]);
+
+    const startAudition = useCallback(
+      async (loopId: string, startSecOverride?: number) => {
+        const reqId = ++auditionReqRef.current;
+        trackReqRef.current += 1;
+        setPendingTrackPlay(false);
+        lastPlaybackModeRef.current = "loop";
+        setPendingAuditionId(loopId);
+
+        const targetLoop = detail?.loops.find((l) => l.id === loopId);
+        const startSec =
+          startSecOverride ??
+          (detail && targetLoop
+            ? Math.max(
+                0,
+                (detail.beat_times[targetLoop.start_beat] ?? 0) - targetLoop.pickup_ms / 1000
+              )
+            : undefined);
+        if (startSec !== undefined) {
+          const now = performance.now();
+          loopSeekGuardUntilRef.current = now + 250;
+          liveMeters.setCuePlayheadPosition(startSec);
+          loopAnchorRef.current = { sec: startSec, atMs: now };
+          lastLoopSecRef.current = startSec;
+          positionPlayheadEl(loopPlayheadRef.current, startSec);
+          paintReadoutDom(startSec);
+        }
+
+        try {
+          await api.startCuePreview(loopId, true);
+          if (auditionReqRef.current === reqId && startSec !== undefined) {
+            const now = performance.now();
+            loopSeekGuardUntilRef.current = now + 80;
+            liveMeters.setCuePlayheadPosition(startSec);
+            loopAnchorRef.current = { sec: startSec, atMs: now };
+            lastLoopSecRef.current = startSec;
+            positionPlayheadEl(loopPlayheadRef.current, startSec);
+            paintReadoutDom(startSec);
+          }
+        } catch (e) {
+          onNotify(`Audition failed: ${String(e)}`);
+        } finally {
+          if (auditionReqRef.current === reqId) {
+            setPendingAuditionId(null);
+          }
+        }
+      },
+      [detail, paintReadoutDom, positionPlayheadEl, onNotify]
+    );
+
+    const stopAudition = useCallback(async () => {
+      auditionReqRef.current += 1;
+      setPendingAuditionId(null);
+      try {
+        await api.stopCuePreview();
+      } catch (e) {
+        onNotify(`Failed to stop audition: ${String(e)}`);
+      }
+    }, [onNotify]);
+
+    const handleSelectLoop = useCallback(
+      (loopId: string) => {
+        setSelectedLoopId(loopId);
+        const isCurrentlyPlaying =
+          cuePreviewLoopId === loopId || pendingAuditionId === loopId;
+        if (isCurrentlyPlaying) {
+          void stopAudition();
+        } else {
+          void startAudition(loopId);
+        }
+      },
+      [cuePreviewLoopId, pendingAuditionId, startAudition, stopAudition]
+    );
+
+    // Spacebar toggles whole-track play/pause or active loop audition (when not typing in a control);
+    // Escape cancels an active loop-edge resize drag; Cmd/Ctrl + (=/-/0) zooms the timeline.
+    useEffect(() => {
+      const onKeyDown = (e: KeyboardEvent) => {
+        if (e.key === "Escape" && edgeDragRef.current) {
+          e.preventDefault();
+          edgeDragRef.current = null;
+          setEdgeDrag(null);
+          return;
+        }
+        const target = e.target as HTMLElement | null;
+        const isTypingTarget = Boolean(
+          target &&
+            (target.tagName === "INPUT" ||
+              target.tagName === "TEXTAREA" ||
+              target.tagName === "SELECT" ||
+              target.isContentEditable)
+        );
+        if ((e.metaKey || e.ctrlKey) && detail && waveforms && !isTypingTarget) {
+          if (e.key === "=" || e.key === "+") {
+            e.preventDefault();
+            zoomAroundFraction(zoomLevelRef.current * 1.5, 0.5);
+            return;
+          }
+          if (e.key === "-" || e.key === "_") {
+            e.preventDefault();
+            zoomAroundFraction(zoomLevelRef.current / 1.5, 0.5);
+            return;
+          }
+          if (e.key === "0") {
+            e.preventDefault();
+            setViewport(1, 0);
+            return;
+          }
+        }
+        if (e.code !== "Space" || e.repeat || !detail) return;
+        if (
+          isTypingTarget ||
+          (target &&
+            (target.tagName === "BUTTON" ||
+              target.closest('[role="button"], [role="menu"], [role="menuitem"]')))
+        ) {
+          return;
+        }
+        e.preventDefault();
+        if (isTrackPlaying || pendingTrackPlay) {
+          void pauseTrack();
+        } else if (cuePreviewLoopId || pendingAuditionId) {
+          void stopAudition();
+        } else if (lastPlaybackModeRef.current === "loop" && selectedLoop) {
+          void startAudition(selectedLoop.id);
+        } else {
+          void playTrack();
+        }
+      };
+      window.addEventListener("keydown", onKeyDown);
+      return () => window.removeEventListener("keydown", onKeyDown);
+    }, [
+      detail,
+      waveforms,
+      selectedLoop,
+      isTrackPlaying,
+      pendingTrackPlay,
+      cuePreviewLoopId,
+      pendingAuditionId,
+      playTrack,
+      pauseTrack,
+      startAudition,
+      stopAudition,
+      zoomAroundFraction,
+      setViewport,
+    ]);
+
+    const clientXToSec = useCallback((clientX: number): number => {
+      const el = waveformWrapRef.current;
+      if (!el) return 0;
+      const rect = el.getBoundingClientRect();
+      if (rect.width <= 0) return 0;
+      const frac = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
+      const dur = trackDurationRef.current;
+      const visDur = dur / zoomLevelRef.current;
+      return Math.max(0, Math.min(dur, viewStartRef.current + frac * visDur));
+    }, []);
+
+    const paintHoverDom = (sec: number | null) => {
+      const marker = hoverMarkerRef.current;
+      if (!marker) return;
+      if (sec === null || isScrubbingRef.current || edgeDragRef.current || !detail) {
+        marker.style.display = "none";
+        return;
+      }
+      const visDur = trackDurationRef.current / zoomLevelRef.current;
+      const pct = ((sec - viewStartRef.current) / visDur) * 100;
+      if (pct < 0 || pct > 100) {
+        marker.style.display = "none";
+        return;
+      }
+      marker.style.display = "block";
+      marker.style.left = `${pct}%`;
+      const label = hoverLabelRef.current;
+      if (label) {
+        const bIdx = findBeatIndexAtTime(detail.beat_times, sec);
+        label.textContent =
+          bIdx >= 0 ? `${formatTrackTime(sec, true)} · b${bIdx}` : formatTrackTime(sec, true);
+        if (pct > 86) {
+          label.style.transform = "translateX(-100%)";
+          label.style.marginLeft = "-4px";
+        } else {
+          label.style.transform = "none";
+          label.style.marginLeft = "4px";
+        }
+      }
+    };
+
+    const handleWaveformPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+      if (!detail || !waveforms || e.button !== 0 || !e.isPrimary || edgeDragRef.current) return;
+      lastPointerClientXRef.current = e.clientX;
+      e.currentTarget.setPointerCapture(e.pointerId);
+      if (cuePreviewLoopId || pendingAuditionId) {
+        void stopAudition();
+      }
+      const sec = clientXToSec(e.clientX);
+      const now = performance.now();
+      isScrubbingRef.current = true;
+      lastPlaybackModeRef.current = "track";
+      seekGuardUntilRef.current = now + 100;
+      liveMeters.setTrackPlayheadPosition(sec);
+      paintHoverDom(null);
+      setScrubSec(sec);
+      setLocalPlayheadSec(sec);
+      trackAnchorRef.current = { sec, atMs: now };
+      lastTrackSecRef.current = sec;
+      positionPlayheadEl(trackPlayheadRef.current, sec);
+      if (minimapPlayheadRef.current) {
+        minimapPlayheadRef.current.style.left = `${Math.max(
+          0,
+          Math.min(100, (sec / trackDurationSec) * 100)
+        )}%`;
+      }
+      paintReadoutDom(sec);
+      if (isTrackLoadedForActive) {
+        lastSeekSentAtRef.current = now;
+        void api.seekTrackPreview(detail.track.id, sec, activeStemsRef.current).catch(() => {});
+      }
+    };
+
+    const handleWaveformPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+      if (!detail || !waveforms || edgeDragRef.current) return;
+      lastPointerClientXRef.current = e.clientX;
+      const sec = clientXToSec(e.clientX);
+      if (!isScrubbingRef.current) {
+        paintHoverDom(sec);
+        return;
+      }
+      const now = performance.now();
+      seekGuardUntilRef.current = now + 100;
+      liveMeters.setTrackPlayheadPosition(sec);
+      setScrubSec(sec);
+      setLocalPlayheadSec(sec);
+      trackAnchorRef.current = { sec, atMs: now };
+      lastTrackSecRef.current = sec;
+      positionPlayheadEl(trackPlayheadRef.current, sec);
+      if (minimapPlayheadRef.current) {
+        minimapPlayheadRef.current.style.left = `${Math.max(
+          0,
+          Math.min(100, (sec / trackDurationSec) * 100)
+        )}%`;
+      }
+      paintReadoutDom(sec);
+      if (isTrackLoadedForActive && now - lastSeekSentAtRef.current >= 40) {
+        lastSeekSentAtRef.current = now;
+        void api.seekTrackPreview(detail.track.id, sec, activeStemsRef.current).catch(() => {});
+      }
+    };
+
+    const finishScrub = (e: React.PointerEvent<HTMLDivElement>) => {
+      if (!isScrubbingRef.current || !detail) return;
+      if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+        e.currentTarget.releasePointerCapture(e.pointerId);
+      }
+      const sec = clientXToSec(e.clientX);
+      const now = performance.now();
+      isScrubbingRef.current = false;
+      seekGuardUntilRef.current = now + 100;
+      liveMeters.setTrackPlayheadPosition(sec);
+      setScrubSec(null);
+      setLocalPlayheadSec(sec);
+      trackAnchorRef.current = { sec, atMs: now };
+      lastTrackSecRef.current = sec;
+      positionPlayheadEl(trackPlayheadRef.current, sec);
+      if (minimapPlayheadRef.current) {
+        minimapPlayheadRef.current.style.left = `${Math.max(
+          0,
+          Math.min(100, (sec / trackDurationSec) * 100)
+        )}%`;
+      }
+      paintReadoutDom(sec);
+      void api.seekTrackPreview(detail.track.id, sec, activeStemsRef.current).catch((err) => {
+        onNotify(`Seek failed: ${String(err)}`);
+      });
+    };
+
+    // Render 4-stem waveform (cached to offscreen bitmap!) + sections + beatgrid + selected loop highlight
+    useEffect(() => {
+      const canvas = canvasRef.current;
+      if (!canvas || !detail || !waveforms) return;
+      const ctx = canvas.getContext("2d");
+      if (!ctx) return;
+
+      const dpr = window.devicePixelRatio || 1;
+      const width = canvas.clientWidth || canvasWidth || 1000;
+      const height = CANVAS_HEIGHT;
+      const pxW = Math.round(width * dpr);
+      const pxH = Math.round(height * dpr);
+
+      if (canvas.width !== pxW || canvas.height !== pxH) {
+        canvas.width = pxW;
+        canvas.height = pxH;
+      }
+
+      const dur = trackDurationSec;
+      const vStart = clampedViewStartSec;
+      const vDur = visibleDurationSec;
+      const vEnd = vStart + vDur;
+
+      // Build or reuse the cached offscreen static 4-stem waveform bitmap for the current viewport!
+      const activeStemSet = new Set<StemType>(activeStems);
+      let layer = staticLayerRef.current;
+      if (
+        !layer ||
+        layer.waveforms !== waveforms ||
+        layer.width !== width ||
+        layer.dpr !== dpr ||
+        layer.zoomLevel !== zoomLevel ||
+        layer.viewStartSec !== vStart ||
+        layer.trackDurationSec !== dur ||
+        layer.activeStemsKey !== activeStemsKey
+      ) {
+        const off = document.createElement("canvas");
+        off.width = pxW;
+        off.height = pxH;
+        const octx = off.getContext("2d");
+        if (octx) {
+          octx.scale(dpr, dpr);
+          octx.fillStyle = "#080c13";
+          octx.fillRect(0, 0, width, height);
+
+          const laneH = (height - CANVAS_HEADER_H) / 4;
+          const stemArrays: [StemType, number[]][] = [
+            ["drums", waveforms.drums],
+            ["bass", waveforms.bass],
+            ["melody", waveforms.melody],
+            ["vocals", waveforms.vocals],
+          ];
+          stemArrays.forEach(([stem, peaks], laneIdx) => {
+            const yTop = Math.round(CANVAS_HEADER_H + laneIdx * laneH);
+            const yMid = yTop + laneH / 2;
+            const meta = STEM_META[stem];
+            const isStemActive = activeStemSet.has(stem);
+
+            if (!isStemActive) {
+              octx.fillStyle = "rgba(3, 6, 11, 0.48)";
+              octx.fillRect(0, yTop, width, laneH);
+            }
+
+            octx.strokeStyle = "#162033";
+            octx.lineWidth = 1;
+            octx.beginPath();
+            octx.moveTo(0, yTop + 0.5);
+            octx.lineTo(width, yTop + 0.5);
+            octx.stroke();
+
+            octx.save();
+            octx.globalAlpha = isStemActive ? 1.0 : 0.22;
+            octx.fillStyle = meta.color;
+            const n = peaks.length;
+            if (n > 0 && dur > 0) {
+              const startBinF = (vStart / dur) * n;
+              const endBinF = (vEnd / dur) * n;
+              const visibleBins = Math.max(0.0001, endBinF - startBinF);
+              octx.beginPath();
+              if (visibleBins > width) {
+                const cols = Math.ceil(width);
+                for (let px = 0; px < cols; px++) {
+                  const b0 = Math.max(0, Math.floor(startBinF + (px / width) * visibleBins));
+                  const b1 = Math.min(
+                    n,
+                    Math.max(b0 + 1, Math.ceil(startBinF + ((px + 1) / width) * visibleBins))
+                  );
+                  let mx = 0;
+                  for (let b = b0; b < b1; b++) {
+                    if (peaks[b] > mx) mx = peaks[b];
+                  }
+                  const amp = mx * (laneH * 0.44);
+                  octx.rect(px, yMid - amp, 1, Math.max(1, amp * 2));
+                }
+              } else {
+                const firstBin = Math.max(0, Math.floor(startBinF));
+                const lastBin = Math.min(n - 1, Math.ceil(endBinF));
+                const binPxW = width / visibleBins;
+                const barW = Math.max(1, binPxW);
+                for (let i = firstBin; i <= lastBin; i++) {
+                  const x = (i - startBinF) * binPxW;
+                  const amp = peaks[i] * (laneH * 0.44);
+                  octx.rect(x, yMid - amp, barW, Math.max(1, amp * 2));
+                }
+              }
+              octx.fill();
+            }
+            octx.restore();
+          });
+        }
+        layer = {
+          canvas: off,
+          waveforms,
+          width,
+          dpr,
+          zoomLevel,
+          viewStartSec: vStart,
+          trackDurationSec: dur,
+          activeStemsKey,
+        };
+        staticLayerRef.current = layer;
+      }
+
+      // 1. Blit cached 4-stem waveform layer (instant GPU copy!)
+      ctx.setTransform(1, 0, 0, 1, 0, 0);
+      ctx.drawImage(layer.canvas, 0, 0);
+      ctx.scale(dpr, dpr);
+
+      const offsetSec = gridOffsetMs / 1000;
+      const secToX = (s: number) => ((s - vStart) / vDur) * width;
+
+      // 2. Phrase sections bar along top
+      for (const sec of detail.sections) {
+        const sSec = sec.start_sec || detail.beat_times[sec.start_beat] || 0;
+        const eSec = sec.end_sec || detail.beat_times[sec.end_beat] || dur;
+        if (eSec <= vStart || sSec >= vEnd) continue;
+        const rawX0 = secToX(sSec);
+        const rawX1 = secToX(eSec);
+        const drawX0 = Math.max(0, Math.round(rawX0));
+        const drawX1 = Math.min(width, Math.round(rawX1));
+        const segW = Math.max(1, drawX1 - drawX0 - (rawX1 < width ? 1 : 0));
+        ctx.fillStyle = SECTION_COLORS[sec.label.toLowerCase()] ?? "#334155";
+        ctx.fillRect(drawX0, 0, segW, CANVAS_HEADER_H - 2);
+        if (segW >= 20) {
+          ctx.save();
+          ctx.beginPath();
+          ctx.rect(drawX0, 0, segW, CANVAS_HEADER_H - 2);
+          ctx.clip();
+          ctx.fillStyle = "#fff";
+          ctx.font = "600 11px -apple-system, 'SF Pro Text', sans-serif";
+          ctx.fillText(sec.label.toUpperCase(), drawX0 + 5, 15);
+          ctx.restore();
+        }
+      }
+
+      // 3. Highlight currently selected loop window per active stem lane (using live snapped edges during resize drag)
+      if (selectedLoop && detail.beat_times.length > 0) {
+        const activeDrag =
+          edgeDrag && edgeDrag.loopId === selectedLoop.id ? edgeDrag : null;
+        const startBeat = activeDrag ? activeDrag.startBeat : selectedLoop.start_beat;
+        const endBeat = activeDrag ? activeDrag.endBeat : selectedLoop.end_beat;
+        const sSec = Math.max(
+          0,
+          (detail.beat_times[startBeat] ?? 0) + offsetSec - selectedLoop.pickup_ms / 1000
+        );
+        const eSec = Math.min(
+          dur,
+          (detail.beat_times[endBeat] ?? dur) + offsetSec
+        );
+        if (eSec > vStart && sSec < vEnd) {
+          const x0 = secToX(sSec);
+          const x1 = secToX(eSec);
+          const clipX0 = Math.max(0, x0);
+          const clipX1 = Math.min(width, x1);
+          const rectW = Math.max(2, clipX1 - clipX0);
+          const laneH = (height - CANVAS_HEADER_H) / 4;
+
+          // Subtle full-height vertical boundary guides so beat alignment stays clear across all 4 lanes
+          ctx.save();
+          ctx.strokeStyle = "rgba(226, 232, 240, 0.25)";
+          ctx.lineWidth = 1;
+          ctx.setLineDash([3, 3]);
+          ctx.beginPath();
+          if (x0 >= 0 && x0 <= width) {
+            ctx.moveTo(x0, CANVAS_HEADER_H);
+            ctx.lineTo(x0, height);
+          }
+          if (x1 >= 0 && x1 <= width) {
+            ctx.moveTo(x1, CANVAS_HEADER_H);
+            ctx.lineTo(x1, height);
+          }
+          ctx.stroke();
+          ctx.restore();
+
+          // Highlight ONLY checked/active stem lanes with each stem's own accent color
+          STEM_TYPES.forEach((stem, laneIdx) => {
+            if (!activeStemSet.has(stem)) return;
+            const yTop = Math.round(CANVAS_HEADER_H + laneIdx * laneH);
+            const yBot = Math.round(CANVAS_HEADER_H + (laneIdx + 1) * laneH);
+            const meta = STEM_META[stem];
+            ctx.fillStyle = meta.bg;
+            ctx.fillRect(clipX0, yTop, rectW, yBot - yTop);
+
+            ctx.strokeStyle = meta.color;
+            ctx.lineWidth = activeDrag ? 2 : 1.5;
+            ctx.beginPath();
+            ctx.moveTo(clipX0, yTop + 0.75);
+            ctx.lineTo(clipX1, yTop + 0.75);
+            ctx.moveTo(clipX0, yBot - 0.75);
+            ctx.lineTo(clipX1, yBot - 0.75);
+            if (x0 >= 0 && x0 <= width) {
+              ctx.moveTo(x0, yTop);
+              ctx.lineTo(x0, yBot);
+            }
+            if (x1 >= 0 && x1 <= width) {
+              ctx.moveTo(x1, yTop);
+              ctx.lineTo(x1, yBot);
+            }
+            ctx.stroke();
+          });
+
+          if (activeDrag) {
+            const activeX = activeDrag.edge === "start" ? x0 : x1;
+            if (activeX >= 0 && activeX <= width) {
+              ctx.save();
+              ctx.strokeStyle = "#ffffff";
+              ctx.lineWidth = 2;
+              ctx.beginPath();
+              ctx.moveTo(activeX, CANVAS_HEADER_H);
+              ctx.lineTo(activeX, height);
+              ctx.stroke();
+              ctx.restore();
+            }
+          }
+        }
+      }
+
+      // 4. Draw dynamic beatgrid markers in two batched paths (downbeats vs regular beats)
+      const dbSet = new Set(detail.downbeat_indices);
+
+      ctx.strokeStyle = "rgba(148, 163, 184, 0.16)";
+      ctx.lineWidth = 0.7;
+      ctx.beginPath();
+      for (let idx = 0; idx < detail.beat_times.length; idx++) {
+        if (dbSet.has(idx)) continue;
+        const t = detail.beat_times[idx] + offsetSec;
+        if (t < vStart || t > vEnd) continue;
+        const x = secToX(t);
+        ctx.moveTo(x, CANVAS_HEADER_H);
+        ctx.lineTo(x, height);
+      }
+      ctx.stroke();
+
+      ctx.strokeStyle = "rgba(251, 191, 36, 0.55)";
+      ctx.lineWidth = 1.2;
+      ctx.beginPath();
+      for (let idx = 0; idx < detail.beat_times.length; idx++) {
+        if (!dbSet.has(idx)) continue;
+        const t = detail.beat_times[idx] + offsetSec;
+        if (t < vStart || t > vEnd) continue;
+        const x = secToX(t);
+        ctx.moveTo(x, CANVAS_HEADER_H);
+        ctx.lineTo(x, height);
+      }
+      ctx.stroke();
+    }, [
+      detail,
+      waveforms,
+      selectedLoop,
+      edgeDrag,
+      gridOffsetMs,
+      canvasWidth,
+      trackDurationSec,
+      zoomLevel,
+      clampedViewStartSec,
+      visibleDurationSec,
+      activeStems,
+      activeStemsKey,
+    ]);
+
+    // Helper: optimistically mutate cached & local TrackDetailDto (NEVER clears waveforms!)
+    const mutateDetail = useCallback((updater: (prev: TrackDetailDto) => TrackDetailDto) => {
+      setDetail((prev) => {
+        if (!prev) return prev;
+        const next = updater(prev);
+        cacheSetBounded(detailCache, next.track.id, next);
+        return next;
+      });
+    }, []);
+
+    const handleSaveBeatgridNudge = async () => {
+      if (!detail) return;
+      const offset = gridOffsetMs;
+      const shift = offset / 1000;
+      const updatedBeats = detail.beat_times.map((t) =>
+        Math.max(0, Number((t + shift).toFixed(5)))
+      );
+      setGridOffsetMs(0);
+      mutateDetail((prev) => ({ ...prev, beat_times: updatedBeats }));
+      try {
+        await api.updateBeatgrid(detail.track.id, updatedBeats, detail.downbeat_indices);
+        onNotify(`Saved nudged dynamic beatgrid (${shift >= 0 ? "+" : ""}${offset}ms)`);
+      } catch (e) {
+        onNotify(`Failed to save beatgrid: ${String(e)}`);
+        void refreshDetailOnly(detail.track.id);
+      }
+    };
+
+    const handleSyncDjayGrid = async () => {
+      if (!detail) return;
+      setSyncingDjay(true);
+      try {
+        const summary = await api.importDjayBeatgrids(detail.track.id, true);
+        if (!summary.djay_metadata_found) {
+          onNotify("djay Pro Metadata folder not found on this Mac");
+        } else if (summary.updated > 0) {
+          const item = summary.details[0];
+          setGridOffsetMs(0);
+          await refreshDetailOnly(detail.track.id);
+          onRefreshLibrary();
+          const editsNote = item?.had_manual_edits ? " + manual edits" : "";
+          onNotify(
+            `Synced djay Pro beatgrid for "${detail.track.title}" (${item?.avg_bpm?.toFixed(1) ?? "?"} BPM${editsNote})`
+          );
+        } else {
+          onNotify(`No matching track found in djay Pro for "${detail.track.title}"`);
+        }
+      } catch (e) {
+        onNotify(`djay sync failed: ${String(e)}`);
+      } finally {
+        setSyncingDjay(false);
+      }
+    };
+
+    const handleAiReselectLoops = async () => {
+      if (!detail || reselectingAi) return;
+      setReselectingAi(true);
+      onNotify(`Asking OpenRouter AI to select the best loops for "${detail.track.title}"…`);
+      try {
+        const res = await api.reselectTrackLoops(detail.track.id, {
+          useAi: true,
+          replacePinned: false,
+        });
+        await refreshDetailOnly(detail.track.id);
+        onRefreshLibrary();
+        const secPart =
+          res.sections_updated > 0 ? ` · ${res.sections_updated} sections` : "";
+        onNotify(
+          `AI selected ${res.loop_count} loops for "${detail.track.title}" (${res.backend.replace("openrouter:", "")}${secPart})`
+        );
+      } catch (e) {
+        onNotify(`AI loop selection failed: ${String(e)}`);
+      } finally {
+        setReselectingAi(false);
+      }
+    };
+
+    const handleUpdateSelectedLoop = useCallback(
+      async (patch: Partial<LoopDto>, options?: { playFromStart?: boolean }) => {
+        if (!selectedLoop || !detail) return;
+        const targetId = selectedLoop.id;
+        const nextStartBeat = patch.start_beat ?? selectedLoop.start_beat;
+        const nextPickupMs = patch.pickup_ms ?? selectedLoop.pickup_ms;
+        const newStartSec = Math.max(
+          0,
+          Math.min(
+            trackDurationSec,
+            (detail.beat_times[nextStartBeat] ?? 0) - nextPickupMs / 1000
+          )
+        );
+
+        const shouldPlayFromStart = Boolean(options?.playFromStart);
+        if (shouldPlayFromStart) {
+          const now = performance.now();
+          seekGuardUntilRef.current = now + 200;
+          loopSeekGuardUntilRef.current = now + 250;
+          liveMeters.setTrackPlayheadPosition(newStartSec);
+          liveMeters.setCuePlayheadPosition(newStartSec);
+          setLocalPlayheadSec(newStartSec);
+          trackAnchorRef.current = { sec: newStartSec, atMs: now };
+          loopAnchorRef.current = { sec: newStartSec, atMs: now };
+          lastTrackSecRef.current = newStartSec;
+          lastLoopSecRef.current = newStartSec;
+          positionPlayheadEl(trackPlayheadRef.current, newStartSec);
+          positionPlayheadEl(loopPlayheadRef.current, newStartSec);
+          if (minimapPlayheadRef.current) {
+            minimapPlayheadRef.current.style.left = `${Math.max(
+              0,
+              Math.min(100, (newStartSec / trackDurationSec) * 100)
+            )}%`;
+          }
+          paintReadoutDom(newStartSec);
+          if (isTrackLoadedForActive) {
+            void api
+              .seekTrackPreview(detail.track.id, newStartSec, activeStemsRef.current)
+              .catch(() => {});
+          }
+        }
+
+        // Optimistic UI update — instant feedback, ZERO waveform reload!
+        mutateDetail((prev) => ({
+          ...prev,
+          loops: prev.loops.map((lp) => (lp.id === targetId ? { ...lp, ...patch } : lp)),
+        }));
+        try {
+          await api.updateLoop({
+            id: targetId,
+            label: patch.label,
+            start_beat: patch.start_beat,
+            end_beat: patch.end_beat,
+            bar_count: patch.bar_count,
+            pickup_ms: patch.pickup_ms,
+            warp_mode: patch.warp_mode as WarpMode | undefined,
+            is_pinned: patch.is_pinned,
+            lyrics_text: patch.lyrics_text ?? undefined,
+            active_stems: patch.active_stems,
+          });
+          const affectsAudio =
+            patch.start_beat !== undefined ||
+            patch.end_beat !== undefined ||
+            patch.bar_count !== undefined ||
+            patch.pickup_ms !== undefined ||
+            patch.warp_mode !== undefined;
+          if (shouldPlayFromStart || (affectsAudio && cuePreviewLoopId === targetId)) {
+            void startAudition(targetId, newStartSec);
+          }
+        } catch (e) {
+          onNotify(`Failed to update loop: ${String(e)}`);
+          void refreshDetailOnly(detail.track.id);
+        }
+      },
+      [
+        selectedLoop,
+        detail,
+        trackDurationSec,
+        isTrackLoadedForActive,
+        paintReadoutDom,
+        positionPlayheadEl,
+        mutateDetail,
+        cuePreviewLoopId,
+        startAudition,
+        onNotify,
+        refreshDetailOnly,
+      ]
+    );
+
+    const handleSelectZoomPreset = useCallback(
+      (presetZoom: number) => {
+        if (presetZoom <= 1.005) {
+          setViewport(1, 0);
+          return;
+        }
+        if (zoomLevelRef.current > 1.005) {
+          zoomAroundFraction(presetZoom, 0.5);
+          return;
+        }
+        // When zooming in from 1x (Fit), anchor on the active playback/selected loop so the user stays in context
+        if (isTrackPlaying) {
+          zoomAroundFraction(presetZoom, 0.5, lastTrackSecRef.current);
+          return;
+        }
+        const focusLoop = activeAuditionLoop ?? selectedLoop;
+        if (focusLoop && detail && detail.beat_times.length > 0) {
+          const offsetSec = gridOffsetMs / 1000;
+          const sSec = Math.max(
+            0,
+            (detail.beat_times[focusLoop.start_beat] ?? 0) + offsetSec - focusLoop.pickup_ms / 1000
+          );
+          const eSec = Math.min(
+            trackDurationSec,
+            (detail.beat_times[focusLoop.end_beat] ?? trackDurationSec) + offsetSec
+          );
+          zoomAroundFraction(presetZoom, 0.5, (sSec + eSec) * 0.5);
+          return;
+        }
+        if (lastTrackSecRef.current > 0.1) {
+          zoomAroundFraction(presetZoom, 0.5, lastTrackSecRef.current);
+          return;
+        }
+        zoomAroundFraction(presetZoom, 0, 0);
+      },
+      [
+        setViewport,
+        zoomAroundFraction,
+        isTrackPlaying,
+        activeAuditionLoop,
+        selectedLoop,
+        detail,
+        gridOffsetMs,
+        trackDurationSec,
+      ]
+    );
+
+    const handleMinimapPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+      if (e.button !== 0 || zoomLevel <= 1.005) return;
+      const track = minimapTrackRef.current;
+      if (!track) return;
+      e.preventDefault();
+      e.stopPropagation();
+      e.currentTarget.setPointerCapture(e.pointerId);
+      const rect = track.getBoundingClientRect();
+      if (rect.width <= 0) return;
+      const clickSec = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width)) * trackDurationSec;
+      const vStart = viewStartRef.current;
+      const vDur = trackDurationSec / zoomLevelRef.current;
+      if (clickSec >= vStart && clickSec <= vStart + vDur) {
+        minimapDragRef.current = { offsetSec: clickSec - vStart };
+      } else {
+        const nextStart = clickSec - vDur * 0.5;
+        setViewport(zoomLevelRef.current, nextStart);
+        minimapDragRef.current = { offsetSec: vDur * 0.5 };
+      }
+    };
+
+    const handleMinimapPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+      const drag = minimapDragRef.current;
+      const track = minimapTrackRef.current;
+      if (!drag || !track) return;
+      const rect = track.getBoundingClientRect();
+      if (rect.width <= 0) return;
+      const pointerSec =
+        Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width)) * trackDurationSec;
+      setViewport(zoomLevelRef.current, pointerSec - drag.offsetSec);
+    };
+
+    const handleMinimapPointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
+      if (!minimapDragRef.current) return;
+      if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+        e.currentTarget.releasePointerCapture(e.pointerId);
+      }
+      minimapDragRef.current = null;
+    };
+
+    // Geometry for draggable left/right loop resize handles (snapped to beats)
+    const selectionGeometry = useMemo(() => {
+      if (!selectedLoop || !detail || !waveforms || detail.beat_times.length < 2) {
+        return null;
+      }
+      const activeDrag =
+        edgeDrag && edgeDrag.loopId === selectedLoop.id ? edgeDrag : null;
+      const startBeat = activeDrag ? activeDrag.startBeat : selectedLoop.start_beat;
+      const endBeat = activeDrag ? activeDrag.endBeat : selectedLoop.end_beat;
+      const offsetSec = gridOffsetMs / 1000;
+      const pickupSec = selectedLoop.pickup_ms / 1000;
+      const sSec = Math.max(
+        0,
+        Math.min(trackDurationSec, (detail.beat_times[startBeat] ?? 0) + offsetSec - pickupSec)
+      );
+      const eSec = Math.max(
+        sSec,
+        Math.min(trackDurationSec, (detail.beat_times[endBeat] ?? trackDurationSec) + offsetSec)
+      );
+      const leftPx = ((sSec - clampedViewStartSec) / visibleDurationSec) * canvasWidth;
+      const rightPx = ((eSec - clampedViewStartSec) / visibleDurationSec) * canvasWidth;
+      const widthPx = Math.max(2, rightPx - leftPx);
+      const innerReach = Math.min(6, Math.floor(widthPx / 2));
+      const outerReach = 10;
+
+      const showLeftHandle =
+        activeDrag?.edge === "start" || (leftPx >= -outerReach && leftPx <= canvasWidth + outerReach);
+      const showRightHandle =
+        activeDrag?.edge === "end" || (rightPx >= -outerReach && rightPx <= canvasWidth + outerReach);
+
+      const leftHitStart = Math.max(0, Math.min(canvasWidth - 8, leftPx - outerReach));
+      const leftHitEnd = Math.min(canvasWidth, Math.max(leftHitStart + 8, leftPx + innerReach));
+      const leftHandleW = Math.max(8, leftHitEnd - leftHitStart);
+
+      const rightHitEnd = Math.max(8, Math.min(canvasWidth, rightPx + outerReach));
+      const rightHitStart = Math.max(
+        showLeftHandle ? leftHitEnd : 0,
+        Math.min(rightPx - innerReach, rightHitEnd - 8)
+      );
+      const rightHandleW = Math.max(8, rightHitEnd - rightHitStart);
+
+      return {
+        startBeat,
+        endBeat,
+        beatSpan: Math.max(1, endBeat - startBeat),
+        sSec,
+        eSec,
+        leftPx,
+        rightPx,
+        showLeftHandle,
+        showRightHandle,
+        leftHitStart,
+        leftHandleW,
+        leftVisualOffset: Math.max(0, Math.min(leftHandleW, leftPx - leftHitStart)),
+        rightHitStart,
+        rightHandleW,
+        rightVisualOffset: Math.max(0, Math.min(rightHandleW, rightPx - rightHitStart)),
+        activeEdge: activeDrag?.edge ?? null,
+      };
+    }, [
+      selectedLoop,
+      detail,
+      waveforms,
+      edgeDrag,
+      gridOffsetMs,
+      trackDurationSec,
+      canvasWidth,
+      clampedViewStartSec,
+      visibleDurationSec,
+    ]);
+
+    const handleEdgePointerDown = (
+      edge: "start" | "end",
+      e: React.PointerEvent<HTMLDivElement>
+    ) => {
+      if (!detail || !waveforms || !selectedLoop || detail.beat_times.length < 2 || e.button !== 0) {
+        return;
+      }
+      e.stopPropagation();
+      e.preventDefault();
+      e.currentTarget.setPointerCapture(e.pointerId);
+      paintHoverDom(null);
+      const nextDrag: LoopEdgeDragState = {
+        loopId: selectedLoop.id,
+        edge,
+        origStartBeat: selectedLoop.start_beat,
+        origEndBeat: selectedLoop.end_beat,
+        startBeat: selectedLoop.start_beat,
+        endBeat: selectedLoop.end_beat,
+      };
+      edgeDragRef.current = nextDrag;
+      setEdgeDrag(nextDrag);
+    };
+
+    const handleEdgePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+      e.stopPropagation();
+      paintHoverDom(null);
+      const drag = edgeDragRef.current;
+      if (!drag || !detail || !selectedLoop || drag.loopId !== selectedLoop.id) return;
+      if (zoomLevelRef.current > 1.005 && waveformWrapRef.current) {
+        const rect = waveformWrapRef.current.getBoundingClientRect();
+        if (rect.width > 0) {
+          const visDur = trackDurationRef.current / zoomLevelRef.current;
+          if (e.clientX < rect.left + 8) {
+            setViewport(zoomLevelRef.current, viewStartRef.current - visDur * 0.04);
+          } else if (e.clientX > rect.right - 8) {
+            setViewport(zoomLevelRef.current, viewStartRef.current + visDur * 0.04);
+          }
+        }
+      }
+      const sec = clientXToSec(e.clientX);
+      const offsetSec = gridOffsetMs / 1000;
+      const pickupSec = drag.edge === "start" ? selectedLoop.pickup_ms / 1000 : 0;
+      const snapped = findNearestBeatIndex(detail.beat_times, sec + pickupSec, offsetSec);
+
+      let nextStart = drag.startBeat;
+      let nextEnd = drag.endBeat;
+      if (drag.edge === "start") {
+        nextStart = Math.max(0, Math.min(snapped, drag.endBeat - 1));
+      } else {
+        nextEnd = Math.min(detail.beat_times.length - 1, Math.max(snapped, drag.startBeat + 1));
+      }
+
+      if (nextStart !== drag.startBeat || nextEnd !== drag.endBeat) {
+        const updated: LoopEdgeDragState = {
+          ...drag,
+          startBeat: nextStart,
+          endBeat: nextEnd,
+        };
+        edgeDragRef.current = updated;
+        setEdgeDrag(updated);
+      }
+    };
+
+    const finishEdgeDrag = (e: React.PointerEvent<HTMLDivElement>, commit: boolean) => {
+      e.stopPropagation();
+      const drag = edgeDragRef.current;
+      if (!drag) return;
+      if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+        e.currentTarget.releasePointerCapture(e.pointerId);
+      }
+      edgeDragRef.current = null;
+      setEdgeDrag(null);
+
+      if (commit && (drag.startBeat !== drag.origStartBeat || drag.endBeat !== drag.origEndBeat)) {
+        const beatLen = Math.max(1, drag.endBeat - drag.startBeat);
+        const barCount = Math.max(1, Math.round(beatLen / 4));
+        void handleUpdateSelectedLoop(
+          {
+            start_beat: drag.startBeat,
+            end_beat: drag.endBeat,
+            bar_count: barCount,
+          },
+          { playFromStart: true }
+        );
+      }
+    };
+
+    const handleLabelInputChange = (val: string) => {
+      setLabelDraft(val);
+      if (!selectedLoop) return;
+      const targetId = selectedLoop.id;
+      mutateDetail((prev) => ({
+        ...prev,
+        loops: prev.loops.map((lp) => (lp.id === targetId ? { ...lp, label: val } : lp)),
+      }));
+      if (labelSaveTimerRef.current) clearTimeout(labelSaveTimerRef.current);
+      labelSaveTimerRef.current = setTimeout(() => {
+        void api.updateLoop({ id: targetId, label: val }).catch(() => {});
+      }, 250);
+    };
+
+    const flushLabelInput = () => {
+      if (labelSaveTimerRef.current) {
+        clearTimeout(labelSaveTimerRef.current);
+        labelSaveTimerRef.current = null;
+      }
+      if (!selectedLoop) return;
+      void api.updateLoop({ id: selectedLoop.id, label: labelDraft }).catch(() => {});
+    };
+
+    const applyActiveStems = useCallback(
+      (rawNext: StemType[]) => {
+        const primary = selectedLoop?.stem_type ?? rawNext[0] ?? "drums";
+        const canonical = canonicalizeActiveStems(primary, rawNext);
+        setActiveStems(canonical);
+
+        // Live 6ms click-free mute/unmute on whole-track playback
+        void api.setTrackPreviewStems(canonical).catch(() => {});
+
+        if (!selectedLoop || !detail) return;
+        const targetId = selectedLoop.id;
+        mutateDetail((prev) => ({
+          ...prev,
+          loops: prev.loops.map((lp) =>
+            lp.id === targetId ? { ...lp, active_stems: canonical } : lp
+          ),
+        }));
+
+        // Live 6ms click-free stem toggle if currently auditioning this loop!
+        if (cuePreviewLoopId === targetId) {
+          void api
+            .setCuePreviewStems(canonical)
+            .then((appliedLive) => {
+              if (!appliedLive) {
+                void startAudition(targetId);
+              }
+            })
+            .catch(() => {});
+        }
+
+        void api
+          .updateLoop({ id: targetId, active_stems: canonical })
+          .catch((e) => {
+            onNotify(`Failed to update loop stems: ${String(e)}`);
+            void refreshDetailOnly(detail.track.id);
+          });
+      },
+      [
+        selectedLoop,
+        detail,
+        mutateDetail,
+        cuePreviewLoopId,
+        startAudition,
+        onNotify,
+        refreshDetailOnly,
+      ]
+    );
+
+    const handleToggleStem = useCallback(
+      (stem: StemType, solo = false) => {
+        if (solo) {
+          applyActiveStems([stem]);
+          return;
+        }
+        const cur = activeStemsRef.current;
+        if (cur.includes(stem)) {
+          if (cur.length <= 1) {
+            onNotify("Keep at least one stem active");
+            return;
+          }
+          applyActiveStems(cur.filter((s) => s !== stem));
+        } else {
+          applyActiveStems([...cur, stem]);
+        }
+      },
+      [applyActiveStems, onNotify]
+    );
+
+    const handleActivateAllStems = useCallback(() => {
+      applyActiveStems([...STEM_TYPES]);
+    }, [applyActiveStems]);
+
+    const computeDefaultNewLoopBounds = useCallback(() => {
+      if (!detail) return { startBeat: 0, endBeat: 16, barCount: 4 };
+      const maxBeat = Math.max(1, detail.beat_times.length - 1);
+      const refSec = lastTrackSecRef.current;
+      let startBeat = detail.downbeat_indices[0] ?? 0;
+      if (refSec > 0.1 && detail.beat_times.length > 1) {
+        const nearest = findNearestBeatIndex(detail.beat_times, refSec, gridOffsetMs / 1000);
+        // Snap to nearest downbeat if within 1 beat, else use nearest beat
+        const nearDownbeat = detail.downbeat_indices.find((db) => Math.abs(db - nearest) <= 1);
+        startBeat = Math.min(Math.max(0, maxBeat - 1), nearDownbeat ?? nearest);
+      }
+      const endBeat = Math.min(maxBeat, Math.max(startBeat + 1, startBeat + 16));
+      const barCount = Math.max(1, Math.round((endBeat - startBeat) / 4));
+      return { startBeat, endBeat, barCount };
+    }, [detail, gridOffsetMs]);
+
+    const handleAddCustomLoop = async (stem: StemType, stemsOverride?: StemType[]) => {
+      if (!detail) return;
+      const { startBeat, endBeat, barCount } = computeDefaultNewLoopBounds();
+      const requestedStems =
+        stemsOverride ??
+        (activeStemsRef.current.length > 1 && activeStemsRef.current.includes(stem)
+          ? activeStemsRef.current
+          : [stem]);
+      const finalStems = canonicalizeActiveStems(stem, requestedStems);
+      const isMulti = isMultiStemSelection(stem, finalStems);
+      const label = isMulti
+        ? `${formatActiveStemsShort(finalStems)} · ${barCount}b`
+        : `Custom ${stem} · ${barCount}b`;
+      try {
+        const id = await api.createCustomLoop({
+          track_id: detail.track.id,
+          stem_type: stem,
+          label,
+          start_beat: startBeat,
+          end_beat: endBeat,
+          bar_count: barCount,
+          pickup_ms: 0,
+          lyrics_text: finalStems.includes("vocals") ? "Custom vocal chop" : null,
+          active_stems: finalStems,
+        });
+        setSelectedLoopId(id);
+        setActiveStems(finalStems);
+        // Fast SQLite metadata refresh ONLY — waveforms stay intact, ZERO decoding!
+        await refreshDetailOnly(detail.track.id);
+        onRefreshLibrary();
+        onNotify(
+          isMulti
+            ? `Added multi-stem loop (${formatActiveStemsShort(finalStems)}) in ${STEM_META[stem].label}`
+            : `Added custom pinned ${stem} loop`
+        );
+      } catch (e) {
+        onNotify(`Failed to add custom loop: ${String(e)}`);
+      }
+    };
+
+    const handleCreateLoopFromCheckedStems = async () => {
+      if (!detail) return;
+      const checked = activeStemsRef.current.length > 0 ? activeStemsRef.current : [...STEM_TYPES];
+      const countFor = (s: StemType) => detail.loops.filter((l) => l.stem_type === s).length;
+      const targetStem =
+        checked.find((s) => countFor(s) < 8) ??
+        STEM_TYPES.find((s) => countFor(s) < 8) ??
+        null;
+      if (!targetStem) {
+        onNotify("All 4 stem columns are full (8/8 slots). Delete a loop first.");
+        return;
+      }
+      await handleAddCustomLoop(targetStem, checked);
+    };
+
+    useEffect(() => {
+      return () => {
+        cleanupSlotDragRef.current?.();
+      };
+    }, [activeTrackId]);
+
+    const handleReorderSlots = useCallback(
+      async (stem: StemType, loops: LoopDto[], fromIdx: number, toIdx: number) => {
+        if (!detail) return;
+        if (fromIdx === toIdx || fromIdx < 0 || toIdx < 0 || fromIdx >= loops.length || toIdx >= loops.length) {
+          return;
+        }
+        const reordered = moveItem(loops, fromIdx, toIdx);
+        const orderMap = new Map(reordered.map((l, i) => [l.id, i]));
+        // Instant optimistic reorder — ZERO waveform reload!
+        mutateDetail((prev) => ({
+          ...prev,
+          loops: prev.loops.map((lp) => {
+            const newOrder = orderMap.get(lp.id);
+            return newOrder !== undefined ? { ...lp, slot_order: newOrder, is_pinned: true } : lp;
+          }),
+        }));
+        try {
+          await api.reorderLoops(
+            detail.track.id,
+            stem,
+            reordered.map((l) => l.id)
+          );
+        } catch (e) {
+          onNotify(`Failed to reorder loops: ${String(e)}`);
+          void refreshDetailOnly(detail.track.id);
+        }
+      },
+      [detail, mutateDetail, onNotify, refreshDetailOnly]
+    );
+
+    const handleStartSlotDrag = useCallback(
+      (
+        stem: StemType,
+        loops: LoopDto[],
+        fromIdx: number,
+        loopId: string,
+        e: React.PointerEvent<HTMLDivElement>
+      ) => {
+        if (e.button !== 0 || loops.length <= 1) return;
+        const targetEl = e.target as HTMLElement | null;
+        if (
+          targetEl?.closest(
+            'button, [role="menu"], [role="menuitem"], [data-slot="dropdown-menu-trigger"], [data-slot="dropdown-menu-content"]'
+          )
+        ) {
+          return;
+        }
+
+        cleanupSlotDragRef.current?.();
+
+        const cardEl = e.currentTarget;
+        const listEl = cardEl.closest<HTMLElement>("[data-slot-list]");
+        if (!listEl) return;
+
+        const cardRect = cardEl.getBoundingClientRect();
+        const listRect = listEl.getBoundingClientRect();
+        const itemEls = Array.from(listEl.querySelectorAll<HTMLElement>("[data-slot-card]"));
+        if (itemEls.length <= 1) return;
+
+        const initialMidYs = itemEls.map((el) => {
+          const r = el.getBoundingClientRect();
+          return r.top - listRect.top + r.height / 2;
+        });
+
+        const scrollEl = findScrollableAncestor(listEl);
+        const startX = e.clientX;
+        const startY = e.clientY;
+        const offsetY = e.clientY - cardRect.top;
+        const cardHeight = cardRect.height;
+        const cardWidth = cardRect.width;
+        const cardLeft = cardRect.left;
+
+        let activated = false;
+        let currentOverIdx = fromIdx;
+        let lastClientX = startX;
+        let lastClientY = startY;
+        let autoScrollRaf: number | null = null;
+
+        const computeOverIdx = (clientY: number) => {
+          const currentListTop = listEl.getBoundingClientRect().top;
+          const draggedCenterY = clientY - offsetY + cardHeight / 2 - currentListTop;
+          let nextIdx = 0;
+          for (let i = 0; i < initialMidYs.length - 1; i++) {
+            const boundary = (initialMidYs[i] + initialMidYs[i + 1]) / 2;
+            if (draggedCenterY >= boundary) {
+              nextIdx = i + 1;
+            }
+          }
+          return nextIdx;
+        };
+
+        const updateDragVisuals = (clientX: number, clientY: number) => {
+          const nextIdx = computeOverIdx(clientY);
+          currentOverIdx = nextIdx;
+          setSlotDrag({
+            stem,
+            loopId,
+            overIdx: nextIdx,
+            cardLeft,
+            startX,
+            pointerX: clientX,
+            pointerY: clientY,
+            offsetY,
+            width: cardWidth,
+          });
+        };
+
+        const stopAutoScroll = () => {
+          if (autoScrollRaf !== null) {
+            window.cancelAnimationFrame(autoScrollRaf);
+            autoScrollRaf = null;
+          }
+        };
+
+        const tickAutoScroll = () => {
+          if (!activated || !scrollEl) {
+            autoScrollRaf = null;
+            return;
+          }
+          const rect = scrollEl.getBoundingClientRect();
+          const edgeZone = 32;
+          let delta = 0;
+          if (lastClientY < rect.top + edgeZone) {
+            delta = -Math.ceil(((rect.top + edgeZone - lastClientY) / edgeZone) * 8);
+          } else if (lastClientY > rect.bottom - edgeZone) {
+            delta = Math.ceil(((lastClientY - (rect.bottom - edgeZone)) / edgeZone) * 8);
+          }
+          if (delta !== 0) {
+            const prevTop = scrollEl.scrollTop;
+            scrollEl.scrollTop += delta;
+            if (scrollEl.scrollTop !== prevTop) {
+              updateDragVisuals(lastClientX, lastClientY);
+            }
+            autoScrollRaf = window.requestAnimationFrame(tickAutoScroll);
+          } else {
+            autoScrollRaf = null;
+          }
+        };
+
+        const suppressNextClick = () => {
+          lastSlotDragEndAtRef.current = performance.now();
+          const blocker = (clickEvent: MouseEvent) => {
+            clickEvent.preventDefault();
+            clickEvent.stopPropagation();
+          };
+          window.addEventListener("click", blocker, true);
+          window.setTimeout(() => {
+            window.removeEventListener("click", blocker, true);
+          }, 150);
+        };
+
+        const cleanup = () => {
+          stopAutoScroll();
+          window.removeEventListener("pointermove", onMove);
+          window.removeEventListener("pointerup", onUp);
+          window.removeEventListener("pointercancel", onCancel);
+          window.removeEventListener("keydown", onKeyDown);
+          window.removeEventListener("blur", cancelDrag);
+          document.body.style.cursor = "";
+          document.body.style.userSelect = "";
+          cleanupSlotDragRef.current = null;
+        };
+
+        const cancelDrag = () => {
+          cleanup();
+          if (activated) {
+            suppressNextClick();
+            setSlotDrag(null);
+          }
+        };
+
+        const onKeyDown = (ev: KeyboardEvent) => {
+          if (ev.key === "Escape") {
+            ev.preventDefault();
+            cancelDrag();
+          }
+        };
+
+        const onMove = (ev: PointerEvent) => {
+          lastClientX = ev.clientX;
+          lastClientY = ev.clientY;
+          if (!activated) {
+            if (Math.hypot(ev.clientX - startX, ev.clientY - startY) < SLOT_DRAG_ACTIVATION_PX) {
+              return;
+            }
+            activated = true;
+            document.body.style.cursor = "grabbing";
+            document.body.style.userSelect = "none";
+          }
+          updateDragVisuals(ev.clientX, ev.clientY);
+          if (scrollEl && autoScrollRaf === null) {
+            const rect = scrollEl.getBoundingClientRect();
+            if (ev.clientY < rect.top + 32 || ev.clientY > rect.bottom - 32) {
+              autoScrollRaf = window.requestAnimationFrame(tickAutoScroll);
+            }
+          }
+        };
+
+        const onUp = (ev: PointerEvent) => {
+          cleanup();
+          if (!activated) return;
+
+          suppressNextClick();
+          const finalOverIdx = computeOverIdx(ev.clientY);
+          const targetIdx = Number.isInteger(finalOverIdx) ? finalOverIdx : currentOverIdx;
+          setSlotDrag(null);
+
+          if (targetIdx !== fromIdx) {
+            void handleReorderSlots(stem, loops, fromIdx, targetIdx);
+          }
+        };
+
+        const onCancel = () => {
+          cancelDrag();
+        };
+
+        cleanupSlotDragRef.current = cleanup;
+        window.addEventListener("pointermove", onMove);
+        window.addEventListener("pointerup", onUp);
+        window.addEventListener("pointercancel", onCancel);
+        window.addEventListener("keydown", onKeyDown);
+        window.addEventListener("blur", cancelDrag);
+      },
+      [handleReorderSlots]
+    );
+
+    const handleTogglePinLoop = async (targetLoop: LoopDto) => {
+      if (!detail) return;
+      const nextPinned = !targetLoop.is_pinned;
+      mutateDetail((prev) => ({
+        ...prev,
+        loops: prev.loops.map((lp) =>
+          lp.id === targetLoop.id ? { ...lp, is_pinned: nextPinned } : lp
+        ),
+      }));
+      try {
+        await api.updateLoop({ id: targetLoop.id, is_pinned: nextPinned });
+      } catch (e) {
+        onNotify(`Failed to update loop: ${String(e)}`);
+        void refreshDetailOnly(detail.track.id);
+      }
+    };
+
+    const handleDeleteLoop = async (targetLoop: LoopDto) => {
+      if (!detail) return;
+      const targetId = targetLoop.id;
+      if (cuePreviewLoopId === targetId || pendingAuditionId === targetId) {
+        void stopAudition();
+      }
+      // Instant optimistic removal + contiguous slot_order compaction — ZERO waveform reload!
+      if (selectedLoopId === targetId) {
+        setSelectedLoopId(null);
+      }
+      mutateDetail((prev) => {
+        const remainingSameStem = prev.loops
+          .filter((lp) => lp.id !== targetId && lp.stem_type === targetLoop.stem_type)
+          .sort((a, b) => a.slot_order - b.slot_order);
+        const slotMap = new Map(remainingSameStem.map((lp, i) => [lp.id, i]));
+        return {
+          ...prev,
+          loops: prev.loops
+            .filter((lp) => lp.id !== targetId)
+            .map((lp) => {
+              const nextOrder = slotMap.get(lp.id);
+              return nextOrder !== undefined ? { ...lp, slot_order: nextOrder } : lp;
+            }),
+        };
+      });
+      try {
+        await api.deleteLoop(targetId);
+        onRefreshLibrary();
+      } catch (e) {
+        onNotify(`Failed to delete loop: ${String(e)}`);
+        void refreshDetailOnly(detail.track.id);
+      }
+    };
+
+    const handleDeleteSelectedLoop = async () => {
+      if (!selectedLoop) return;
+      await handleDeleteLoop(selectedLoop);
+    };
+
+    if (tracks.length === 0) {
+      return (
+        <Card className="flex flex-1 items-center justify-center border border-border">
+          <p className="text-xs text-muted-foreground">
+            No tracks in library yet. Open the <strong className="text-foreground">Library</strong>{" "}
+            tab to analyze audio or generate demo tracks.
+          </p>
+        </Card>
+      );
+    }
+
+    const formatTrackMeta = (t: TrackDto) => {
+      const bucket = getTrackAnalysisBucket(t);
+      if (bucket === "ready") {
+        return `${t.avg_bpm?.toFixed(1) ?? "?"} BPM · ${t.camelot_key ?? "?"}`;
+      }
+      return bucket === "error" ? "ANALYSIS FAILED" : "ANALYZING…";
+    };
+
+    const renderTrackStatusDot = (t: TrackDto) => {
+      const bucket = getTrackAnalysisBucket(t);
+      return (
+        <span
+          aria-hidden="true"
+          className={cn(
+            "inline-block size-1.5 shrink-0 rounded-full",
+            bucket === "ready"
+              ? "bg-emerald-400"
+              : bucket === "analyzing"
+                ? "bg-amber-400"
+                : "bg-destructive/80"
+          )}
+        />
+      );
+    };
+
+    const showToBeAnalyzedInSelect = !analyzedOnly && toBeAnalyzedTracks.length > 0;
+
+    const isAuditioning = selectedLoop ? cuePreviewLoopId === selectedLoop.id : false;
+    const isAuditionLoading = selectedLoop
+      ? pendingAuditionId === selectedLoop.id && !isAuditioning
+      : false;
+
+    const initialPlayheadSnap = liveMeters.getPlayheadSnapshot();
+    const displayTrackPosSec =
+      scrubSec ??
+      (isTrackLoadedForActive ? initialPlayheadSnap.track_preview_position_sec : localPlayheadSec);
+
+    return (
+      <div className="flex min-h-0 flex-1 flex-col gap-2.5">
+        {/* Top Toolbar: Track Selector + Dynamic Beatgrid Nudge */}
+        <div className="audio-body flex flex-wrap items-center gap-2 rounded-xl border border-border px-3 py-2">
+          <span className="audio-print font-bold">PREP TRACK</span>
+          <Select
+            value={activeTrackId ?? ""}
+            onValueChange={(val) => {
+              if (val) onSelectTrack(val);
+            }}
+          >
+            <SelectTrigger size="sm" className="h-7 min-w-[260px] max-w-[420px] bg-background/80 text-xs">
+              <SelectValue>
+                {activeTrackSummary ? (
+                  <span className="flex min-w-0 items-center gap-1.5">
+                    {renderTrackStatusDot(activeTrackSummary)}
+                    <span className="truncate">{activeTrackSummary.title}</span>
+                    <span className="shrink-0 font-mono text-[10px] text-muted-foreground">
+                      — {formatTrackMeta(activeTrackSummary)}
+                    </span>
+                  </span>
+                ) : (
+                  "Select track..."
+                )}
+              </SelectValue>
+            </SelectTrigger>
+            <SelectContent
+              align="start"
+              alignItemWithTrigger={false}
+              className="w-auto min-w-[340px] max-w-[480px]"
+            >
+              {analyzedTracks.length > 0 ? (
+                <SelectGroup>
+                  <SelectLabel className="flex items-center gap-1.5 font-mono text-[10px] font-semibold tracking-wider text-emerald-400 uppercase">
+                    <span className="inline-block size-1.5 rounded-full bg-emerald-400" />
+                    Analyzed ({analyzedTracks.length})
+                  </SelectLabel>
+                  {analyzedTracks.map((t) => (
+                    <SelectItem key={t.id} value={t.id} className="text-xs">
+                      <span className="flex min-w-0 flex-1 items-center justify-between gap-3">
+                        <span className="flex min-w-0 items-center gap-1.5">
+                          {renderTrackStatusDot(t)}
+                          <span className="truncate font-medium text-foreground">{t.title}</span>
+                        </span>
+                        <span className="shrink-0 font-mono text-[10px] text-muted-foreground">
+                          {formatTrackMeta(t)}
+                        </span>
+                      </span>
+                    </SelectItem>
+                  ))}
+                </SelectGroup>
+              ) : (
+                <div className="px-2 py-1.5 text-xs text-muted-foreground">
+                  No analyzed tracks yet
+                </div>
+              )}
+
+              {showToBeAnalyzedInSelect && (
+                <>
+                  {analyzedTracks.length > 0 && <SelectSeparator />}
+                  <SelectGroup>
+                    <SelectLabel className="flex items-center gap-1.5 font-mono text-[10px] font-semibold tracking-wider text-muted-foreground uppercase">
+                      <span className="inline-block size-1.5 rounded-full bg-amber-400/80" />
+                      To Be Analyzed ({toBeAnalyzedTracks.length})
+                    </SelectLabel>
+                    {toBeAnalyzedTracks.map((t) => {
+                      const bucket = getTrackAnalysisBucket(t);
+                      return (
+                        <SelectItem key={t.id} value={t.id} className="text-xs text-muted-foreground">
+                          <span className="flex min-w-0 flex-1 items-center justify-between gap-3">
+                            <span className="flex min-w-0 items-center gap-1.5">
+                              {renderTrackStatusDot(t)}
+                              <span className="truncate">{t.title}</span>
+                            </span>
+                            <span
+                              className={cn(
+                                "shrink-0 font-mono text-[10px]",
+                                bucket === "analyzing" ? "text-amber-300" : "text-destructive/80"
+                              )}
+                            >
+                              {formatTrackMeta(t)}
+                            </span>
+                          </span>
+                        </SelectItem>
+                      );
+                    })}
+                  </SelectGroup>
+                </>
+              )}
+            </SelectContent>
+          </Select>
+
+          {toBeAnalyzedTracks.length > 0 && (
+            <Toggle
+              size="sm"
+              variant="outline"
+              pressed={analyzedOnly}
+              onPressedChange={(pressed) => {
+                setAnalyzedOnly(pressed);
+                if (
+                  pressed &&
+                  activeTrackSummary &&
+                  !isTrackAnalyzed(activeTrackSummary) &&
+                  analyzedTracks[0]
+                ) {
+                  onSelectTrack(analyzedTracks[0].id);
+                }
+              }}
+              className="h-7 gap-1.5 px-2 font-mono text-[10px] data-pressed:border-emerald-500/60 data-pressed:bg-emerald-500/15 data-pressed:text-emerald-200"
+              title="Show only analyzed tracks in the track selector"
+            >
+              <span
+                className={cn(
+                  "inline-block size-1.5 rounded-full",
+                  analyzedOnly ? "bg-emerald-400" : "bg-muted-foreground/60"
+                )}
+              />
+              Analyzed Only ({analyzedTracks.length}/{tracks.length})
+            </Toggle>
+          )}
+
+          {detail && (
+            <div className="flex items-center gap-1.5 pl-1">
+              <ParameterField
+                label="Grid Nudge"
+                shortLabel="GRID"
+                unit="ms"
+                size="sm"
+                min={-500}
+                max={500}
+                step={2}
+                largeStep={10}
+                precision={0}
+                value={gridOffsetMs}
+                onValueChange={setGridOffsetMs}
+                className="w-36 bg-background/80"
+              />
+              {[-10, -2, 2, 10].map((d) => (
+                <Button
+                  key={d}
+                  size="xs"
+                  variant="outline"
+                  className="font-mono text-[11px]"
+                  onClick={() => setGridOffsetMs((v) => v + d)}
+                >
+                  {d > 0 ? `+${d}` : d}
+                </Button>
+              ))}
+              {gridOffsetMs !== 0 && (
+                <Button size="xs" onClick={handleSaveBeatgridNudge} className="gap-1">
+                  <Save className="size-3" />
+                  Save Grid
+                </Button>
+              )}
+              {!detail.track.id.startsWith("demo_") && (
+                <Button
+                  size="xs"
+                  variant="outline"
+                  onClick={handleSyncDjayGrid}
+                  disabled={syncingDjay}
+                  className="gap-1 text-[11px]"
+                  title="Import beatgrid, manual grid edits, BPM & key for this track from djay Pro"
+                >
+                  {syncingDjay ? (
+                    <Loader2 className="size-3 animate-spin text-sky-400" />
+                  ) : (
+                    <Disc3 className="size-3 text-sky-400" />
+                  )}
+                  {syncingDjay ? "Syncing..." : "Sync djay Grid"}
+                </Button>
+              )}
+              {!detail.track.id.startsWith("demo_") && detail.track.analysis_status === "ready" && (
+                <Button
+                  size="xs"
+                  variant="secondary"
+                  onClick={handleAiReselectLoops}
+                  disabled={reselectingAi}
+                  className="gap-1 text-[11px]"
+                  title="Use OpenRouter multimodal AI to listen to this track and re-select the best loops (keeps pinned loops, skips stem separation)"
+                >
+                  {reselectingAi ? (
+                    <Loader2 className="size-3 animate-spin text-amber-400" />
+                  ) : (
+                    <Sparkles className="size-3 text-amber-400" />
+                  )}
+                  {reselectingAi ? "AI Selecting…" : "AI Re-Select Loops"}
+                </Button>
+              )}
+            </div>
+          )}
+
+          {selectedLoop && (
+            <div className="ml-auto flex items-center gap-2">
+              <Button
+                size="sm"
+                variant={isAuditioning ? "default" : "secondary"}
+                onClick={() =>
+                  isAuditioning || isAuditionLoading
+                    ? void stopAudition()
+                    : void startAudition(selectedLoop.id)
+                }
+                className="gap-1.5 text-xs"
+              >
+                <Led
+                  size="sm"
+                  label="Audition"
+                  on={isAuditioning}
+                  className={isAuditioning ? "text-emerald-300" : "text-muted-foreground"}
+                />
+                {isAuditionLoading ? (
+                  <>
+                    <Loader2 className="size-3.5 animate-spin" />
+                    Loading…
+                  </>
+                ) : isAuditioning ? (
+                  <>
+                    <Square className="size-3 fill-current" />
+                    Stop Audition
+                  </>
+                ) : (
+                  <>
+                    <Headphones className="size-3.5" />
+                    Audition Selected Loop
+                  </>
+                )}
+              </Button>
+            </div>
+          )}
+        </div>
+
+        {/* 4-Stem Hardware Display Canvas Waveform + Beatgrid + Sections + Whole-Track Transport */}
+        <div className="audio-screen flex flex-col gap-2 rounded-xl border border-border p-2">
+          {detail &&
+          (detail.track.analysis_status === "processing" ||
+            detail.track.analysis_status === "pending" ||
+            activeJob?.status === "processing" ||
+            activeJob?.status === "queued") ? (
+            <div className="flex h-[220px] flex-col items-center justify-center gap-2 p-4 text-center text-sky-300">
+              <Loader2 className="size-5 animate-spin" />
+              <div className="text-sm font-bold">
+                Analyzing “{detail.track.title}” (
+                {activeJob?.status === "queued" ? "Queued" : "In Progress"})
+              </div>
+              <div className="max-w-xl text-xs text-muted-foreground">
+                {activeJob?.message ??
+                  "Running 2-stage AI stem separation, beatgrid, key & smart loop extraction…"}
+              </div>
+            </div>
+          ) : detail &&
+            (detail.track.analysis_status === "error" || !detail.track.stems_dir || waveformError) ? (
+            <div className="flex h-[220px] flex-col items-center justify-center gap-2 p-4 text-center text-red-300">
+              <AlertTriangle className="size-5" />
+              <div className="text-sm font-bold">
+                No stems available for “{detail.track.title}”
+                {detail.track.analysis_status === "error" ? " — AI Analysis Failed" : ""}
+              </div>
+              <div className="max-w-xl text-xs text-muted-foreground">
+                {activeJob?.status === "error"
+                  ? activeJob.message
+                  : waveformError ??
+                    "This track has not been separated into stems yet. Click Re-Analyze to run stem separation and auto-loop extraction."}
+              </div>
+              <Button size="sm" onClick={handleReanalyzeTrack} className="mt-1 gap-1.5">
+                <RefreshCw className="size-3.5" />
+                Re-Analyze Track
+              </Button>
+            </div>
+          ) : loadingWaveforms ? (
+            <div className="flex h-[224px] items-center justify-center gap-2 text-xs text-muted-foreground">
+              <Loader2 className="size-4 animate-spin" />
+              Decoding 4-stem waveforms in parallel…
+            </div>
+          ) : detail && waveforms ? (
+            <>
+                  {/* Whole-Track Transport Controls Bar */}
+                  <div className="flex flex-wrap items-center gap-2 border-b border-border/60 pb-1.5">
+                    <Button
+                      size="xs"
+                      variant={isTrackPlaying ? "default" : "secondary"}
+                      onClick={toggleTrackPlayback}
+                      className="h-7 gap-1.5 px-2.5 text-xs font-semibold"
+                      title="Play / Pause full track (Space)"
+                    >
+                      <Led
+                        size="sm"
+                        label="Track Play"
+                        on={isTrackPlaying}
+                        className={isTrackPlaying ? "text-sky-300" : "text-muted-foreground"}
+                      />
+                      {pendingTrackPlay ? (
+                        <>
+                          <Loader2 className="size-3.5 animate-spin" />
+                          Loading…
+                        </>
+                      ) : isTrackPlaying ? (
+                        <>
+                          <Pause className="size-3.5 fill-current" />
+                          Pause Track
+                        </>
+                      ) : (
+                        <>
+                          <Play className="size-3.5 fill-current" />
+                          Play Track
+                        </>
+                      )}
+                    </Button>
+
+                    <Button
+                      size="icon-xs"
+                      variant="outline"
+                      onClick={() => void rewindTrack()}
+                      className="h-7 w-7"
+                      aria-label="Return playhead to start"
+                      title="Return playhead to start (00:00)"
+                    >
+                      <SkipBack className="size-3.5" />
+                    </Button>
+
+                    <Lcd
+                      size="sm"
+                      className="border border-border/60 bg-background/60 px-2.5 py-0.5 font-mono text-xs tabular-nums text-[color:var(--audio-screen-ink)]"
+                      title="Current playhead time and beat position"
+                    >
+                      <span ref={timeReadoutRef}>
+                        {formatTrackTime(displayTrackPosSec, true)}
+                      </span>
+                      <span className="mx-1 text-muted-foreground">/</span>
+                      <span className="text-muted-foreground">
+                        {formatTrackTime(trackDurationSec, false)}
+                      </span>
+                      {detail.beat_times.length > 0 && (
+                        <>
+                          <span className="mx-1.5 text-border">|</span>
+                          <span ref={beatReadoutRef} className="text-amber-300">
+                            b{Math.max(0, findBeatIndexAtTime(detail.beat_times, displayTrackPosSec))}
+                          </span>
+                        </>
+                      )}
+                    </Lcd>
+
+                    <span
+                      ref={sectionReadoutRef}
+                      className="hidden h-6 items-center rounded-md px-2 font-mono text-[11px] font-bold tracking-wide text-white"
+                    />
+
+                    <Button
+                      size="xs"
+                      variant="outline"
+                      onClick={() => void handleCreateLoopFromCheckedStems()}
+                      className="h-7 gap-1.5 px-2 text-xs font-semibold"
+                      title={`Create a new loop at the playhead with checked stems (${formatActiveStemsShort(activeStems)})`}
+                    >
+                      <Plus className="size-3.5" />
+                      <span>New Loop</span>
+                      <span className="inline-flex items-center gap-[3px]">
+                        {activeStems.map((st) => (
+                          <span
+                            key={st}
+                            className="size-1.5 rounded-full"
+                            style={{ backgroundColor: STEM_META[st].color }}
+                          />
+                        ))}
+                      </span>
+                    </Button>
+
+                    <div className="ml-auto flex items-center gap-2 text-[11px] text-muted-foreground">
+                      {activeAuditionLoop ? (
+                        <span className="flex items-center gap-1.5 font-mono text-emerald-300">
+                          <span className="inline-block size-1.5 rounded-full bg-emerald-400" />
+                          AUDITIONING{" "}
+                          {(() => {
+                            const audStems = canonicalizeActiveStems(
+                              activeAuditionLoop.stem_type,
+                              activeAuditionLoop.active_stems
+                            );
+                            return isMultiStemSelection(activeAuditionLoop.stem_type, audStems)
+                              ? formatActiveStemsShort(audStems).toUpperCase()
+                              : `${activeAuditionLoop.stem_type.toUpperCase()} #${activeAuditionLoop.slot_order + 1}`;
+                          })()}
+                        </span>
+                      ) : (
+                        <span className="hidden xl:inline">
+                          Check stems to layer · Alt-click to solo · Drag edges to resize · Space to play
+                        </span>
+                      )}
+
+                      {(() => {
+                        const matchedPreset = ZOOM_PRESETS.find(
+                          (z) => Math.abs(zoomLevel - z) < 0.03
+                        );
+                        return (
+                          <div className="flex items-center gap-1.5">
+                            <span className="audio-print hidden sm:inline">ZOOM</span>
+                            <Select
+                              value={matchedPreset !== undefined ? String(matchedPreset) : ""}
+                              onValueChange={(val) => {
+                                if (!val) return;
+                                const parsed = Number(val);
+                                if (Number.isFinite(parsed)) {
+                                  handleSelectZoomPreset(parsed);
+                                }
+                              }}
+                            >
+                              <SelectTrigger
+                                size="sm"
+                                aria-label="Timeline zoom level"
+                                title="Timeline zoom level (or pinch on timeline / Cmd+± / Cmd+0)"
+                                className="h-7 min-w-[78px] bg-background/80 font-mono text-xs text-foreground"
+                              >
+                                <SelectValue>
+                                  <span className="flex items-center gap-1">
+                                    <ZoomIn className="size-3 text-muted-foreground" />
+                                    <span>{formatZoomLabel(zoomLevel)}</span>
+                                  </span>
+                                </SelectValue>
+                              </SelectTrigger>
+                              <SelectContent
+                                align="end"
+                                alignItemWithTrigger={false}
+                                className="min-w-[116px]"
+                              >
+                                {ZOOM_PRESETS.map((z) => (
+                                  <SelectItem key={z} value={String(z)} className="font-mono text-xs">
+                                    {z === 1 ? "1x (Fit)" : `${z}x`}
+                                  </SelectItem>
+                                ))}
+                              </SelectContent>
+                            </Select>
+                          </div>
+                        );
+                      })()}
+                    </div>
+                  </div>
+
+                  {/* Interactive 4-Stem Waveform Canvas + 60fps Playhead Overlay */}
+                  <div
+                    ref={waveformWrapRef}
+                    onPointerDown={handleWaveformPointerDown}
+                    onPointerMove={handleWaveformPointerMove}
+                    onPointerUp={finishScrub}
+                    onPointerCancel={finishScrub}
+                    onPointerLeave={() => {
+                      if (!isScrubbingRef.current) paintHoverDom(null);
+                    }}
+                    className={cn(
+                      "relative h-[220px] w-full select-none overflow-hidden rounded",
+                      edgeDrag ? "cursor-ew-resize" : "cursor-pointer"
+                    )}
+                  >
+                    <canvas ref={canvasRef} className="block h-[220px] w-full" />
+
+                    {/* Per-Stem Interactive Checkboxes overlaid on the left edge of each waveform lane */}
+                    <div
+                      className="pointer-events-none absolute inset-x-0 bottom-0 z-[26]"
+                      style={{ top: `${CANVAS_HEADER_H}px` }}
+                    >
+                      {STEM_TYPES.map((stem, laneIdx) => {
+                        const meta = STEM_META[stem];
+                        const isChecked = activeStems.includes(stem);
+                        return (
+                          <div
+                            key={stem}
+                            style={{
+                              top: `${laneIdx * LANE_HEIGHT + 4}px`,
+                              left: "6px",
+                            }}
+                            className="pointer-events-auto absolute"
+                            onPointerDown={(e) => e.stopPropagation()}
+                            onPointerMove={(e) => {
+                              e.stopPropagation();
+                              paintHoverDom(null);
+                            }}
+                            onPointerUp={(e) => e.stopPropagation()}
+                            onClick={(e) => e.stopPropagation()}
+                          >
+                            <button
+                              type="button"
+                              role="checkbox"
+                              aria-checked={isChecked}
+                              aria-label={`Activate ${meta.label} stem`}
+                              title={`${isChecked ? "Disable" : "Enable"} ${meta.label} stem (Option-click to solo)`}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                handleToggleStem(stem, e.altKey);
+                              }}
+                              className={cn(
+                                "flex h-[18px] cursor-pointer items-center gap-1.5 rounded border px-1.5 font-mono text-[10px] font-bold tracking-wider backdrop-blur-[2px] transition-all",
+                                isChecked
+                                  ? "bg-slate-950/85 text-slate-100 shadow-sm"
+                                  : "border-slate-700/70 bg-slate-950/70 text-slate-500 hover:border-slate-500 hover:text-slate-300"
+                              )}
+                              style={
+                                isChecked
+                                  ? { borderColor: meta.border }
+                                  : undefined
+                              }
+                            >
+                              <span
+                                className="flex size-3 shrink-0 items-center justify-center rounded-[3px] border transition-colors"
+                                style={
+                                  isChecked
+                                    ? {
+                                        backgroundColor: meta.color,
+                                        borderColor: meta.color,
+                                      }
+                                    : {
+                                        backgroundColor: "rgba(15, 23, 42, 0.85)",
+                                        borderColor: "rgba(148, 163, 184, 0.45)",
+                                      }
+                                }
+                              >
+                                {isChecked && (
+                                  <Check className="size-2.5 stroke-[3.2] text-slate-950" />
+                                )}
+                              </span>
+                              <span>{meta.label}</span>
+                            </button>
+                          </div>
+                        );
+                      })}
+                    </div>
+
+                    {/* Draggable Left & Right Selection Resize Handles (snap to beats) */}
+                    {selectedLoop && selectionGeometry && (
+                      <>
+                        {/* Left Edge (Start Beat) Handle */}
+                        {selectionGeometry.showLeftHandle && (
+                        <div
+                          role="slider"
+                          aria-label="Resize loop start beat"
+                          aria-valuemin={0}
+                          aria-valuemax={Math.max(0, selectionGeometry.endBeat - 1)}
+                          aria-valuenow={selectionGeometry.startBeat}
+                          title="Drag left edge to resize start (snaps to beats)"
+                          onPointerEnter={(e) => {
+                            e.stopPropagation();
+                            paintHoverDom(null);
+                          }}
+                          onPointerDown={(e) => handleEdgePointerDown("start", e)}
+                          onPointerMove={handleEdgePointerMove}
+                          onPointerUp={(e) => finishEdgeDrag(e, true)}
+                          onPointerCancel={(e) => finishEdgeDrag(e, false)}
+                          style={{
+                            left: `${selectionGeometry.leftHitStart}px`,
+                            width: `${selectionGeometry.leftHandleW}px`,
+                            top: `${CANVAS_HEADER_H}px`,
+                            bottom: 0,
+                          }}
+                          className="group/handle absolute z-[25] cursor-ew-resize touch-none"
+                        >
+                          <div
+                            style={{
+                              left: `${selectionGeometry.leftVisualOffset}px`,
+                              backgroundColor: STEM_META[selectedLoop.stem_type].color,
+                              boxShadow:
+                                selectionGeometry.activeEdge === "start"
+                                  ? `0 0 10px ${STEM_META[selectedLoop.stem_type].color}`
+                                  : undefined,
+                            }}
+                            className={cn(
+                              "pointer-events-none absolute inset-y-0 -translate-x-1/2 transition-all",
+                              selectionGeometry.activeEdge === "start"
+                                ? "w-[3px] opacity-100"
+                                : "w-[2px] opacity-75 group-hover/handle:w-[3px] group-hover/handle:opacity-100"
+                            )}
+                          />
+                          <div
+                            style={{
+                              left: `${selectionGeometry.leftVisualOffset}px`,
+                              backgroundColor: STEM_META[selectedLoop.stem_type].color,
+                              boxShadow: `0 0 8px ${STEM_META[selectedLoop.stem_type].color}`,
+                            }}
+                            className={cn(
+                              "pointer-events-none absolute top-1/2 flex h-7 w-[6px] -translate-x-1/2 -translate-y-1/2 items-center justify-center rounded-full ring-1 ring-slate-950/80 transition-transform",
+                              selectionGeometry.activeEdge === "start"
+                                ? "scale-110 opacity-100"
+                                : "opacity-85 group-hover/handle:scale-110 group-hover/handle:opacity-100"
+                            )}
+                          >
+                            <span className="h-3 w-[1.5px] rounded-full bg-slate-950/70" />
+                          </div>
+                        </div>
+                        )}
+
+                        {/* Right Edge (End Beat) Handle */}
+                        {selectionGeometry.showRightHandle && (
+                        <div
+                          role="slider"
+                          aria-label="Resize loop end beat"
+                          aria-valuemin={selectionGeometry.startBeat + 1}
+                          aria-valuemax={Math.max(1, detail.beat_times.length - 1)}
+                          aria-valuenow={selectionGeometry.endBeat}
+                          title="Drag right edge to resize end (snaps to beats)"
+                          onPointerEnter={(e) => {
+                            e.stopPropagation();
+                            paintHoverDom(null);
+                          }}
+                          onPointerDown={(e) => handleEdgePointerDown("end", e)}
+                          onPointerMove={handleEdgePointerMove}
+                          onPointerUp={(e) => finishEdgeDrag(e, true)}
+                          onPointerCancel={(e) => finishEdgeDrag(e, false)}
+                          style={{
+                            left: `${selectionGeometry.rightHitStart}px`,
+                            width: `${selectionGeometry.rightHandleW}px`,
+                            top: `${CANVAS_HEADER_H}px`,
+                            bottom: 0,
+                          }}
+                          className="group/handle absolute z-[25] cursor-ew-resize touch-none"
+                        >
+                          <div
+                            style={{
+                              left: `${selectionGeometry.rightVisualOffset}px`,
+                              backgroundColor: STEM_META[selectedLoop.stem_type].color,
+                              boxShadow:
+                                selectionGeometry.activeEdge === "end"
+                                  ? `0 0 10px ${STEM_META[selectedLoop.stem_type].color}`
+                                  : undefined,
+                            }}
+                            className={cn(
+                              "pointer-events-none absolute inset-y-0 -translate-x-1/2 transition-all",
+                              selectionGeometry.activeEdge === "end"
+                                ? "w-[3px] opacity-100"
+                                : "w-[2px] opacity-75 group-hover/handle:w-[3px] group-hover/handle:opacity-100"
+                            )}
+                          />
+                          <div
+                            style={{
+                              left: `${selectionGeometry.rightVisualOffset}px`,
+                              backgroundColor: STEM_META[selectedLoop.stem_type].color,
+                              boxShadow: `0 0 8px ${STEM_META[selectedLoop.stem_type].color}`,
+                            }}
+                            className={cn(
+                              "pointer-events-none absolute top-1/2 flex h-7 w-[6px] -translate-x-1/2 -translate-y-1/2 items-center justify-center rounded-full ring-1 ring-slate-950/80 transition-transform",
+                              selectionGeometry.activeEdge === "end"
+                                ? "scale-110 opacity-100"
+                                : "opacity-85 group-hover/handle:scale-110 group-hover/handle:opacity-100"
+                            )}
+                          >
+                            <span className="h-3 w-[1.5px] rounded-full bg-slate-950/70" />
+                          </div>
+                        </div>
+                        )}
+
+                        {/* Live Snapped Beat Range HUD while dragging an edge */}
+                        {selectionGeometry.activeEdge && (
+                          <div
+                            style={{
+                              left: `${Math.max(
+                                8,
+                                Math.min(
+                                  canvasWidth - 190,
+                                  (selectionGeometry.activeEdge === "start"
+                                    ? selectionGeometry.leftPx
+                                    : selectionGeometry.rightPx) - 85
+                                )
+                              )}px`,
+                              top: `${CANVAS_HEADER_H + 5}px`,
+                              borderColor: STEM_META[selectedLoop.stem_type].border,
+                            }}
+                            className="pointer-events-none absolute z-40 rounded border bg-slate-950/95 px-2 py-0.5 font-mono text-[11px] font-semibold whitespace-nowrap text-slate-100 shadow-lg"
+                          >
+                            <span style={{ color: STEM_META[selectedLoop.stem_type].color }}>
+                              {selectionGeometry.activeEdge === "start" ? "START" : "END"}
+                            </span>{" "}
+                            b{selectionGeometry.startBeat}–b{selectionGeometry.endBeat} ·{" "}
+                            {formatLoopLengthLong(selectionGeometry.beatSpan, selectedLoop.bar_count)}
+                          </div>
+                        )}
+                      </>
+                    )}
+
+                    {/* Hover seek hairline + time/beat preview (zero React re-renders) */}
+                    <div
+                      ref={hoverMarkerRef}
+                      className="pointer-events-none absolute inset-y-0 z-10 hidden"
+                    >
+                      <div className="h-full w-px bg-white/35" />
+                      <div
+                        ref={hoverLabelRef}
+                        className="absolute top-6 rounded bg-slate-950/90 px-1.5 py-0.5 font-mono text-[11px] whitespace-nowrap text-slate-200 ring-1 ring-white/20"
+                      />
+                    </div>
+
+                    {/* Whole-Track Playhead */}
+                    <div
+                      ref={trackPlayheadRef}
+                      className="pointer-events-none absolute inset-y-0 z-20 -translate-x-1/2"
+                    >
+                      <div
+                        className={cn(
+                          "mx-auto h-0 w-0 border-x-[5px] border-t-[7px] border-x-transparent transition-colors",
+                          isTrackPlaying || scrubSec !== null
+                            ? "border-t-white"
+                            : activeAuditionLoop
+                              ? "border-t-white/40"
+                              : "border-t-sky-300/90"
+                        )}
+                      />
+                      <div
+                        className={cn(
+                          "mx-auto h-[calc(100%-7px)] w-[2px] transition-opacity",
+                          isTrackPlaying || scrubSec !== null
+                            ? "bg-white shadow-[0_0_8px_rgba(255,255,255,0.95),0_0_16px_rgba(56,189,248,0.7)]"
+                            : activeAuditionLoop
+                              ? "bg-white/30"
+                              : "bg-sky-300/85 shadow-[0_0_6px_rgba(56,189,248,0.5)]"
+                        )}
+                      />
+                    </div>
+
+                    {/* Active Loop Audition Playhead (emerald, inside loop window) */}
+                    {activeAuditionLoop && (
+                      <div
+                        ref={loopPlayheadRef}
+                        className="pointer-events-none absolute inset-y-0 z-30 -translate-x-1/2"
+                      >
+                        <div className="mx-auto h-0 w-0 border-x-[5px] border-t-[7px] border-x-transparent border-t-emerald-400" />
+                        <div className="mx-auto h-[calc(100%-7px)] w-[2px] bg-emerald-400 shadow-[0_0_10px_rgba(52,211,153,0.95)]" />
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Interactive Overview Scrollbar / Minimap when zoomed in */}
+                  {zoomLevel > 1.005 && (
+                    <div className="flex items-center gap-2">
+                      <span className="w-[46px] shrink-0 font-mono text-[10px] tabular-nums text-muted-foreground">
+                        {formatTrackTime(clampedViewStartSec, true)}
+                      </span>
+                      <div
+                        ref={minimapTrackRef}
+                        onPointerDown={handleMinimapPointerDown}
+                        onPointerMove={handleMinimapPointerMove}
+                        onPointerUp={handleMinimapPointerUp}
+                        onPointerCancel={handleMinimapPointerUp}
+                        title="Drag or click to pan the zoomed timeline"
+                        className="relative h-3.5 flex-1 cursor-grab overflow-hidden rounded bg-[#080c13] ring-1 ring-border/70 active:cursor-grabbing"
+                      >
+                        {/* Phrase section strips */}
+                        {detail.sections.map((sec, idx) => {
+                          const sSec = sec.start_sec || detail.beat_times[sec.start_beat] || 0;
+                          const eSec = sec.end_sec || detail.beat_times[sec.end_beat] || trackDurationSec;
+                          const leftPct = (sSec / trackDurationSec) * 100;
+                          const widthPct = Math.max(0.4, ((eSec - sSec) / trackDurationSec) * 100);
+                          return (
+                            <div
+                              key={`${sec.label}-${idx}`}
+                              style={{
+                                left: `${leftPct}%`,
+                                width: `${widthPct}%`,
+                                backgroundColor: SECTION_COLORS[sec.label.toLowerCase()] ?? "#334155",
+                              }}
+                              className="pointer-events-none absolute inset-y-0 opacity-30"
+                            />
+                          );
+                        })}
+
+                        {/* Selected loop indicator */}
+                        {selectedLoop && selectionGeometry && (
+                          <div
+                            style={{
+                              left: `${(selectionGeometry.sSec / trackDurationSec) * 100}%`,
+                              width: `${Math.max(
+                                0.5,
+                                ((selectionGeometry.eSec - selectionGeometry.sSec) /
+                                  trackDurationSec) *
+                                  100
+                              )}%`,
+                              backgroundColor: STEM_META[selectedLoop.stem_type].color,
+                            }}
+                            className="pointer-events-none absolute inset-y-[2px] rounded-[2px] opacity-80"
+                          />
+                        )}
+
+                        {/* Playhead tick */}
+                        <div
+                          ref={minimapPlayheadRef}
+                          style={{
+                            left: `${Math.max(
+                              0,
+                              Math.min(100, (displayTrackPosSec / trackDurationSec) * 100)
+                            )}%`,
+                          }}
+                          className={cn(
+                            "pointer-events-none absolute inset-y-0 z-10 w-[2px] -translate-x-1/2",
+                            activeAuditionLoop ? "bg-emerald-400" : "bg-sky-300"
+                          )}
+                        />
+
+                        {/* Visible viewport thumb */}
+                        <div
+                          style={{
+                            left: `${(clampedViewStartSec / trackDurationSec) * 100}%`,
+                            width: `${(1 / zoomLevel) * 100}%`,
+                            minWidth: "18px",
+                          }}
+                          className="pointer-events-none absolute inset-y-0 z-20 rounded-[3px] border border-sky-300/90 bg-sky-400/20 shadow-[0_0_8px_rgba(56,189,248,0.35)]"
+                        />
+                      </div>
+                      <span className="w-[46px] shrink-0 text-right font-mono text-[10px] tabular-nums text-muted-foreground">
+                        {formatTrackTime(
+                          Math.min(trackDurationSec, clampedViewStartSec + visibleDurationSec),
+                          true
+                        )}
+                      </span>
+                    </div>
+                  )}
+            </>
+          ) : (
+            <div className="h-[224px] w-full" />
+          )}
+        </div>
+
+        {/* Selected Loop Fine Inspector */}
+        {selectedLoop && detail && (
+          <div className="audio-body flex flex-wrap items-center gap-2 rounded-xl border border-border px-3 py-2">
+            <Badge
+              variant="outline"
+              className="h-6 px-2 font-mono text-[11px] font-bold"
+              style={{
+                background: STEM_META[selectedLoop.stem_type].bg,
+                borderColor: STEM_META[selectedLoop.stem_type].border,
+                color: STEM_META[selectedLoop.stem_type].color,
+              }}
+            >
+              {selectedLoop.stem_type.toUpperCase()} SLOT #{selectedLoop.slot_order + 1}
+            </Badge>
+
+            <Input
+              className="h-7 w-48 bg-background/80 text-xs"
+              value={labelDraft}
+              onChange={(e) => handleLabelInputChange(e.target.value)}
+              onBlur={flushLabelInput}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") {
+                  flushLabelInput();
+                  e.currentTarget.blur();
+                }
+              }}
+              title="Loop Pad Label"
+            />
+
+            <ParameterField
+              label="Start Beat"
+              shortLabel="BEAT"
+              size="sm"
+              min={0}
+              max={Math.max(0, detail.beat_times.length - 2)}
+              step={1}
+              largeStep={4}
+              precision={0}
+              value={selectionGeometry ? selectionGeometry.startBeat : selectedLoop.start_beat}
+              onValueChange={(sb) => {
+                const maxStart = Math.max(0, detail.beat_times.length - 2);
+                const clampedSb = Math.max(0, Math.min(maxStart, Math.round(sb)));
+                const eb = Math.min(
+                  Math.max(1, detail.beat_times.length - 1),
+                  Math.max(clampedSb + 1, selectedLoop.end_beat)
+                );
+                void handleUpdateSelectedLoop(
+                  {
+                    start_beat: clampedSb,
+                    end_beat: eb,
+                    bar_count: Math.max(1, Math.round((eb - clampedSb) / 4)),
+                  },
+                  { playFromStart: true }
+                );
+              }}
+              className="w-28 bg-background/80"
+            />
+
+            <div className="flex items-center gap-1.5">
+              <span className="audio-print">LEN</span>
+              {(() => {
+                const beatSpan = selectionGeometry
+                  ? selectionGeometry.beatSpan
+                  : Math.max(1, selectedLoop.end_beat - selectedLoop.start_beat);
+                const presetBarMatch =
+                  beatSpan % 4 === 0 && [1, 2, 4, 8, 16, 32].includes(beatSpan / 4)
+                    ? String(beatSpan / 4)
+                    : "";
+                return (
+                  <Select
+                    value={presetBarMatch}
+                    onValueChange={(val) => {
+                      if (!val) return;
+                      const bars = parseInt(val, 10);
+                      const eb = Math.min(
+                        detail.beat_times.length - 1,
+                        selectedLoop.start_beat + bars * 4
+                      );
+                      const actualBars = Math.max(
+                        1,
+                        Math.round((eb - selectedLoop.start_beat) / 4)
+                      );
+                      void handleUpdateSelectedLoop(
+                        { bar_count: actualBars, end_beat: eb },
+                        { playFromStart: true }
+                      );
+                    }}
+                  >
+                    <SelectTrigger size="sm" className="h-7 min-w-22 bg-background/80 font-mono text-xs">
+                      <SelectValue>
+                        {formatLoopLengthLong(beatSpan, selectedLoop.bar_count)}
+                      </SelectValue>
+                    </SelectTrigger>
+                    <SelectContent>
+                      {[1, 2, 4, 8, 16, 32].map((b) => (
+                        <SelectItem key={b} value={String(b)} className="font-mono text-xs">
+                          {b} {b === 1 ? "bar" : "bars"}
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                );
+              })()}
+            </div>
+
+            {/* Active Stems Toggle Chips (mirrored 1:1 with waveform lane checkboxes) */}
+            <div className="flex items-center gap-1 rounded-lg border border-border/80 bg-background/60 px-1.5 py-0.5">
+              <span className="audio-print mr-0.5">STEMS</span>
+              {STEM_TYPES.map((st) => {
+                const meta = STEM_META[st];
+                const isOn = activeStems.includes(st);
+                return (
+                  <button
+                    key={st}
+                    type="button"
+                    role="checkbox"
+                    aria-checked={isOn}
+                    title={`${isOn ? "Disable" : "Enable"} ${meta.label} (Option-click to solo)`}
+                    onClick={(e) => handleToggleStem(st, e.altKey)}
+                    className={cn(
+                      "flex h-5 cursor-pointer items-center gap-1 rounded border px-1.5 font-mono text-[10px] font-bold transition-colors",
+                      isOn
+                        ? "text-foreground"
+                        : "border-transparent bg-transparent text-muted-foreground/55 hover:text-muted-foreground"
+                    )}
+                    style={
+                      isOn
+                        ? {
+                            background: meta.bg,
+                            borderColor: meta.border,
+                            color: meta.color,
+                          }
+                        : undefined
+                    }
+                  >
+                    <span
+                      className="size-1.5 rounded-full"
+                      style={{
+                        backgroundColor: isOn ? meta.color : "rgba(148, 163, 184, 0.35)",
+                      }}
+                    />
+                    {meta.short}
+                  </button>
+                );
+              })}
+              {activeStems.length < 4 && (
+                <button
+                  type="button"
+                  onClick={handleActivateAllStems}
+                  title="Activate all 4 stems"
+                  className="ml-0.5 h-5 cursor-pointer rounded px-1.5 font-mono text-[10px] font-semibold text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+                >
+                  ALL
+                </button>
+              )}
+            </div>
+
+            {activeStems.includes("vocals") && (
+              <ParameterField
+                label="Vocal Pickup"
+                shortLabel="PICKUP"
+                unit="ms"
+                size="sm"
+                min={0}
+                max={650}
+                step={10}
+                largeStep={50}
+                precision={0}
+                value={Math.round(selectedLoop.pickup_ms)}
+                onValueChange={(v) => void handleUpdateSelectedLoop({ pickup_ms: v })}
+                className="w-36 bg-background/80"
+              />
+            )}
+
+            <Toggle
+              size="sm"
+              variant="outline"
+              pressed={selectedLoop.warp_mode === "bar_lock"}
+              onPressedChange={(barLock) =>
+                void handleUpdateSelectedLoop({
+                  warp_mode: barLock ? "bar_lock" : "beat_lock",
+                })
+              }
+              className="h-7 px-2.5 text-xs data-pressed:bg-primary data-pressed:text-primary-foreground"
+            >
+              Warp: {selectedLoop.warp_mode === "beat_lock" ? "Beat-Lock" : "Bar-Lock"}
+            </Toggle>
+
+            <Toggle
+              size="sm"
+              variant="outline"
+              pressed={selectedLoop.is_pinned}
+              onPressedChange={(pinned) => void handleUpdateSelectedLoop({ is_pinned: pinned })}
+              className="h-7 gap-1 px-2.5 text-xs data-pressed:bg-primary data-pressed:text-primary-foreground"
+              title="Pin loop so future AI re-analysis preserves your manual edits"
+            >
+              <Pin className="size-3" />
+              {selectedLoop.is_pinned ? "Pinned" : "Pin"}
+            </Toggle>
+
+            <Button
+              size="icon-sm"
+              variant="destructive"
+              className="ml-auto h-7 w-7"
+              aria-label="Delete selected loop"
+              onClick={() => void handleDeleteSelectedLoop()}
+            >
+              <Trash2 className="size-3.5" />
+            </Button>
+          </div>
+        )}
+
+        {/* 4 Columns × 8 Slots Editor */}
+        {detail && (
+          <div className="grid min-h-0 flex-1 grid-cols-1 gap-2.5 md:grid-cols-2 xl:grid-cols-4">
+            {STEM_TYPES.map((stem) => {
+              const meta = STEM_META[stem];
+              const stemLoops = detail.loops
+                .filter((l) => l.stem_type === stem)
+                .sort((a, b) => a.slot_order - b.slot_order);
+              return (
+                <Card key={stem} size="sm" className="min-h-0 border border-border">
+                  <CardHeader className="border-b border-border pb-2">
+                    <CardTitle
+                      className="text-xs font-extrabold tracking-wider"
+                      style={{ color: meta.color }}
+                    >
+                      {meta.label} ({stemLoops.length}/8)
+                    </CardTitle>
+                    <CardAction>
+                      <Button
+                        size="xs"
+                        variant="outline"
+                        disabled={stemLoops.length >= 8}
+                        onClick={() => void handleAddCustomLoop(stem)}
+                        className="h-6 gap-1 px-1.5 text-[11px]"
+                      >
+                        <Plus className="size-3" />
+                        Add
+                      </Button>
+                    </CardAction>
+                  </CardHeader>
+
+                  <CardContent className="min-h-0 flex-1">
+                    <ScrollArea className="h-full pr-2">
+                      <div data-slot-list={stem} className="flex flex-col gap-1.5 select-none">
+                        {(() => {
+                          const activeStemDrag =
+                            slotDrag && slotDrag.stem === stem ? slotDrag : null;
+                          const draggedFromIdx = activeStemDrag
+                            ? stemLoops.findIndex((l) => l.id === activeStemDrag.loopId)
+                            : -1;
+                          const displayLoops =
+                            activeStemDrag && draggedFromIdx !== -1
+                              ? moveItem(
+                                  stemLoops,
+                                  draggedFromIdx,
+                                  Math.min(activeStemDrag.overIdx, stemLoops.length - 1)
+                                )
+                              : stemLoops;
+
+                          return displayLoops.map((lp, idx) => {
+                            const isSelected = lp.id === selectedLoopId;
+                            const isPlaying = cuePreviewLoopId === lp.id;
+                            const isLoading = pendingAuditionId === lp.id && !isPlaying;
+                            const isDraggingThis = activeStemDrag?.loopId === lp.id;
+                            const canDrag = stemLoops.length > 1;
+                            const originalIdx = stemLoops.findIndex((item) => item.id === lp.id);
+
+                            return (
+                              <div
+                                key={lp.id}
+                                data-slot-card={lp.id}
+                                role="button"
+                                tabIndex={0}
+                                onPointerDown={(e) =>
+                                  handleStartSlotDrag(stem, stemLoops, originalIdx, lp.id, e)
+                                }
+                                onClick={() => {
+                                  if (performance.now() - lastSlotDragEndAtRef.current < 150) {
+                                    return;
+                                  }
+                                  handleSelectLoop(lp.id);
+                                }}
+                                onKeyDown={(e) => {
+                                  if (e.key === "Enter" || e.key === " ") {
+                                    e.preventDefault();
+                                    handleSelectLoop(lp.id);
+                                  } else if (e.altKey && e.key === "ArrowUp" && originalIdx > 0) {
+                                    e.preventDefault();
+                                    void handleReorderSlots(
+                                      stem,
+                                      stemLoops,
+                                      originalIdx,
+                                      originalIdx - 1
+                                    );
+                                  } else if (
+                                    e.altKey &&
+                                    e.key === "ArrowDown" &&
+                                    originalIdx < stemLoops.length - 1
+                                  ) {
+                                    e.preventDefault();
+                                    void handleReorderSlots(
+                                      stem,
+                                      stemLoops,
+                                      originalIdx,
+                                      originalIdx + 1
+                                    );
+                                  }
+                                }}
+                                className={cn(
+                                  "group flex flex-col gap-1 rounded-lg border p-2 transition-colors",
+                                  canDrag
+                                    ? "cursor-grab active:cursor-grabbing"
+                                    : "cursor-pointer",
+                                  isDraggingThis
+                                    ? "border-dashed border-primary/50 bg-primary/8"
+                                    : isPlaying
+                                      ? "border-emerald-400/80 bg-emerald-500/12"
+                                      : isSelected
+                                        ? "border-primary bg-primary/12"
+                                        : "border-border bg-background/60 hover:bg-accent/50"
+                                )}
+                              >
+                                <div
+                                  className={cn(
+                                    "flex flex-col gap-1",
+                                    isDraggingThis && "pointer-events-none opacity-0"
+                                  )}
+                                >
+                                  <div className="flex items-center justify-between gap-1">
+                                    <div className="flex min-w-0 items-center gap-1.5">
+                                      {isLoading ? (
+                                        <Loader2 className="size-3 shrink-0 animate-spin text-emerald-400" />
+                                      ) : isPlaying ? (
+                                        <Square className="size-2.5 shrink-0 fill-emerald-400 text-emerald-400" />
+                                      ) : (
+                                        <Play className="size-2.5 shrink-0 text-muted-foreground opacity-60 transition-opacity group-hover:opacity-100" />
+                                      )}
+                                      <span className="truncate text-xs font-semibold text-foreground">
+                                        #{idx + 1} {lp.label}
+                                      </span>
+                                    </div>
+                                    <div className="flex shrink-0 items-center">
+                                      {lp.is_pinned && <Pin className="mr-1 size-3 text-sky-400" />}
+                                      {canDrag && (
+                                        <GripVertical
+                                          aria-hidden="true"
+                                          className="size-3.5 text-muted-foreground/45 transition-colors group-hover:text-muted-foreground"
+                                        />
+                                      )}
+                                      <div
+                                        className="flex items-center"
+                                        onPointerDown={(e) => e.stopPropagation()}
+                                        onClick={(e) => e.stopPropagation()}
+                                        onKeyDown={(e) => e.stopPropagation()}
+                                      >
+                                        <DropdownMenu>
+                                          <DropdownMenuTrigger
+                                            aria-label={`More actions for ${lp.label}`}
+                                            title="More actions"
+                                            className={cn(
+                                              "flex h-5 w-0 shrink-0 cursor-pointer items-center justify-center overflow-hidden rounded-md text-muted-foreground opacity-0 transition-all duration-150 focus-visible:ml-0.5 focus-visible:w-5 focus-visible:opacity-100 hover:bg-muted hover:text-foreground data-popup-open:ml-0.5 data-popup-open:w-5 data-popup-open:bg-muted data-popup-open:text-foreground data-popup-open:opacity-100",
+                                              !slotDrag &&
+                                                "group-hover:ml-0.5 group-hover:w-5 group-hover:opacity-100"
+                                            )}
+                                          >
+                                            <MoreHorizontal className="size-3.5 shrink-0" />
+                                          </DropdownMenuTrigger>
+                                          <DropdownMenuContent
+                                            align="end"
+                                            sideOffset={4}
+                                            className="min-w-36"
+                                          >
+                                            <DropdownMenuItem
+                                              onClick={() => void handleTogglePinLoop(lp)}
+                                            >
+                                              {lp.is_pinned ? (
+                                                <PinOff className="text-muted-foreground" />
+                                              ) : (
+                                                <Pin className="text-sky-400" />
+                                              )}
+                                              {lp.is_pinned ? "Unpin" : "Pin"}
+                                            </DropdownMenuItem>
+                                            <DropdownMenuSeparator />
+                                            <DropdownMenuItem
+                                              variant="destructive"
+                                              onClick={() => void handleDeleteLoop(lp)}
+                                            >
+                                              <Trash2 />
+                                              Delete
+                                            </DropdownMenuItem>
+                                          </DropdownMenuContent>
+                                        </DropdownMenu>
+                                      </div>
+                                    </div>
+                                  </div>
+                                  <div className="flex flex-wrap items-center justify-between gap-1 font-mono text-[11px] text-muted-foreground">
+                                    <span>
+                                      b{lp.start_beat}–b{lp.end_beat} (
+                                      {formatLoopBarsShort(lp.end_beat - lp.start_beat, lp.bar_count)}) ·
+                                      E {Math.round(lp.energy_score * 100)}% · Seam{" "}
+                                      {Math.round(lp.seam_score * 100)}%
+                                    </span>
+                                    {(() => {
+                                      const lpStems = canonicalizeActiveStems(
+                                        lp.stem_type,
+                                        lp.active_stems
+                                      );
+                                      if (!isMultiStemSelection(lp.stem_type, lpStems)) return null;
+                                      return (
+                                        <span
+                                          className="inline-flex items-center gap-0.5"
+                                          title={`Active stems: ${formatActiveStemsShort(lpStems)}`}
+                                        >
+                                          {lpStems.map((st) => (
+                                            <span
+                                              key={st}
+                                              className="rounded px-1 py-px text-[9px] font-bold leading-tight"
+                                              style={{
+                                                background: STEM_META[st].bg,
+                                                color: STEM_META[st].color,
+                                              }}
+                                            >
+                                              {STEM_META[st].short}
+                                            </span>
+                                          ))}
+                                        </span>
+                                      );
+                                    })()}
+                                  </div>
+                                </div>
+                              </div>
+                            );
+                          });
+                        })()}
+                      </div>
+                    </ScrollArea>
+                  </CardContent>
+                </Card>
+              );
+            })}
+          </div>
+        )}
+
+        {/* Floating drag preview card for pointer-based slot reordering */}
+        {detail &&
+          slotDrag &&
+          (() => {
+            const draggedLoop = detail.loops.find((l) => l.id === slotDrag.loopId);
+            if (!draggedLoop) return null;
+            const isSelected = draggedLoop.id === selectedLoopId;
+            const isPlaying = cuePreviewLoopId === draggedLoop.id;
+            const isLoading = pendingAuditionId === draggedLoop.id && !isPlaying;
+            const x =
+              slotDrag.cardLeft +
+              Math.max(-24, Math.min(24, (slotDrag.pointerX - slotDrag.startX) * 0.25));
+            const y = slotDrag.pointerY - slotDrag.offsetY;
+
+            return (
+              <div
+                className="pointer-events-none fixed top-0 left-0 z-50 will-change-transform"
+                style={{
+                  width: slotDrag.width,
+                  transform: `translate3d(${x}px, ${y}px, 0) scale(1.02)`,
+                }}
+              >
+                <div
+                  className={cn(
+                    "flex flex-col gap-1 rounded-lg border bg-card/95 p-2 shadow-2xl ring-1 ring-primary/40 backdrop-blur-md",
+                    isPlaying
+                      ? "border-emerald-400/80"
+                      : isSelected
+                        ? "border-primary"
+                        : "border-primary/70"
+                  )}
+                >
+                  <div className="flex items-center justify-between gap-1">
+                    <div className="flex min-w-0 items-center gap-1.5">
+                      {isLoading ? (
+                        <Loader2 className="size-3 shrink-0 animate-spin text-emerald-400" />
+                      ) : isPlaying ? (
+                        <Square className="size-2.5 shrink-0 fill-emerald-400 text-emerald-400" />
+                      ) : (
+                        <Play className="size-2.5 shrink-0 text-muted-foreground" />
+                      )}
+                      <span className="truncate text-xs font-semibold text-foreground">
+                        #{slotDrag.overIdx + 1} {draggedLoop.label}
+                      </span>
+                    </div>
+                    <div className="flex shrink-0 items-center gap-1">
+                      {draggedLoop.is_pinned && <Pin className="size-3 text-sky-400" />}
+                      <GripVertical
+                        aria-hidden="true"
+                        className="size-3.5 text-foreground"
+                      />
+                    </div>
+                  </div>
+                  <div className="font-mono text-[11px] text-muted-foreground">
+                    b{draggedLoop.start_beat}–b{draggedLoop.end_beat} (
+                    {formatLoopBarsShort(
+                      draggedLoop.end_beat - draggedLoop.start_beat,
+                      draggedLoop.bar_count
+                    )}
+                    ) · E {Math.round(draggedLoop.energy_score * 100)}% · Seam{" "}
+                    {Math.round(draggedLoop.seam_score * 100)}%
+                  </div>
+                </div>
+              </div>
+            );
+          })()}
+      </div>
+    );
+  }
+);

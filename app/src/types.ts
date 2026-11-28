@@ -1,0 +1,462 @@
+export type DeckId = "A" | "B" | "C" | "D";
+export type DeckCount = 2 | 4;
+export type DeckLayoutVariant = "two-deck" | "four-compact" | "four-grid";
+export type StemType = "drums" | "bass" | "melody" | "vocals";
+export type WarpMode = "beat_lock" | "bar_lock";
+export type QuantizeMode = "off" | "beat1" | "bar1" | "bar4" | "phrase";
+export type CrossfaderAssign = "left" | "thru" | "right";
+export type RecorderFormat = "wav" | "flac";
+export type SlotState = "empty" | "loaded" | "queued" | "playing";
+
+export const DECK_IDS: DeckId[] = ["A", "B", "C", "D"];
+export const STEM_TYPES: StemType[] = ["drums", "bass", "melody", "vocals"];
+
+export function canonicalizeActiveStems(
+  primary: StemType,
+  stems?: readonly StemType[] | null
+): StemType[] {
+  const set = new Set<StemType>(stems ?? []);
+  const ordered = STEM_TYPES.filter((s) => set.has(s));
+  return ordered.length > 0 ? ordered : [primary];
+}
+
+export function isMultiStemSelection(
+  primary: StemType,
+  activeStems: readonly StemType[]
+): boolean {
+  return activeStems.length > 1 || (activeStems.length === 1 && activeStems[0] !== primary);
+}
+
+export function formatActiveStemsShort(stems: readonly StemType[]): string {
+  if (stems.length === 4) return "Full Mix";
+  return stems.map((s) => STEM_META[s].short).join(" + ");
+}
+
+export const STEM_META: Record<
+  StemType,
+  { label: string; short: string; color: string; bg: string; border: string }
+> = {
+  drums: {
+    label: "DRUMS",
+    short: "DRM",
+    color: "#3b82f6",
+    bg: "rgba(59, 130, 246, 0.16)",
+    border: "rgba(59, 130, 246, 0.55)",
+  },
+  bass: {
+    label: "BASS",
+    short: "BAS",
+    color: "#14b8a6",
+    bg: "rgba(20, 184, 166, 0.16)",
+    border: "rgba(20, 184, 166, 0.55)",
+  },
+  melody: {
+    label: "MELODY",
+    short: "MEL",
+    color: "#f59e0b",
+    bg: "rgba(245, 158, 11, 0.16)",
+    border: "rgba(245, 158, 11, 0.55)",
+  },
+  vocals: {
+    label: "VOCALS",
+    short: "VOX",
+    color: "#a855f7",
+    bg: "rgba(168, 85, 247, 0.16)",
+    border: "rgba(168, 85, 247, 0.55)",
+  },
+};
+
+export const CAMELOT_KEYS: { code: string; name: string }[] = [
+  { code: "1A", name: "Ab minor" },
+  { code: "2A", name: "Eb minor" },
+  { code: "3A", name: "Bb minor" },
+  { code: "4A", name: "F minor" },
+  { code: "5A", name: "C minor" },
+  { code: "6A", name: "G minor" },
+  { code: "7A", name: "D minor" },
+  { code: "8A", name: "A minor" },
+  { code: "9A", name: "E minor" },
+  { code: "10A", name: "B minor" },
+  { code: "11A", name: "F# minor" },
+  { code: "12A", name: "C# minor" },
+  { code: "1B", name: "B major" },
+  { code: "2B", name: "F# major" },
+  { code: "3B", name: "C# major" },
+  { code: "4B", name: "Ab major" },
+  { code: "5B", name: "Eb major" },
+  { code: "6B", name: "Bb major" },
+  { code: "7B", name: "F major" },
+  { code: "8B", name: "C major" },
+  { code: "9B", name: "G major" },
+  { code: "10B", name: "D major" },
+  { code: "11B", name: "A major" },
+  { code: "12B", name: "E major" },
+];
+
+/** Authentic djay Pro / Mixed-In-Key Camelot wheel text colors. */
+export const CAMELOT_COLORS: Record<string, string> = {
+  "1A": "#10b981",
+  "1B": "#34d399",
+  "2A": "#22c55e",
+  "2B": "#4ade80",
+  "3A": "#84cc16",
+  "3B": "#a3e635",
+  "4A": "#eab308",
+  "4B": "#facc15",
+  "5A": "#f97316",
+  "5B": "#fb923c",
+  "6A": "#f43f5e",
+  "6B": "#fb7185",
+  "7A": "#ef4444",
+  "7B": "#f87171",
+  "8A": "#ec4899",
+  "8B": "#f472b6",
+  "9A": "#a855f7",
+  "9B": "#c084fc",
+  "10A": "#6366f1",
+  "10B": "#818cf8",
+  "11A": "#38bdf8",
+  "11B": "#7dd3fc",
+  "12A": "#14b8a6",
+  "12B": "#2dd4bf",
+};
+
+export const TRACK_COLOR_PALETTE: { id: string; label: string; hex: string }[] = [
+  { id: "red", label: "Red", hex: "#ef4444" },
+  { id: "orange", label: "Orange", hex: "#f97316" },
+  { id: "yellow", label: "Yellow", hex: "#eab308" },
+  { id: "green", label: "Green", hex: "#22c55e" },
+  { id: "teal", label: "Teal", hex: "#14b8a6" },
+  { id: "blue", label: "Blue", hex: "#3b82f6" },
+  { id: "purple", label: "Purple", hex: "#a855f7" },
+  { id: "pink", label: "Pink", hex: "#ec4899" },
+];
+
+export interface FolderNodeDto {
+  path: string;
+  name: string;
+  has_children: boolean;
+  exists: boolean;
+}
+
+export interface LibraryRowDto {
+  file_path: string;
+  track_id: string | null;
+  title: string;
+  artist: string | null;
+  duration_sec: number;
+  bpm: number | null;
+  camelot_key: string | null;
+  musical_key: string | null;
+  is_variable_bpm: boolean;
+  color: string | null;
+  added_at: string | null;
+  analysis_status: "ready" | "pending" | "processing" | "error" | "unimported" | string;
+  loop_count: number;
+  has_beatgrid?: boolean;
+  artwork_key: string | null;
+}
+
+export interface SlotSnapshot {
+  slot_order: number;
+  state: SlotState;
+  loop_id: string | null;
+  track_id: string | null;
+  track_title: string | null;
+  label: string | null;
+  lyrics_text: string | null;
+  active_stems: StemType[];
+  bar_count: number;
+  beat_count: number;
+  pickup_ms: number;
+  energy_score: number;
+  seam_score: number;
+  warp_mode: WarpMode;
+  camelot_key: string | null;
+  semitone_override: number;
+  auto_semitones: number;
+  applied_semitones: number;
+  key_distance_warning: boolean;
+}
+
+export interface ColumnSnapshot {
+  stem_type: StemType;
+  volume: number;
+  filter: number;
+  muted: boolean;
+  cue: boolean;
+  active_slot: number | null;
+  queued_slot: number | null;
+  progress: number;
+  peak_level: number;
+  slots: SlotSnapshot[];
+}
+
+export interface DeckSnapshot {
+  deck_id: DeckId;
+  volume: number;
+  trim: number;
+  eq_low: number;
+  eq_mid: number;
+  eq_high: number;
+  filter: number;
+  cue: boolean;
+  is_master: boolean;
+  bpm: number;
+  effective_bpm: number;
+  sync: boolean;
+  camelot_key: string;
+  effective_camelot: string;
+  key_sync: boolean;
+  crossfader_assign: CrossfaderAssign;
+  peak_l: number;
+  peak_r: number;
+  columns: ColumnSnapshot[];
+}
+
+export interface EngineTelemetry {
+  master_deck: DeckId;
+  master_bpm: number;
+  master_camelot: string;
+  quantize: QuantizeMode;
+  playing: boolean;
+  beat_phase: number;
+  bar_phase: number;
+  beat_in_bar: number;
+  bar_count: number;
+  crossfader: number;
+  master_peak_l: number;
+  master_peak_r: number;
+  cue_peak_l: number;
+  cue_peak_r: number;
+  cue_mix: number;
+  split_cue: boolean;
+  recording: boolean;
+  recording_sec: number;
+  recording_path: string | null;
+  cue_preview_loop_id: string | null;
+  cue_preview_position_sec: number;
+  track_preview_track_id: string | null;
+  track_preview_playing: boolean;
+  track_preview_position_sec: number;
+  track_preview_duration_sec: number;
+  audio_running: boolean;
+  active_device: string | null;
+  decks: DeckSnapshot[];
+}
+
+export interface LiveMeterFrame {
+  playing: boolean;
+  beat_in_bar: number;
+  bar_count: number;
+  recording: boolean;
+  recording_sec: number;
+  master_peak_l: number;
+  master_peak_r: number;
+  cue_peak_l: number;
+  cue_peak_r: number;
+  deck_peak_l: [number, number, number, number];
+  deck_peak_r: [number, number, number, number];
+  col_progress: number[][];
+  col_peak: number[][];
+  cue_preview_position_sec: number;
+  track_preview_playing: boolean;
+  track_preview_position_sec: number;
+}
+
+export interface TrackDto {
+  id: string;
+  file_path: string;
+  title: string;
+  artist: string | null;
+  duration_sec: number;
+  avg_bpm: number | null;
+  musical_key: string | null;
+  camelot_key: string | null;
+  is_variable_bpm: boolean;
+  stems_dir: string | null;
+  analysis_status: string;
+  created_at: string | null;
+  loop_count: number;
+  artwork_key: string | null;
+}
+
+export interface SectionDto {
+  label: string;
+  start_beat: number;
+  end_beat: number;
+  start_sec: number;
+  end_sec: number;
+}
+
+export interface LoopDto {
+  id: string;
+  track_id: string;
+  track_title: string;
+  track_artist: string | null;
+  track_bpm: number | null;
+  track_camelot: string | null;
+  track_musical_key: string | null;
+  stem_type: StemType;
+  active_stems: StemType[];
+  slot_order: number;
+  label: string;
+  lyrics_text: string | null;
+  start_beat: number;
+  end_beat: number;
+  bar_count: number;
+  pickup_ms: number;
+  energy_score: number;
+  seam_score: number;
+  warp_mode: WarpMode;
+  is_pinned: boolean;
+  is_hidden: boolean;
+  semitone_distance: number | null;
+  key_compatible: boolean;
+}
+
+export interface TrackDetailDto {
+  track: TrackDto;
+  beat_times: number[];
+  downbeat_indices: number[];
+  sections: SectionDto[];
+  loops: LoopDto[];
+}
+
+export interface StemWaveformsDto {
+  drums: number[];
+  bass: number[];
+  melody: number[];
+  vocals: number[];
+  duration_sec: number;
+}
+
+export interface MashupSceneDto {
+  index: number;
+  name: string;
+  active_slots: (number | null)[][];
+}
+
+export interface MashupSetDto {
+  id: string;
+  name: string;
+  master_bpm: number;
+  master_camelot: string;
+  decks_state: unknown;
+  scenes: MashupSceneDto[];
+  updated_at: string;
+}
+
+export interface AudioDeviceInfo {
+  name: string;
+  channels: number;
+  default_sample_rate: number;
+  is_default: boolean;
+}
+
+export interface AudioRoutingConfig {
+  device_name: string | null;
+  master_channels: [number, number];
+  cue_channels: [number, number];
+  cue_mix: number;
+  split_cue: boolean;
+  sample_rate: number;
+  buffer_size: number | null;
+}
+
+export interface IngestJobDto {
+  id: string;
+  file_path: string;
+  file_name: string;
+  status: "queued" | "processing" | "done" | "error";
+  message: string;
+}
+
+export interface DjayImportTrackResultDto {
+  track_id: string;
+  title: string;
+  matched: boolean;
+  updated: boolean;
+  match_source: string | null;
+  avg_bpm: number | null;
+  is_variable_bpm: boolean;
+  camelot_key: string | null;
+  musical_key: string | null;
+  num_beats: number;
+  had_manual_edits: boolean;
+  reason: string | null;
+}
+
+export interface DjayImportSummaryDto {
+  djay_db_found: boolean;
+  djay_metadata_found: boolean;
+  djay_metadata_count: number;
+  total_tracks: number;
+  matched: number;
+  updated: number;
+  skipped: number;
+  manual_edits_applied: number;
+  dry_run: boolean;
+  djay_files_synced?: number;
+  details: DjayImportTrackResultDto[];
+}
+
+export interface AiSelectorSettingsDto {
+  enabled: boolean;
+  api_key: string;
+  model: string;
+  update_sections: boolean;
+  env_key_present: boolean;
+}
+
+export interface AiSelectorSettingsInput {
+  enabled: boolean;
+  api_key: string;
+  model: string;
+  update_sections: boolean;
+}
+
+export interface OpenRouterTestResultDto {
+  ok: boolean;
+  model: string;
+  supports_audio: boolean;
+  key_label: string | null;
+  message: string;
+}
+
+export interface ReselectTrackResultDto {
+  track_id: string;
+  title: string;
+  backend: string;
+  loop_count: number;
+  sections_updated: number;
+  stem_counts: Record<string, number>;
+  fallback_reason: string | null;
+}
+
+export interface KontrolF1UnitState {
+  serial: string;
+  pair: "AC" | "BD";
+  secondary_active: boolean;
+  bank: number;
+  shift_held: boolean;
+  connected: boolean;
+}
+
+export interface MidiBinding {
+  id: string;
+  label: string;
+  channel: number;
+  kind: "control_change" | "note_on";
+  number: number;
+  mode: "absolute" | "toggle" | "trigger";
+  target: Record<string, unknown>;
+}
+
+export interface HardwareStatusDto {
+  f1_units: KontrolF1UnitState[];
+  midi_ports: string[];
+  connected_midi_port: string | null;
+  midi_bindings: MidiBinding[];
+  learning_label: string | null;
+}

@@ -1,0 +1,2200 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  ArrowDown,
+  ArrowUp,
+  ChevronDown,
+  ChevronRight,
+  ChevronUp,
+  Disc3,
+  FileAudio,
+  Headphones,
+  Layers,
+  Library,
+  Loader2,
+  Maximize2,
+  Minimize2,
+  MoreHorizontal,
+  Music2,
+  Pause,
+  Play,
+  Plus,
+  RefreshCw,
+  Search,
+  Sparkles,
+  Square,
+  Trash2,
+  Wand2,
+  X,
+} from "lucide-react";
+import { api, artworkUrl, isTauri } from "@/api";
+import { Fader } from "@/components/audio-ui/fader";
+import { Led } from "@/components/audio-ui/led";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuGroup,
+  DropdownMenuItem,
+  DropdownMenuLabel,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
+import { Input } from "@/components/ui/input";
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+} from "@/components/ui/table";
+import { Toggle } from "@/components/ui/toggle";
+import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
+import { cn } from "@/lib/utils";
+import type { LibraryDragPayload } from "@/lib/libraryDrag";
+import {
+  CAMELOT_COLORS,
+  DECK_IDS,
+  STEM_META,
+  TRACK_COLOR_PALETTE,
+  canonicalizeActiveStems,
+  formatActiveStemsShort,
+  isMultiStemSelection,
+  type DeckCount,
+  type DeckId,
+  type FolderNodeDto,
+  type IngestJobDto,
+  type LibraryRowDto,
+  type LoopDto,
+  type StemType,
+  type TrackDto,
+} from "@/types";
+
+export type LibraryDockMode = "collapsed" | "small" | "large";
+
+interface LibraryViewProps {
+  tracks: TrackDto[];
+  ingestJobs: IngestJobDto[];
+  deckCount: DeckCount;
+  masterCamelot: string;
+  cuePreviewLoopId: string | null;
+  trackPreviewTrackId: string | null;
+  trackPreviewPlaying: boolean;
+  onRefreshLibrary: () => void;
+  onOpenPrep: (trackId: string) => void;
+  onNotify: (msg: string) => void;
+  /** When embedded at the bottom of PerformanceView, controls compact/large/collapsed dock presentation. */
+  dockMode?: LibraryDockMode;
+  onChangeDockMode?: (mode: LibraryDockMode) => void;
+  /** Allows dragging upward on the closed single bar to pull the library open. */
+  onCollapsedBarPointerDown?: (e: React.PointerEvent<HTMLDivElement>) => void;
+  /** Called right after a track or loop is loaded onto a deck (e.g. to shrink from large back to small). */
+  onTrackLoaded?: () => void;
+  /** Starts a pointer-driven drag from a track or loop row onto a RemixDeck. */
+  onStartDrag?: (payload: LibraryDragPayload, e: React.PointerEvent) => void;
+}
+
+type LibrarySource =
+  | { kind: "folder"; path: string; name: string }
+  | { kind: "analyzed" }
+  | { kind: "all" }
+  | { kind: "loops" };
+
+type SortField = "title" | "color" | "artist" | "time" | "bpm" | "key" | "added";
+type SortDir = "asc" | "desc";
+
+const SELECTED_SOURCE_STORAGE_KEY = "mashedup.library.selectedSource";
+const EXPANDED_FOLDERS_STORAGE_KEY = "mashedup.library.expandedFolders";
+
+const CAMELOT_PITCH_CLASS: Record<number, number> = {
+  1: 11,
+  2: 6,
+  3: 1,
+  4: 8,
+  5: 3,
+  6: 10,
+  7: 5,
+  8: 0,
+  9: 7,
+  10: 2,
+  11: 9,
+  12: 4,
+};
+
+function camelotSemitoneDistance(src: string | null, dst: string | null): number | null {
+  if (!src || !dst) return null;
+  const parseHour = (code: string): number | null => {
+    const u = code.trim().toUpperCase();
+    const m = /^(\d{1,2})[AB]$/.exec(u);
+    if (!m) return null;
+    const h = Number(m[1]);
+    return h >= 1 && h <= 12 ? h : null;
+  };
+  const sh = parseHour(src);
+  const dh = parseHour(dst);
+  if (sh === null || dh === null) return null;
+  let diff = (CAMELOT_PITCH_CLASS[dh] - CAMELOT_PITCH_CLASS[sh] + 12) % 12;
+  if (diff > 6) diff -= 12;
+  return diff;
+}
+
+function camelotSortValue(code: string | null): number {
+  if (!code) return 999;
+  const m = /^(\d{1,2})([AB])$/i.exec(code.trim());
+  if (!m) return 999;
+  return Number(m[1]) * 2 + (m[2].toUpperCase() === "B" ? 1 : 0);
+}
+
+function formatDuration(sec: number): string {
+  if (!Number.isFinite(sec) || sec <= 0) return "";
+  const total = Math.round(sec);
+  const m = Math.floor(total / 60);
+  const s = total % 60;
+  return `${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
+}
+
+function formatAddedDate(iso: string | null): string {
+  if (!iso) return "";
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return "";
+  const dd = String(d.getDate()).padStart(2, "0");
+  const mm = String(d.getMonth() + 1).padStart(2, "0");
+  const yyyy = d.getFullYear();
+  return `${dd}/${mm}/${yyyy}`;
+}
+
+function readStoredSource(): LibrarySource | null {
+  try {
+    const raw = window.localStorage.getItem(SELECTED_SOURCE_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as LibrarySource;
+    if (
+      parsed &&
+      (parsed.kind === "analyzed" ||
+        parsed.kind === "all" ||
+        parsed.kind === "loops" ||
+        (parsed.kind === "folder" && typeof parsed.path === "string"))
+    ) {
+      return parsed;
+    }
+  } catch {
+    // Ignore storage errors
+  }
+  return null;
+}
+
+function readStoredExpanded(): Set<string> {
+  try {
+    const raw = window.localStorage.getItem(EXPANDED_FOLDERS_STORAGE_KEY);
+    if (!raw) return new Set();
+    const arr = JSON.parse(raw);
+    if (Array.isArray(arr)) return new Set(arr.filter((x) => typeof x === "string"));
+  } catch {
+    // Ignore storage errors
+  }
+  return new Set();
+}
+
+/** Solid crisp folder icon matching macOS / djay Pro sidebar. */
+const SolidFolderIcon: React.FC<{ className?: string }> = ({ className }) => (
+  <svg
+    viewBox="0 0 20 16"
+    fill="currentColor"
+    aria-hidden="true"
+    className={cn("size-[15px] shrink-0", className)}
+  >
+    <path d="M1.8 1.5C0.81 1.5 0 2.31 0 3.3V13.7C0 14.69 0.81 15.5 1.8 15.5H18.2C19.19 15.5 20 14.69 20 13.7V5.3C20 4.31 19.19 3.5 18.2 3.5H9.6L7.95 1.88C7.62 1.63 7.21 1.5 6.8 1.5H1.8Z" />
+  </svg>
+);
+
+const TrackArtworkThumb: React.FC<{
+  artworkKey: string | null;
+  title: string;
+  compact?: boolean;
+}> = React.memo(({ artworkKey, title, compact }) => {
+  const [failed, setFailed] = useState(false);
+  const src = !failed ? artworkUrl(artworkKey) : null;
+
+  useEffect(() => {
+    setFailed(false);
+  }, [artworkKey]);
+
+  const sizeClass = compact ? "size-[28px]" : "size-[40px]";
+
+  if (!src) {
+    return (
+      <div
+        className={cn(
+          sizeClass,
+          "flex shrink-0 items-center justify-center rounded-[2px] bg-gradient-to-br from-zinc-800 to-zinc-900 text-zinc-500 ring-1 ring-white/[0.07]"
+        )}
+      >
+        <Music2 className={compact ? "size-3" : "size-4"} />
+      </div>
+    );
+  }
+
+  return (
+    <img
+      src={src}
+      alt={title}
+      draggable={false}
+      loading="lazy"
+      decoding="async"
+      onError={() => setFailed(true)}
+      className={cn(
+        sizeClass,
+        "pointer-events-none shrink-0 rounded-[2px] bg-zinc-900 object-cover ring-1 ring-white/[0.08]"
+      )}
+    />
+  );
+});
+
+const ColorCell: React.FC<{
+  color: string | null;
+  isOpen: boolean;
+  onToggleOpen: () => void;
+  onSelectColor: (color: string | null) => void;
+}> = ({ color, isOpen, onToggleOpen, onSelectColor }) => {
+  const swatch = TRACK_COLOR_PALETTE.find((c) => c.id === color);
+
+  return (
+    <div
+      data-no-drag="true"
+      className="relative flex h-full items-center"
+      onClick={(e) => e.stopPropagation()}
+    >
+      <button
+        type="button"
+        onClick={onToggleOpen}
+        title={swatch ? `Color tag: ${swatch.label} (click to change)` : "Assign color tag"}
+        className="group/color flex h-7 w-full items-center justify-start px-1.5"
+      >
+        {swatch ? (
+          <span
+            className="h-3.5 w-6 rounded-[3px] shadow-sm ring-1 ring-white/20 transition-transform group-hover/color:scale-105"
+            style={{ backgroundColor: swatch.hex }}
+          />
+        ) : (
+          <span className="h-3.5 w-6 rounded-[3px] border border-dashed border-transparent transition-colors group-hover/color:border-white/20" />
+        )}
+      </button>
+
+      {isOpen && (
+        <div className="absolute top-full left-0 z-30 mt-1 flex items-center gap-1 rounded-md border border-white/15 bg-[#1c1c20] p-1.5 shadow-xl">
+          <button
+            type="button"
+            title="Clear color"
+            onClick={() => onSelectColor(null)}
+            className={cn(
+              "flex size-5 items-center justify-center rounded-full border border-white/20 text-zinc-400 hover:bg-white/10 hover:text-white",
+              !color && "ring-1 ring-white"
+            )}
+          >
+            <X className="size-3" />
+          </button>
+          {TRACK_COLOR_PALETTE.map((c) => (
+            <button
+              key={c.id}
+              type="button"
+              title={c.label}
+              onClick={() => onSelectColor(c.id)}
+              className={cn(
+                "size-4 rounded-full transition-transform hover:scale-115",
+                color === c.id && "ring-2 ring-white ring-offset-1 ring-offset-[#1c1c20]"
+              )}
+              style={{ backgroundColor: c.hex }}
+            />
+          ))}
+        </div>
+      )}
+    </div>
+  );
+};
+
+interface FolderTreeNodeProps {
+  node: FolderNodeDto;
+  depth: number;
+  isRoot: boolean;
+  selectedPath: string | null;
+  expanded: Set<string>;
+  childrenMap: Record<string, FolderNodeDto[]>;
+  loadingPaths: Set<string>;
+  onSelect: (node: FolderNodeDto) => void;
+  onToggleExpand: (node: FolderNodeDto) => void;
+  onRemoveRoot: (path: string) => void;
+}
+
+const FolderTreeNode: React.FC<FolderTreeNodeProps> = ({
+  node,
+  depth,
+  isRoot,
+  selectedPath,
+  expanded,
+  childrenMap,
+  loadingPaths,
+  onSelect,
+  onToggleExpand,
+  onRemoveRoot,
+}) => {
+  const isSelected = selectedPath === node.path;
+  const isExpanded = expanded.has(node.path);
+  const children = childrenMap[node.path] ?? [];
+  const isLoading = loadingPaths.has(node.path);
+
+  return (
+    <div>
+      <div
+        role="button"
+        tabIndex={0}
+        onClick={() => onSelect(node)}
+        onKeyDown={(e) => {
+          if (e.key === "Enter" || e.key === " ") {
+            e.preventDefault();
+            onSelect(node);
+          }
+        }}
+        style={{ paddingLeft: `${6 + depth * 14}px` }}
+        className={cn(
+          "group flex h-[30px] cursor-pointer items-center gap-1.5 rounded-[6px] pr-2 text-[13px] transition-colors",
+          isSelected
+            ? "bg-[#3c3c41] text-white"
+            : "text-[#e5e5ea] hover:bg-white/[0.06]",
+          !node.exists && "opacity-50"
+        )}
+        title={node.path}
+      >
+        {node.has_children ? (
+          <button
+            type="button"
+            aria-label={isExpanded ? `Collapse ${node.name}` : `Expand ${node.name}`}
+            onClick={(e) => {
+              e.stopPropagation();
+              onToggleExpand(node);
+            }}
+            className="flex size-4 shrink-0 items-center justify-center rounded text-zinc-400 hover:text-white"
+          >
+            {isLoading ? (
+              <Loader2 className="size-3 animate-spin" />
+            ) : isExpanded ? (
+              <ChevronDown className="size-3.5" />
+            ) : (
+              <ChevronRight className="size-3.5" />
+            )}
+          </button>
+        ) : (
+          <span className="inline-block size-4 shrink-0" />
+        )}
+
+        <SolidFolderIcon
+          className={cn(
+            "mr-0.5",
+            isSelected ? "text-white" : "text-[#e5e5ea]"
+          )}
+        />
+
+        <span className="min-w-0 flex-1 truncate leading-none">{node.name}</span>
+
+        {isRoot && (
+          <button
+            type="button"
+            title={`Remove "${node.name}" from My Files`}
+            aria-label={`Remove ${node.name} from My Files`}
+            onClick={(e) => {
+              e.stopPropagation();
+              onRemoveRoot(node.path);
+            }}
+            className="hidden size-4 shrink-0 items-center justify-center rounded text-zinc-400 hover:bg-white/15 hover:text-white group-hover:flex"
+          >
+            <X className="size-3" />
+          </button>
+        )}
+      </div>
+
+      {isExpanded && children.length > 0 && (
+        <div className="mt-0.5 flex flex-col gap-0.5">
+          {children.map((child) => (
+            <FolderTreeNode
+              key={child.path}
+              node={child}
+              depth={depth + 1}
+              isRoot={false}
+              selectedPath={selectedPath}
+              expanded={expanded}
+              childrenMap={childrenMap}
+              loadingPaths={loadingPaths}
+              onSelect={onSelect}
+              onToggleExpand={onToggleExpand}
+              onRemoveRoot={onRemoveRoot}
+            />
+          ))}
+        </div>
+      )}
+    </div>
+  );
+};
+
+export const LibraryView: React.FC<LibraryViewProps> = React.memo(
+  ({
+    tracks,
+    ingestJobs,
+    deckCount,
+    masterCamelot,
+    cuePreviewLoopId,
+    trackPreviewTrackId,
+    trackPreviewPlaying,
+    onRefreshLibrary,
+    onOpenPrep,
+    onNotify,
+    dockMode,
+    onChangeDockMode,
+    onCollapsedBarPointerDown,
+    onTrackLoaded,
+    onStartDrag,
+  }) => {
+    const isDocked = dockMode !== undefined;
+    const isSmallDock = dockMode === "small";
+    const isLargeDock = dockMode === "large";
+    const isCollapsedDock = dockMode === "collapsed";
+    const [rootFolders, setRootFolders] = useState<FolderNodeDto[]>([]);
+    const [foldersLoaded, setFoldersLoaded] = useState(false);
+    const [expanded, setExpanded] = useState<Set<string>>(readStoredExpanded);
+    const [childrenMap, setChildrenMap] = useState<Record<string, FolderNodeDto[]>>({});
+    const [loadingSubfolders, setLoadingSubfolders] = useState<Set<string>>(new Set());
+    const [source, setSource] = useState<LibrarySource>(() => readStoredSource() ?? { kind: "all" });
+
+    // Track table state
+    const [rows, setRows] = useState<LibraryRowDto[]>([]);
+    const [loadingRows, setLoadingRows] = useState(false);
+    const [selectedFilePath, setSelectedFilePath] = useState<string | null>(null);
+    const [openColorPickerPath, setOpenColorPickerPath] = useState<string | null>(null);
+    const [trackSearch, setTrackSearch] = useState("");
+    const [keyMatchTracksOnly, setKeyMatchTracksOnly] = useState(false);
+    const [sortField, setSortField] = useState<SortField>("title");
+    const [sortDir, setSortDir] = useState<SortDir>("asc");
+
+    // Loop & Lyric browser state (when source.kind === "loops")
+    const [stemFilter, setStemFilter] = useState<string>("all");
+    const [compatibleOnly, setCompatibleOnly] = useState(false);
+    const [loopSearchText, setLoopSearchText] = useState("");
+    const [minBpm, setMinBpm] = useState("");
+    const [maxBpm, setMaxBpm] = useState("");
+    const [minEnergy, setMinEnergy] = useState(0);
+    const [loops, setLoops] = useState<LoopDto[]>([]);
+
+    // Shared quick-load & actions state
+    const [targetDeck, setTargetDeck] = useState<DeckId>("A");
+    const [seeding, setSeeding] = useState(false);
+    const [importingDjay, setImportingDjay] = useState(false);
+    const [reselectingTrackId, setReselectingTrackId] = useState<string | null>(null);
+    const [showIngestDrawer, setShowIngestDrawer] = useState(false);
+
+    const scanReqIdRef = useRef(0);
+    const searchInputRef = useRef<HTMLInputElement | null>(null);
+    const loopSearchInputRef = useRef<HTMLInputElement | null>(null);
+    const pendingFocusSearchRef = useRef(false);
+    const visibleDeckIds: DeckId[] = deckCount === 2 ? ["A", "B"] : DECK_IDS;
+    const effectiveTargetDeck: DeckId = visibleDeckIds.includes(targetDeck) ? targetDeck : "A";
+
+    useEffect(() => {
+      if (isCollapsedDock || !pendingFocusSearchRef.current) return;
+      pendingFocusSearchRef.current = false;
+      const frame = window.requestAnimationFrame(() => {
+        const input =
+          source.kind === "loops" ? loopSearchInputRef.current : searchInputRef.current;
+        input?.focus();
+      });
+      return () => window.cancelAnimationFrame(frame);
+    }, [isCollapsedDock, source.kind]);
+
+    const analyzedCount = useMemo(
+      () => tracks.filter((t) => t.analysis_status === "ready").length,
+      [tracks]
+    );
+
+    const activeIngestByPath = useMemo(() => {
+      const map = new Map<string, IngestJobDto>();
+      for (const j of ingestJobs) {
+        if (j.status === "queued" || j.status === "processing") {
+          map.set(j.file_path, j);
+        }
+      }
+      return map;
+    }, [ingestJobs]);
+
+    // Persist selected source & expanded folder paths
+    useEffect(() => {
+      try {
+        window.localStorage.setItem(SELECTED_SOURCE_STORAGE_KEY, JSON.stringify(source));
+      } catch {
+        // Ignore
+      }
+    }, [source]);
+
+    useEffect(() => {
+      try {
+        window.localStorage.setItem(
+          EXPANDED_FOLDERS_STORAGE_KEY,
+          JSON.stringify(Array.from(expanded))
+        );
+      } catch {
+        // Ignore
+      }
+    }, [expanded]);
+
+    // Close color popover when clicking outside
+    useEffect(() => {
+      if (!openColorPickerPath) return;
+      const onDocClick = () => setOpenColorPickerPath(null);
+      window.addEventListener("click", onDocClick);
+      return () => window.removeEventListener("click", onDocClick);
+    }, [openColorPickerPath]);
+
+    // Load My Files root folders on mount
+    useEffect(() => {
+      if (!isTauri()) return;
+      let cancelled = false;
+      api
+        .listLibraryFolders()
+        .then((folders) => {
+          if (cancelled) return;
+          setRootFolders(folders);
+          setFoldersLoaded(true);
+
+          // If no stored source (or stored folder was removed), default to the first My Files folder!
+          const stored = readStoredSource();
+          if (!stored && folders.length > 0) {
+            setSource({ kind: "folder", path: folders[0].path, name: folders[0].name });
+          }
+
+          // Re-hydrate children for previously expanded folders
+          const storedExp = readStoredExpanded();
+          for (const p of storedExp) {
+            api
+              .listSubfolders(p)
+              .then((kids) => {
+                if (!cancelled) {
+                  setChildrenMap((prev) => ({ ...prev, [p]: kids }));
+                }
+              })
+              .catch(() => {});
+          }
+        })
+        .catch((e) => {
+          console.error("Failed to list library folders:", e);
+          setFoldersLoaded(true);
+        });
+      return () => {
+        cancelled = true;
+      };
+    }, []);
+
+    // Load rows for active source (folder scan OR MashedUp library rows)
+    const refreshActiveRows = useCallback(async () => {
+      if (!isTauri() || source.kind === "loops") return;
+      const reqId = ++scanReqIdRef.current;
+      setLoadingRows(true);
+      try {
+        let fetched: LibraryRowDto[];
+        if (source.kind === "folder") {
+          fetched = await api.scanFolderTracks(source.path, true);
+        } else {
+          const allRows = await api.listLibraryRows();
+          fetched =
+            source.kind === "analyzed"
+              ? allRows.filter((r) => r.analysis_status === "ready")
+              : allRows;
+        }
+        if (scanReqIdRef.current === reqId) {
+          setRows(fetched);
+        }
+      } catch (e) {
+        console.error("Failed to load library rows:", e);
+      } finally {
+        if (scanReqIdRef.current === reqId) {
+          setLoadingRows(false);
+        }
+      }
+    }, [source]);
+
+    useEffect(() => {
+      if (!foldersLoaded && isTauri()) return;
+      refreshActiveRows();
+    }, [refreshActiveRows, tracks, foldersLoaded]);
+
+    // Load Smart Loops when Loops & Lyrics view is active
+    const runLoopQuery = useCallback(async () => {
+      if (!isTauri() || source.kind !== "loops") return;
+      try {
+        const res = await api.queryLoops({
+          stem_type: stemFilter,
+          master_camelot: masterCamelot,
+          compatible_only: compatibleOnly,
+          min_bpm: minBpm ? parseFloat(minBpm) : null,
+          max_bpm: maxBpm ? parseFloat(maxBpm) : null,
+          min_energy: minEnergy > 0 ? minEnergy / 100 : null,
+          max_energy: null,
+          search_text: loopSearchText || null,
+        });
+        setLoops(res);
+      } catch (e) {
+        console.error(e);
+      }
+    }, [
+      source.kind,
+      stemFilter,
+      compatibleOnly,
+      loopSearchText,
+      minBpm,
+      maxBpm,
+      minEnergy,
+      masterCamelot,
+    ]);
+
+    useEffect(() => {
+      if (source.kind !== "loops") return;
+      const t = setTimeout(runLoopQuery, 120);
+      return () => clearTimeout(t);
+    }, [runLoopQuery, source.kind, tracks]);
+
+    // Sidebar folder actions
+    const handleAddRootFolder = async () => {
+      try {
+        const picked = await api.pickAudioFiles(true);
+        if (picked.length === 0) return;
+        const folderPath = picked[0];
+        const updated = await api.addLibraryFolder(folderPath);
+        setRootFolders(updated);
+        const added = updated.find((f) => f.path === folderPath) ?? updated[updated.length - 1];
+        if (added) {
+          setSource({ kind: "folder", path: added.path, name: added.name });
+          onNotify(`Added folder "${added.name}" to My Files`);
+        }
+      } catch (e) {
+        onNotify(`Add folder failed: ${String(e)}`);
+      }
+    };
+
+    const handleRemoveRootFolder = async (folderPath: string) => {
+      try {
+        const updated = await api.removeLibraryFolder(folderPath);
+        setRootFolders(updated);
+        if (source.kind === "folder" && (source.path === folderPath || source.path.startsWith(`${folderPath}/`))) {
+          if (updated.length > 0) {
+            setSource({ kind: "folder", path: updated[0].path, name: updated[0].name });
+          } else {
+            setSource({ kind: "all" });
+          }
+        }
+      } catch (e) {
+        onNotify(`Remove folder failed: ${String(e)}`);
+      }
+    };
+
+    const handleToggleExpand = async (node: FolderNodeDto) => {
+      const nextExpanded = new Set(expanded);
+      if (nextExpanded.has(node.path)) {
+        nextExpanded.delete(node.path);
+        setExpanded(nextExpanded);
+        return;
+      }
+      nextExpanded.add(node.path);
+      setExpanded(nextExpanded);
+
+      if (!childrenMap[node.path]) {
+        setLoadingSubfolders((prev) => new Set(prev).add(node.path));
+        try {
+          const kids = await api.listSubfolders(node.path);
+          setChildrenMap((prev) => ({ ...prev, [node.path]: kids }));
+        } catch (e) {
+          console.error(e);
+        } finally {
+          setLoadingSubfolders((prev) => {
+            const next = new Set(prev);
+            next.delete(node.path);
+            return next;
+          });
+        }
+      }
+    };
+
+    const handleSelectFolder = (node: FolderNodeDto) => {
+      setSource({ kind: "folder", path: node.path, name: node.name });
+      setOpenColorPickerPath(null);
+    };
+
+    const handleImportFiles = async () => {
+      try {
+        const paths = await api.pickAudioFiles(false);
+        if (paths.length === 0) return;
+        await api.enqueueIngest(paths);
+        onNotify(`Queued ${paths.length} file(s) for background Apple Silicon AI stem separation`);
+      } catch (e) {
+        onNotify(`Import failed: ${String(e)}`);
+      }
+    };
+
+    const handleSeedDemo = async () => {
+      setSeeding(true);
+      try {
+        const n = await api.seedDemoLibrary();
+        onRefreshLibrary();
+        onNotify(`Created ${n} multi-stem demo tracks (8A 124 BPM + 10A 128 BPM)`);
+      } catch (e) {
+        onNotify(`Demo seed error: ${String(e)}`);
+      } finally {
+        setSeeding(false);
+      }
+    };
+
+    const handleImportDjay = async () => {
+      setImportingDjay(true);
+      try {
+        const summary = await api.importDjayBeatgrids(null, true);
+        onRefreshLibrary();
+        await refreshActiveRows();
+        const filesSynced = summary.djay_files_synced ?? 0;
+        if (!summary.djay_metadata_found && !summary.djay_db_found) {
+          onNotify("djay Pro library not found on this Mac");
+        } else if (filesSynced === 0 && summary.updated === 0) {
+          onNotify(
+            `No matching djay Pro tracks found (indexed ${summary.djay_metadata_count} djay tracks)`
+          );
+        } else {
+          const parts: string[] = [];
+          if (filesSynced > 0) {
+            parts.push(`${filesSynced.toLocaleString()} My Files tracks (BPM, keys & beatgrids)`);
+          }
+          if (summary.updated > 0) {
+            parts.push(`${summary.updated}/${summary.total_tracks} library tracks`);
+          }
+          const editsPart =
+            summary.manual_edits_applied > 0
+              ? ` (${summary.manual_edits_applied} with manual grid edits)`
+              : "";
+          onNotify(`Synced djay Pro: ${parts.join(" · ")}${editsPart}`);
+        }
+      } catch (e) {
+        onNotify(`djay import failed: ${String(e)}`);
+      } finally {
+        setImportingDjay(false);
+      }
+    };
+
+    const handleAiReselectRow = async (row: LibraryRowDto) => {
+      if (!row.track_id || reselectingTrackId) return;
+      setReselectingTrackId(row.track_id);
+      onNotify(`Running OpenRouter AI sample selection for "${row.title}"…`);
+      try {
+        const res = await api.reselectTrackLoops(row.track_id, {
+          useAi: true,
+          replacePinned: false,
+        });
+        onRefreshLibrary();
+        onNotify(
+          `AI selected ${res.loop_count} loops for "${row.title}" (${res.backend.replace("openrouter:", "")})`
+        );
+      } catch (e) {
+        onNotify(`AI re-select failed: ${String(e)}`);
+      } finally {
+        setReselectingTrackId(null);
+      }
+    };
+
+    const handleLoadTrackToDeck = async (deck: DeckId, trackId: string, title: string) => {
+      try {
+        const count = await api.loadTrackToDeck(deck, trackId);
+        onNotify(`Loaded ${count} stem loops from "${title}" into Deck ${deck}`);
+        onTrackLoaded?.();
+      } catch (e) {
+        onNotify(`Load error: ${String(e)}`);
+      }
+    };
+
+    const handleToggleRowPreview = async (row: LibraryRowDto) => {
+      const previewKey = row.track_id && row.analysis_status === "ready" ? row.track_id : row.file_path;
+      const isThisPlaying =
+        trackPreviewPlaying &&
+        (trackPreviewTrackId === row.file_path ||
+          (row.track_id !== null && trackPreviewTrackId === row.track_id));
+
+      if (isThisPlaying) {
+        await api.stopTrackPreview();
+        return;
+      }
+
+      try {
+        if (row.track_id && row.analysis_status === "ready") {
+          await api.playTrackPreview(row.track_id, 0);
+        } else {
+          await api.playFilePreview(previewKey, 0);
+        }
+      } catch (e) {
+        onNotify(`Preview failed: ${String(e)}`);
+      }
+    };
+
+    const handleSetColor = async (filePath: string, color: string | null) => {
+      setOpenColorPickerPath(null);
+      setRows((prev) =>
+        prev.map((r) => (r.file_path === filePath ? { ...r, color } : r))
+      );
+      try {
+        await api.setTrackColor(filePath, color);
+      } catch (e) {
+        onNotify(`Failed to save color tag: ${String(e)}`);
+      }
+    };
+
+    const handleAnalyzeRow = async (row: LibraryRowDto, forceStems = false) => {
+      try {
+        await api.enqueueIngest([row.file_path], forceStems);
+        onNotify(`Queued "${row.title}" for AI stem separation`);
+      } catch (e) {
+        onNotify(`Analyze failed: ${String(e)}`);
+      }
+    };
+
+    const handleDeleteRow = async (row: LibraryRowDto) => {
+      if (!row.track_id) return;
+      try {
+        await api.deleteTrack(row.track_id);
+        onRefreshLibrary();
+        onNotify(`Removed "${row.title}" from MashedUp library`);
+      } catch (e) {
+        onNotify(`Remove failed: ${String(e)}`);
+      }
+    };
+
+    const handleLoadLoop = async (loop: LoopDto, deck: DeckId) => {
+      try {
+        await api.loadLoopToSlot(deck, loop.slot_order, loop.id);
+        onNotify(
+          `Loaded "${loop.label}" → Deck ${deck} ${loop.stem_type.toUpperCase()} #${loop.slot_order + 1}`
+        );
+        onTrackLoaded?.();
+      } catch (e) {
+        onNotify(`Load error: ${String(e)}`);
+      }
+    };
+
+    const toggleCuePreview = async (loopId: string) => {
+      if (cuePreviewLoopId === loopId) {
+        await api.stopCuePreview();
+      } else {
+        try {
+          await api.startCuePreview(loopId);
+        } catch (e) {
+          onNotify(`Cue audition failed: ${String(e)}`);
+        }
+      }
+    };
+
+    const toggleSort = (field: SortField) => {
+      if (sortField === field) {
+        setSortDir((prev) => (prev === "asc" ? "desc" : "asc"));
+      } else {
+        setSortField(field);
+        setSortDir(field === "added" ? "desc" : "asc");
+      }
+    };
+
+    // Filter + sort displayed rows
+    const displayedRows = useMemo(() => {
+      const q = trackSearch.trim().toLowerCase();
+      let list = rows;
+
+      if (q) {
+        list = list.filter((r) => {
+          const bpmStr = r.bpm ? String(Math.round(r.bpm)) : "";
+          return (
+            r.title.toLowerCase().includes(q) ||
+            (r.artist?.toLowerCase().includes(q) ?? false) ||
+            (r.camelot_key?.toLowerCase().includes(q) ?? false) ||
+            bpmStr.includes(q)
+          );
+        });
+      }
+
+      if (keyMatchTracksOnly) {
+        list = list.filter((r) => {
+          const dist = camelotSemitoneDistance(r.camelot_key, masterCamelot);
+          return dist !== null && Math.abs(dist) <= 2;
+        });
+      }
+
+      const dir = sortDir === "asc" ? 1 : -1;
+      return [...list].sort((a, b) => {
+        switch (sortField) {
+          case "title":
+            return a.title.localeCompare(b.title, undefined, { sensitivity: "base" }) * dir;
+          case "artist":
+            return (
+              (a.artist ?? "\uffff").localeCompare(b.artist ?? "\uffff", undefined, {
+                sensitivity: "base",
+              }) * dir
+            );
+          case "color":
+            return (a.color ?? "zzz").localeCompare(b.color ?? "zzz") * dir;
+          case "time":
+            return ((a.duration_sec || 0) - (b.duration_sec || 0)) * dir;
+          case "bpm":
+            return ((a.bpm ?? 0) - (b.bpm ?? 0)) * dir;
+          case "key":
+            return (camelotSortValue(a.camelot_key) - camelotSortValue(b.camelot_key)) * dir;
+          case "added":
+            return (a.added_at ?? "").localeCompare(b.added_at ?? "") * dir;
+          default:
+            return 0;
+        }
+      });
+    }, [rows, trackSearch, keyMatchTracksOnly, masterCamelot, sortField, sortDir]);
+
+    const unanalyzedInView = useMemo(
+      () =>
+        displayedRows.filter(
+          (r) =>
+            (r.analysis_status === "unimported" || r.analysis_status === "error") &&
+            !activeIngestByPath.has(r.file_path)
+        ),
+      [displayedRows, activeIngestByPath]
+    );
+
+    const activeJobs = useMemo(
+      () => ingestJobs.filter((j) => j.status === "processing" || j.status === "queued"),
+      [ingestJobs]
+    );
+    const processingJob = useMemo(
+      () => ingestJobs.find((j) => j.status === "processing") ?? null,
+      [ingestJobs]
+    );
+
+    const renderSortIcon = (field: SortField) => {
+      if (sortField !== field) return null;
+      return sortDir === "asc" ? (
+        <ArrowUp className="ml-1 inline size-3 text-zinc-400" />
+      ) : (
+        <ArrowDown className="ml-1 inline size-3 text-zinc-400" />
+      );
+    };
+
+    const headerTitle =
+      source.kind === "folder"
+        ? source.name
+        : source.kind === "analyzed"
+          ? "Analyzed Stems"
+          : source.kind === "all"
+            ? "All Library"
+            : "Smart Loops & Lyrics";
+
+    const activeSearchValue = source.kind === "loops" ? loopSearchText : trackSearch;
+    const activeKeyMatch = source.kind === "loops" ? compatibleOnly : keyMatchTracksOnly;
+    const activeItemCount = source.kind === "loops" ? loops.length : displayedRows.length;
+
+    const handleOpenAndFocusSearch = () => {
+      pendingFocusSearchRef.current = true;
+      onChangeDockMode?.("small");
+    };
+
+    // Closed single-bar dock at the bottom of PerformanceView (click or drag up to open)
+    if (isCollapsedDock && onChangeDockMode) {
+      return (
+        <div
+          role="button"
+          tabIndex={0}
+          onPointerDown={onCollapsedBarPointerDown}
+          onClick={() => onChangeDockMode("small")}
+          onKeyDown={(e) => {
+            if (e.target !== e.currentTarget) return;
+            if (e.key === "Enter" || e.key === " ") {
+              e.preventDefault();
+              onChangeDockMode("small");
+            }
+          }}
+          title="Click or drag up to open library"
+          className="group relative flex h-[38px] shrink-0 cursor-pointer items-center gap-2 rounded-lg border border-white/[0.09] bg-[#101013] px-3 text-xs text-zinc-200 transition-colors hover:border-white/[0.16] hover:bg-[#16161b] select-none"
+        >
+          {/* Subtle top grab-bar indicator */}
+          <span
+            aria-hidden="true"
+            className="pointer-events-none absolute top-[3px] left-1/2 h-[2.5px] w-10 -translate-x-1/2 rounded-full bg-white/12 transition-colors group-hover:bg-white/30"
+          />
+
+          {/* Left: Source icon + title + count + active ingest indicator */}
+          <div className="flex min-w-0 items-center gap-2">
+            <span className="flex size-5 shrink-0 items-center justify-center rounded bg-white/[0.06] text-zinc-400 transition-colors group-hover:bg-white/[0.12] group-hover:text-white">
+              <ChevronUp className="size-3.5" />
+            </span>
+            {source.kind === "analyzed" ? (
+              <Layers className="size-3.5 shrink-0 text-emerald-400" />
+            ) : source.kind === "all" ? (
+              <Library className="size-3.5 shrink-0 text-zinc-300" />
+            ) : source.kind === "loops" ? (
+              <Headphones className="size-3.5 shrink-0 text-sky-400" />
+            ) : (
+              <SolidFolderIcon className="text-zinc-300" />
+            )}
+            <span className="truncate text-[13px] font-semibold text-white">
+              {headerTitle}
+            </span>
+            <span className="shrink-0 font-mono text-[11px] text-zinc-400">
+              {loadingRows ? "Scanning…" : activeItemCount}
+            </span>
+            {activeJobs.length > 0 && (
+              <span className="ml-1 inline-flex shrink-0 items-center gap-1 rounded bg-sky-500/15 px-1.5 py-0.5 font-mono text-[10px] text-sky-300">
+                <Led size="sm" label="Ingest" on blink />
+                {activeJobs.length} analyzing
+              </span>
+            )}
+          </div>
+
+          {/* Middle: Quick search pill (opens library & focuses search) + Key Match toggle */}
+          <div
+            className="ml-2 flex min-w-0 flex-1 items-center gap-2"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="relative hidden min-w-[160px] max-w-[280px] flex-1 sm:block">
+              <button
+                type="button"
+                onClick={handleOpenAndFocusSearch}
+                className="flex h-6.5 w-full items-center gap-2 rounded-md border border-white/[0.08] bg-[#18181c] pr-7 pl-2.5 text-left text-[11.5px] transition-colors hover:border-white/[0.16] hover:bg-[#1e1e24]"
+              >
+                <Search className="size-3 shrink-0 text-zinc-500" />
+                <span
+                  className={cn(
+                    "truncate",
+                    activeSearchValue ? "text-zinc-100" : "text-zinc-500"
+                  )}
+                >
+                  {activeSearchValue || "Filter title, artist, BPM, key..."}
+                </span>
+              </button>
+              {activeSearchValue && (
+                <button
+                  type="button"
+                  title="Clear search filter"
+                  aria-label="Clear search filter"
+                  onClick={() => {
+                    if (source.kind === "loops") setLoopSearchText("");
+                    else setTrackSearch("");
+                  }}
+                  className="absolute top-1/2 right-2 -translate-y-1/2 text-zinc-500 hover:text-zinc-200"
+                >
+                  <X className="size-3" />
+                </button>
+              )}
+            </div>
+
+            <button
+              type="button"
+              onClick={() => {
+                if (source.kind === "loops") setCompatibleOnly((v) => !v);
+                else setKeyMatchTracksOnly((v) => !v);
+              }}
+              title={`Filter tracks within ±2 semitones of Master Key (${masterCamelot})`}
+              className={cn(
+                "hidden h-6.5 shrink-0 rounded-md border px-2 font-mono text-[11px] font-medium transition-colors md:inline-flex md:items-center",
+                activeKeyMatch
+                  ? "border-[#3b82f6] bg-[#3b82f6]/20 text-sky-200"
+                  : "border-white/[0.08] bg-white/[0.03] text-zinc-400 hover:bg-white/[0.07] hover:text-zinc-200"
+              )}
+            >
+              Key {masterCamelot} ±2st
+            </button>
+          </div>
+
+          {/* Right: Open & Large actions */}
+          <div className="ml-auto flex shrink-0 items-center gap-1.5" onClick={(e) => e.stopPropagation()}>
+            <button
+              type="button"
+              onClick={() => onChangeDockMode("small")}
+              title="Open library drawer"
+              className="flex h-6 items-center gap-1 rounded border border-white/[0.09] bg-white/[0.05] px-2 text-[11px] font-medium text-zinc-200 transition-colors hover:bg-white/[0.11] hover:text-white"
+            >
+              <ChevronUp className="size-3.5" />
+              Open
+            </button>
+            <button
+              type="button"
+              onClick={() => onChangeDockMode("large")}
+              title="Open library in Large view"
+              className="flex h-6 items-center gap-1 rounded bg-[#3b82f6]/18 px-2 text-[11px] font-semibold text-sky-300 ring-1 ring-[#3b82f6]/40 transition-colors hover:bg-[#3b82f6] hover:text-white"
+            >
+              <Maximize2 className="size-3" />
+              Large
+            </button>
+          </div>
+        </div>
+      );
+    }
+
+    const renderDockSizeControls = () => {
+      if (!isDocked || !onChangeDockMode) return null;
+      return (
+        <div className="ml-1 flex items-center gap-1 border-l border-white/[0.08] pl-1.5">
+          {isLargeDock ? (
+            <button
+              type="button"
+              onClick={() => onChangeDockMode("small")}
+              title="Shrink library back to compact dock"
+              className="flex h-6 items-center gap-1 rounded bg-[#3b82f6] px-2 text-[11px] font-semibold text-white transition-colors hover:bg-[#2563eb]"
+            >
+              <Minimize2 className="size-3" />
+              Small
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={() => onChangeDockMode("large")}
+              title="Expand library large to select a track"
+              className="flex h-6 items-center gap-1 rounded bg-[#3b82f6]/18 px-2 text-[11px] font-semibold text-sky-300 ring-1 ring-[#3b82f6]/40 transition-colors hover:bg-[#3b82f6] hover:text-white"
+            >
+              <Maximize2 className="size-3" />
+              Large
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={() => onChangeDockMode("collapsed")}
+            title="Close library to single bottom bar"
+            aria-label="Close library to single bottom bar"
+            className="flex h-6 items-center gap-1 rounded border border-white/[0.09] bg-white/[0.04] px-2 text-[11px] font-medium text-zinc-300 transition-colors hover:bg-white/[0.1] hover:text-white"
+          >
+            <ChevronDown className="size-3.5" />
+            Close
+          </button>
+        </div>
+      );
+    };
+
+    return (
+      <div className="flex min-h-0 flex-1 overflow-hidden rounded-lg border border-white/[0.08] bg-[#0b0b0d]">
+        {/* Left Sidebar — djay Pro "My Files" */}
+        <aside
+          className={cn(
+            "flex shrink-0 flex-col border-r border-white/[0.08] bg-[#121215] select-none",
+            isSmallDock ? "w-[208px]" : "w-[248px]"
+          )}
+        >
+          {/* My Files Header */}
+          <div
+            className={cn(
+              "flex items-center justify-between px-3",
+              isSmallDock ? "pt-1.5 pb-1" : "pt-3 pb-2"
+            )}
+          >
+            <span className={cn("font-semibold tracking-tight text-white/95", isSmallDock ? "text-[12px]" : "text-[13.5px]")}>
+              My Files
+            </span>
+            <button
+              type="button"
+              onClick={handleAddRootFolder}
+              title="Add folder to My Files"
+              aria-label="Add folder to My Files"
+              className="flex size-5.5 items-center justify-center rounded-md text-[#3b82f6] transition-colors hover:bg-white/[0.08] hover:text-[#60a5fa]"
+            >
+              <Plus className="size-4 stroke-[2.2]" />
+            </button>
+          </div>
+
+          {/* Expandable Folder Tree */}
+          <div className="flex-1 overflow-y-auto px-2 pb-2">
+            {rootFolders.length === 0 ? (
+              <button
+                type="button"
+                onClick={handleAddRootFolder}
+                className="mt-1 flex w-full flex-col items-center gap-1.5 rounded-md border border-dashed border-white/15 px-3 py-4 text-center text-xs text-zinc-400 transition-colors hover:border-[#3b82f6]/60 hover:bg-white/[0.03] hover:text-zinc-200"
+              >
+                <Plus className="size-4 text-[#3b82f6]" />
+                <span>Add a music folder</span>
+              </button>
+            ) : (
+              <div className="flex flex-col gap-0.5">
+                {rootFolders.map((folder) => (
+                  <FolderTreeNode
+                    key={folder.path}
+                    node={folder}
+                    depth={0}
+                    isRoot
+                    selectedPath={source.kind === "folder" ? source.path : null}
+                    expanded={expanded}
+                    childrenMap={childrenMap}
+                    loadingPaths={loadingSubfolders}
+                    onSelect={handleSelectFolder}
+                    onToggleExpand={handleToggleExpand}
+                    onRemoveRoot={handleRemoveRootFolder}
+                  />
+                ))}
+              </div>
+            )}
+          </div>
+
+          {/* Compact MashedUp Collections */}
+          <div className={cn("border-t border-white/[0.08] px-2", isSmallDock ? "py-1" : "py-2")}>
+            {!isSmallDock && (
+              <div className="mb-1 px-2 text-[10.5px] font-semibold tracking-wider text-zinc-500 uppercase">
+                MashedUp
+              </div>
+            )}
+            <div className={cn("flex gap-0.5", isSmallDock ? "flex-row" : "flex-col")}>
+              <button
+                type="button"
+                onClick={() => setSource({ kind: "analyzed" })}
+                title="Analyzed Stems"
+                className={cn(
+                  "flex items-center gap-1.5 rounded-[6px] transition-colors",
+                  isSmallDock ? "h-6 flex-1 justify-center px-1.5 text-[11px]" : "h-[28px] px-2 text-[12.5px]",
+                  source.kind === "analyzed"
+                    ? "bg-[#3c3c41] text-white"
+                    : "text-zinc-300 hover:bg-white/[0.06]"
+                )}
+              >
+                <Layers className="size-3 shrink-0 text-emerald-400" />
+                <span className="truncate text-left">{isSmallDock ? "Ready" : "Analyzed Stems"}</span>
+                {!isSmallDock && (
+                  <span className="ml-auto font-mono text-[11px] text-zinc-400">{analyzedCount}</span>
+                )}
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setSource({ kind: "all" })}
+                title="All Library Tracks"
+                className={cn(
+                  "flex items-center gap-1.5 rounded-[6px] transition-colors",
+                  isSmallDock ? "h-6 flex-1 justify-center px-1.5 text-[11px]" : "h-[28px] px-2 text-[12.5px]",
+                  source.kind === "all"
+                    ? "bg-[#3c3c41] text-white"
+                    : "text-zinc-300 hover:bg-white/[0.06]"
+                )}
+              >
+                <Library className="size-3 shrink-0 text-zinc-300" />
+                <span className="truncate text-left">{isSmallDock ? "All" : "All Library"}</span>
+                {!isSmallDock && (
+                  <span className="ml-auto font-mono text-[11px] text-zinc-400">{tracks.length}</span>
+                )}
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setSource({ kind: "loops" })}
+                title="Smart Loops & Lyrics"
+                className={cn(
+                  "flex items-center gap-1.5 rounded-[6px] transition-colors",
+                  isSmallDock ? "h-6 flex-1 justify-center px-1.5 text-[11px]" : "h-[28px] px-2 text-[12.5px]",
+                  source.kind === "loops"
+                    ? "bg-[#3c3c41] text-white"
+                    : "text-zinc-300 hover:bg-white/[0.06]"
+                )}
+              >
+                <Headphones className="size-3 shrink-0 text-sky-400" />
+                <span className="truncate text-left">{isSmallDock ? "Loops" : "Loops & Lyrics"}</span>
+              </button>
+            </div>
+          </div>
+
+          {/* Compact Utility Footer (shown in large/full mode or when ingest is active) */}
+          {(!isSmallDock || activeJobs.length > 0) && (
+            <div className="flex flex-col gap-1.5 border-t border-white/[0.08] bg-[#101012] p-2">
+              {activeJobs.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setShowIngestDrawer((v) => !v)}
+                  className="flex items-center gap-1.5 rounded-md border border-sky-500/30 bg-sky-500/10 px-2 py-1 text-left text-[11px] text-sky-200 transition-colors hover:bg-sky-500/15"
+                >
+                  <Led size="sm" label="AI Ingest Active" on blink />
+                  <span className="min-w-0 flex-1 truncate font-medium">
+                    AI Ingest ({activeJobs.length})
+                  </span>
+                </button>
+              )}
+              {!isSmallDock && (
+                <div className="flex gap-1.5">
+                  <button
+                    type="button"
+                    onClick={handleImportDjay}
+                    disabled={importingDjay}
+                    title="Sync dynamic beatgrids, manual grid edits, BPM & keys from djay Pro"
+                    className="flex h-7 flex-1 items-center justify-center gap-1 rounded-md border border-white/[0.09] bg-white/[0.03] px-2 text-[11px] font-medium text-zinc-200 transition-colors hover:bg-white/[0.08] disabled:opacity-50"
+                  >
+                    {importingDjay ? (
+                      <Loader2 className="size-3 animate-spin text-sky-400" />
+                    ) : (
+                      <Disc3 className="size-3 text-sky-400" />
+                    )}
+                    <span className="truncate">Sync djay</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleSeedDemo}
+                    disabled={seeding}
+                    title="Generate 2 multi-stem demo mashup tracks"
+                    className="flex h-7 items-center justify-center gap-1 rounded-md border border-white/[0.09] bg-white/[0.03] px-2 text-[11px] font-medium text-zinc-200 transition-colors hover:bg-white/[0.08] disabled:opacity-50"
+                  >
+                    <Sparkles className="size-3 text-amber-400" />
+                    <span>Demo</span>
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
+        </aside>
+
+        {/* Right Main Pane */}
+        <section className="flex min-w-0 flex-1 flex-col bg-[#0b0b0d]">
+          {source.kind !== "loops" ? (
+            <>
+              {/* Slim Top Toolbar */}
+              <div className="flex shrink-0 flex-wrap items-center gap-2 border-b border-white/[0.08] bg-[#101013] px-3 py-1.5">
+                <div className="flex min-w-0 items-center gap-2">
+                  <span className="truncate text-[13px] font-semibold text-white">
+                    {headerTitle}
+                  </span>
+                  <span className="font-mono text-[11px] text-zinc-400">
+                    {loadingRows ? "Scanning…" : `${displayedRows.length}`}
+                  </span>
+                </div>
+
+                {/* Search Input */}
+                <div className="relative ml-2 min-w-[180px] max-w-[300px] flex-1">
+                  <Search className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-zinc-500" />
+                  <input
+                    ref={searchInputRef}
+                    type="text"
+                    value={trackSearch}
+                    onChange={(e) => setTrackSearch(e.target.value)}
+                    placeholder="Filter title, artist, BPM, key..."
+                    className="h-7 w-full rounded-md border border-white/[0.09] bg-[#18181c] pr-7 pl-8 text-xs text-zinc-100 placeholder:text-zinc-500 focus:border-[#3b82f6]/60 focus:outline-none"
+                  />
+                  {trackSearch && (
+                    <button
+                      type="button"
+                      onClick={() => setTrackSearch("")}
+                      className="absolute top-1/2 right-2 -translate-y-1/2 text-zinc-500 hover:text-zinc-200"
+                    >
+                      <X className="size-3" />
+                    </button>
+                  )}
+                </div>
+
+                {/* Key Match Toggle */}
+                <button
+                  type="button"
+                  onClick={() => setKeyMatchTracksOnly((v) => !v)}
+                  title={`Show tracks within ±2 semitones of Master Key (${masterCamelot})`}
+                  className={cn(
+                    "h-7 rounded-md border px-2 font-mono text-[11px] font-medium transition-colors",
+                    keyMatchTracksOnly
+                      ? "border-[#3b82f6] bg-[#3b82f6]/20 text-sky-200"
+                      : "border-white/[0.09] bg-white/[0.03] text-zinc-300 hover:bg-white/[0.07]"
+                  )}
+                >
+                  Key {masterCamelot} ±2st
+                </button>
+
+                {/* Right-side Quick Actions */}
+                <div className="ml-auto flex items-center gap-1.5">
+                  {unanalyzedInView.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        const paths = unanalyzedInView.map((r) => r.file_path);
+                        await api.enqueueIngest(paths);
+                        onNotify(`Queued ${paths.length} track(s) for AI stem separation`);
+                      }}
+                      title="Separate 4 stems & extract loops for unanalyzed tracks in this view"
+                      className="flex h-7 items-center gap-1 rounded-md border border-emerald-500/35 bg-emerald-500/12 px-2 text-[11px] font-medium text-emerald-300 transition-colors hover:bg-emerald-500/20"
+                    >
+                      <Sparkles className="size-3" />
+                      Analyze ({unanalyzedInView.length})
+                    </button>
+                  )}
+
+                  <button
+                    type="button"
+                    onClick={handleImportDjay}
+                    disabled={importingDjay}
+                    title="Sync BPM, Camelot keys & beatgrids from djay Pro for all My Files folders"
+                    className="flex h-7 items-center gap-1 rounded-md border border-sky-500/30 bg-sky-500/10 px-2 text-[11px] font-medium text-sky-300 transition-colors hover:bg-sky-500/20 disabled:opacity-50"
+                  >
+                    {importingDjay ? (
+                      <Loader2 className="size-3 animate-spin" />
+                    ) : (
+                      <Disc3 className="size-3" />
+                    )}
+                    <span>{importingDjay ? "Syncing…" : "Sync djay"}</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={handleImportFiles}
+                    className="flex h-7 items-center gap-1 rounded-md border border-white/[0.09] bg-white/[0.04] px-2 text-[11px] font-medium text-zinc-200 transition-colors hover:bg-white/[0.09]"
+                  >
+                    <FileAudio className="size-3" />
+                    Add Files
+                  </button>
+
+                  {renderDockSizeControls()}
+                </div>
+              </div>
+
+              {/* Active AI Ingest Banner (shown when ingest is running or drawer toggled) */}
+              {(processingJob || showIngestDrawer) && ingestJobs.length > 0 && (
+                <div className="flex shrink-0 flex-col gap-1 border-b border-white/[0.08] bg-[#13141a] px-3 py-1.5 text-[11px]">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex min-w-0 items-center gap-2">
+                      <Led
+                        size="sm"
+                        label="Ingest"
+                        on={activeJobs.length > 0}
+                        blink={activeJobs.length > 0}
+                      />
+                      <span className="shrink-0 font-mono font-semibold text-sky-300">
+                        AI STEMS
+                      </span>
+                      <span className="truncate text-zinc-200">
+                        {processingJob
+                          ? `${processingJob.file_name} — ${processingJob.message}`
+                          : `${ingestJobs.filter((j) => j.status === "done").length} done`}
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setShowIngestDrawer((v) => !v)}
+                      className="shrink-0 text-[11px] text-zinc-400 hover:text-white"
+                    >
+                      {showIngestDrawer ? "Hide queue" : `Queue (${ingestJobs.length})`}
+                    </button>
+                  </div>
+                  {showIngestDrawer && (
+                    <div className="mt-1 flex max-h-28 flex-col gap-1 overflow-y-auto border-t border-white/[0.06] pt-1">
+                      {ingestJobs.slice(-12).reverse().map((j) => (
+                        <div key={j.id} className="flex items-center justify-between gap-3">
+                          <span className="truncate text-zinc-200">{j.file_name}</span>
+                          <span
+                            className={cn(
+                              "shrink-0 truncate text-right",
+                              j.status === "error"
+                                ? "text-red-400"
+                                : j.status === "done"
+                                  ? "text-emerald-400"
+                                  : "text-zinc-400"
+                            )}
+                          >
+                            {j.message}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* djay Pro Style Track Table */}
+              <div className="min-h-0 flex-1 overflow-auto">
+                <table className="w-full border-collapse text-left">
+                  <thead className="sticky top-0 z-10 bg-[#0d0d0f] text-[12px] font-normal text-zinc-300 select-none">
+                    <tr className="h-[30px] border-b border-white/[0.08]">
+                      <th className="w-[44px] border-r border-white/[0.09] px-2 text-center font-normal">
+                        #
+                      </th>
+                      <th
+                        className={cn(
+                          "border-r border-white/[0.09] px-1.5 font-normal",
+                          isSmallDock ? "w-[40px]" : "w-[54px]"
+                        )}
+                      />
+                      <th
+                        onClick={() => toggleSort("title")}
+                        className="min-w-[230px] cursor-pointer border-r border-white/[0.09] px-3 font-normal hover:text-white"
+                      >
+                        Title{renderSortIcon("title")}
+                      </th>
+                      <th
+                        onClick={() => toggleSort("color")}
+                        className="w-[62px] cursor-pointer border-r border-white/[0.09] px-2 font-normal hover:text-white"
+                      >
+                        Color{renderSortIcon("color")}
+                      </th>
+                      <th
+                        onClick={() => toggleSort("artist")}
+                        className="w-[22%] min-w-[150px] cursor-pointer border-r border-white/[0.09] px-3 font-normal hover:text-white"
+                      >
+                        Artist{renderSortIcon("artist")}
+                      </th>
+                      <th
+                        onClick={() => toggleSort("time")}
+                        className="w-[70px] cursor-pointer border-r border-white/[0.09] px-2.5 font-normal hover:text-white"
+                      >
+                        Time{renderSortIcon("time")}
+                      </th>
+                      <th
+                        onClick={() => toggleSort("bpm")}
+                        className="w-[62px] cursor-pointer border-r border-white/[0.09] px-2.5 font-normal hover:text-white"
+                      >
+                        BPM{renderSortIcon("bpm")}
+                      </th>
+                      <th
+                        onClick={() => toggleSort("key")}
+                        className="w-[60px] cursor-pointer border-r border-white/[0.09] px-2.5 font-normal hover:text-white"
+                      >
+                        Key{renderSortIcon("key")}
+                      </th>
+                      <th
+                        onClick={() => toggleSort("added")}
+                        className="w-[96px] cursor-pointer border-r border-white/[0.09] px-2.5 font-normal hover:text-white"
+                      >
+                        Added{renderSortIcon("added")}
+                      </th>
+                      <th className="w-[104px] px-2.5 text-right font-normal text-zinc-400" />
+                    </tr>
+                  </thead>
+
+                  <tbody>
+                    {displayedRows.length === 0 ? (
+                      <tr>
+                        <td
+                          colSpan={10}
+                          className="py-16 text-center text-xs text-zinc-500"
+                        >
+                          {loadingRows ? (
+                            <span className="inline-flex items-center gap-2 text-zinc-400">
+                              <Loader2 className="size-4 animate-spin" />
+                              Scanning audio metadata &amp; cover art…
+                            </span>
+                          ) : source.kind === "folder" ? (
+                            "No audio files found in this folder."
+                          ) : (
+                            "No tracks match the current filter. Click + next to My Files to add a music folder."
+                          )}
+                        </td>
+                      </tr>
+                    ) : (
+                      displayedRows.map((row, idx) => {
+                        const isSelected = selectedFilePath === row.file_path;
+                        const isReady = row.analysis_status === "ready";
+                        const isError = row.analysis_status === "error";
+                        const isIngesting =
+                          activeIngestByPath.has(row.file_path) ||
+                          row.analysis_status === "pending" ||
+                          row.analysis_status === "processing";
+                        const isPreviewing =
+                          trackPreviewPlaying &&
+                          (trackPreviewTrackId === row.file_path ||
+                            (row.track_id !== null && trackPreviewTrackId === row.track_id));
+                        const keyColor = row.camelot_key
+                          ? CAMELOT_COLORS[row.camelot_key.toUpperCase()] ?? "#d4d4d8"
+                          : undefined;
+                        const semitones = camelotSemitoneDistance(row.camelot_key, masterCamelot);
+                        const keyTooltip = row.camelot_key
+                          ? [
+                              row.camelot_key,
+                              row.musical_key,
+                              semitones !== null
+                                ? `${semitones >= 0 ? "+" : ""}${semitones}st vs ${masterCamelot}`
+                                : null,
+                            ]
+                              .filter(Boolean)
+                              .join(" · ")
+                          : undefined;
+
+                        return (
+                          <tr
+                            key={row.file_path}
+                            onPointerDown={
+                              onStartDrag
+                                ? (e) =>
+                                    onStartDrag(
+                                      { kind: "track", row, isReady, isIngesting },
+                                      e
+                                    )
+                                : undefined
+                            }
+                            onClick={() => setSelectedFilePath(row.file_path)}
+                            onDoubleClick={() => handleToggleRowPreview(row)}
+                            className={cn(
+                              "group transition-colors",
+                              onStartDrag ? "cursor-grab active:cursor-grabbing" : "cursor-default",
+                              isSmallDock ? "h-[34px]" : "h-[46px]",
+                              isSelected
+                                ? "bg-[#282932]"
+                                : idx % 2 === 0
+                                  ? "bg-[#0a0a0c] hover:bg-[#1a1b20]"
+                                  : "bg-[#141417] hover:bg-[#1e1f25]"
+                            )}
+                          >
+                            {/* # / Audition Play */}
+                            <td className="w-[44px] px-2 text-center tabular-nums text-[13px] text-zinc-300">
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  handleToggleRowPreview(row);
+                                }}
+                                title={isPreviewing ? "Stop preview" : "Preview track"}
+                                className="mx-auto flex size-6 items-center justify-center rounded-full transition-colors hover:bg-white/10"
+                              >
+                                {isPreviewing ? (
+                                  <Pause className="size-3.5 fill-current text-[#3b82f6]" />
+                                ) : (
+                                  <>
+                                    <span className="group-hover:hidden">{idx + 1}</span>
+                                    <Play className="hidden size-3.5 fill-current text-white group-hover:block" />
+                                  </>
+                                )}
+                              </button>
+                            </td>
+
+                            {/* Album Cover Art */}
+                            <td
+                              className={cn(
+                                "px-1.5 py-[2px]",
+                                isSmallDock ? "w-[40px]" : "w-[54px]"
+                              )}
+                            >
+                              <TrackArtworkThumb
+                                artworkKey={row.artwork_key}
+                                title={row.title}
+                                compact={isSmallDock}
+                              />
+                            </td>
+
+                            {/* Title */}
+                            <td className="max-w-0 px-3">
+                              <div className="flex min-w-0 items-center gap-2">
+                                <span
+                                  className="truncate text-[13.5px] font-normal text-[#f2f2f5]"
+                                  title={row.title}
+                                >
+                                  {row.title}
+                                </span>
+                                {isReady && (
+                                  <span
+                                    title={`Stems ready · ${row.loop_count} loops`}
+                                    className="inline-block size-1.5 shrink-0 rounded-full bg-emerald-400"
+                                  />
+                                )}
+                                {isIngesting && (
+                                  <Loader2
+                                    className="size-3 shrink-0 animate-spin text-amber-400"
+                                    aria-label="Analyzing stems"
+                                  />
+                                )}
+                                {isError && !isIngesting && (
+                                  <span
+                                    title="Stem analysis failed — click Retry"
+                                    className="inline-block size-1.5 shrink-0 rounded-full bg-red-400"
+                                  />
+                                )}
+                              </div>
+                            </td>
+
+                            {/* Color Tag */}
+                            <td className="w-[62px] px-1">
+                              <ColorCell
+                                color={row.color}
+                                isOpen={openColorPickerPath === row.file_path}
+                                onToggleOpen={() =>
+                                  setOpenColorPickerPath((prev) =>
+                                    prev === row.file_path ? null : row.file_path
+                                  )
+                                }
+                                onSelectColor={(c) => handleSetColor(row.file_path, c)}
+                              />
+                            </td>
+
+                            {/* Artist */}
+                            <td className="max-w-0 px-3">
+                              <div
+                                className="truncate text-[13.5px] font-normal text-[#e2e2e7]"
+                                title={row.artist ?? undefined}
+                              >
+                                {row.artist ?? ""}
+                              </div>
+                            </td>
+
+                            {/* Time */}
+                            <td className="w-[70px] px-2.5 tabular-nums text-[13px] text-[#e2e2e7]">
+                              {formatDuration(row.duration_sec)}
+                            </td>
+
+                            {/* BPM */}
+                            <td
+                              className="w-[62px] px-2.5 tabular-nums text-[13px] text-[#e2e2e7]"
+                              title={
+                                row.bpm
+                                  ? `${row.bpm.toFixed(1)} BPM${row.is_variable_bpm ? " (Dynamic)" : ""}${row.has_beatgrid ? " · Beatgrid synced" : ""}`
+                                  : undefined
+                              }
+                            >
+                              {row.bpm ? Math.round(row.bpm) : ""}
+                            </td>
+
+                            {/* Key (Camelot color-coded!) */}
+                            <td
+                              className="w-[60px] px-2.5 font-medium tabular-nums text-[13px]"
+                              style={{ color: keyColor }}
+                              title={keyTooltip}
+                            >
+                              {row.camelot_key ?? ""}
+                            </td>
+
+                            {/* Added */}
+                            <td className="w-[96px] px-2.5 tabular-nums text-[13px] text-[#d4d4d8]">
+                              {formatAddedDate(row.added_at)}
+                            </td>
+
+                            {/* Compact MashedUp Analyze / Overflow Actions */}
+                            <td
+                              className="w-[104px] px-2 text-right"
+                              onClick={(e) => e.stopPropagation()}
+                              onDoubleClick={(e) => e.stopPropagation()}
+                            >
+                              <div className="flex items-center justify-end gap-1">
+                                {isReady && row.track_id ? null : isIngesting ? (
+                                  <span className="shrink-0 whitespace-nowrap font-mono text-[10px] font-semibold text-amber-300">
+                                    STEMS…
+                                  </span>
+                                ) : (
+                                  <button
+                                    type="button"
+                                    onClick={() => handleAnalyzeRow(row, false)}
+                                    className={cn(
+                                      "h-6 shrink-0 whitespace-nowrap rounded px-2 text-[11px] font-medium transition-colors",
+                                      isError
+                                        ? "bg-red-500/15 text-red-300 ring-1 ring-red-500/40 hover:bg-red-500/25"
+                                        : isSelected
+                                          ? "bg-white/10 text-zinc-100 hover:bg-[#3b82f6] hover:text-white"
+                                          : "bg-white/[0.04] text-zinc-400 opacity-0 group-hover:opacity-100 hover:bg-[#3b82f6] hover:text-white"
+                                    )}
+                                  >
+                                    {isError ? "Retry" : "Analyze"}
+                                  </button>
+                                )}
+
+                                <DropdownMenu>
+                                  <DropdownMenuTrigger
+                                    aria-label={`Track options for ${row.title}`}
+                                    title="Track options"
+                                    className="flex size-6 shrink-0 items-center justify-center rounded text-zinc-400 transition-colors hover:bg-white/10 hover:text-white data-popup-open:bg-white/10 data-popup-open:text-white"
+                                  >
+                                    {reselectingTrackId === row.track_id ? (
+                                      <Loader2 className="size-3.5 animate-spin text-amber-400" />
+                                    ) : (
+                                      <MoreHorizontal className="size-3.5" />
+                                    )}
+                                  </DropdownMenuTrigger>
+                                  <DropdownMenuContent align="end" sideOffset={4}>
+                                    {isReady && row.track_id ? (
+                                      <>
+                                        <DropdownMenuItem
+                                          onClick={() => onOpenPrep(row.track_id!)}
+                                        >
+                                          <Wand2 className="text-zinc-300" />
+                                          Open in Prep / Loop Editor
+                                        </DropdownMenuItem>
+                                        <DropdownMenuItem
+                                          onClick={() => handleToggleRowPreview(row)}
+                                        >
+                                          {isPreviewing ? (
+                                            <Pause className="text-sky-400" />
+                                          ) : (
+                                            <Play className="text-zinc-300" />
+                                          )}
+                                          {isPreviewing ? "Stop Preview" : "Preview Track"}
+                                        </DropdownMenuItem>
+                                        <DropdownMenuSeparator />
+                                        <DropdownMenuGroup>
+                                          <DropdownMenuLabel>Load 4 Stems</DropdownMenuLabel>
+                                          {visibleDeckIds.map((d) => (
+                                            <DropdownMenuItem
+                                              key={d}
+                                              onClick={() =>
+                                                handleLoadTrackToDeck(d, row.track_id!, row.title)
+                                              }
+                                            >
+                                              <Disc3 className="text-sky-400" />
+                                              Load into Deck {d}
+                                            </DropdownMenuItem>
+                                          ))}
+                                        </DropdownMenuGroup>
+                                        {!row.track_id.startsWith("demo_") && (
+                                          <>
+                                            <DropdownMenuSeparator />
+                                            <DropdownMenuItem
+                                              disabled={reselectingTrackId !== null}
+                                              onClick={() => void handleAiReselectRow(row)}
+                                            >
+                                              {reselectingTrackId === row.track_id ? (
+                                                <Loader2 className="animate-spin text-amber-400" />
+                                              ) : (
+                                                <Sparkles className="text-amber-400" />
+                                              )}
+                                              {reselectingTrackId === row.track_id
+                                                ? "AI Re-Selecting Loops…"
+                                                : "AI Re-Select Loops"}
+                                            </DropdownMenuItem>
+                                            <DropdownMenuItem
+                                              onClick={() => handleAnalyzeRow(row, true)}
+                                            >
+                                              <RefreshCw className="text-zinc-300" />
+                                              Re-separate Stems
+                                            </DropdownMenuItem>
+                                          </>
+                                        )}
+                                        <DropdownMenuSeparator />
+                                        <DropdownMenuItem
+                                          variant="destructive"
+                                          onClick={() => void handleDeleteRow(row)}
+                                        >
+                                          <Trash2 />
+                                          Remove from Library
+                                        </DropdownMenuItem>
+                                      </>
+                                    ) : isIngesting ? (
+                                      <>
+                                        <DropdownMenuItem
+                                          onClick={() => handleToggleRowPreview(row)}
+                                        >
+                                          {isPreviewing ? (
+                                            <Pause className="text-sky-400" />
+                                          ) : (
+                                            <Play className="text-zinc-300" />
+                                          )}
+                                          {isPreviewing ? "Stop Preview" : "Preview Track"}
+                                        </DropdownMenuItem>
+                                        <DropdownMenuSeparator />
+                                        <DropdownMenuItem disabled>
+                                          <Loader2 className="animate-spin text-amber-400" />
+                                          Analyzing stems…
+                                        </DropdownMenuItem>
+                                      </>
+                                    ) : (
+                                      <>
+                                        <DropdownMenuItem
+                                          onClick={() => handleAnalyzeRow(row, false)}
+                                        >
+                                          {isError ? (
+                                            <RefreshCw className="text-red-300" />
+                                          ) : (
+                                            <Sparkles className="text-emerald-400" />
+                                          )}
+                                          {isError ? "Retry Stem Analysis" : "Analyze Stems"}
+                                        </DropdownMenuItem>
+                                        <DropdownMenuItem
+                                          onClick={() => handleToggleRowPreview(row)}
+                                        >
+                                          {isPreviewing ? (
+                                            <Pause className="text-sky-400" />
+                                          ) : (
+                                            <Play className="text-zinc-300" />
+                                          )}
+                                          {isPreviewing ? "Stop Preview" : "Preview Track"}
+                                        </DropdownMenuItem>
+                                        {row.track_id && (
+                                          <>
+                                            <DropdownMenuSeparator />
+                                            <DropdownMenuItem
+                                              variant="destructive"
+                                              onClick={() => void handleDeleteRow(row)}
+                                            >
+                                              <Trash2 />
+                                              Remove from Library
+                                            </DropdownMenuItem>
+                                          </>
+                                        )}
+                                      </>
+                                    )}
+                                  </DropdownMenuContent>
+                                </DropdownMenu>
+                              </div>
+                            </td>
+                          </tr>
+                        );
+                      })
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            </>
+          ) : (
+            /* Smart Loop & FTS5 Lyric Browser */
+            <div className="flex min-h-0 flex-1 flex-col">
+              <div className="flex shrink-0 items-center justify-between border-b border-white/[0.08] bg-[#101013] px-3 py-2">
+                <div className="flex items-center gap-2">
+                  <span className="text-[13px] font-semibold text-white">
+                    Smart Loop &amp; Lyric Browser
+                  </span>
+                  <span className="font-mono text-[11px] text-zinc-400">
+                    {loops.length} matches
+                  </span>
+                </div>
+                <div className="flex items-center gap-2">
+                  <span className="text-[11px] text-zinc-400">Quick-Load Target:</span>
+                  <ToggleGroup
+                    spacing={0}
+                    variant="outline"
+                    size="sm"
+                    value={[effectiveTargetDeck]}
+                    onValueChange={(vals) => {
+                      const next = vals[0] as DeckId | undefined;
+                      if (next) setTargetDeck(next);
+                    }}
+                  >
+                    {visibleDeckIds.map((d) => (
+                      <ToggleGroupItem
+                        key={d}
+                        value={d}
+                        className="h-6 px-2 font-mono text-[11px] data-pressed:bg-primary data-pressed:text-primary-foreground"
+                      >
+                        Deck {d}
+                      </ToggleGroupItem>
+                    ))}
+                  </ToggleGroup>
+                  {renderDockSizeControls()}
+                </div>
+              </div>
+
+              <div className="flex shrink-0 flex-wrap items-center gap-2 border-b border-white/[0.08] bg-[#131317] px-3 py-2">
+                <div className="relative min-w-[200px] flex-1">
+                  <Search className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-muted-foreground" />
+                  <Input
+                    ref={loopSearchInputRef}
+                    className="h-7 bg-background/80 pl-8 text-xs"
+                    placeholder='FTS5 lyric / label / track search (e.g. "sun", "drop", "hats")...'
+                    value={loopSearchText}
+                    onChange={(e) => setLoopSearchText(e.target.value)}
+                  />
+                </div>
+
+                <ToggleGroup
+                  spacing={0}
+                  variant="outline"
+                  size="sm"
+                  value={[stemFilter]}
+                  onValueChange={(vals) => {
+                    if (vals[0]) setStemFilter(vals[0]);
+                  }}
+                >
+                  {["all", "drums", "bass", "melody", "vocals"].map((st) => (
+                    <ToggleGroupItem
+                      key={st}
+                      value={st}
+                      className="h-7 px-2 font-mono text-[11px] uppercase data-pressed:bg-primary data-pressed:text-primary-foreground"
+                    >
+                      {st}
+                    </ToggleGroupItem>
+                  ))}
+                </ToggleGroup>
+
+                <Toggle
+                  size="sm"
+                  variant="outline"
+                  pressed={compatibleOnly}
+                  onPressedChange={setCompatibleOnly}
+                  className="h-7 gap-1.5 px-2.5 text-xs data-pressed:border-primary data-pressed:bg-primary data-pressed:text-primary-foreground"
+                  title={`Filter loops harmonically within 0..±2 semitones of Master Key (${masterCamelot})`}
+                >
+                  Key Match ({masterCamelot} ±2st)
+                </Toggle>
+
+                <Input
+                  className="h-7 w-18 bg-background/80 font-mono text-xs"
+                  placeholder="Min BPM"
+                  value={minBpm}
+                  onChange={(e) => setMinBpm(e.target.value)}
+                />
+                <Input
+                  className="h-7 w-18 bg-background/80 font-mono text-xs"
+                  placeholder="Max BPM"
+                  value={maxBpm}
+                  onChange={(e) => setMaxBpm(e.target.value)}
+                />
+
+                <div className="flex items-center gap-2 pl-1">
+                  <span className="audio-print whitespace-nowrap">MIN E {minEnergy}%</span>
+                  <div className="w-20 [&_[data-slot=fader-control]]:min-w-0">
+                    <Fader
+                      aria-label="Minimum Energy Filter"
+                      orientation="horizontal"
+                      size="sm"
+                      min={0}
+                      max={90}
+                      step={10}
+                      defaultValue={0}
+                      value={minEnergy}
+                      valueLabel="auto"
+                      formatValue={(v) => `${v}%`}
+                      onValueChange={(v) => setMinEnergy(v)}
+                    />
+                  </div>
+                </div>
+              </div>
+
+              <div className="min-h-0 flex-1 overflow-auto">
+                <Table className="text-xs">
+                  <TableHeader className="sticky top-0 z-10 bg-[#0d0d0f]">
+                    <TableRow>
+                      <TableHead className="w-10 text-[11px] uppercase">Cue</TableHead>
+                      <TableHead className="w-24 text-[11px] uppercase">Stem</TableHead>
+                      <TableHead className="text-[11px] uppercase">Loop Label / Lyrics</TableHead>
+                      <TableHead className="text-[11px] uppercase">Track</TableHead>
+                      <TableHead className="w-16 text-[11px] uppercase">BPM</TableHead>
+                      <TableHead className="w-24 text-[11px] uppercase">Key</TableHead>
+                      <TableHead className="w-20 text-[11px] uppercase">Energy</TableHead>
+                      <TableHead className="w-16 text-right text-[11px] uppercase">Load</TableHead>
+                    </TableRow>
+                  </TableHeader>
+                  <TableBody>
+                    {loops.map((lp, idx) => {
+                      const meta = STEM_META[lp.stem_type as StemType] ?? STEM_META.melody;
+                      const lpActiveStems = canonicalizeActiveStems(lp.stem_type, lp.active_stems);
+                      const isMultiStem = isMultiStemSelection(lp.stem_type, lpActiveStems);
+                      const hasPitchedStem = lpActiveStems.some((s) => s !== "drums");
+                      const isPreviewing = cuePreviewLoopId === lp.id;
+                      const camColor = lp.track_camelot
+                        ? CAMELOT_COLORS[lp.track_camelot.toUpperCase()]
+                        : undefined;
+                      return (
+                        <TableRow
+                          key={lp.id}
+                          draggable={!onStartDrag}
+                          onPointerDown={
+                            onStartDrag
+                              ? (e) => onStartDrag({ kind: "loop", loop: lp }, e)
+                              : undefined
+                          }
+                          onDragStart={
+                            !onStartDrag
+                              ? (e) => {
+                                  e.dataTransfer.setData("application/x-mashedup-loop-id", lp.id);
+                                }
+                              : undefined
+                          }
+                          className={cn(
+                            "cursor-grab active:cursor-grabbing",
+                            idx % 2 === 0 ? "bg-[#0a0a0c]" : "bg-[#141417]"
+                          )}
+                        >
+                          <TableCell>
+                            <Button
+                              size="icon-xs"
+                              variant={isPreviewing ? "default" : "outline"}
+                              onClick={() => toggleCuePreview(lp.id)}
+                              title="Pre-listen beat-synced & key-matched in Headphone Cue"
+                            >
+                              {isPreviewing ? (
+                                <Square className="size-2.5 fill-current" />
+                              ) : (
+                                <Headphones className="size-3" />
+                              )}
+                            </Button>
+                          </TableCell>
+                          <TableCell>
+                            <div className="flex items-center gap-1">
+                              <Badge
+                                variant="outline"
+                                className="h-5 px-1.5 font-mono text-[11px]"
+                                style={{
+                                  background: meta.bg,
+                                  borderColor: meta.border,
+                                  color: meta.color,
+                                }}
+                              >
+                                {meta.short} #{lp.slot_order + 1}
+                              </Badge>
+                              {isMultiStem && (
+                                <span
+                                  className="inline-flex items-center gap-[3px] rounded border border-white/10 bg-zinc-900/90 px-1 py-0.5"
+                                  title={`Active stems: ${formatActiveStemsShort(lpActiveStems)}`}
+                                >
+                                  {lpActiveStems.map((st) => (
+                                    <span
+                                      key={st}
+                                      className="size-1.5 rounded-full"
+                                      style={{ backgroundColor: STEM_META[st].color }}
+                                    />
+                                  ))}
+                                </span>
+                              )}
+                            </div>
+                          </TableCell>
+                          <TableCell>
+                            <div className="flex items-center gap-1.5 font-semibold text-foreground">
+                              <span>{lp.label}</span>
+                              {lp.pickup_ms > 5 && (
+                                <Badge
+                                  variant="secondary"
+                                  className="h-4.5 px-1.5 font-mono text-[10px]"
+                                >
+                                  +{Math.round(lp.pickup_ms)}ms
+                                </Badge>
+                              )}
+                            </div>
+                            {lp.lyrics_text && (
+                              <div className="text-[11px] text-purple-300">
+                                “{lp.lyrics_text}”
+                              </div>
+                            )}
+                          </TableCell>
+                          <TableCell className="text-zinc-300">{lp.track_title}</TableCell>
+                          <TableCell className="font-mono text-zinc-200">
+                            {lp.track_bpm?.toFixed(1) ?? "—"}
+                          </TableCell>
+                          <TableCell>
+                            <span
+                              className="font-mono text-xs font-semibold"
+                              style={{ color: camColor }}
+                            >
+                              {lp.track_camelot ?? "—"}
+                            </span>
+                            {hasPitchedStem && lp.semitone_distance !== null && (
+                              <span
+                                className={cn(
+                                  "ml-1 font-mono text-[11px]",
+                                  lp.key_compatible
+                                    ? "text-emerald-400"
+                                    : Math.abs(lp.semitone_distance) > 3
+                                      ? "text-amber-400"
+                                      : "text-zinc-400"
+                                )}
+                              >
+                                ({lp.semitone_distance >= 0 ? "+" : ""}
+                                {lp.semitone_distance}st)
+                              </span>
+                            )}
+                          </TableCell>
+                          <TableCell>
+                            <div className="h-1.5 w-14 overflow-hidden rounded-full bg-secondary">
+                              <div
+                                className="h-full rounded-full"
+                                style={{
+                                  width: `${Math.round(lp.energy_score * 100)}%`,
+                                  backgroundColor: meta.color,
+                                }}
+                              />
+                            </div>
+                          </TableCell>
+                          <TableCell className="text-right">
+                            <Button
+                              size="xs"
+                              onClick={() => handleLoadLoop(lp, effectiveTargetDeck)}
+                              className="h-6 px-2 font-mono text-[11px]"
+                            >
+                              → {effectiveTargetDeck}
+                            </Button>
+                          </TableCell>
+                        </TableRow>
+                      );
+                    })}
+                  </TableBody>
+                </Table>
+              </div>
+            </div>
+          )}
+        </section>
+      </div>
+    );
+  }
+);

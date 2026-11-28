@@ -1,0 +1,390 @@
+import { useCallback, useEffect, useState } from "react";
+import { toast } from "sonner";
+import { api, isTauri } from "./api";
+import { HardwareSettingsView } from "./components/HardwareSettingsView";
+import { LibraryView } from "./components/LibraryView";
+import { MasterHeader, type AppView } from "./components/MasterHeader";
+import { PerformanceView } from "./components/PerformanceView";
+import { PrepEditorView } from "./components/PrepEditorView";
+import { Toaster } from "./components/ui/sonner";
+import { TooltipProvider } from "./components/ui/tooltip";
+import { pushLiveMeterFrame, syncMetersFromTelemetry } from "./lib/liveMeters";
+import {
+  DECK_IDS,
+  STEM_TYPES,
+  type DeckCount,
+  type DeckSnapshot,
+  type EngineTelemetry,
+  type HardwareStatusDto,
+  type IngestJobDto,
+  type MashupSceneDto,
+  type MashupSetDto,
+  type TrackDto,
+} from "./types";
+
+const DECK_COUNT_STORAGE_KEY = "mashedup.deckCount";
+
+function readInitialDeckCount(): DeckCount {
+  try {
+    const raw = window.localStorage.getItem(DECK_COUNT_STORAGE_KEY);
+    if (raw === "2") return 2;
+    if (raw === "4") return 4;
+  } catch {
+    // Ignore storage errors in restricted contexts
+  }
+  return 4;
+}
+
+function createInitialTelemetry(): EngineTelemetry {
+  return {
+    master_deck: "A",
+    master_bpm: 124.0,
+    master_camelot: "8A",
+    quantize: "bar1",
+    playing: true,
+    beat_phase: 0,
+    bar_phase: 0,
+    beat_in_bar: 0,
+    bar_count: 0,
+    crossfader: 0,
+    master_peak_l: 0,
+    master_peak_r: 0,
+    cue_peak_l: 0,
+    cue_peak_r: 0,
+    cue_mix: 0.25,
+    split_cue: false,
+    recording: false,
+    recording_sec: 0,
+    recording_path: null,
+    cue_preview_loop_id: null,
+    cue_preview_position_sec: 0,
+    track_preview_track_id: null,
+    track_preview_playing: false,
+    track_preview_position_sec: 0,
+    track_preview_duration_sec: 0,
+    audio_running: false,
+    active_device: null,
+    decks: DECK_IDS.map((deck_id) => ({
+      deck_id,
+      volume: 0.9,
+      trim: 0.5,
+      eq_low: 0.5,
+      eq_mid: 0.5,
+      eq_high: 0.5,
+      filter: 0,
+      cue: false,
+      is_master: deck_id === "A",
+      bpm: 124.0,
+      effective_bpm: 124.0,
+      sync: deck_id !== "A",
+      camelot_key: "8A",
+      effective_camelot: "8A",
+      key_sync: deck_id !== "A",
+      crossfader_assign: "thru",
+      peak_l: 0,
+      peak_r: 0,
+      columns: STEM_TYPES.map((stem_type) => ({
+        stem_type,
+        volume: 0.9,
+        filter: 0,
+        muted: false,
+        cue: false,
+        active_slot: null,
+        queued_slot: null,
+        progress: 0,
+        peak_level: 0,
+        slots: Array.from({ length: 8 }, (_, slot_order) => ({
+          slot_order,
+          state: "empty",
+          loop_id: null,
+          track_id: null,
+          track_title: null,
+          label: null,
+          lyrics_text: null,
+          active_stems: [],
+          bar_count: 0,
+          beat_count: 0,
+          pickup_ms: 0,
+          energy_score: 0,
+          seam_score: 0,
+          warp_mode: "beat_lock",
+          camelot_key: null,
+          semitone_override: 0,
+          auto_semitones: 0,
+          applied_semitones: 0,
+          key_distance_warning: false,
+        })),
+      })),
+    })),
+  };
+}
+
+/** Structural comparison of one DeckSnapshot (ignoring high-frequency peak/progress fields driven by liveMeters). */
+function deckStructurallyEqual(a: DeckSnapshot, b: DeckSnapshot): boolean {
+  if (
+    a.volume !== b.volume ||
+    a.trim !== b.trim ||
+    a.eq_low !== b.eq_low ||
+    a.eq_mid !== b.eq_mid ||
+    a.eq_high !== b.eq_high ||
+    a.filter !== b.filter ||
+    a.cue !== b.cue ||
+    a.is_master !== b.is_master ||
+    a.bpm !== b.bpm ||
+    a.effective_bpm !== b.effective_bpm ||
+    a.sync !== b.sync ||
+    a.camelot_key !== b.camelot_key ||
+    a.effective_camelot !== b.effective_camelot ||
+    a.key_sync !== b.key_sync ||
+    a.crossfader_assign !== b.crossfader_assign
+  ) {
+    return false;
+  }
+  for (let ci = 0; ci < 4; ci++) {
+    const ca = a.columns[ci];
+    const cb = b.columns[ci];
+    if (
+      ca.volume !== cb.volume ||
+      ca.filter !== cb.filter ||
+      ca.muted !== cb.muted ||
+      ca.cue !== cb.cue ||
+      ca.active_slot !== cb.active_slot ||
+      ca.queued_slot !== cb.queued_slot
+    ) {
+      return false;
+    }
+    for (let si = 0; si < 8; si++) {
+      const sa = ca.slots[si];
+      const sb = cb.slots[si];
+      if (
+        sa.state !== sb.state ||
+        sa.loop_id !== sb.loop_id ||
+        sa.track_id !== sb.track_id ||
+        sa.track_title !== sb.track_title ||
+        sa.label !== sb.label ||
+        sa.warp_mode !== sb.warp_mode ||
+        sa.camelot_key !== sb.camelot_key ||
+        sa.semitone_override !== sb.semitone_override ||
+        sa.auto_semitones !== sb.auto_semitones ||
+        sa.applied_semitones !== sb.applied_semitones ||
+        sa.key_distance_warning !== sb.key_distance_warning ||
+        sa.bar_count !== sb.bar_count ||
+        sa.beat_count !== sb.beat_count ||
+        sa.pickup_ms !== sb.pickup_ms ||
+        (sa.active_stems?.join(",") ?? "") !== (sb.active_stems?.join(",") ?? "")
+      ) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+/** Keep identical object references for unchanged decks so React.memo skips untouched RemixDecks! */
+function mergeTelemetryStable(prev: EngineTelemetry, next: EngineTelemetry): EngineTelemetry {
+  let decksChanged = false;
+  const decks = next.decks.map((d, i) => {
+    const prevDeck = prev.decks[i];
+    if (prevDeck && deckStructurallyEqual(prevDeck, d)) {
+      return prevDeck;
+    }
+    decksChanged = true;
+    return d;
+  });
+
+  if (
+    !decksChanged &&
+    prev.master_deck === next.master_deck &&
+    prev.master_bpm === next.master_bpm &&
+    prev.master_camelot === next.master_camelot &&
+    prev.quantize === next.quantize &&
+    prev.playing === next.playing &&
+    prev.crossfader === next.crossfader &&
+    prev.cue_mix === next.cue_mix &&
+    prev.split_cue === next.split_cue &&
+    prev.recording === next.recording &&
+    prev.recording_path === next.recording_path &&
+    prev.cue_preview_loop_id === next.cue_preview_loop_id &&
+    prev.track_preview_track_id === next.track_preview_track_id &&
+    prev.track_preview_playing === next.track_preview_playing &&
+    prev.track_preview_duration_sec === next.track_preview_duration_sec &&
+    prev.audio_running === next.audio_running &&
+    prev.active_device === next.active_device
+  ) {
+    return prev;
+  }
+
+  return decksChanged ? { ...next, decks } : { ...next, decks: prev.decks };
+}
+
+export default function App() {
+  const [view, setView] = useState<AppView>("performance");
+  const [deckCount, setDeckCount] = useState<DeckCount>(readInitialDeckCount);
+  const [telemetry, setTelemetry] = useState<EngineTelemetry>(createInitialTelemetry);
+  const [tracks, setTracks] = useState<TrackDto[]>([]);
+  const [scenes, setScenes] = useState<MashupSceneDto[]>([]);
+  const [sets, setSets] = useState<MashupSetDto[]>([]);
+  const [ingestJobs, setIngestJobs] = useState<IngestJobDto[]>([]);
+  const [hardware, setHardware] = useState<HardwareStatusDto | null>(null);
+  const [prepTrackId, setPrepTrackId] = useState<string | null>(null);
+
+  const handleChangeDeckCount = useCallback((next: DeckCount) => {
+    setDeckCount(next);
+    try {
+      window.localStorage.setItem(DECK_COUNT_STORAGE_KEY, String(next));
+    } catch {
+      // Ignore storage errors
+    }
+  }, []);
+
+  const notify = useCallback((msg: string) => {
+    toast(msg);
+  }, []);
+
+  const refreshLibrary = useCallback(async () => {
+    if (!isTauri()) return;
+    try {
+      const [trk, sc, st, jobs, hw] = await Promise.all([
+        api.listTracks(),
+        api.getScenes(),
+        api.listMashupSets(),
+        api.getIngestJobs(),
+        api.getHardwareStatus(),
+      ]);
+      setTracks(trk);
+      setScenes(sc);
+      setSets(st);
+      setIngestJobs(jobs);
+      setHardware(hw);
+    } catch (e) {
+      console.error("Initial refresh failed:", e);
+    }
+  }, []);
+
+  const handleOpenPrep = useCallback((id: string) => {
+    setPrepTrackId(id);
+    setView("prep");
+  }, []);
+
+  useEffect(() => {
+    if (!isTauri()) return;
+
+    const applyTelemetry = (next: EngineTelemetry) => {
+      syncMetersFromTelemetry(next);
+      setTelemetry((prev) => mergeTelemetryStable(prev, next));
+    };
+
+    api.getTelemetry().then(applyTelemetry).catch(() => {});
+    refreshLibrary();
+
+    const unlisteners: Promise<() => void>[] = [
+      api.onTelemetry(applyTelemetry),
+      api.onMeters(pushLiveMeterFrame),
+      api.onIngestUpdate(setIngestJobs),
+      api.onLibraryUpdated(() => refreshLibrary()),
+      api.onScenesUpdated(setScenes),
+      api.onMidiLearned((binding) => {
+        notify(`MIDI Learned: ${binding.label} (Ch ${binding.channel + 1} #${binding.number})`);
+        api.getHardwareStatus().then(setHardware).catch(() => {});
+      }),
+    ];
+
+    return () => {
+      unlisteners.forEach((p) => p.then((u) => u()).catch(() => {}));
+    };
+  }, [refreshLibrary, notify]);
+
+  const activeIngestCount = ingestJobs.filter(
+    (j) => j.status === "queued" || j.status === "processing"
+  ).length;
+
+  return (
+    <TooltipProvider delay={250}>
+      <div className="skin-hardware flex h-screen flex-col overflow-hidden bg-background text-foreground">
+        <MasterHeader
+          view={view}
+          onChangeView={setView}
+          playing={telemetry.playing}
+          masterDeck={telemetry.master_deck}
+          masterBpm={telemetry.master_bpm}
+          masterCamelot={telemetry.master_camelot}
+          quantize={telemetry.quantize}
+          recording={telemetry.recording}
+          hardware={hardware}
+          activeIngestCount={activeIngestCount}
+          onNotify={notify}
+        />
+
+        <main className="flex min-h-0 flex-1 flex-col gap-2.5 overflow-auto p-2.5">
+          {/* Keep PerformanceView mounted when switching tabs so RemixDecks switch back in < 1 frame! */}
+          <div className={view === "performance" ? "flex min-h-0 flex-1 flex-col" : "hidden"}>
+            <PerformanceView
+              decks={telemetry.decks}
+              deckCount={deckCount}
+              onChangeDeckCount={handleChangeDeckCount}
+              crossfader={telemetry.crossfader}
+              tracks={tracks}
+              ingestJobs={ingestJobs}
+              masterDeck={telemetry.master_deck}
+              masterBpm={telemetry.master_bpm}
+              masterCamelot={telemetry.master_camelot}
+              cuePreviewLoopId={telemetry.cue_preview_loop_id}
+              trackPreviewTrackId={telemetry.track_preview_track_id}
+              trackPreviewPlaying={telemetry.track_preview_playing}
+              scenes={scenes}
+              sets={sets}
+              onScenesChanged={setScenes}
+              onSetsChanged={refreshLibrary}
+              onRefreshLibrary={refreshLibrary}
+              onOpenPrep={handleOpenPrep}
+              onNotify={notify}
+            />
+          </div>
+
+          {view === "library" && (
+            <LibraryView
+              tracks={tracks}
+              ingestJobs={ingestJobs}
+              deckCount={deckCount}
+              masterCamelot={telemetry.master_camelot}
+              cuePreviewLoopId={telemetry.cue_preview_loop_id}
+              trackPreviewTrackId={telemetry.track_preview_track_id}
+              trackPreviewPlaying={telemetry.track_preview_playing}
+              onRefreshLibrary={refreshLibrary}
+              onOpenPrep={handleOpenPrep}
+              onNotify={notify}
+            />
+          )}
+
+          {view === "prep" && (
+            <PrepEditorView
+              tracks={tracks}
+              ingestJobs={ingestJobs}
+              selectedTrackId={prepTrackId}
+              masterBpm={telemetry.master_bpm}
+              cuePreviewLoopId={telemetry.cue_preview_loop_id}
+              trackPreviewTrackId={telemetry.track_preview_track_id}
+              trackPreviewPlaying={telemetry.track_preview_playing}
+              trackPreviewDurationSec={telemetry.track_preview_duration_sec}
+              onSelectTrack={setPrepTrackId}
+              onRefreshLibrary={refreshLibrary}
+              onNotify={notify}
+            />
+          )}
+
+          {view === "hardware" && (
+            <HardwareSettingsView
+              audioRunning={telemetry.audio_running}
+              activeDevice={telemetry.active_device}
+              hardware={hardware}
+              onHardwareChanged={setHardware}
+              onNotify={notify}
+            />
+          )}
+        </main>
+
+        <Toaster position="bottom-right" richColors />
+      </div>
+    </TooltipProvider>
+  );
+}

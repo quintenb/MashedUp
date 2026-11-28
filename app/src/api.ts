@@ -1,0 +1,259 @@
+import { invoke } from "@tauri-apps/api/core";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import { open } from "@tauri-apps/plugin-dialog";
+import type {
+  AiSelectorSettingsDto,
+  AiSelectorSettingsInput,
+  AudioDeviceInfo,
+  AudioRoutingConfig,
+  CrossfaderAssign,
+  DeckId,
+  DjayImportSummaryDto,
+  EngineTelemetry,
+  FolderNodeDto,
+  HardwareStatusDto,
+  IngestJobDto,
+  LibraryRowDto,
+  LiveMeterFrame,
+  LoopDto,
+  MashupSceneDto,
+  MashupSetDto,
+  MidiBinding,
+  OpenRouterTestResultDto,
+  QuantizeMode,
+  RecorderFormat,
+  ReselectTrackResultDto,
+  StemType,
+  StemWaveformsDto,
+  TrackDetailDto,
+  TrackDto,
+  WarpMode,
+} from "./types";
+
+export const isTauri = (): boolean =>
+  typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+
+export const artworkUrl = (key: string | null | undefined): string | null =>
+  key ? `mashedup-art://localhost/${encodeURIComponent(key)}` : null;
+
+export const api = {
+  // Telemetry & Transport
+  getTelemetry: () => invoke<EngineTelemetry>("get_telemetry"),
+  setPlaying: (playing: boolean) => invoke<void>("set_playing", { playing }),
+  setMasterDeck: (deck: DeckId) => invoke<void>("set_master_deck", { deck }),
+  setMasterBpm: (bpm: number) => invoke<void>("set_master_bpm", { bpm }),
+  setMasterCamelot: (camelot: string) => invoke<void>("set_master_camelot", { camelot }),
+  setQuantize: (mode: QuantizeMode) => invoke<void>("set_quantize", { mode }),
+  setCrossfader: (pos: number) => invoke<void>("set_crossfader", { pos }),
+  stopAll: () => invoke<void>("stop_all"),
+
+  // Slots & Columns
+  loadLoopToSlot: (deck: DeckId, slot: number, loopId: string) =>
+    invoke<void>("load_loop_to_slot", { deck, slot, loopId }),
+  loadTrackToDeck: (deck: DeckId, trackId: string) =>
+    invoke<number>("load_track_to_deck", { deck, trackId }),
+  clearSlot: (deck: DeckId, stem: StemType, slot: number) =>
+    invoke<void>("clear_slot", { deck, stem, slot }),
+  triggerSlot: (deck: DeckId, stem: StemType, slot: number) =>
+    invoke<void>("trigger_slot", { deck, stem, slot }),
+  stopColumn: (deck: DeckId, stem: StemType) =>
+    invoke<void>("stop_column", { deck, stem }),
+  stopDeck: (deck: DeckId) => invoke<void>("stop_deck", { deck }),
+  setColumnVolume: (deck: DeckId, stem: StemType, volume: number) =>
+    invoke<void>("set_column_volume", { deck, stem, volume }),
+  setColumnFilter: (deck: DeckId, stem: StemType, filter: number) =>
+    invoke<void>("set_column_filter", { deck, stem, filter }),
+  setColumnMute: (deck: DeckId, stem: StemType, muted: boolean) =>
+    invoke<void>("set_column_mute", { deck, stem, muted }),
+  setColumnCue: (deck: DeckId, stem: StemType, cue: boolean) =>
+    invoke<void>("set_column_cue", { deck, stem, cue }),
+  setSlotWarpMode: (deck: DeckId, stem: StemType, slot: number, mode: WarpMode) =>
+    invoke<void>("set_slot_warp_mode", { deck, stem, slot, mode }),
+  setSlotSemitoneOverride: (deck: DeckId, stem: StemType, slot: number, semitones: number) =>
+    invoke<void>("set_slot_semitone_override", { deck, stem, slot, semitones }),
+
+  // Deck Mixer
+  setDeckVolume: (deck: DeckId, volume: number) => invoke<void>("set_deck_volume", { deck, volume }),
+  setDeckTrim: (deck: DeckId, trim: number) => invoke<void>("set_deck_trim", { deck, trim }),
+  setDeckEq: (deck: DeckId, low: number, mid: number, high: number) =>
+    invoke<void>("set_deck_eq", { deck, low, mid, high }),
+  setDeckFilter: (deck: DeckId, filter: number) => invoke<void>("set_deck_filter", { deck, filter }),
+  setDeckCue: (deck: DeckId, cue: boolean) => invoke<void>("set_deck_cue", { deck, cue }),
+  setDeckBpm: (deck: DeckId, bpm: number) => invoke<void>("set_deck_bpm", { deck, bpm }),
+  setDeckSync: (deck: DeckId, sync: boolean) => invoke<void>("set_deck_sync", { deck, sync }),
+  setDeckCamelot: (deck: DeckId, camelot: string) =>
+    invoke<void>("set_deck_camelot", { deck, camelot }),
+  setDeckKeySync: (deck: DeckId, keySync: boolean) =>
+    invoke<void>("set_deck_key_sync", { deck, keySync }),
+  setDeckCrossfaderAssign: (deck: DeckId, assign: CrossfaderAssign) =>
+    invoke<void>("set_deck_crossfader_assign", { deck, assign }),
+
+  // Headphone Cue Preview & Prep Whole-Track Preview
+  startCuePreview: (loopId: string, preloadAllStems = false) =>
+    invoke<void>("start_cue_preview", { loopId, preloadAllStems }),
+  setCuePreviewStems: (activeStems: StemType[]) =>
+    invoke<boolean>("set_cue_preview_stems", { activeStems }),
+  stopCuePreview: () => invoke<void>("stop_cue_preview"),
+  playTrackPreview: (trackId: string, startSec?: number, activeStems?: StemType[]) =>
+    invoke<void>("play_track_preview", {
+      trackId,
+      startSec: startSec ?? null,
+      activeStems: activeStems ?? null,
+    }),
+  setTrackPreviewStems: (activeStems: StemType[]) =>
+    invoke<void>("set_track_preview_stems", { activeStems }),
+  pauseTrackPreview: () => invoke<void>("pause_track_preview"),
+  seekTrackPreview: (trackId: string, positionSec: number, activeStems?: StemType[]) =>
+    invoke<void>("seek_track_preview", {
+      trackId,
+      positionSec,
+      activeStems: activeStems ?? null,
+    }),
+  stopTrackPreview: () => invoke<void>("stop_track_preview"),
+  playFilePreview: (filePath: string, startSec?: number) =>
+    invoke<void>("play_file_preview", { filePath, startSec: startSec ?? null }),
+
+  // Recorder & Routing
+  startRecording: (format: RecorderFormat) => invoke<string>("start_recording", { format }),
+  stopRecording: () => invoke<string | null>("stop_recording"),
+  listAudioDevices: () => invoke<AudioDeviceInfo[]>("list_audio_devices"),
+  getAudioRouting: () => invoke<AudioRoutingConfig>("get_audio_routing"),
+  setAudioRouting: (routing: AudioRoutingConfig) => invoke<void>("set_audio_routing", { routing }),
+
+  // Global Mashup Scenes & Sets
+  getScenes: () => invoke<MashupSceneDto[]>("get_scenes"),
+  captureScene: (index: number, name?: string) =>
+    invoke<MashupSceneDto[]>("capture_scene", { index, name: name ?? null }),
+  triggerScene: (index: number) => invoke<void>("trigger_scene", { index }),
+  renameScene: (index: number, name: string) =>
+    invoke<MashupSceneDto[]>("rename_scene", { index, name }),
+  listMashupSets: () => invoke<MashupSetDto[]>("list_mashup_sets"),
+  saveMashupSet: (name: string) => invoke<MashupSetDto>("save_mashup_set", { name }),
+  loadMashupSet: (setId: string) => invoke<MashupSetDto>("load_mashup_set", { setId }),
+  deleteMashupSet: (setId: string) => invoke<void>("delete_mashup_set", { setId }),
+
+  // Library & Background Ingest
+  listTracks: () => invoke<TrackDto[]>("list_tracks"),
+  listLibraryFolders: () => invoke<FolderNodeDto[]>("list_library_folders"),
+  addLibraryFolder: (path: string) => invoke<FolderNodeDto[]>("add_library_folder", { path }),
+  removeLibraryFolder: (path: string) => invoke<FolderNodeDto[]>("remove_library_folder", { path }),
+  listSubfolders: (path: string) => invoke<FolderNodeDto[]>("list_subfolders", { path }),
+  scanFolderTracks: (folderPath: string, recursive = true) =>
+    invoke<LibraryRowDto[]>("scan_folder_tracks", { folderPath, recursive }),
+  listLibraryRows: () => invoke<LibraryRowDto[]>("list_library_rows"),
+  setTrackColor: (filePath: string, color: string | null) =>
+    invoke<void>("set_track_color", { filePath, color }),
+  getTrackDetail: (trackId: string) => invoke<TrackDetailDto>("get_track_detail", { trackId }),
+  queryLoops: (query: {
+    stem_type?: string | null;
+    master_camelot?: string | null;
+    compatible_only?: boolean;
+    min_bpm?: number | null;
+    max_bpm?: number | null;
+    min_energy?: number | null;
+    max_energy?: number | null;
+    search_text?: string | null;
+  }) => invoke<LoopDto[]>("query_loops", { query }),
+  deleteTrack: (trackId: string) => invoke<void>("delete_track", { trackId }),
+  enqueueIngest: (paths: string[], forceStems = false) =>
+    invoke<IngestJobDto[]>("enqueue_ingest", { paths, forceStems }),
+  getIngestJobs: () => invoke<IngestJobDto[]>("get_ingest_jobs"),
+  seedDemoLibrary: () => invoke<number>("seed_demo_library"),
+  importDjayBeatgrids: (trackId?: string | null, importKey = true) =>
+    invoke<DjayImportSummaryDto>("import_djay_beatgrids", {
+      trackId: trackId ?? null,
+      importKey,
+    }),
+
+  // OpenRouter AI Sample Selection
+  getAiSelectorSettings: () => invoke<AiSelectorSettingsDto>("get_ai_selector_settings"),
+  setAiSelectorSettings: (settings: AiSelectorSettingsInput) =>
+    invoke<AiSelectorSettingsDto>("set_ai_selector_settings", { settings }),
+  testOpenrouterConnection: (apiKey: string, model: string) =>
+    invoke<OpenRouterTestResultDto>("test_openrouter_connection", { apiKey, model }),
+  reselectTrackLoops: (
+    trackId: string,
+    options?: { useAi?: boolean; replacePinned?: boolean; model?: string | null }
+  ) =>
+    invoke<ReselectTrackResultDto>("reselect_track_loops", {
+      trackId,
+      useAi: options?.useAi ?? true,
+      replacePinned: options?.replacePinned ?? false,
+      model: options?.model ?? null,
+    }),
+
+  // Prep & Loop Editor
+  getTrackWaveforms: (trackId: string, bins = 600) =>
+    invoke<StemWaveformsDto>("get_track_waveforms", { trackId, bins }),
+  prefetchTrackStems: (trackId: string) =>
+    invoke<void>("prefetch_track_stems", { trackId }),
+  updateBeatgrid: (trackId: string, beatTimes: number[], downbeatIndices: number[]) =>
+    invoke<void>("update_beatgrid", { trackId, beatTimes, downbeatIndices }),
+  updateLoop: (input: {
+    id: string;
+    label?: string;
+    start_beat?: number;
+    end_beat?: number;
+    bar_count?: number;
+    pickup_ms?: number;
+    warp_mode?: WarpMode;
+    is_pinned?: boolean;
+    is_hidden?: boolean;
+    lyrics_text?: string;
+    active_stems?: StemType[];
+  }) => invoke<void>("update_loop", { input }),
+  createCustomLoop: (input: {
+    track_id: string;
+    stem_type: StemType;
+    label: string;
+    start_beat: number;
+    end_beat: number;
+    bar_count: number;
+    pickup_ms: number;
+    lyrics_text?: string | null;
+    active_stems?: StemType[];
+  }) => invoke<string>("create_custom_loop", { input }),
+  deleteLoop: (loopId: string) => invoke<void>("delete_loop", { loopId }),
+  reorderLoops: (trackId: string, stemType: StemType, orderedIds: string[]) =>
+    invoke<void>("reorder_loops", { trackId, stemType, orderedIds }),
+
+  // Hardware (2x Kontrol F1 HID + Pioneer DDJ-FLX10 MIDI-Learn)
+  getHardwareStatus: () => invoke<HardwareStatusDto>("get_hardware_status"),
+  rescanHardware: () => invoke<HardwareStatusDto>("rescan_hardware"),
+  swapF1DeckPairs: () => invoke<HardwareStatusDto>("swap_f1_deck_pairs"),
+  connectMidiPort: (portName: string) => invoke<HardwareStatusDto>("connect_midi_port", { portName }),
+  disconnectMidi: () => invoke<HardwareStatusDto>("disconnect_midi"),
+  armMidiLearn: (target: Record<string, unknown>, label: string) =>
+    invoke<HardwareStatusDto>("arm_midi_learn", { target, label }),
+  cancelMidiLearn: () => invoke<HardwareStatusDto>("cancel_midi_learn"),
+  removeMidiBinding: (id: string) => invoke<HardwareStatusDto>("remove_midi_binding", { id }),
+  resetDdjFlx10Preset: () => invoke<MidiBinding[]>("reset_ddj_flx10_preset"),
+  testMidiBytes: (bytes: number[]) => invoke<string>("test_midi_bytes", { bytes }),
+
+  // Native File Picker
+  pickAudioFiles: async (directory = false): Promise<string[]> => {
+    const selected = await open({
+      multiple: !directory,
+      directory,
+      filters: directory
+        ? undefined
+        : [{ name: "Audio Files", extensions: ["wav", "flac", "aiff", "aif", "mp3", "m4a"] }],
+    });
+    if (!selected) return [];
+    return Array.isArray(selected) ? selected : [selected];
+  },
+
+  // Event Subscriptions
+  onTelemetry: (cb: (t: EngineTelemetry) => void): Promise<UnlistenFn> =>
+    listen<EngineTelemetry>("mashedup://telemetry", (e) => cb(e.payload)),
+  onMeters: (cb: (m: LiveMeterFrame) => void): Promise<UnlistenFn> =>
+    listen<LiveMeterFrame>("mashedup://meters", (e) => cb(e.payload)),
+  onIngestUpdate: (cb: (jobs: IngestJobDto[]) => void): Promise<UnlistenFn> =>
+    listen<IngestJobDto[]>("mashedup://ingest-update", (e) => cb(e.payload)),
+  onLibraryUpdated: (cb: () => void): Promise<UnlistenFn> =>
+    listen<boolean>("mashedup://library-updated", () => cb()),
+  onScenesUpdated: (cb: (s: MashupSceneDto[]) => void): Promise<UnlistenFn> =>
+    listen<MashupSceneDto[]>("mashedup://scenes-updated", (e) => cb(e.payload)),
+  onMidiLearned: (cb: (b: MidiBinding) => void): Promise<UnlistenFn> =>
+    listen<MidiBinding>("mashedup://midi-learned", (e) => cb(e.payload)),
+};

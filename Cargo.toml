@@ -1,0 +1,35 @@
+[workspace]
+resolver = "2"
+members = [
+    "audio-engine",
+    "app/src-tauri",
+]
+
+# Optimize dependencies (especially pure-Rust symphonia FLAC/MP3 decoders & signalsmith-stretch DSP)
+# in dev builds so `tauri dev` doesn't spend 20-40s decoding stems or glitch CoreAudio callbacks.
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.dev.package.symphonia-core]
+opt-level = 3
+
+[profile.dev.package.symphonia-codec-pcm]
+opt-level = 3
+
+[profile.dev.package.symphonia-bundle-flac]
+opt-level = 3
+
+[profile.dev.package.symphonia-bundle-mp3]
+opt-level = 3
+
+[profile.dev.package.symphonia-codec-aac]
+opt-level = 3
+
+[profile.dev.package.signalsmith-stretch]
+opt-level = 3
+
+[profile.dev.package.flacenc]
+opt-level = 3
+
+[profile.dev.package.hound]
+opt-level = 3

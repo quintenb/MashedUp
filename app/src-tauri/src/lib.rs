@@ -1,0 +1,293 @@
+//! MashedUp Tauri v2 Desktop Application Backend.
+
+pub mod commands;
+pub mod db;
+pub mod hardware;
+pub mod ingest;
+pub mod library_files;
+
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Duration;
+
+use mashedup_audio_engine::engine::{AudioEngine, TelemetrySyncState};
+use mashedup_audio_engine::types::AudioRoutingConfig;
+use tauri::{Emitter, Manager};
+
+use crate::db::{LibraryStore, MashupSceneDto};
+use crate::hardware::HardwareManager;
+use crate::ingest::IngestManager;
+
+pub struct AppState {
+    pub store: Arc<LibraryStore>,
+    pub engine: Arc<AudioEngine>,
+    pub ingest: Arc<IngestManager>,
+    pub hardware: Arc<HardwareManager>,
+    pub scenes: Arc<Mutex<Vec<MashupSceneDto>>>,
+    pub stems_cache_dir: PathBuf,
+    pub artwork_cache_dir: PathBuf,
+    pub recordings_dir: PathBuf,
+}
+
+fn default_scenes() -> Vec<MashupSceneDto> {
+    (0..8)
+        .map(|i| MashupSceneDto {
+            index: i,
+            name: format!("Scene {}", i + 1),
+            active_slots: [[None; 4]; 4],
+        })
+        .collect()
+}
+
+fn resolve_project_root() -> PathBuf {
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    // Support running from repo root, `app/`, or `app/src-tauri/`
+    for candidate in [
+        cwd.clone(),
+        cwd.parent().map(PathBuf::from).unwrap_or_else(|| cwd.clone()),
+        cwd.parent()
+            .and_then(|p| p.parent())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| cwd.clone()),
+    ] {
+        if candidate.join("ingest-worker").is_dir() {
+            return candidate;
+        }
+    }
+    cwd
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    let project_root = resolve_project_root();
+    let data_dir = project_root.join("data");
+    let db_path = data_dir.join("library.db");
+    let stems_cache_dir = project_root.join("stems_cache");
+    let artwork_cache_dir = data_dir.join("artwork_cache");
+    let reports_dir = data_dir.join("reports");
+    let recordings_dir = project_root.join("recordings");
+
+    let _ = std::fs::create_dir_all(&data_dir);
+    let _ = std::fs::create_dir_all(&stems_cache_dir);
+    let _ = std::fs::create_dir_all(&artwork_cache_dir);
+    let _ = std::fs::create_dir_all(&recordings_dir);
+
+    let store = Arc::new(
+        LibraryStore::open(db_path.clone()).expect("Failed to initialize MashedUp SQLite database"),
+    );
+
+    // Load saved audio routing config or sensible multi-channel default
+    let routing: AudioRoutingConfig = store
+        .get_setting("audio_routing_v1")
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
+
+    let engine = Arc::new(AudioEngine::new(routing));
+    let scenes = Arc::new(Mutex::new(default_scenes()));
+    let ingest = Arc::new(IngestManager::new(
+        &project_root,
+        db_path,
+        stems_cache_dir.clone(),
+        reports_dir,
+    ));
+    let hardware = Arc::new(HardwareManager::new(
+        Arc::clone(&store),
+        Arc::clone(&engine),
+        Arc::clone(&scenes),
+    ));
+
+    let artwork_protocol_dir = artwork_cache_dir.clone();
+    let store_for_setup = Arc::clone(&store);
+    let ingest_for_setup = Arc::clone(&ingest);
+
+    let state = AppState {
+        store,
+        engine: Arc::clone(&engine),
+        ingest,
+        hardware: Arc::clone(&hardware),
+        scenes,
+        stems_cache_dir,
+        artwork_cache_dir,
+        recordings_dir,
+    };
+
+    tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .register_uri_scheme_protocol("mashedup-art", move |_ctx, request| {
+            let raw_path = request.uri().path().trim_start_matches('/');
+            let key = raw_path.split('/').next_back().unwrap_or("");
+            let valid_key = !key.is_empty()
+                && !key.contains("..")
+                && key
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.' || c == '-');
+            if valid_key {
+                let img_path = artwork_protocol_dir.join(key);
+                if let Ok(bytes) = std::fs::read(&img_path) {
+                    let mime = if key.ends_with(".png") {
+                        "image/png"
+                    } else if key.ends_with(".webp") {
+                        "image/webp"
+                    } else {
+                        "image/jpeg"
+                    };
+                    return tauri::http::Response::builder()
+                        .status(200)
+                        .header("Content-Type", mime)
+                        .header("Cache-Control", "public, max-age=31536000, immutable")
+                        .header("Access-Control-Allow-Origin", "*")
+                        .body(bytes)
+                        .unwrap_or_else(|_| tauri::http::Response::new(Vec::new()));
+                }
+            }
+            tauri::http::Response::builder()
+                .status(404)
+                .body(Vec::new())
+                .unwrap_or_else(|_| tauri::http::Response::new(Vec::new()))
+        })
+        .manage(state)
+        .setup(move |app| {
+            let handle = app.handle().clone();
+
+            // Start 2× Kontrol F1 Native USB HID background loop
+            hardware.start_f1_background_loop(handle.clone());
+
+            // Quietly pre-populate djay Pro BPM / Camelot Key / Beatgrid cache once if empty
+            if store_for_setup.djay_file_cache_count() == 0 {
+                let ingest_bg = Arc::clone(&ingest_for_setup);
+                let handle_bg = handle.clone();
+                thread::Builder::new()
+                    .name("mashedup-djay-presync".into())
+                    .spawn(move || {
+                        if let Ok(summary) = ingest_bg.import_djay_beatgrids(None, true) {
+                            if summary.updated > 0 || summary.djay_files_synced > 0 {
+                                let _ = handle_bg.emit("mashedup://library-updated", true);
+                            }
+                        }
+                    })
+                    .ok();
+            }
+
+            // Split telemetry emitter:
+            // - Structural state (`mashedup://telemetry`): emitted ONLY when state actually changes (0 Hz idle!)
+            // - Live meters & clock (`mashedup://meters`): ~200B payload at ~30 Hz ONLY when values change!
+            let engine_ref = Arc::clone(&engine);
+            thread::Builder::new()
+                .name("mashedup-telemetry-ui".into())
+                .spawn(move || {
+                    let mut sync = TelemetrySyncState::default();
+                    let mut tick = 0u64;
+                    loop {
+                        tick = tick.wrapping_add(1);
+                        let emit_meters = tick % 2 == 0; // ~30 Hz for meters/clock, 60 Hz for structural changes
+                        let (full, meters) = engine_ref.poll_updates(&mut sync, emit_meters);
+                        if let Some(snap) = full {
+                            let _ = handle.emit("mashedup://telemetry", &snap);
+                        }
+                        if let Some(m) = meters {
+                            let _ = handle.emit("mashedup://meters", &m);
+                        }
+                        thread::sleep(Duration::from_millis(16));
+                    }
+                })
+                .ok();
+
+            if let Some(win) = app.get_webview_window("main") {
+                let _ = win.set_title("MashedUp — Live Stem Mashup Studio");
+            }
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            commands::get_telemetry,
+            commands::set_playing,
+            commands::set_master_deck,
+            commands::set_master_bpm,
+            commands::set_master_camelot,
+            commands::set_quantize,
+            commands::set_crossfader,
+            commands::stop_all,
+            commands::load_loop_to_slot,
+            commands::load_track_to_deck,
+            commands::clear_slot,
+            commands::trigger_slot,
+            commands::stop_column,
+            commands::stop_deck,
+            commands::set_column_volume,
+            commands::set_column_filter,
+            commands::set_column_mute,
+            commands::set_column_cue,
+            commands::set_slot_warp_mode,
+            commands::set_slot_semitone_override,
+            commands::set_deck_volume,
+            commands::set_deck_trim,
+            commands::set_deck_eq,
+            commands::set_deck_filter,
+            commands::set_deck_cue,
+            commands::set_deck_bpm,
+            commands::set_deck_sync,
+            commands::set_deck_camelot,
+            commands::set_deck_key_sync,
+            commands::set_deck_crossfader_assign,
+            commands::start_cue_preview,
+            commands::set_cue_preview_stems,
+            commands::stop_cue_preview,
+            commands::play_track_preview,
+            commands::set_track_preview_stems,
+            commands::pause_track_preview,
+            commands::seek_track_preview,
+            commands::stop_track_preview,
+            commands::play_file_preview,
+            commands::start_recording,
+            commands::stop_recording,
+            commands::list_audio_devices,
+            commands::get_audio_routing,
+            commands::set_audio_routing,
+            commands::get_scenes,
+            commands::capture_scene,
+            commands::trigger_scene,
+            commands::rename_scene,
+            commands::list_mashup_sets,
+            commands::save_mashup_set,
+            commands::load_mashup_set,
+            commands::delete_mashup_set,
+            commands::list_tracks,
+            commands::list_library_folders,
+            commands::add_library_folder,
+            commands::remove_library_folder,
+            commands::list_subfolders,
+            commands::scan_folder_tracks,
+            commands::list_library_rows,
+            commands::set_track_color,
+            commands::get_track_detail,
+            commands::query_loops,
+            commands::delete_track,
+            commands::enqueue_ingest,
+            commands::get_ingest_jobs,
+            commands::seed_demo_library,
+            commands::import_djay_beatgrids,
+            commands::get_ai_selector_settings,
+            commands::set_ai_selector_settings,
+            commands::test_openrouter_connection,
+            commands::reselect_track_loops,
+            commands::get_track_waveforms,
+            commands::prefetch_track_stems,
+            commands::update_beatgrid,
+            commands::update_loop,
+            commands::create_custom_loop,
+            commands::delete_loop,
+            commands::reorder_loops,
+            commands::get_hardware_status,
+            commands::rescan_hardware,
+            commands::swap_f1_deck_pairs,
+            commands::connect_midi_port,
+            commands::disconnect_midi,
+            commands::arm_midi_learn,
+            commands::cancel_midi_learn,
+            commands::remove_midi_binding,
+            commands::reset_ddj_flx10_preset,
+            commands::test_midi_bytes,
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running MashedUp Tauri application");
+}

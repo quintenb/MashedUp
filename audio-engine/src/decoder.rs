@@ -1,0 +1,582 @@
+//! Fast audio decoding (`symphonia`) into pre-loaded RAM stereo f32 PCM buffers,
+//! a thread-safe single-flight LRU `AudioBufferCache` for instant stem sharing across
+//! Remix Deck slots, Prep Editor waveforms, and Headphone Cue auditioning,
+//! plus waveform peak-overview generation.
+
+use std::collections::{HashMap, HashSet};
+use std::fs::File;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Condvar, Mutex, Weak};
+use std::time::UNIX_EPOCH;
+
+use anyhow::{anyhow, Context, Result};
+use symphonia::core::audio::SampleBuffer;
+use symphonia::core::codecs::DecoderOptions;
+use symphonia::core::errors::Error as SymphoniaError;
+use symphonia::core::formats::FormatOptions;
+use symphonia::core::io::MediaSourceStream;
+use symphonia::core::meta::{MetadataOptions, MetadataRevision, StandardTagKey};
+use symphonia::core::probe::Hint;
+
+/// Fast header-only audio file metadata & optional embedded cover artwork extracted via `symphonia`.
+#[derive(Debug, Clone, Default)]
+pub struct AudioFileProbe {
+    pub title: Option<String>,
+    pub artist: Option<String>,
+    pub duration_sec: f64,
+    pub bpm: Option<f64>,
+    pub key: Option<String>,
+    pub artwork: Option<(String, Vec<u8>)>,
+}
+
+fn sniff_image_mime(bytes: &[u8], hint: &str) -> String {
+    let trimmed = hint.trim().to_ascii_lowercase();
+    if trimmed.starts_with("image/") {
+        return trimmed;
+    }
+    if bytes.len() >= 8 && &bytes[0..8] == b"\x89PNG\r\n\x1a\n" {
+        return "image/png".to_string();
+    }
+    if bytes.len() >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF {
+        return "image/jpeg".to_string();
+    }
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return "image/webp".to_string();
+    }
+    "image/jpeg".to_string()
+}
+
+fn apply_metadata_revision(
+    rev: &MetadataRevision,
+    out: &mut AudioFileProbe,
+    extract_artwork: bool,
+) {
+    for tag in rev.tags() {
+        let val = tag.value.to_string();
+        let val_trimmed = val.trim();
+        if val_trimmed.is_empty() {
+            continue;
+        }
+        match tag.std_key {
+            Some(StandardTagKey::TrackTitle) => {
+                if out.title.is_none() {
+                    out.title = Some(val_trimmed.to_string());
+                }
+            }
+            Some(StandardTagKey::Artist) => {
+                if out.artist.is_none() {
+                    out.artist = Some(val_trimmed.to_string());
+                }
+            }
+            Some(StandardTagKey::AlbumArtist) => {
+                if out.artist.is_none() {
+                    out.artist = Some(val_trimmed.to_string());
+                }
+            }
+            Some(StandardTagKey::Bpm) => {
+                if out.bpm.is_none() {
+                    if let Ok(b) = val_trimmed.parse::<f64>() {
+                        if b > 20.0 && b < 300.0 {
+                            out.bpm = Some(b);
+                        }
+                    }
+                }
+            }
+            _ => {
+                let k = tag.key.to_ascii_uppercase();
+                if out.bpm.is_none() && (k == "TBPM" || k == "BPM" || k == "TMPO") {
+                    if let Ok(b) = val_trimmed.parse::<f64>() {
+                        if b > 20.0 && b < 300.0 {
+                            out.bpm = Some(b);
+                        }
+                    }
+                } else if out.key.is_none()
+                    && (k == "TKEY" || k == "INITIALKEY" || k == "KEY" || k == "INITIAL_KEY")
+                {
+                    out.key = Some(val_trimmed.to_string());
+                }
+            }
+        }
+    }
+
+    if extract_artwork && out.artwork.is_none() {
+        if let Some(vis) = rev.visuals().first() {
+            if !vis.data.is_empty() {
+                let mime = sniff_image_mime(&vis.data, &vis.media_type);
+                out.artwork = Some((mime, vis.data.to_vec()));
+            }
+        }
+    }
+}
+
+/// Probe tags, duration, and optionally embedded cover artwork from an audio file without decoding PCM.
+pub fn probe_audio_file(path: &Path, extract_artwork: bool) -> Result<AudioFileProbe> {
+    let file = File::open(path).with_context(|| format!("Failed to open audio file {:?}", path))?;
+    let mss = MediaSourceStream::new(Box::new(file), Default::default());
+
+    let mut hint = Hint::new();
+    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+        hint.with_extension(ext);
+    }
+
+    let mut probed = symphonia::default::get_probe()
+        .format(
+            &hint,
+            mss,
+            &FormatOptions::default(),
+            &MetadataOptions::default(),
+        )
+        .with_context(|| format!("Failed to probe audio metadata for {:?}", path))?;
+
+    let mut out = AudioFileProbe::default();
+
+    // Duration from default track header (zero audio packet decoding!)
+    if let Some(track) = probed.format.default_track() {
+        let cp = &track.codec_params;
+        if let (Some(n_frames), Some(tb)) = (cp.n_frames, cp.time_base) {
+            let t = tb.calc_time(n_frames);
+            out.duration_sec = t.seconds as f64 + t.frac;
+        } else if let (Some(n_frames), Some(sr)) = (cp.n_frames, cp.sample_rate) {
+            if sr > 0 {
+                out.duration_sec = n_frames as f64 / sr as f64;
+            }
+        }
+    }
+
+    // Container-internal metadata (MP4/M4A atoms, FLAC Vorbis/PICTURE, OGG, AIFF, WAV)
+    if let Some(rev) = probed.format.metadata().current() {
+        apply_metadata_revision(rev, &mut out, extract_artwork);
+    }
+
+    // Probe-level metadata (ID3v2 prepended to MP3/AIFF/FLAC)
+    if let Some(meta) = probed.metadata.get() {
+        if let Some(rev) = meta.current() {
+            apply_metadata_revision(rev, &mut out, extract_artwork);
+        }
+    }
+
+    Ok(out)
+}
+
+/// Default strong-cache RAM budget (~1.2 GiB ≈ 10–20 full-length decoded stereo stems).
+/// Any stem still referenced by an active deck slot is additionally shared via `Weak` refs at zero extra cost.
+const DEFAULT_CACHE_MAX_BYTES: usize = 1280 * 1024 * 1024;
+
+/// Pre-loaded interleaved stereo f32 PCM buffer stored in RAM for zero-latency playback.
+#[derive(Debug, Clone)]
+pub struct StereoBuffer {
+    /// Interleaved `[L0, R0, L1, R1, ...]` samples.
+    pub samples: Vec<f32>,
+    pub sample_rate: u32,
+}
+
+impl StereoBuffer {
+    pub fn new(samples: Vec<f32>, sample_rate: u32) -> Self {
+        Self {
+            samples,
+            sample_rate: sample_rate.max(1),
+        }
+    }
+
+    #[inline]
+    pub fn num_frames(&self) -> usize {
+        self.samples.len() / 2
+    }
+
+    #[inline]
+    pub fn approx_bytes(&self) -> usize {
+        self.samples.len() * std::mem::size_of::<f32>()
+    }
+
+    #[inline]
+    pub fn duration_sec(&self) -> f64 {
+        self.num_frames() as f64 / self.sample_rate as f64
+    }
+
+    /// Linearly interpolated stereo sample lookup at fractional frame position.
+    #[inline]
+    pub fn sample_lerp(&self, pos_frames: f64) -> (f32, f32) {
+        let n = self.num_frames();
+        if n == 0 {
+            return (0.0, 0.0);
+        }
+        let clamped = pos_frames.clamp(0.0, (n - 1) as f64);
+        let i0 = clamped.floor() as usize;
+        let i1 = (i0 + 1).min(n - 1);
+        let frac = (clamped - i0 as f64) as f32;
+
+        let l0 = self.samples[i0 * 2];
+        let r0 = self.samples[i0 * 2 + 1];
+        let l1 = self.samples[i1 * 2];
+        let r1 = self.samples[i1 * 2 + 1];
+        (l0 + (l1 - l0) * frac, r0 + (r1 - r0) * frac)
+    }
+
+    /// Generate `num_bins` normalized peak amplitudes (`0.0..=1.0`) for Canvas waveform rendering.
+    pub fn waveform_peaks(&self, num_bins: usize) -> Vec<f32> {
+        let frames = self.num_frames();
+        if frames == 0 || num_bins == 0 {
+            return vec![0.0; num_bins];
+        }
+        let mut peaks = vec![0.0_f32; num_bins];
+        for (bin, slot) in peaks.iter_mut().enumerate() {
+            let start = (bin * frames) / num_bins;
+            let end = (((bin + 1) * frames) / num_bins).max(start + 1).min(frames);
+            let mut mx = 0.0_f32;
+            for f in start..end {
+                let l = self.samples[f * 2].abs();
+                let r = self.samples[f * 2 + 1].abs();
+                mx = mx.max(l).max(r);
+            }
+            *slot = mx.clamp(0.0, 1.0);
+        }
+        peaks
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct CacheKey {
+    path: PathBuf,
+    file_len: u64,
+    modified_ns: u128,
+}
+
+fn cache_key_for(path: &Path) -> Result<CacheKey> {
+    let meta = std::fs::metadata(path)
+        .with_context(|| format!("Failed to stat audio file {:?}", path))?;
+    let modified_ns = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    Ok(CacheKey {
+        path: path.to_path_buf(),
+        file_len: meta.len(),
+        modified_ns,
+    })
+}
+
+struct StrongEntry {
+    buffer: Arc<StereoBuffer>,
+    bytes: usize,
+    last_used: u64,
+}
+
+struct CacheState {
+    weak: HashMap<CacheKey, Weak<StereoBuffer>>,
+    strong: HashMap<CacheKey, StrongEntry>,
+    in_flight: HashSet<CacheKey>,
+    strong_bytes: usize,
+    tick: u64,
+}
+
+/// Thread-safe, single-flight, two-tier (Weak + bounded LRU Strong) decoded audio buffer cache.
+///
+/// Prevents redundant FLAC/WAV decoding when:
+/// - Loading multiple loops from the same stem onto a Remix Deck (19 loops -> 4 decodes, not 19!)
+/// - Clicking between loops in Prep Editor or Library Cue Preview (0ms cache hit!)
+/// - Switching between Prep Editor and Performance view.
+pub struct AudioBufferCache {
+    state: Mutex<CacheState>,
+    cond: Condvar,
+    max_strong_bytes: usize,
+}
+
+impl Default for AudioBufferCache {
+    fn default() -> Self {
+        Self::with_max_bytes(DEFAULT_CACHE_MAX_BYTES)
+    }
+}
+
+impl AudioBufferCache {
+    pub fn with_max_bytes(max_strong_bytes: usize) -> Self {
+        Self {
+            state: Mutex::new(CacheState {
+                weak: HashMap::new(),
+                strong: HashMap::new(),
+                in_flight: HashSet::new(),
+                strong_bytes: 0,
+                tick: 0,
+            }),
+            cond: Condvar::new(),
+            max_strong_bytes,
+        }
+    }
+
+    /// Return a cached `Arc<StereoBuffer>` or decode from disk (deduplicating concurrent requests).
+    pub fn get_or_decode(&self, path: &Path) -> Result<Arc<StereoBuffer>> {
+        let key = cache_key_for(path)?;
+
+        loop {
+            let mut guard = self.state.lock().unwrap();
+
+            // 1. Fast path: strong LRU hit
+            if let Some(entry) = guard.strong.get_mut(&key) {
+                let buf = Arc::clone(&entry.buffer);
+                guard.tick = guard.tick.wrapping_add(1);
+                let now = guard.tick;
+                if let Some(e) = guard.strong.get_mut(&key) {
+                    e.last_used = now;
+                }
+                return Ok(buf);
+            }
+
+            // 2. Weak hit (still held by a loaded Remix Deck slot or active cue preview)
+            if let Some(weak) = guard.weak.get(&key) {
+                if let Some(buf) = weak.upgrade() {
+                    self.insert_strong_locked(&mut guard, key, Arc::clone(&buf));
+                    return Ok(buf);
+                } else {
+                    guard.weak.remove(&key);
+                }
+            }
+
+            // 3. Single-flight: if another thread is already decoding this exact file, wait for it
+            if guard.in_flight.contains(&key) {
+                let _guard = self.cond.wait(guard).unwrap();
+                continue;
+            }
+
+            // Claim the decode slot
+            guard.in_flight.insert(key.clone());
+            break;
+        }
+
+        // Decode off-lock so other threads / stems decode in parallel!
+        let decoded = decode_audio_file(path);
+
+        let mut guard = self.state.lock().unwrap();
+        guard.in_flight.remove(&key);
+        match decoded {
+            Ok(buf) => {
+                guard.weak.insert(key.clone(), Arc::downgrade(&buf));
+                self.insert_strong_locked(&mut guard, key, Arc::clone(&buf));
+                self.cond.notify_all();
+                Ok(buf)
+            }
+            Err(err) => {
+                self.cond.notify_all();
+                Err(err)
+            }
+        }
+    }
+
+    /// Check if `path` is already decoded and hot in RAM.
+    pub fn is_cached(&self, path: &Path) -> bool {
+        let Ok(key) = cache_key_for(path) else {
+            return false;
+        };
+        let guard = self.state.lock().unwrap();
+        if guard.strong.contains_key(&key) {
+            return true;
+        }
+        guard
+            .weak
+            .get(&key)
+            .and_then(Weak::upgrade)
+            .is_some()
+    }
+
+    /// Decode a set of unique audio files in parallel (up to 4 threads) to warm the cache.
+    pub fn prefetch_parallel(&self, paths: &[PathBuf]) {
+        let mut unique: Vec<PathBuf> = Vec::new();
+        let mut seen = HashSet::new();
+        for p in paths {
+            if seen.insert(p.clone()) && !self.is_cached(p) {
+                unique.push(p.clone());
+            }
+        }
+        if unique.is_empty() {
+            return;
+        }
+        if unique.len() == 1 {
+            let _ = self.get_or_decode(&unique[0]);
+            return;
+        }
+        std::thread::scope(|s| {
+            for p in &unique {
+                s.spawn(move || {
+                    let _ = self.get_or_decode(p);
+                });
+            }
+        });
+    }
+
+    fn insert_strong_locked(&self, guard: &mut CacheState, key: CacheKey, buf: Arc<StereoBuffer>) {
+        let bytes = buf.approx_bytes();
+        guard.tick = guard.tick.wrapping_add(1);
+        let now = guard.tick;
+
+        if let Some(old) = guard.strong.insert(
+            key,
+            StrongEntry {
+                buffer: buf,
+                bytes,
+                last_used: now,
+            },
+        ) {
+            guard.strong_bytes = guard.strong_bytes.saturating_sub(old.bytes);
+        }
+        guard.strong_bytes = guard.strong_bytes.saturating_add(bytes);
+
+        // Evict least-recently-used entries if over byte budget (keep at least 4 stems so active track stays hot)
+        while guard.strong_bytes > self.max_strong_bytes && guard.strong.len() > 4 {
+            let oldest_key = guard
+                .strong
+                .iter()
+                .min_by_key(|(_, e)| e.last_used)
+                .map(|(k, _)| k.clone());
+            let Some(k) = oldest_key else {
+                break;
+            };
+            if let Some(removed) = guard.strong.remove(&k) {
+                guard.strong_bytes = guard.strong_bytes.saturating_sub(removed.bytes);
+            }
+        }
+
+        // Periodically prune dead weak refs
+        if guard.weak.len() > 64 {
+            guard.weak.retain(|_, w| w.strong_count() > 0);
+        }
+    }
+}
+
+/// Decode WAV, FLAC, AIFF, MP3, or M4A/AAC into a pre-loaded RAM `Arc<StereoBuffer>`.
+pub fn decode_audio_file(path: &Path) -> Result<Arc<StereoBuffer>> {
+    let file = File::open(path).with_context(|| format!("Failed to open audio file {:?}", path))?;
+    let mss = MediaSourceStream::new(Box::new(file), Default::default());
+
+    let mut hint = Hint::new();
+    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+        hint.with_extension(ext);
+    }
+
+    let probed = symphonia::default::get_probe()
+        .format(
+            &hint,
+            mss,
+            &FormatOptions::default(),
+            &MetadataOptions::default(),
+        )
+        .with_context(|| format!("Failed to probe audio format for {:?}", path))?;
+
+    let mut format = probed.format;
+    let track = format
+        .default_track()
+        .ok_or_else(|| anyhow!("No default audio track found in {:?}", path))?;
+    let track_id = track.id;
+    let codec_params = track.codec_params.clone();
+    let sample_rate = codec_params.sample_rate.unwrap_or(44100);
+
+    let mut decoder = symphonia::default::get_codecs()
+        .make(&codec_params, &DecoderOptions::default())
+        .with_context(|| format!("Unsupported codec in {:?}", path))?;
+
+    // Pre-allocate exact stereo sample vector when the container header reports n_frames
+    // (avoids repeated 100MB+ reallocations & copies on full-length FLAC/WAV stems!).
+    let initial_cap = codec_params
+        .n_frames
+        .map(|n| (n as usize).saturating_mul(2).min(44100 * 60 * 20 * 2))
+        .unwrap_or(0);
+    let mut interleaved_stereo: Vec<f32> = Vec::with_capacity(initial_cap);
+    let mut sample_buf: Option<SampleBuffer<f32>> = None;
+
+    loop {
+        let packet = match format.next_packet() {
+            Ok(p) => p,
+            Err(SymphoniaError::IoError(err))
+                if err.kind() == std::io::ErrorKind::UnexpectedEof =>
+            {
+                break;
+            }
+            Err(SymphoniaError::ResetRequired) => {
+                decoder.reset();
+                continue;
+            }
+            Err(err) => return Err(err.into()),
+        };
+
+        if packet.track_id() != track_id {
+            continue;
+        }
+
+        let decoded = match decoder.decode(&packet) {
+            Ok(d) => d,
+            Err(SymphoniaError::DecodeError(_)) => continue,
+            Err(err) => return Err(err.into()),
+        };
+
+        let spec = *decoded.spec();
+        let channels = spec.channels.count();
+        let frames = decoded.frames();
+        if frames == 0 || channels == 0 {
+            continue;
+        }
+
+        let sb = sample_buf
+            .get_or_insert_with(|| SampleBuffer::<f32>::new(decoded.capacity() as u64, spec));
+        if sb.capacity() < frames * channels {
+            *sb = SampleBuffer::<f32>::new(decoded.capacity() as u64, spec);
+        }
+        sb.copy_interleaved_ref(decoded);
+        let raw = sb.samples();
+
+        if channels == 2 {
+            // Fast path: already interleaved stereo — single bulk memcpy!
+            interleaved_stereo.extend_from_slice(&raw[..frames * 2]);
+        } else if channels == 1 {
+            interleaved_stereo.reserve(frames * 2);
+            for &s in &raw[..frames] {
+                interleaved_stereo.push(s);
+                interleaved_stereo.push(s);
+            }
+        } else {
+            interleaved_stereo.reserve(frames * 2);
+            for frame in raw[..frames * channels].chunks_exact(channels) {
+                interleaved_stereo.push(frame[0]);
+                interleaved_stereo.push(frame[1]);
+            }
+        }
+    }
+
+    Ok(Arc::new(StereoBuffer::new(interleaved_stereo, sample_rate)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decode_wav_roundtrip_and_waveform_peaks() {
+        let tmp = std::env::temp_dir().join("mashedup_decoder_test.wav");
+        let spec = hound::WavSpec {
+            channels: 2,
+            sample_rate: 44100,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        };
+        {
+            let mut w = hound::WavWriter::create(&tmp, spec).unwrap();
+            for i in 0..4410 {
+                let s = ((2.0 * std::f32::consts::PI * 440.0 * i as f32 / 44100.0).sin() * 16000.0)
+                    as i16;
+                w.write_sample(s).unwrap();
+                w.write_sample(s).unwrap();
+            }
+            w.finalize().unwrap();
+        }
+
+        let cache = AudioBufferCache::default();
+        let buf1 = cache.get_or_decode(&tmp).unwrap();
+        let buf2 = cache.get_or_decode(&tmp).unwrap();
+        let _ = std::fs::remove_file(&tmp);
+
+        assert!(Arc::ptr_eq(&buf1, &buf2), "Cache should return identical Arc without re-decoding");
+        assert_eq!(buf1.sample_rate, 44100);
+        assert_eq!(buf1.num_frames(), 4410);
+        let peaks = buf1.waveform_peaks(10);
+        assert_eq!(peaks.len(), 10);
+        assert!(peaks.iter().all(|&p| p > 0.35 && p <= 0.6));
+    }
+}

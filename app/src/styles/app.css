@@ -1,0 +1,338 @@
+@import "tailwindcss";
+@import "tw-animate-css";
+
+@custom-variant dark (&:is(.dark *));
+
+@theme inline {
+  --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", system-ui, sans-serif;
+  --font-mono: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --color-card: var(--card);
+  --color-card-foreground: var(--card-foreground);
+  --color-popover: var(--popover);
+  --color-popover-foreground: var(--popover-foreground);
+  --color-primary: var(--primary);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-secondary: var(--secondary);
+  --color-secondary-foreground: var(--secondary-foreground);
+  --color-muted: var(--muted);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-accent: var(--accent);
+  --color-accent-foreground: var(--accent-foreground);
+  --color-destructive: var(--destructive);
+  --color-destructive-foreground: var(--destructive-foreground);
+  --color-border: var(--border);
+  --color-input: var(--input);
+  --color-ring: var(--ring);
+  --color-success: var(--success);
+  --color-success-foreground: var(--success-foreground);
+  --color-warning: var(--warning);
+  --color-warning-foreground: var(--warning-foreground);
+  --color-info: var(--info);
+  --color-info-foreground: var(--info-foreground);
+  --color-invert: var(--invert);
+  --color-invert-foreground: var(--invert-foreground);
+  --radius-sm: calc(var(--radius) - 4px);
+  --radius-md: calc(var(--radius) - 2px);
+  --radius-lg: var(--radius);
+  --radius-xl: calc(var(--radius) + 4px);
+}
+
+:root {
+  --radius: 0.5rem;
+  --background: oklch(0.145 0.012 255);
+  --foreground: oklch(0.965 0.006 250);
+  --card: oklch(0.185 0.014 255);
+  --card-foreground: oklch(0.965 0.006 250);
+  --popover: oklch(0.195 0.015 255);
+  --popover-foreground: oklch(0.965 0.006 250);
+  --primary: oklch(0.68 0.16 230);
+  --primary-foreground: oklch(0.12 0.01 255);
+  --secondary: oklch(0.24 0.016 255);
+  --secondary-foreground: oklch(0.93 0.008 250);
+  --muted: oklch(0.22 0.015 255);
+  --muted-foreground: oklch(0.73 0.016 250);
+  --accent: oklch(0.26 0.02 255);
+  --accent-foreground: oklch(0.96 0.008 250);
+  --destructive: oklch(0.63 0.22 25);
+  --destructive-foreground: oklch(0.98 0.005 25);
+  --border: oklch(0.29 0.018 255);
+  --input: oklch(0.27 0.018 255);
+  --ring: oklch(0.68 0.16 230);
+  --success: oklch(0.7 0.17 158);
+  --success-foreground: oklch(0.14 0.02 158);
+  --warning: oklch(0.795 0.184 86.047);
+  --warning-foreground: oklch(0.16 0.02 86);
+  --info: oklch(0.68 0.19 295);
+  --info-foreground: oklch(0.96 0.01 295);
+  --invert: oklch(0.28 0.015 255);
+  --invert-foreground: oklch(0.96 0.005 250);
+
+  /* MashedUp 4-Stem Palette */
+  --drums: #3b82f6;
+  --bass: #14b8a6;
+  --melody: #f59e0b;
+  --vocals: #a855f7;
+}
+
+.dark {
+  --background: oklch(0.135 0.012 255);
+  --foreground: oklch(0.965 0.006 250);
+  --card: oklch(0.18 0.015 255);
+  --card-foreground: oklch(0.965 0.006 250);
+  --popover: oklch(0.195 0.016 255);
+  --popover-foreground: oklch(0.965 0.006 250);
+  --primary: oklch(0.68 0.16 230);
+  --primary-foreground: oklch(0.12 0.01 255);
+  --secondary: oklch(0.235 0.016 255);
+  --secondary-foreground: oklch(0.93 0.008 250);
+  --muted: oklch(0.215 0.015 255);
+  --muted-foreground: oklch(0.73 0.016 250);
+  --accent: oklch(0.26 0.02 255);
+  --accent-foreground: oklch(0.96 0.008 250);
+  --destructive: oklch(0.63 0.22 25);
+  --destructive-foreground: oklch(0.98 0.005 25);
+  --border: oklch(0.28 0.018 255);
+  --input: oklch(0.26 0.018 255);
+  --ring: oklch(0.68 0.16 230);
+  --success: oklch(0.696 0.17 162.48);
+  --success-foreground: oklch(0.14 0.02 162);
+  --warning: oklch(0.795 0.184 86.047);
+  --warning-foreground: oklch(0.16 0.02 86);
+  --info: oklch(0.68 0.19 295);
+  --info-foreground: oklch(0.96 0.01 295);
+  --invert: oklch(0.3 0.016 255);
+  --invert-foreground: oklch(0.96 0.005 250);
+}
+
+@layer base {
+  *,
+  *::before,
+  *::after {
+    @apply border-border outline-ring/50;
+    -webkit-user-select: none;
+    user-select: none;
+    -webkit-touch-callout: none;
+  }
+
+  input:not([type="range"]):not([type="checkbox"]):not([type="radio"]):not([type="button"]):not([type="submit"]):not([type="reset"]):not([type="file"]):not([type="color"]),
+  textarea,
+  [contenteditable="true"] {
+    -webkit-user-select: text;
+    user-select: text;
+  }
+
+  html {
+    height: 100%;
+    overflow: hidden;
+    font-size: 16px;
+    font-family: var(--font-sans);
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    text-rendering: auto;
+    font-optical-sizing: auto;
+    font-synthesis-weight: none;
+  }
+
+  body,
+  #root {
+    height: 100%;
+    overflow: hidden;
+    background-color: var(--background);
+    color: var(--foreground);
+    font-family: var(--font-sans);
+    font-size: 13px;
+    line-height: 1.4;
+  }
+}
+
+/* Custom studio animations */
+@keyframes padBlink {
+  from {
+    background-color: oklch(0.19 0.016 255);
+  }
+  to {
+    background-color: var(--stem-bg);
+  }
+}
+
+.animate-pad-queued {
+  animation: padBlink 0.45s infinite alternate;
+}
+
+@keyframes stemEqBounce {
+  0%,
+  100% {
+    transform: scaleY(0.42);
+  }
+  50% {
+    transform: scaleY(1);
+  }
+}
+
+.animate-stem-eq {
+  transform-origin: bottom;
+  animation: stemEqBounce 0.85s ease-in-out infinite;
+}
+
+/* audio/ui Hardware Skin */
+.skin-hardware {
+  --audio-depth: 1;
+  --audio-roundness: 1;
+  --audio-shade: oklch(0.23 0.014 255);
+  --audio-accent: oklch(0.68 0.16 230);
+  --audio-body: var(--audio-shade);
+  --audio-socket: oklch(from var(--audio-shade) calc(l + -0.08) c h);
+  --audio-cap: oklch(from var(--audio-shade) calc(l + 0.09) c h);
+  --audio-groove: oklch(0.12 0.012 255);
+  --audio-print: var(--audio-ink, oklch(0.8 0.015 250));
+  --audio-screen: oklch(0.115 0.014 255);
+  --audio-screen-ink: oklch(0.94 0.016 220);
+  --audio-readout: var(--audio-screen);
+  --audio-readout-ink: var(--audio-screen-ink);
+  --audio-level: oklch(0.72 0.17 155);
+  --audio-warn: oklch(0.8 0.17 82);
+  --audio-clip: oklch(0.62 0.23 26);
+  --audio-body-shadow: inset 0 1px 0 rgb(255 255 255 / calc(0.08 * var(--audio-depth)));
+  --audio-screen-shadow: inset 0 2px 6px rgb(0 0 0 / calc(0.65 * var(--audio-depth)));
+  --audio-cap-image: linear-gradient(
+    to bottom,
+    rgb(255 255 255 / calc(0.16 * var(--audio-depth))),
+    rgb(0 0 0 / calc(0.12 * var(--audio-depth)))
+  );
+  --audio-cap-shadow:
+    inset 0 1px 0 rgb(255 255 255 / calc(0.24 * var(--audio-depth))),
+    0 2px 4px rgb(0 0 0 / calc(0.45 * var(--audio-depth)));
+  --audio-groove-shadow: inset 0 1px 2px rgb(0 0 0 / calc(0.75 * var(--audio-depth)));
+}
+
+.skin-hardware [data-slot="knob-control"] {
+  --tw-shadow: inset 0 1px 3px rgb(0 0 0 / calc(0.55 * var(--audio-depth)));
+}
+
+.skin-hardware [data-slot="knob-body"] {
+  inset: 12%;
+  background-image: var(--audio-cap-image);
+  box-shadow: var(--audio-cap-shadow);
+}
+
+.skin-hardware [data-slot="knob-track"] {
+  opacity: 0.16;
+}
+
+.skin-hardware [data-slot="volume-knob-track"] {
+  color: color-mix(in oklab, var(--audio-print) 14%, var(--audio-groove));
+}
+
+.skin-hardware [data-slot="volume-knob-meter"][data-clipping] {
+  filter: drop-shadow(0 0 2.5px color-mix(in oklab, var(--audio-clip) 75%, transparent));
+}
+
+.skin-hardware [data-slot="knob-needle"] {
+  color: var(--audio-print);
+}
+
+.skin-hardware [data-slot="knob"]:not([data-marks])::before {
+  content: "";
+  position: absolute;
+  inset: -0.35rem;
+  border-radius: 9999px;
+  pointer-events: none;
+  background: repeating-conic-gradient(
+    from 224deg,
+    color-mix(in oklab, var(--audio-print) 55%, transparent) 0deg 2deg,
+    transparent 2deg 27deg
+  );
+  mask:
+    radial-gradient(farthest-side, transparent calc(100% - 0.22rem), #000 calc(100% - 0.18rem)),
+    conic-gradient(from 136deg, transparent 0deg 88deg, #000 0deg);
+  mask-composite: intersect;
+}
+
+.skin-hardware
+  :is([data-slot="knob-mark"], [data-slot="fader-mark"])[data-active]
+  :is([data-slot="knob-mark-label"], [data-slot="fader-mark-label"]) {
+  color: var(--audio-accent);
+}
+
+.skin-hardware [data-slot="fader-track"][data-orientation="vertical"] {
+  width: 0.25rem;
+  box-shadow: var(--audio-groove-shadow);
+}
+
+.skin-hardware [data-slot="fader-track"][data-orientation="horizontal"] {
+  height: 0.25rem;
+  box-shadow: var(--audio-groove-shadow);
+}
+
+.skin-hardware [data-slot="fader-indicator"] {
+  opacity: 0.85;
+}
+
+.skin-hardware [data-slot="fader-thumb"] {
+  border-color: color-mix(in oklab, var(--audio-print) 25%, transparent);
+  border-radius: calc(3px * var(--audio-roundness));
+  background-image: var(--audio-cap-image);
+  box-shadow: var(--audio-cap-shadow);
+}
+
+.skin-hardware [data-slot="fader-thumb"]:has(:focus-visible) {
+  box-shadow:
+    var(--audio-cap-shadow),
+    0 0 0 3px color-mix(in oklab, var(--audio-accent) 50%, transparent);
+}
+
+.skin-hardware [data-slot="fader-thumb-mark"] {
+  background-color: color-mix(in oklab, var(--audio-print) 45%, transparent);
+  opacity: 1;
+}
+
+.skin-hardware
+  :is(
+    [data-slot="fader-thumb-mark"]:nth-child(2):nth-last-child(2),
+    [data-slot="fader-thumb-mark"]:nth-child(3):nth-last-child(3)
+  ) {
+  background-color: var(--audio-accent);
+}
+
+.skin-hardware [data-slot="meter-channel"][data-orientation="vertical"] [data-slot="meter-indicator"] {
+  mask: repeating-linear-gradient(to top, #000 0 3px, transparent 3px 4px);
+}
+
+.skin-hardware [data-slot="meter-channel"][data-orientation="horizontal"] [data-slot="meter-indicator"] {
+  mask: repeating-linear-gradient(to right, #000 0 3px, transparent 3px 4px);
+}
+
+@utility audio-body {
+  background-color: var(--audio-body);
+  color: var(--audio-print);
+  box-shadow: var(--audio-body-shadow, none);
+}
+
+@utility audio-screen {
+  background-color: var(--audio-screen);
+  color: var(--audio-screen-ink);
+  box-shadow: var(--audio-screen-shadow, none);
+}
+
+@utility audio-cap {
+  background-color: var(--audio-cap);
+  background-image: var(--audio-cap-image, none);
+  box-shadow: var(--audio-cap-shadow, none);
+}
+
+@utility audio-groove {
+  background-color: var(--audio-groove);
+  box-shadow: var(--audio-groove-shadow, none);
+}
+
+@utility audio-print {
+  color: var(--audio-print);
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1.2;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  font-variant-numeric: tabular-nums;
+}

@@ -1,0 +1,17 @@
+[package]
+name = "mashedup-audio-engine"
+version = "0.1.0"
+edition = "2021"
+description = "Real-time CoreAudio 4-deck x 4-stem mashup audio engine, dynamic warper, and hardware drivers"
+
+[dependencies]
+anyhow = "1.0"
+cpal = "0.15"
+flacenc = "0.5"
+hidapi = "2.6"
+hound = "3.5"
+midir = "0.10"
+rtrb = "0.3"
+serde = { version = "1.0", features = ["derive"] }
+signalsmith-stretch = "0.1"
+symphonia = { version = "0.5", features = ["all"] }

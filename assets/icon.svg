@@ -1,4 +1,17 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
-  <rect width="64" height="64" rx="14" fill="#0284c7"/>
-  <text x="32" y="32" dy="0.35em" text-anchor="middle" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="32" font-weight="600" fill="#ffffff">M</text>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#1e2432" />
+      <stop offset="100%" stop-color="#0e1219" />
+    </linearGradient>
+    <linearGradient id="rim" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#3c475e" />
+      <stop offset="100%" stop-color="#1c2230" />
+    </linearGradient>
+  </defs>
+  <rect x="16" y="16" width="480" height="480" rx="112" fill="url(#bg)" stroke="url(#rim)" stroke-width="6" />
+  <g transform="translate(94 130.53) scale(1.588235)" fill="#f4f6fa">
+    <path d="M 0 148 L 0 56 A 56 56 0 0 1 102 24.063 A 56 56 0 0 1 204 56 L 204 148 A 10 10 0 0 1 184 148 L 184 56 A 36 36 0 0 0 112 56 L 112 100 A 10 10 0 0 1 92 100 L 92 56 A 36 36 0 0 0 20 56 L 20 148 A 10 10 0 0 1 0 148 Z" />
+    <path d="M 46 58 A 10 10 0 0 1 66 58 L 66 102 A 36 36 0 0 0 138 102 L 138 58 A 10 10 0 0 1 158 58 L 158 102 A 56 56 0 0 1 46 102 Z" />
+  </g>
 </svg>
