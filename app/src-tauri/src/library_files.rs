@@ -115,7 +115,14 @@ fn bootstrap_folders_from_tracks(tracks: &[TrackDto]) -> Vec<String> {
     let mut seen: HashSet<String> = HashSet::new();
 
     for t in tracks {
-        if t.id.starts_with("demo_") {
+        if t.id.starts_with("demo_") || t.id.starts_with("pack_") {
+            continue;
+        }
+        if t.stems_dir
+            .as_deref()
+            .map(|sd| Path::new(&t.file_path).starts_with(Path::new(sd)))
+            .unwrap_or(false)
+        {
             continue;
         }
         let p = Path::new(&t.file_path);
@@ -685,14 +692,40 @@ pub fn list_library_rows(
     artwork_cache_dir: &Path,
 ) -> Result<Vec<LibraryRowDto>> {
     let tracks = store.list_tracks()?;
+    build_rows_for_tracks(store, artwork_cache_dir, &tracks)
+}
+
+/// Return tracks belonging to a specific Sample Pack in pack order, enriched with artwork & color tags.
+pub fn list_pack_library_rows(
+    store: &LibraryStore,
+    artwork_cache_dir: &Path,
+    pack_id: &str,
+) -> Result<Vec<LibraryRowDto>> {
+    let pack = store.get_sample_pack(pack_id)?;
+    build_rows_for_tracks(store, artwork_cache_dir, &pack.tracks)
+}
+
+fn build_rows_for_tracks(
+    store: &LibraryStore,
+    artwork_cache_dir: &Path,
+    tracks: &[TrackDto],
+) -> Result<Vec<LibraryRowDto>> {
     let existing_paths: Vec<PathBuf> = tracks
         .iter()
-        .filter(|t| !t.id.starts_with("demo_"))
+        .filter(|t| !t.id.starts_with("demo_") && !t.id.starts_with("pack_"))
         .map(|t| PathBuf::from(&t.file_path))
         .filter(|p| p.is_file())
         .collect();
 
-    let metas = ensure_file_metas_cached(store, artwork_cache_dir, &existing_paths);
+    let mut metas = ensure_file_metas_cached(store, artwork_cache_dir, &existing_paths);
+    let cached_all = store.get_all_cached_file_metas();
+    for t in tracks {
+        if !metas.contains_key(&t.file_path) {
+            if let Some(m) = cached_all.get(&t.file_path) {
+                metas.insert(t.file_path.clone(), m.clone());
+            }
+        }
+    }
     let (djay_by_path, djay_by_base) = build_djay_lookup(store);
     let colors = store.get_all_track_colors();
 

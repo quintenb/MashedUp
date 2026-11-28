@@ -21,16 +21,23 @@ use serde::Serialize;
 use tauri::{AppHandle, Emitter, State};
 
 use crate::db::{
-    resolve_stem_file, LoopDto, LoopFilterQuery, LoopUpdateInput, MashupSceneDto, MashupSetDto,
-    NewLoopInput, TrackDetailDto, TrackDto,
+    resolve_stem_file, CreateSamplePackInput, LoopDto, LoopFilterQuery, LoopUpdateInput,
+    MashupSceneDto, MashupSetDto, NewLoopInput, SamplePackDto, TrackDetailDto, TrackDto,
+    UpdateSamplePackInput,
 };
 use crate::hardware::HardwareStatusDto;
 use crate::ingest::{
     seed_demo_tracks, AiSelectorSettingsDto, AiSelectorSettingsInput, AiSelectorSettingsStored,
-    DjayImportSummaryDto, IngestJobDto, OpenRouterTestResultDto, ReselectTrackResultDto,
-    AI_SELECTOR_SETTINGS_KEY, DEFAULT_OPENROUTER_MODEL,
+    DjayImportSummaryDto, IngestJobDto, LalalAiTestResultDto, MusicAiTestResultDto,
+    OpenRouterTestResultDto, ReselectTrackResultDto, StemSeparatorSettingsDto,
+    StemSeparatorSettingsInput, StemSeparatorSettingsStored, AI_SELECTOR_SETTINGS_KEY,
+    DEFAULT_LALALAI_EXTRACTION_LEVEL, DEFAULT_LALALAI_SPLITTER, DEFAULT_OPENROUTER_MODEL,
+    DEFAULT_STEM_BACKEND, STEM_SEPARATOR_SETTINGS_KEY,
 };
 use crate::library_files::{self, FolderNodeDto, LibraryRowDto};
+use crate::sample_packs::{
+    self, HubPackDetailDto, HubPackSummary, PackManifest, PublishPackResultDto,
+};
 use crate::AppState;
 
 fn err_str(e: impl std::fmt::Display) -> String {
@@ -793,6 +800,19 @@ pub async fn list_library_rows(state: State<'_, AppState>) -> Result<Vec<Library
 }
 
 #[tauri::command]
+pub async fn list_pack_library_rows(
+    state: State<'_, AppState>,
+    pack_id: String,
+) -> Result<Vec<LibraryRowDto>, String> {
+    let store = Arc::clone(&state.store);
+    let art_dir = state.artwork_cache_dir.clone();
+    blocking(move || {
+        library_files::list_pack_library_rows(&store, &art_dir, &pack_id).map_err(err_str)
+    })
+    .await
+}
+
+#[tauri::command]
 pub async fn set_track_color(
     state: State<'_, AppState>,
     file_path: String,
@@ -947,6 +967,133 @@ pub async fn test_openrouter_connection(
 ) -> Result<OpenRouterTestResultDto, String> {
     let ingest = Arc::clone(&state.ingest);
     blocking(move || ingest.test_openrouter(&api_key, &model).map_err(err_str)).await
+}
+
+// ============================================================================
+// Stem Separation Engine Settings (Local RoFormer vs. LALAL.AI / Music.ai Cloud)
+// ============================================================================
+
+fn normalize_stem_backend(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "lalalai" => "lalalai".to_string(),
+        "musicai" => "musicai".to_string(),
+        _ => DEFAULT_STEM_BACKEND.to_string(),
+    }
+}
+
+fn normalize_lalalai_splitter(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "andromeda" => "andromeda".to_string(),
+        "perseus" => "perseus".to_string(),
+        "orion" => "orion".to_string(),
+        "phoenix" => "phoenix".to_string(),
+        "auto" => "auto".to_string(),
+        _ => DEFAULT_LALALAI_SPLITTER.to_string(),
+    }
+}
+
+fn normalize_lalalai_extraction(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "clear_cut" => "clear_cut".to_string(),
+        _ => DEFAULT_LALALAI_EXTRACTION_LEVEL.to_string(),
+    }
+}
+
+fn lalalai_env_key_present() -> bool {
+    ["LALALAI_API_KEY", "LALALAI_LICENSE_KEY"].iter().any(|k| {
+        std::env::var(k)
+            .map(|v| !v.trim().is_empty())
+            .unwrap_or(false)
+    })
+}
+
+fn musicai_env_key_present() -> bool {
+    ["MUSICAI_API_KEY", "MUSIC_AI_API_KEY"].iter().any(|k| {
+        std::env::var(k)
+            .map(|v| !v.trim().is_empty())
+            .unwrap_or(false)
+    })
+}
+
+#[tauri::command]
+pub async fn get_stem_separator_settings(
+    state: State<'_, AppState>,
+) -> Result<StemSeparatorSettingsDto, String> {
+    let store = Arc::clone(&state.store);
+    blocking(move || {
+        let stored: StemSeparatorSettingsStored = store
+            .get_setting(STEM_SEPARATOR_SETTINGS_KEY)
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or_default();
+        Ok(StemSeparatorSettingsDto {
+            backend: normalize_stem_backend(&stored.backend),
+            lalalai_api_key: stored.lalalai_api_key,
+            lalalai_splitter: normalize_lalalai_splitter(&stored.lalalai_splitter),
+            lalalai_extraction_level: normalize_lalalai_extraction(&stored.lalalai_extraction_level),
+            lalalai_dereverb: stored.lalalai_dereverb,
+            env_key_present: lalalai_env_key_present(),
+            musicai_api_key: stored.musicai_api_key,
+            musicai_workflow: stored.musicai_workflow,
+            musicai_env_key_present: musicai_env_key_present(),
+        })
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn set_stem_separator_settings(
+    state: State<'_, AppState>,
+    settings: StemSeparatorSettingsInput,
+) -> Result<StemSeparatorSettingsDto, String> {
+    let store = Arc::clone(&state.store);
+    blocking(move || {
+        let stored = StemSeparatorSettingsStored {
+            backend: normalize_stem_backend(&settings.backend),
+            lalalai_api_key: settings.lalalai_api_key.trim().to_string(),
+            lalalai_splitter: normalize_lalalai_splitter(&settings.lalalai_splitter),
+            lalalai_extraction_level: normalize_lalalai_extraction(
+                &settings.lalalai_extraction_level,
+            ),
+            lalalai_dereverb: settings.lalalai_dereverb,
+            musicai_api_key: settings.musicai_api_key.trim().to_string(),
+            musicai_workflow: settings.musicai_workflow.trim().to_string(),
+        };
+        let json = serde_json::to_string(&stored).map_err(err_str)?;
+        store
+            .set_setting(STEM_SEPARATOR_SETTINGS_KEY, &json)
+            .map_err(err_str)?;
+        Ok(StemSeparatorSettingsDto {
+            backend: stored.backend,
+            lalalai_api_key: stored.lalalai_api_key,
+            lalalai_splitter: stored.lalalai_splitter,
+            lalalai_extraction_level: stored.lalalai_extraction_level,
+            lalalai_dereverb: stored.lalalai_dereverb,
+            env_key_present: lalalai_env_key_present(),
+            musicai_api_key: stored.musicai_api_key,
+            musicai_workflow: stored.musicai_workflow,
+            musicai_env_key_present: musicai_env_key_present(),
+        })
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn test_lalalai_connection(
+    state: State<'_, AppState>,
+    api_key: String,
+) -> Result<LalalAiTestResultDto, String> {
+    let ingest = Arc::clone(&state.ingest);
+    blocking(move || ingest.test_lalalai(&api_key).map_err(err_str)).await
+}
+
+#[tauri::command]
+pub async fn test_musicai_connection(
+    state: State<'_, AppState>,
+    api_key: String,
+    workflow: String,
+) -> Result<MusicAiTestResultDto, String> {
+    let ingest = Arc::clone(&state.ingest);
+    blocking(move || ingest.test_musicai(&api_key, &workflow).map_err(err_str)).await
 }
 
 #[tauri::command]
@@ -1305,4 +1452,276 @@ pub async fn test_midi_bytes(
 ) -> Result<String, String> {
     let hardware = Arc::clone(&state.hardware);
     blocking(move || Ok(hardware.inject_midi_bytes(&bytes, &app))).await
+}
+
+// ============================================================================
+// Sample Packs: Local CRUD, `.mupack` Export/Install & Online Hub Sharing
+// ============================================================================
+
+#[tauri::command]
+pub async fn list_sample_packs(state: State<'_, AppState>) -> Result<Vec<SamplePackDto>, String> {
+    let store = Arc::clone(&state.store);
+    blocking(move || store.list_sample_packs().map_err(err_str)).await
+}
+
+#[tauri::command]
+pub async fn get_sample_pack(
+    state: State<'_, AppState>,
+    pack_id: String,
+) -> Result<SamplePackDto, String> {
+    let store = Arc::clone(&state.store);
+    blocking(move || store.get_sample_pack(&pack_id).map_err(err_str)).await
+}
+
+#[tauri::command]
+pub async fn create_sample_pack(
+    state: State<'_, AppState>,
+    app: AppHandle,
+    input: CreateSamplePackInput,
+) -> Result<SamplePackDto, String> {
+    let store = Arc::clone(&state.store);
+    let pack = blocking(move || store.create_sample_pack(&input).map_err(err_str)).await?;
+    let _ = app.emit("mashedup://library-updated", true);
+    Ok(pack)
+}
+
+#[tauri::command]
+pub async fn update_sample_pack(
+    state: State<'_, AppState>,
+    app: AppHandle,
+    input: UpdateSamplePackInput,
+) -> Result<SamplePackDto, String> {
+    let store = Arc::clone(&state.store);
+    let pack = blocking(move || store.update_sample_pack(&input).map_err(err_str)).await?;
+    let _ = app.emit("mashedup://library-updated", true);
+    Ok(pack)
+}
+
+#[tauri::command]
+pub async fn set_sample_pack_cover(
+    state: State<'_, AppState>,
+    app: AppHandle,
+    pack_id: String,
+    image_path: String,
+) -> Result<SamplePackDto, String> {
+    let store = Arc::clone(&state.store);
+    let art_dir = state.artwork_cache_dir.clone();
+    let pack = blocking(move || {
+        sample_packs::set_sample_pack_cover_image(&store, &art_dir, &pack_id, &image_path)
+            .map_err(err_str)
+    })
+    .await?;
+    let _ = app.emit("mashedup://library-updated", true);
+    Ok(pack)
+}
+
+#[tauri::command]
+pub async fn add_tracks_to_sample_pack(
+    state: State<'_, AppState>,
+    app: AppHandle,
+    pack_id: String,
+    track_ids: Vec<String>,
+) -> Result<SamplePackDto, String> {
+    let store = Arc::clone(&state.store);
+    let pack = blocking(move || {
+        store
+            .add_tracks_to_sample_pack(&pack_id, &track_ids)
+            .map_err(err_str)
+    })
+    .await?;
+    let _ = app.emit("mashedup://library-updated", true);
+    Ok(pack)
+}
+
+#[tauri::command]
+pub async fn remove_track_from_sample_pack(
+    state: State<'_, AppState>,
+    app: AppHandle,
+    pack_id: String,
+    track_id: String,
+) -> Result<SamplePackDto, String> {
+    let store = Arc::clone(&state.store);
+    let pack = blocking(move || {
+        store
+            .remove_track_from_sample_pack(&pack_id, &track_id)
+            .map_err(err_str)
+    })
+    .await?;
+    let _ = app.emit("mashedup://library-updated", true);
+    Ok(pack)
+}
+
+#[tauri::command]
+pub async fn delete_sample_pack(
+    state: State<'_, AppState>,
+    app: AppHandle,
+    pack_id: String,
+    delete_exclusive_tracks: Option<bool>,
+) -> Result<usize, String> {
+    let store = Arc::clone(&state.store);
+    let stems_root = state.stems_cache_dir.clone();
+    let remove_tracks = delete_exclusive_tracks.unwrap_or(false);
+    let removed = blocking(move || {
+        let deleted = store
+            .delete_sample_pack(&pack_id, remove_tracks)
+            .map_err(err_str)?;
+        for (_tid, sd_opt) in &deleted {
+            if let Some(sd) = sd_opt {
+                let p = PathBuf::from(sd);
+                if p.starts_with(&stems_root) && p.is_dir() {
+                    let _ = std::fs::remove_dir_all(&p);
+                }
+            }
+        }
+        Ok(deleted.len())
+    })
+    .await?;
+    let _ = app.emit("mashedup://library-updated", true);
+    Ok(removed)
+}
+
+#[tauri::command]
+pub async fn export_sample_pack(
+    state: State<'_, AppState>,
+    app: AppHandle,
+    pack_id: String,
+    dest_path: String,
+) -> Result<String, String> {
+    let store = Arc::clone(&state.store);
+    let art_dir = state.artwork_cache_dir.clone();
+    let app_clone = app.clone();
+    blocking(move || {
+        sample_packs::export_sample_pack_to_file(
+            &store,
+            &art_dir,
+            &pack_id,
+            Path::new(&dest_path),
+            Some(&app_clone),
+        )
+        .map_err(err_str)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn inspect_sample_pack_file(file_path: String) -> Result<PackManifest, String> {
+    blocking(move || sample_packs::inspect_sample_pack_file(Path::new(&file_path)).map_err(err_str))
+        .await
+}
+
+#[tauri::command]
+pub async fn install_sample_pack_file(
+    state: State<'_, AppState>,
+    app: AppHandle,
+    file_path: String,
+) -> Result<SamplePackDto, String> {
+    let store = Arc::clone(&state.store);
+    let stems_dir = state.stems_cache_dir.clone();
+    let art_dir = state.artwork_cache_dir.clone();
+    let app_clone = app.clone();
+    let pack = blocking(move || {
+        sample_packs::install_sample_pack_from_file(
+            &store,
+            &stems_dir,
+            &art_dir,
+            Path::new(&file_path),
+            Some(&app_clone),
+        )
+        .map_err(err_str)
+    })
+    .await?;
+    let _ = app.emit("mashedup://library-updated", true);
+    Ok(pack)
+}
+
+#[tauri::command]
+pub async fn get_sample_pack_hub_url(state: State<'_, AppState>) -> Result<String, String> {
+    let store = Arc::clone(&state.store);
+    blocking(move || Ok(sample_packs::get_hub_url(&store))).await
+}
+
+#[tauri::command]
+pub async fn set_sample_pack_hub_url(
+    state: State<'_, AppState>,
+    url: String,
+) -> Result<String, String> {
+    let store = Arc::clone(&state.store);
+    blocking(move || sample_packs::set_hub_url(&store, &url).map_err(err_str)).await
+}
+
+#[tauri::command]
+pub async fn publish_sample_pack(
+    state: State<'_, AppState>,
+    app: AppHandle,
+    pack_id: String,
+) -> Result<PublishPackResultDto, String> {
+    let store = Arc::clone(&state.store);
+    let art_dir = state.artwork_cache_dir.clone();
+    let app_clone = app.clone();
+    let res = blocking(move || {
+        sample_packs::publish_sample_pack_to_hub(&store, &art_dir, &pack_id, Some(&app_clone))
+            .map_err(err_str)
+    })
+    .await?;
+    let _ = app.emit("mashedup://library-updated", true);
+    Ok(res)
+}
+
+#[tauri::command]
+pub async fn unpublish_sample_pack(
+    state: State<'_, AppState>,
+    app: AppHandle,
+    pack_id: String,
+) -> Result<SamplePackDto, String> {
+    let store = Arc::clone(&state.store);
+    let pack = blocking(move || {
+        sample_packs::unpublish_sample_pack_from_hub(&store, &pack_id).map_err(err_str)
+    })
+    .await?;
+    let _ = app.emit("mashedup://library-updated", true);
+    Ok(pack)
+}
+
+#[tauri::command]
+pub async fn list_hub_sample_packs(
+    state: State<'_, AppState>,
+    query: Option<String>,
+) -> Result<Vec<HubPackSummary>, String> {
+    let store = Arc::clone(&state.store);
+    blocking(move || sample_packs::list_hub_sample_packs(&store, query.as_deref()).map_err(err_str))
+        .await
+}
+
+#[tauri::command]
+pub async fn fetch_hub_sample_pack(
+    state: State<'_, AppState>,
+    id_or_url: String,
+) -> Result<HubPackDetailDto, String> {
+    let store = Arc::clone(&state.store);
+    blocking(move || sample_packs::fetch_hub_sample_pack(&store, &id_or_url).map_err(err_str)).await
+}
+
+#[tauri::command]
+pub async fn install_hub_sample_pack(
+    state: State<'_, AppState>,
+    app: AppHandle,
+    id_or_url: String,
+) -> Result<SamplePackDto, String> {
+    let store = Arc::clone(&state.store);
+    let stems_dir = state.stems_cache_dir.clone();
+    let art_dir = state.artwork_cache_dir.clone();
+    let app_clone = app.clone();
+    let pack = blocking(move || {
+        sample_packs::install_sample_pack_from_hub(
+            &store,
+            &stems_dir,
+            &art_dir,
+            &id_or_url,
+            Some(&app_clone),
+        )
+        .map_err(err_str)
+    })
+    .await?;
+    let _ = app.emit("mashedup://library-updated", true);
+    Ok(pack)
 }

@@ -60,6 +60,116 @@ pub struct DjayImportSummaryDto {
 pub const AI_SELECTOR_SETTINGS_KEY: &str = "ai_sample_selector_v1";
 pub const DEFAULT_OPENROUTER_MODEL: &str = "google/gemini-2.5-flash";
 
+pub const STEM_SEPARATOR_SETTINGS_KEY: &str = "stem_separator_v1";
+pub const DEFAULT_STEM_BACKEND: &str = "local";
+pub const DEFAULT_LALALAI_SPLITTER: &str = "andromeda";
+pub const DEFAULT_LALALAI_EXTRACTION_LEVEL: &str = "deep_extraction";
+pub const DEFAULT_MUSICAI_WORKFLOW: &str = "";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StemSeparatorSettingsStored {
+    #[serde(default = "default_stem_backend")]
+    pub backend: String,
+    #[serde(default)]
+    pub lalalai_api_key: String,
+    #[serde(default = "default_lalalai_splitter")]
+    pub lalalai_splitter: String,
+    #[serde(default = "default_lalalai_extraction_level")]
+    pub lalalai_extraction_level: String,
+    #[serde(default)]
+    pub lalalai_dereverb: bool,
+    #[serde(default)]
+    pub musicai_api_key: String,
+    #[serde(default)]
+    pub musicai_workflow: String,
+}
+
+fn default_stem_backend() -> String {
+    DEFAULT_STEM_BACKEND.to_string()
+}
+
+fn default_lalalai_splitter() -> String {
+    DEFAULT_LALALAI_SPLITTER.to_string()
+}
+
+fn default_lalalai_extraction_level() -> String {
+    DEFAULT_LALALAI_EXTRACTION_LEVEL.to_string()
+}
+
+impl Default for StemSeparatorSettingsStored {
+    fn default() -> Self {
+        Self {
+            backend: DEFAULT_STEM_BACKEND.to_string(),
+            lalalai_api_key: String::new(),
+            lalalai_splitter: DEFAULT_LALALAI_SPLITTER.to_string(),
+            lalalai_extraction_level: DEFAULT_LALALAI_EXTRACTION_LEVEL.to_string(),
+            lalalai_dereverb: false,
+            musicai_api_key: String::new(),
+            musicai_workflow: DEFAULT_MUSICAI_WORKFLOW.to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StemSeparatorSettingsDto {
+    pub backend: String,
+    pub lalalai_api_key: String,
+    pub lalalai_splitter: String,
+    pub lalalai_extraction_level: String,
+    pub lalalai_dereverb: bool,
+    pub env_key_present: bool,
+    pub musicai_api_key: String,
+    pub musicai_workflow: String,
+    pub musicai_env_key_present: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StemSeparatorSettingsInput {
+    pub backend: String,
+    #[serde(default)]
+    pub lalalai_api_key: String,
+    #[serde(default = "default_lalalai_splitter")]
+    pub lalalai_splitter: String,
+    #[serde(default = "default_lalalai_extraction_level")]
+    pub lalalai_extraction_level: String,
+    #[serde(default)]
+    pub lalalai_dereverb: bool,
+    #[serde(default)]
+    pub musicai_api_key: String,
+    #[serde(default)]
+    pub musicai_workflow: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LalalAiTestResultDto {
+    pub ok: bool,
+    #[serde(default)]
+    pub minutes_left: Option<f64>,
+    #[serde(default)]
+    pub estimated_tracks_3min: Option<u32>,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MusicAiWorkflowDto {
+    pub slug: String,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MusicAiTestResultDto {
+    pub ok: bool,
+    #[serde(default)]
+    pub application_name: Option<String>,
+    #[serde(default)]
+    pub workflow: String,
+    #[serde(default)]
+    pub workflow_found: bool,
+    #[serde(default)]
+    pub available_workflows: Vec<MusicAiWorkflowDto>,
+    pub message: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AiSelectorSettingsStored {
     pub enabled: bool,
@@ -246,6 +356,80 @@ impl IngestManager {
         );
     }
 
+    /// Test LALAL.AI license key & query remaining processing minutes.
+    pub fn test_lalalai(&self, api_key: &str) -> Result<LalalAiTestResultDto> {
+        if !self.worker_bin.is_file() {
+            anyhow::bail!(
+                "Python ingest worker not found at {:?}. Run `uv pip install -e .` inside `ingest-worker/`.",
+                self.worker_bin
+            );
+        }
+
+        let mut cmd = Command::new(&self.worker_bin);
+        cmd.arg("test-lalalai")
+            .arg("--db")
+            .arg(&self.db_path)
+            .arg("--json");
+
+        if !api_key.trim().is_empty() {
+            cmd.env("LALALAI_API_KEY", api_key.trim());
+        }
+
+        let output = cmd
+            .output()
+            .context("Failed to launch mashedup-ingest test-lalalai")?;
+
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        if let Ok(parsed) = serde_json::from_str::<LalalAiTestResultDto>(stdout.trim()) {
+            return Ok(parsed);
+        }
+
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        anyhow::bail!(
+            "LALAL.AI test failed ({}): {}",
+            output.status,
+            stderr.trim()
+        );
+    }
+
+    /// Test Music.ai API key & list available stem separation workflows.
+    pub fn test_musicai(&self, api_key: &str, workflow: &str) -> Result<MusicAiTestResultDto> {
+        if !self.worker_bin.is_file() {
+            anyhow::bail!(
+                "Python ingest worker not found at {:?}. Run `uv pip install -e .` inside `ingest-worker/`.",
+                self.worker_bin
+            );
+        }
+
+        let mut cmd = Command::new(&self.worker_bin);
+        cmd.arg("test-musicai")
+            .arg("--db")
+            .arg(&self.db_path)
+            .arg("--workflow")
+            .arg(workflow.trim())
+            .arg("--json");
+
+        if !api_key.trim().is_empty() {
+            cmd.env("MUSICAI_API_KEY", api_key.trim());
+        }
+
+        let output = cmd
+            .output()
+            .context("Failed to launch mashedup-ingest test-musicai")?;
+
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        if let Ok(parsed) = serde_json::from_str::<MusicAiTestResultDto>(stdout.trim()) {
+            return Ok(parsed);
+        }
+
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        anyhow::bail!(
+            "Music.ai test failed ({}): {}",
+            output.status,
+            stderr.trim()
+        );
+    }
+
     /// Fast loop-only re-selection for an already-analyzed track (skips stem separation!).
     pub fn reselect_track_loops(
         &self,
@@ -362,7 +546,7 @@ impl IngestManager {
                                 Some((i, force)) => {
                                     st.jobs[i].status = "processing".into();
                                     st.jobs[i].message =
-                                        "Running 2-stage RoFormer stems, beatgrid, key & smart loop extraction..."
+                                        "Starting AI stem separation, beatgrid, key & smart loop extraction..."
                                             .into();
                                     Some((i, st.jobs[i].file_path.clone(), force))
                                 }
@@ -489,7 +673,7 @@ fn run_python_ingest(
 
     let on_line = Arc::new(Mutex::new(on_line));
     let current_stage = Arc::new(Mutex::new(String::from(
-        "Running 2-stage AI stem separation...",
+        "Running AI stem separation...",
     )));
 
     // Read stderr on a helper thread so tqdm `%` progress updates stream live to the UI

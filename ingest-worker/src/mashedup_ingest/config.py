@@ -41,14 +41,28 @@ DEFAULT_OPENROUTER_MODEL = "google/gemini-2.5-flash"
 DEFAULT_OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
 AI_SELECTOR_SETTINGS_KEY = "ai_sample_selector_v1"
 
+STEM_SEPARATOR_SETTINGS_KEY = "stem_separator_v1"
+DEFAULT_STEM_BACKEND = "local"
+VALID_STEM_BACKENDS: tuple[str, ...] = ("local", "lalalai", "musicai")
+DEFAULT_LALALAI_BASE_URL = "https://www.lalal.ai/api/v1"
+DEFAULT_LALALAI_SPLITTER = "andromeda"
+LALALAI_VALID_SPLITTERS: tuple[str, ...] = ("andromeda", "perseus", "orion", "phoenix", "auto")
+LALALAI_MULTISTEM_SPLITTERS: tuple[str, ...] = ("perseus", "orion", "phoenix")
+DEFAULT_LALALAI_EXTRACTION_LEVEL = "deep_extraction"
+LALALAI_VALID_EXTRACTION_LEVELS: tuple[str, ...] = ("deep_extraction", "clear_cut")
+DEFAULT_MUSICAI_BASE_URL = "https://api.music.ai/v1"
+DEFAULT_MUSICAI_WORKFLOW = ""
+
 STEM_TYPES: tuple[str, ...] = ("drums", "bass", "melody", "vocals")
 INSTRUMENTAL_STEM_TYPES: tuple[str, ...] = ("drums", "bass", "melody")
 
 
 @dataclass(slots=True)
 class StemConfig:
-    """Configuration for 2-stage studio stem separation."""
+    """Configuration for local 2-stage RoFormer or cloud (LALAL.AI / Music.ai) stem separation."""
 
+    backend: str = DEFAULT_STEM_BACKEND
+    backend_explicit: bool = False
     stage1_model: str = DEFAULT_STAGE1_MODEL
     stage2_model: str = DEFAULT_STAGE2_MODEL
     vocal_restore: str = DEFAULT_VOCAL_RESTORE_MODEL
@@ -67,6 +81,22 @@ class StemConfig:
     demucs_shifts: int = 2
     demucs_overlap: float = 0.5
     headroom_scale: float = 0.5
+    # LALAL.AI Cloud API v1 settings
+    lalalai_api_key: str | None = None
+    lalalai_base_url: str = DEFAULT_LALALAI_BASE_URL
+    lalalai_splitter: str = DEFAULT_LALALAI_SPLITTER
+    lalalai_extraction_level: str = DEFAULT_LALALAI_EXTRACTION_LEVEL
+    lalalai_dereverb: bool = False
+    lalalai_poll_interval_sec: float = 2.0
+    lalalai_timeout_sec: float = 600.0
+    lalalai_delete_after: bool = True
+    # Music.ai (Moises Developer API v1) settings
+    musicai_api_key: str | None = None
+    musicai_base_url: str = DEFAULT_MUSICAI_BASE_URL
+    musicai_workflow: str = DEFAULT_MUSICAI_WORKFLOW
+    musicai_poll_interval_sec: float = 2.0
+    musicai_timeout_sec: float = 600.0
+    musicai_delete_after: bool = True
 
     def resolved_stage1_model(self) -> str:
         """Resolve friendly preset names (e.g. 'mel_ft2_bleedless', 'none') to filenames."""

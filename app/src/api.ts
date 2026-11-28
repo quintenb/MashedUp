@@ -1,32 +1,44 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
-import { open } from "@tauri-apps/plugin-dialog";
+import { open, save } from "@tauri-apps/plugin-dialog";
 import type {
   AiSelectorSettingsDto,
   AiSelectorSettingsInput,
   AudioDeviceInfo,
   AudioRoutingConfig,
+  CreateSamplePackInput,
   CrossfaderAssign,
   DeckId,
   DjayImportSummaryDto,
   EngineTelemetry,
   FolderNodeDto,
   HardwareStatusDto,
+  HubPackDetailDto,
+  HubPackSummary,
   IngestJobDto,
+  LalalAiTestResultDto,
   LibraryRowDto,
   LiveMeterFrame,
   LoopDto,
   MashupSceneDto,
   MashupSetDto,
   MidiBinding,
+  MusicAiTestResultDto,
   OpenRouterTestResultDto,
+  PackManifest,
+  PackProgressEvent,
+  PublishPackResultDto,
   QuantizeMode,
   RecorderFormat,
   ReselectTrackResultDto,
+  SamplePackDto,
+  StemSeparatorSettingsDto,
+  StemSeparatorSettingsInput,
   StemType,
   StemWaveformsDto,
   TrackDetailDto,
   TrackDto,
+  UpdateSamplePackInput,
   WarpMode,
 } from "./types";
 
@@ -141,6 +153,8 @@ export const api = {
   scanFolderTracks: (folderPath: string, recursive = true) =>
     invoke<LibraryRowDto[]>("scan_folder_tracks", { folderPath, recursive }),
   listLibraryRows: () => invoke<LibraryRowDto[]>("list_library_rows"),
+  listPackLibraryRows: (packId: string) =>
+    invoke<LibraryRowDto[]>("list_pack_library_rows", { packId }),
   setTrackColor: (filePath: string, color: string | null) =>
     invoke<void>("set_track_color", { filePath, color }),
   getTrackDetail: (trackId: string) => invoke<TrackDetailDto>("get_track_detail", { trackId }),
@@ -171,6 +185,15 @@ export const api = {
     invoke<AiSelectorSettingsDto>("set_ai_selector_settings", { settings }),
   testOpenrouterConnection: (apiKey: string, model: string) =>
     invoke<OpenRouterTestResultDto>("test_openrouter_connection", { apiKey, model }),
+
+  // Stem Separation Engine (Local RoFormer vs. LALAL.AI / Music.ai Cloud APIs)
+  getStemSeparatorSettings: () => invoke<StemSeparatorSettingsDto>("get_stem_separator_settings"),
+  setStemSeparatorSettings: (settings: StemSeparatorSettingsInput) =>
+    invoke<StemSeparatorSettingsDto>("set_stem_separator_settings", { settings }),
+  testLalalAiConnection: (apiKey: string) =>
+    invoke<LalalAiTestResultDto>("test_lalalai_connection", { apiKey }),
+  testMusicAiConnection: (apiKey: string, workflow: string) =>
+    invoke<MusicAiTestResultDto>("test_musicai_connection", { apiKey, workflow }),
   reselectTrackLoops: (
     trackId: string,
     options?: { useAi?: boolean; replacePinned?: boolean; model?: string | null }
@@ -230,7 +253,41 @@ export const api = {
   resetDdjFlx10Preset: () => invoke<MidiBinding[]>("reset_ddj_flx10_preset"),
   testMidiBytes: (bytes: number[]) => invoke<string>("test_midi_bytes", { bytes }),
 
-  // Native File Picker
+  // Sample Packs (Create, Share Online, Export/Install .mupack)
+  listSamplePacks: () => invoke<SamplePackDto[]>("list_sample_packs"),
+  getSamplePack: (packId: string) => invoke<SamplePackDto>("get_sample_pack", { packId }),
+  createSamplePack: (input: CreateSamplePackInput) =>
+    invoke<SamplePackDto>("create_sample_pack", { input }),
+  updateSamplePack: (input: UpdateSamplePackInput) =>
+    invoke<SamplePackDto>("update_sample_pack", { input }),
+  setSamplePackCover: (packId: string, imagePath: string) =>
+    invoke<SamplePackDto>("set_sample_pack_cover", { packId, imagePath }),
+  addTracksToSamplePack: (packId: string, trackIds: string[]) =>
+    invoke<SamplePackDto>("add_tracks_to_sample_pack", { packId, trackIds }),
+  removeTrackFromSamplePack: (packId: string, trackId: string) =>
+    invoke<SamplePackDto>("remove_track_from_sample_pack", { packId, trackId }),
+  deleteSamplePack: (packId: string, deleteExclusiveTracks = false) =>
+    invoke<number>("delete_sample_pack", { packId, deleteExclusiveTracks }),
+  exportSamplePack: (packId: string, destPath: string) =>
+    invoke<string>("export_sample_pack", { packId, destPath }),
+  inspectSamplePackFile: (filePath: string) =>
+    invoke<PackManifest>("inspect_sample_pack_file", { filePath }),
+  installSamplePackFile: (filePath: string) =>
+    invoke<SamplePackDto>("install_sample_pack_file", { filePath }),
+  getSamplePackHubUrl: () => invoke<string>("get_sample_pack_hub_url"),
+  setSamplePackHubUrl: (url: string) => invoke<string>("set_sample_pack_hub_url", { url }),
+  publishSamplePack: (packId: string) =>
+    invoke<PublishPackResultDto>("publish_sample_pack", { packId }),
+  unpublishSamplePack: (packId: string) =>
+    invoke<SamplePackDto>("unpublish_sample_pack", { packId }),
+  listHubSamplePacks: (query?: string | null) =>
+    invoke<HubPackSummary[]>("list_hub_sample_packs", { query: query ?? null }),
+  fetchHubSamplePack: (idOrUrl: string) =>
+    invoke<HubPackDetailDto>("fetch_hub_sample_pack", { idOrUrl }),
+  installHubSamplePack: (idOrUrl: string) =>
+    invoke<SamplePackDto>("install_hub_sample_pack", { idOrUrl }),
+
+  // Native File Pickers
   pickAudioFiles: async (directory = false): Promise<string[]> => {
     const selected = await open({
       multiple: !directory,
@@ -241,6 +298,38 @@ export const api = {
     });
     if (!selected) return [];
     return Array.isArray(selected) ? selected : [selected];
+  },
+
+  pickSamplePackFile: async (): Promise<string | null> => {
+    const selected = await open({
+      multiple: false,
+      directory: false,
+      filters: [{ name: "MashedUp Sample Pack", extensions: ["mupack", "zip"] }],
+    });
+    if (!selected) return null;
+    return Array.isArray(selected) ? selected[0] ?? null : selected;
+  },
+
+  pickSaveSamplePackPath: async (defaultName: string): Promise<string | null> => {
+    const safeName = defaultName
+      .trim()
+      .replace(/[^a-zA-Z0-9 _-]+/g, "")
+      .replace(/\s+/g, "_") || "sample_pack";
+    const selected = await save({
+      defaultPath: `${safeName}.mupack`,
+      filters: [{ name: "MashedUp Sample Pack", extensions: ["mupack"] }],
+    });
+    return selected ?? null;
+  },
+
+  pickImageFile: async (): Promise<string | null> => {
+    const selected = await open({
+      multiple: false,
+      directory: false,
+      filters: [{ name: "Images", extensions: ["png", "jpg", "jpeg", "webp"] }],
+    });
+    if (!selected) return null;
+    return Array.isArray(selected) ? selected[0] ?? null : selected;
   },
 
   // Event Subscriptions
@@ -256,4 +345,6 @@ export const api = {
     listen<MashupSceneDto[]>("mashedup://scenes-updated", (e) => cb(e.payload)),
   onMidiLearned: (cb: (b: MidiBinding) => void): Promise<UnlistenFn> =>
     listen<MidiBinding>("mashedup://midi-learned", (e) => cb(e.payload)),
+  onPackProgress: (cb: (p: PackProgressEvent) => void): Promise<UnlistenFn> =>
+    listen<PackProgressEvent>("mashedup://pack-progress", (e) => cb(e.payload)),
 };

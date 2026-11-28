@@ -5,6 +5,7 @@ pub mod db;
 pub mod hardware;
 pub mod ingest;
 pub mod library_files;
+pub mod sample_packs;
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -258,6 +259,7 @@ pub fn run() {
             commands::list_subfolders,
             commands::scan_folder_tracks,
             commands::list_library_rows,
+            commands::list_pack_library_rows,
             commands::set_track_color,
             commands::get_track_detail,
             commands::query_loops,
@@ -269,6 +271,10 @@ pub fn run() {
             commands::get_ai_selector_settings,
             commands::set_ai_selector_settings,
             commands::test_openrouter_connection,
+            commands::get_stem_separator_settings,
+            commands::set_stem_separator_settings,
+            commands::test_lalalai_connection,
+            commands::test_musicai_connection,
             commands::reselect_track_loops,
             commands::get_track_waveforms,
             commands::prefetch_track_stems,
@@ -287,6 +293,24 @@ pub fn run() {
             commands::remove_midi_binding,
             commands::reset_ddj_flx10_preset,
             commands::test_midi_bytes,
+            commands::list_sample_packs,
+            commands::get_sample_pack,
+            commands::create_sample_pack,
+            commands::update_sample_pack,
+            commands::set_sample_pack_cover,
+            commands::add_tracks_to_sample_pack,
+            commands::remove_track_from_sample_pack,
+            commands::delete_sample_pack,
+            commands::export_sample_pack,
+            commands::inspect_sample_pack_file,
+            commands::install_sample_pack_file,
+            commands::get_sample_pack_hub_url,
+            commands::set_sample_pack_hub_url,
+            commands::publish_sample_pack,
+            commands::unpublish_sample_pack,
+            commands::list_hub_sample_packs,
+            commands::fetch_hub_sample_pack,
+            commands::install_hub_sample_pack,
         ])
         .run(tauri::generate_context!())
         .expect("error while running MashedUp Tauri application");

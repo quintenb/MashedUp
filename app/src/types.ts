@@ -424,6 +424,53 @@ export interface OpenRouterTestResultDto {
   message: string;
 }
 
+export type StemSeparatorBackend = "local" | "lalalai" | "musicai";
+export type LalalAiSplitter = "andromeda" | "perseus" | "orion" | "phoenix" | "auto";
+export type LalalAiExtractionLevel = "deep_extraction" | "clear_cut";
+
+export interface StemSeparatorSettingsDto {
+  backend: StemSeparatorBackend;
+  lalalai_api_key: string;
+  lalalai_splitter: LalalAiSplitter;
+  lalalai_extraction_level: LalalAiExtractionLevel;
+  lalalai_dereverb: boolean;
+  env_key_present: boolean;
+  musicai_api_key: string;
+  musicai_workflow: string;
+  musicai_env_key_present: boolean;
+}
+
+export interface StemSeparatorSettingsInput {
+  backend: StemSeparatorBackend;
+  lalalai_api_key: string;
+  lalalai_splitter: LalalAiSplitter;
+  lalalai_extraction_level: LalalAiExtractionLevel;
+  lalalai_dereverb: boolean;
+  musicai_api_key: string;
+  musicai_workflow: string;
+}
+
+export interface LalalAiTestResultDto {
+  ok: boolean;
+  minutes_left: number | null;
+  estimated_tracks_3min: number | null;
+  message: string;
+}
+
+export interface MusicAiWorkflowDto {
+  slug: string;
+  name: string;
+}
+
+export interface MusicAiTestResultDto {
+  ok: boolean;
+  application_name: string | null;
+  workflow: string;
+  workflow_found: boolean;
+  available_workflows: MusicAiWorkflowDto[];
+  message: string;
+}
+
 export interface ReselectTrackResultDto {
   track_id: string;
   title: string;
@@ -459,4 +506,172 @@ export interface HardwareStatusDto {
   connected_midi_port: string | null;
   midi_bindings: MidiBinding[];
   learning_label: string | null;
+}
+
+// ============================================================================
+// Sample Packs (Multi-Track, Shareable & Installable)
+// ============================================================================
+
+export interface SamplePackDto {
+  id: string;
+  name: string;
+  author: string;
+  description: string;
+  tags: string[];
+  cover_artwork_key: string | null;
+  accent_color: string | null;
+  version: string;
+  source_kind: "local" | "installed_file" | "installed_hub" | string;
+  source_url: string | null;
+  published_pack_id: string | null;
+  published_url: string | null;
+  published_at: string | null;
+  has_publish_token: boolean;
+  created_at: string;
+  updated_at: string;
+  track_ids: string[];
+  tracks: TrackDto[];
+  track_count: number;
+  loop_count: number;
+  bpm_min: number | null;
+  bpm_max: number | null;
+  camelot_keys: string[];
+  total_size_bytes: number;
+}
+
+export interface CreateSamplePackInput {
+  name: string;
+  author?: string | null;
+  description?: string | null;
+  tags?: string[] | null;
+  accent_color?: string | null;
+  version?: string | null;
+  track_ids: string[];
+}
+
+export interface UpdateSamplePackInput {
+  id: string;
+  name?: string | null;
+  author?: string | null;
+  description?: string | null;
+  tags?: string[] | null;
+  accent_color?: string | null;
+  version?: string | null;
+  cover_artwork_key?: string | null;
+  track_ids?: string[] | null;
+}
+
+export interface PackLoopEntry {
+  id: string;
+  stem_type: StemType | string;
+  active_stems: string[];
+  slot_order: number;
+  label: string;
+  lyrics_text: string | null;
+  start_beat: number;
+  end_beat: number;
+  bar_count: number;
+  pickup_ms: number;
+  energy_score: number;
+  seam_score: number;
+  warp_mode: string;
+  is_pinned: boolean;
+  is_hidden: boolean;
+}
+
+export interface PackStemAsset {
+  stem_type: string;
+  filename: string;
+  ext: string;
+  size_bytes: number;
+  url?: string | null;
+}
+
+export interface PackTrackManifest {
+  track_key: string;
+  title: string;
+  artist: string | null;
+  duration_sec: number;
+  avg_bpm: number | null;
+  musical_key: string | null;
+  camelot_key: string | null;
+  is_variable_bpm: boolean;
+  color: string | null;
+  artwork_filename?: string | null;
+  artwork_url?: string | null;
+  beat_times: number[];
+  downbeat_indices: number[];
+  sections: SectionDto[];
+  loops: PackLoopEntry[];
+  stems: PackStemAsset[];
+}
+
+export interface PackManifest {
+  format_version: number;
+  id: string;
+  name: string;
+  author: string;
+  description: string;
+  tags: string[];
+  version: string;
+  accent_color: string | null;
+  cover_filename?: string | null;
+  cover_url?: string | null;
+  created_at: string;
+  updated_at: string;
+  tracks: PackTrackManifest[];
+}
+
+export interface HubPackTrackPreview {
+  track_key: string;
+  title: string;
+  artist: string | null;
+  avg_bpm: number | null;
+  camelot_key: string | null;
+  duration_sec: number;
+  loop_count: number;
+  artwork_url: string | null;
+}
+
+export interface HubPackSummary {
+  id: string;
+  name: string;
+  author: string;
+  description: string;
+  tags: string[];
+  version: string;
+  accent_color: string | null;
+  cover_url: string | null;
+  track_count: number;
+  loop_count: number;
+  bpm_min: number | null;
+  bpm_max: number | null;
+  camelot_keys: string[];
+  total_size_bytes: number;
+  installs: number;
+  created_at: string;
+  updated_at: string;
+  tracks_preview: HubPackTrackPreview[];
+}
+
+export interface HubPackDetailDto {
+  manifest: PackManifest;
+  summary: HubPackSummary | null;
+  share_url: string;
+  installed_pack_id: string | null;
+}
+
+export interface PublishPackResultDto {
+  pack: SamplePackDto;
+  published_pack_id: string;
+  share_url: string;
+}
+
+export interface PackProgressEvent {
+  operation: "export" | "install_file" | "publish" | "install_hub" | string;
+  pack_name: string;
+  stage: string;
+  progress: number;
+  bytes_done: number;
+  bytes_total: number;
 }

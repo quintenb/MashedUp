@@ -152,6 +152,35 @@ CREATE TABLE IF NOT EXISTS djay_file_cache (
     had_manual_edits INTEGER DEFAULT 0,
     synced_at TEXT
 );
+
+CREATE TABLE IF NOT EXISTS sample_packs (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    author TEXT NOT NULL DEFAULT '',
+    description TEXT NOT NULL DEFAULT '',
+    tags_json TEXT NOT NULL DEFAULT '[]',
+    cover_artwork_key TEXT,
+    accent_color TEXT,
+    version TEXT NOT NULL DEFAULT '1.0.0',
+    source_kind TEXT NOT NULL DEFAULT 'local',
+    source_url TEXT,
+    published_pack_id TEXT,
+    published_url TEXT,
+    published_delete_token TEXT,
+    published_at TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS sample_pack_tracks (
+    pack_id TEXT NOT NULL REFERENCES sample_packs(id) ON DELETE CASCADE,
+    track_id TEXT NOT NULL REFERENCES tracks(id) ON DELETE CASCADE,
+    position INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (pack_id, track_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_sample_pack_tracks_pack
+    ON sample_pack_tracks(pack_id, position);
 "#;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -302,6 +331,59 @@ pub struct MashupSetDto {
     pub decks_state: serde_json::Value,
     pub scenes: Vec<MashupSceneDto>,
     pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SamplePackDto {
+    pub id: String,
+    pub name: String,
+    pub author: String,
+    pub description: String,
+    pub tags: Vec<String>,
+    pub cover_artwork_key: Option<String>,
+    pub accent_color: Option<String>,
+    pub version: String,
+    /// `"local" | "installed_file" | "installed_hub"`
+    pub source_kind: String,
+    pub source_url: Option<String>,
+    pub published_pack_id: Option<String>,
+    pub published_url: Option<String>,
+    pub published_at: Option<String>,
+    pub has_publish_token: bool,
+    pub created_at: String,
+    pub updated_at: String,
+    pub track_ids: Vec<String>,
+    pub tracks: Vec<TrackDto>,
+    pub track_count: usize,
+    pub loop_count: usize,
+    pub bpm_min: Option<f64>,
+    pub bpm_max: Option<f64>,
+    pub camelot_keys: Vec<String>,
+    pub total_size_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CreateSamplePackInput {
+    pub name: String,
+    pub author: Option<String>,
+    pub description: Option<String>,
+    pub tags: Option<Vec<String>>,
+    pub accent_color: Option<String>,
+    pub version: Option<String>,
+    pub track_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UpdateSamplePackInput {
+    pub id: String,
+    pub name: Option<String>,
+    pub author: Option<String>,
+    pub description: Option<String>,
+    pub tags: Option<Vec<String>>,
+    pub accent_color: Option<String>,
+    pub version: Option<String>,
+    pub cover_artwork_key: Option<Option<String>>,
+    pub track_ids: Option<Vec<String>>,
 }
 
 pub struct LibraryStore {
@@ -1321,18 +1403,585 @@ impl LibraryStore {
         }
         Ok(())
     }
+
+    // ========================================================================
+    // Sample Packs (Multi-track shareable & installable collections)
+    // ========================================================================
+
+    pub fn list_sample_packs(&self) -> Result<Vec<SamplePackDto>> {
+        let all_tracks = self.list_tracks()?;
+        let tracks_by_id: HashMap<String, TrackDto> = all_tracks
+            .into_iter()
+            .map(|t| (t.id.clone(), t))
+            .collect();
+
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, name, author, description, tags_json, cover_artwork_key, accent_color,
+                    version, source_kind, source_url, published_pack_id, published_url,
+                    published_delete_token, published_at, created_at, updated_at
+             FROM sample_packs
+             ORDER BY updated_at DESC, name ASC",
+        )?;
+
+        let raw_packs: Vec<_> = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, Option<String>>(5)?,
+                    r.get::<_, Option<String>>(6)?,
+                    r.get::<_, String>(7)?,
+                    r.get::<_, String>(8)?,
+                    r.get::<_, Option<String>>(9)?,
+                    r.get::<_, Option<String>>(10)?,
+                    r.get::<_, Option<String>>(11)?,
+                    r.get::<_, Option<String>>(12)?,
+                    r.get::<_, Option<String>>(13)?,
+                    r.get::<_, String>(14)?,
+                    r.get::<_, String>(15)?,
+                ))
+            })?
+            .filter_map(Result::ok)
+            .collect();
+
+        let mut track_link_stmt = conn.prepare(
+            "SELECT track_id FROM sample_pack_tracks WHERE pack_id = ?1 ORDER BY position ASC",
+        )?;
+
+        let mut out = Vec::with_capacity(raw_packs.len());
+        for (
+            id,
+            name,
+            author,
+            description,
+            tags_json,
+            cover_artwork_key,
+            accent_color,
+            version,
+            source_kind,
+            source_url,
+            published_pack_id,
+            published_url,
+            published_delete_token,
+            published_at,
+            created_at,
+            updated_at,
+        ) in raw_packs
+        {
+            let track_ids: Vec<String> = track_link_stmt
+                .query_map(params![&id], |r| r.get::<_, String>(0))?
+                .filter_map(Result::ok)
+                .collect();
+
+            let mut tracks = Vec::with_capacity(track_ids.len());
+            let mut bpm_min: Option<f64> = None;
+            let mut bpm_max: Option<f64> = None;
+            let mut keys_set: Vec<String> = Vec::new();
+            let mut loop_count = 0usize;
+            let mut total_size_bytes = 0u64;
+
+            for tid in &track_ids {
+                if let Some(t) = tracks_by_id.get(tid) {
+                    if let Some(bpm) = t.avg_bpm.filter(|b| b.is_finite() && *b > 0.0) {
+                        bpm_min = Some(bpm_min.map_or(bpm, |m| m.min(bpm)));
+                        bpm_max = Some(bpm_max.map_or(bpm, |m| m.max(bpm)));
+                    }
+                    if let Some(cam) = t.camelot_key.as_deref().map(|s| s.trim().to_uppercase()) {
+                        if !cam.is_empty() && !keys_set.contains(&cam) {
+                            keys_set.push(cam);
+                        }
+                    }
+                    loop_count += t.loop_count;
+                    if let Some(sd) = t.stems_dir.as_deref() {
+                        total_size_bytes += dir_stems_size_bytes(Path::new(sd));
+                    }
+                    tracks.push(t.clone());
+                }
+            }
+            keys_set.sort();
+
+            let tags: Vec<String> = serde_json::from_str(&tags_json).unwrap_or_default();
+            let has_publish_token = published_delete_token
+                .as_deref()
+                .map(|s| !s.trim().is_empty())
+                .unwrap_or(false);
+
+            out.push(SamplePackDto {
+                id,
+                name,
+                author,
+                description,
+                tags,
+                cover_artwork_key,
+                accent_color,
+                version,
+                source_kind,
+                source_url,
+                published_pack_id,
+                published_url,
+                published_at,
+                has_publish_token,
+                created_at,
+                updated_at,
+                track_count: tracks.len(),
+                track_ids: tracks.iter().map(|t| t.id.clone()).collect(),
+                tracks,
+                loop_count,
+                bpm_min,
+                bpm_max,
+                camelot_keys: keys_set,
+                total_size_bytes,
+            });
+        }
+
+        Ok(out)
+    }
+
+    pub fn get_sample_pack(&self, pack_id: &str) -> Result<SamplePackDto> {
+        self.list_sample_packs()?
+            .into_iter()
+            .find(|p| p.id == pack_id)
+            .ok_or_else(|| anyhow!("Sample pack not found: {pack_id}"))
+    }
+
+    pub fn get_sample_pack_publish_token(&self, pack_id: &str) -> Option<String> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT published_delete_token FROM sample_packs WHERE id = ?1",
+            params![pack_id],
+            |r| r.get::<_, Option<String>>(0),
+        )
+        .optional()
+        .ok()
+        .flatten()
+        .flatten()
+        .filter(|s| !s.trim().is_empty())
+    }
+
+    pub fn find_sample_pack_by_published_id(&self, published_id: &str) -> Option<String> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT id FROM sample_packs WHERE published_pack_id = ?1 LIMIT 1",
+            params![published_id],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()
+        .ok()
+        .flatten()
+    }
+
+    pub fn create_sample_pack(&self, input: &CreateSamplePackInput) -> Result<SamplePackDto> {
+        let name = input.name.trim();
+        if name.is_empty() {
+            anyhow::bail!("Sample pack name is required");
+        }
+        let id = format!("pack_{}", &uuid::Uuid::new_v4().simple().to_string()[..10]);
+        let now = Utc::now().to_rfc3339();
+        let author = input
+            .author
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Local Studio")
+            .to_string();
+        let description = input
+            .description
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or("")
+            .to_string();
+        let tags: Vec<String> = input
+            .tags
+            .clone()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|t| t.trim().trim_start_matches('#').to_string())
+            .filter(|t| !t.is_empty())
+            .collect();
+        let version = input
+            .version
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("1.0.0")
+            .to_string();
+        let accent_color = input
+            .accent_color
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| Some("blue".to_string()));
+
+        {
+            let mut conn = self.conn.lock().unwrap();
+            let tx = conn.transaction()?;
+            tx.execute(
+                "INSERT INTO sample_packs (
+                    id, name, author, description, tags_json, cover_artwork_key, accent_color,
+                    version, source_kind, created_at, updated_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, NULL, ?6, ?7, 'local', ?8, ?8)",
+                params![
+                    id,
+                    name,
+                    author,
+                    description,
+                    serde_json::to_string(&tags)?,
+                    accent_color,
+                    version,
+                    now,
+                ],
+            )?;
+            let mut seen = std::collections::HashSet::new();
+            let mut pos = 0i64;
+            for tid in &input.track_ids {
+                if seen.insert(tid.clone()) {
+                    tx.execute(
+                        "INSERT OR IGNORE INTO sample_pack_tracks (pack_id, track_id, position)
+                         VALUES (?1, ?2, ?3)",
+                        params![id, tid, pos],
+                    )?;
+                    pos += 1;
+                }
+            }
+            tx.commit()?;
+        }
+
+        self.get_sample_pack(&id)
+    }
+
+    pub fn update_sample_pack(&self, input: &UpdateSamplePackInput) -> Result<SamplePackDto> {
+        let now = Utc::now().to_rfc3339();
+        {
+            let mut conn = self.conn.lock().unwrap();
+            let tx = conn.transaction()?;
+            if let Some(name) = &input.name {
+                let trimmed = name.trim();
+                if !trimmed.is_empty() {
+                    tx.execute(
+                        "UPDATE sample_packs SET name = ?2, updated_at = ?3 WHERE id = ?1",
+                        params![input.id, trimmed, now],
+                    )?;
+                }
+            }
+            if let Some(author) = &input.author {
+                tx.execute(
+                    "UPDATE sample_packs SET author = ?2, updated_at = ?3 WHERE id = ?1",
+                    params![input.id, author.trim(), now],
+                )?;
+            }
+            if let Some(desc) = &input.description {
+                tx.execute(
+                    "UPDATE sample_packs SET description = ?2, updated_at = ?3 WHERE id = ?1",
+                    params![input.id, desc.trim(), now],
+                )?;
+            }
+            if let Some(tags) = &input.tags {
+                let cleaned: Vec<String> = tags
+                    .iter()
+                    .map(|t| t.trim().trim_start_matches('#').to_string())
+                    .filter(|t| !t.is_empty())
+                    .collect();
+                tx.execute(
+                    "UPDATE sample_packs SET tags_json = ?2, updated_at = ?3 WHERE id = ?1",
+                    params![input.id, serde_json::to_string(&cleaned)?, now],
+                )?;
+            }
+            if let Some(accent) = &input.accent_color {
+                tx.execute(
+                    "UPDATE sample_packs SET accent_color = ?2, updated_at = ?3 WHERE id = ?1",
+                    params![input.id, accent.trim(), now],
+                )?;
+            }
+            if let Some(ver) = &input.version {
+                if !ver.trim().is_empty() {
+                    tx.execute(
+                        "UPDATE sample_packs SET version = ?2, updated_at = ?3 WHERE id = ?1",
+                        params![input.id, ver.trim(), now],
+                    )?;
+                }
+            }
+            if let Some(cover_opt) = &input.cover_artwork_key {
+                tx.execute(
+                    "UPDATE sample_packs SET cover_artwork_key = ?2, updated_at = ?3 WHERE id = ?1",
+                    params![input.id, cover_opt.as_deref(), now],
+                )?;
+            }
+            if let Some(track_ids) = &input.track_ids {
+                tx.execute(
+                    "DELETE FROM sample_pack_tracks WHERE pack_id = ?1",
+                    params![input.id],
+                )?;
+                let mut seen = std::collections::HashSet::new();
+                let mut pos = 0i64;
+                for tid in track_ids {
+                    if seen.insert(tid.clone()) {
+                        tx.execute(
+                            "INSERT OR IGNORE INTO sample_pack_tracks (pack_id, track_id, position)
+                             VALUES (?1, ?2, ?3)",
+                            params![input.id, tid, pos],
+                        )?;
+                        pos += 1;
+                    }
+                }
+                tx.execute(
+                    "UPDATE sample_packs SET updated_at = ?2 WHERE id = ?1",
+                    params![input.id, now],
+                )?;
+            }
+            tx.commit()?;
+        }
+        self.get_sample_pack(&input.id)
+    }
+
+    pub fn add_tracks_to_sample_pack(
+        &self,
+        pack_id: &str,
+        track_ids: &[String],
+    ) -> Result<SamplePackDto> {
+        let now = Utc::now().to_rfc3339();
+        {
+            let mut conn = self.conn.lock().unwrap();
+            let tx = conn.transaction()?;
+            let mut next_pos: i64 = tx
+                .query_row(
+                    "SELECT COALESCE(MAX(position) + 1, 0) FROM sample_pack_tracks WHERE pack_id = ?1",
+                    params![pack_id],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0);
+            for tid in track_ids {
+                let inserted = tx.execute(
+                    "INSERT OR IGNORE INTO sample_pack_tracks (pack_id, track_id, position)
+                     VALUES (?1, ?2, ?3)",
+                    params![pack_id, tid, next_pos],
+                )?;
+                if inserted > 0 {
+                    next_pos += 1;
+                }
+            }
+            tx.execute(
+                "UPDATE sample_packs SET updated_at = ?2 WHERE id = ?1",
+                params![pack_id, now],
+            )?;
+            tx.commit()?;
+        }
+        self.get_sample_pack(pack_id)
+    }
+
+    pub fn remove_track_from_sample_pack(
+        &self,
+        pack_id: &str,
+        track_id: &str,
+    ) -> Result<SamplePackDto> {
+        let now = Utc::now().to_rfc3339();
+        {
+            let mut conn = self.conn.lock().unwrap();
+            let tx = conn.transaction()?;
+            tx.execute(
+                "DELETE FROM sample_pack_tracks WHERE pack_id = ?1 AND track_id = ?2",
+                params![pack_id, track_id],
+            )?;
+            tx.execute(
+                "UPDATE sample_packs SET updated_at = ?2 WHERE id = ?1",
+                params![pack_id, now],
+            )?;
+            tx.commit()?;
+        }
+        self.get_sample_pack(pack_id)
+    }
+
+    pub fn set_sample_pack_publish_info(
+        &self,
+        pack_id: &str,
+        published_pack_id: &str,
+        published_url: &str,
+        delete_token: &str,
+    ) -> Result<SamplePackDto> {
+        let now = Utc::now().to_rfc3339();
+        {
+            let conn = self.conn.lock().unwrap();
+            conn.execute(
+                "UPDATE sample_packs
+                 SET published_pack_id = ?2,
+                     published_url = ?3,
+                     published_delete_token = ?4,
+                     published_at = ?5,
+                     updated_at = ?5
+                 WHERE id = ?1",
+                params![pack_id, published_pack_id, published_url, delete_token, now],
+            )?;
+        }
+        self.get_sample_pack(pack_id)
+    }
+
+    pub fn clear_sample_pack_publish_info(&self, pack_id: &str) -> Result<SamplePackDto> {
+        let now = Utc::now().to_rfc3339();
+        {
+            let conn = self.conn.lock().unwrap();
+            conn.execute(
+                "UPDATE sample_packs
+                 SET published_pack_id = NULL,
+                     published_url = NULL,
+                     published_delete_token = NULL,
+                     published_at = NULL,
+                     updated_at = ?2
+                 WHERE id = ?1",
+                params![pack_id, now],
+            )?;
+        }
+        self.get_sample_pack(pack_id)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn upsert_installed_sample_pack(
+        &self,
+        pack_id: &str,
+        name: &str,
+        author: &str,
+        description: &str,
+        tags: &[String],
+        cover_artwork_key: Option<&str>,
+        accent_color: Option<&str>,
+        version: &str,
+        source_kind: &str,
+        source_url: Option<&str>,
+        published_pack_id: Option<&str>,
+        published_url: Option<&str>,
+        track_ids: &[String],
+    ) -> Result<SamplePackDto> {
+        let now = Utc::now().to_rfc3339();
+        {
+            let mut conn = self.conn.lock().unwrap();
+            let tx = conn.transaction()?;
+            tx.execute(
+                "INSERT INTO sample_packs (
+                    id, name, author, description, tags_json, cover_artwork_key, accent_color,
+                    version, source_kind, source_url, published_pack_id, published_url,
+                    created_at, updated_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?13)
+                 ON CONFLICT(id) DO UPDATE SET
+                    name = excluded.name,
+                    author = excluded.author,
+                    description = excluded.description,
+                    tags_json = excluded.tags_json,
+                    cover_artwork_key = COALESCE(excluded.cover_artwork_key, sample_packs.cover_artwork_key),
+                    accent_color = excluded.accent_color,
+                    version = excluded.version,
+                    source_kind = excluded.source_kind,
+                    source_url = COALESCE(excluded.source_url, sample_packs.source_url),
+                    published_pack_id = COALESCE(excluded.published_pack_id, sample_packs.published_pack_id),
+                    published_url = COALESCE(excluded.published_url, sample_packs.published_url),
+                    updated_at = excluded.updated_at",
+                params![
+                    pack_id,
+                    name,
+                    author,
+                    description,
+                    serde_json::to_string(tags)?,
+                    cover_artwork_key,
+                    accent_color,
+                    version,
+                    source_kind,
+                    source_url,
+                    published_pack_id,
+                    published_url,
+                    now,
+                ],
+            )?;
+            tx.execute(
+                "DELETE FROM sample_pack_tracks WHERE pack_id = ?1",
+                params![pack_id],
+            )?;
+            for (pos, tid) in track_ids.iter().enumerate() {
+                tx.execute(
+                    "INSERT OR IGNORE INTO sample_pack_tracks (pack_id, track_id, position)
+                     VALUES (?1, ?2, ?3)",
+                    params![pack_id, tid, pos as i64],
+                )?;
+            }
+            tx.commit()?;
+        }
+        self.get_sample_pack(pack_id)
+    }
+
+    /// Delete a sample pack. When `delete_exclusive_tracks` is true, also deletes any installed
+    /// pack tracks (`id LIKE 'pack_%'`) that are not referenced by any other sample pack, and
+    /// returns their `(track_id, stems_dir)` so the caller can remove stem files from disk.
+    pub fn delete_sample_pack(
+        &self,
+        pack_id: &str,
+        delete_exclusive_tracks: bool,
+    ) -> Result<Vec<(String, Option<String>)>> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+
+        let mut removed_tracks = Vec::new();
+        if delete_exclusive_tracks {
+            let candidates: Vec<(String, Option<String>)> = {
+                let mut stmt = tx.prepare(
+                    "SELECT t.id, t.stems_dir
+                     FROM sample_pack_tracks spt
+                     JOIN tracks t ON t.id = spt.track_id
+                     WHERE spt.pack_id = ?1
+                       AND t.id LIKE 'pack_%'
+                       AND NOT EXISTS (
+                           SELECT 1 FROM sample_pack_tracks other
+                           WHERE other.track_id = t.id AND other.pack_id != ?1
+                       )",
+                )?;
+                let rows = stmt.query_map(params![pack_id], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+                })?;
+                rows.filter_map(Result::ok).collect()
+            };
+            for (tid, sd) in candidates {
+                tx.execute("DELETE FROM tracks WHERE id = ?1", params![tid])?;
+                removed_tracks.push((tid, sd));
+            }
+        }
+
+        tx.execute("DELETE FROM sample_packs WHERE id = ?1", params![pack_id])?;
+        tx.commit()?;
+        Ok(removed_tracks)
+    }
+
+    pub fn get_pack_track_ids(&self, pack_id: &str) -> Result<Vec<String>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT track_id FROM sample_pack_tracks WHERE pack_id = ?1 ORDER BY position ASC",
+        )?;
+        let rows = stmt.query_map(params![pack_id], |r| r.get::<_, String>(0))?;
+        Ok(rows.filter_map(Result::ok).collect())
+    }
+}
+
+fn dir_stems_size_bytes(stems_dir: &Path) -> u64 {
+    let mut total = 0u64;
+    for st in StemType::ALL {
+        if let Ok(p) = resolve_stem_file(stems_dir, st) {
+            if let Ok(m) = std::fs::metadata(p) {
+                total = total.saturating_add(m.len());
+            }
+        }
+    }
+    total
 }
 
 pub fn resolve_stem_file(stems_dir: &Path, stem_type: StemType) -> Result<PathBuf> {
     let base = stem_type.as_str();
-    for ext in ["flac", "wav", "aiff"] {
+    for ext in ["flac", "wav", "aiff", "m4a", "mp3", "ogg"] {
         let p = stems_dir.join(format!("{base}.{ext}"));
         if p.is_file() {
             return Ok(p);
         }
     }
     if stem_type == StemType::Melody {
-        for ext in ["flac", "wav"] {
+        for ext in ["flac", "wav", "aiff", "m4a", "mp3", "ogg"] {
             let p = stems_dir.join(format!("other.{ext}"));
             if p.is_file() {
                 return Ok(p);

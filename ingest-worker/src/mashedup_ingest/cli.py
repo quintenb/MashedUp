@@ -19,9 +19,13 @@ from mashedup_ingest.ai_selector import (
     resolve_ai_selector_config,
 )
 from mashedup_ingest.config import (
+    DEFAULT_LALALAI_EXTRACTION_LEVEL,
+    DEFAULT_LALALAI_SPLITTER,
+    DEFAULT_MUSICAI_WORKFLOW,
     DEFAULT_OPENROUTER_MODEL,
     DEFAULT_STAGE1_MODEL,
     DEFAULT_STAGE2_MODEL,
+    DEFAULT_STEM_BACKEND,
     DEFAULT_VOCAL_RESTORE_MODEL,
     DEFAULT_WHISPER_MODEL,
     AISelectorConfig,
@@ -36,7 +40,12 @@ from mashedup_ingest.djay import (
     DEFAULT_DJAY_METADATA_DIR,
     import_djay_into_library,
 )
+from mashedup_ingest.lalalai import (
+    check_lalalai_connection,
+    resolve_stem_config,
+)
 from mashedup_ingest.models import AnalysisResult, KeyResult
+from mashedup_ingest.musicai import check_musicai_connection
 from mashedup_ingest.pipeline import reselect_track_loops, run_ingest_pipeline
 from mashedup_ingest.report import generate_audition_report
 from mashedup_ingest.stems import load_preseparated_stems
@@ -55,6 +64,11 @@ def analyze_cmd(
     db_path: Path = typer.Option(Path("data/library.db"), "--db", help="SQLite library database path."),
     cache_dir: Path = typer.Option(Path("stems_cache"), "--cache-dir", help="Directory for cached lossless stems."),
     report_dir: Path = typer.Option(Path("data/reports"), "--report-dir", help="Output directory for HTML audition reports."),
+    stem_backend: Optional[str] = typer.Option(None, "--stem-backend", help="Stem separation backend ('local', 'lalalai', or 'musicai'). Defaults to Settings / DB."),
+    lalalai_splitter: Optional[str] = typer.Option(None, "--lalalai-splitter", help=f"LALAL.AI splitter model ('andromeda', 'perseus', 'orion', 'phoenix', 'auto'; default: {DEFAULT_LALALAI_SPLITTER})."),
+    lalalai_extraction: Optional[str] = typer.Option(None, "--lalalai-extraction", help=f"LALAL.AI extraction level ('deep_extraction' or 'clear_cut'; default: {DEFAULT_LALALAI_EXTRACTION_LEVEL})."),
+    lalalai_dereverb: bool = typer.Option(False, "--lalalai-dereverb", help="Enable LALAL.AI vocal de-reverb (Andromeda cascade mode)."),
+    musicai_workflow: Optional[str] = typer.Option(None, "--musicai-workflow", help="Music.ai 4-stem or 6-stem workflow slug (defaults to Settings / DB or auto-detect)."),
     stage1_model: str = typer.Option(DEFAULT_STAGE1_MODEL, "--stage1-model", help="Stage 1 vocal/instrumental model ('mel_ft2_bleedless', 'bs_viperx_1297', 'none', or filename)."),
     stage2_model: str = typer.Option(DEFAULT_STAGE2_MODEL, "--stage2-model", help="Stage 2 instrumental split model ('bs_roformer_sw', 'htdemucs_ft', or filename)."),
     mdxc_overlap: int = typer.Option(2, "--overlap", min=1, max=8, help="RoFormer chunk overlap (2 = fast default, 4 = extra-high archival quality)."),
@@ -82,6 +96,8 @@ def analyze_cmd(
         stems_cache_dir=cache_dir,
         report_dir=report_dir,
         stems=StemConfig(
+            backend=stem_backend or DEFAULT_STEM_BACKEND,
+            backend_explicit=stem_backend is not None,
             stage1_model="none" if fast_single_stage else stage1_model,
             stage2_model=stage2_model,
             vocal_restore=DEFAULT_VOCAL_RESTORE_MODEL if vocal_restore else "none",
@@ -90,6 +106,10 @@ def analyze_cmd(
             use_native_fp16=not fp32,
             use_torch_compile=not fp32,
             force_reseparate=force_stems,
+            lalalai_splitter=lalalai_splitter or DEFAULT_LALALAI_SPLITTER,
+            lalalai_extraction_level=lalalai_extraction or DEFAULT_LALALAI_EXTRACTION_LEVEL,
+            lalalai_dereverb=lalalai_dereverb,
+            musicai_workflow=musicai_workflow or DEFAULT_MUSICAI_WORKFLOW,
         ),
         beatgrid=BeatGridConfig(
             use_djay_beatgrid=not no_djay_beatgrid,
@@ -514,6 +534,53 @@ def test_openrouter_cmd(
         api_key=resolved.api_key or "",
         model=model or resolved.model,
         base_url=resolved.base_url,
+    )
+    if json_output:
+        typer.echo(json.dumps(result))
+        return
+    if result["ok"]:
+        console.print(f"[bold green]OK:[/bold green] {result['message']}")
+    else:
+        console.print(f"[bold red]ERROR:[/bold red] {result['message']}")
+        raise typer.Exit(code=1)
+
+
+@app.command("test-lalalai")
+def test_lalalai_cmd(
+    db_path: Path = typer.Option(Path("data/library.db"), "--db", help="SQLite library database path."),
+    json_output: bool = typer.Option(False, "--json", help="Emit machine-readable JSON result to stdout."),
+) -> None:
+    """Verify LALAL.AI license key and report remaining processing minutes."""
+    with LibraryDB(db_path) as db:
+        resolved = resolve_stem_config(None, db=db)
+    result = check_lalalai_connection(
+        api_key=resolved.lalalai_api_key or "",
+        base_url=resolved.lalalai_base_url,
+    )
+    if json_output:
+        typer.echo(json.dumps(result))
+        return
+    if result["ok"]:
+        console.print(f"[bold green]OK:[/bold green] {result['message']}")
+    else:
+        console.print(f"[bold red]ERROR:[/bold red] {result['message']}")
+        raise typer.Exit(code=1)
+
+
+@app.command("test-musicai")
+def test_musicai_cmd(
+    db_path: Path = typer.Option(Path("data/library.db"), "--db", help="SQLite library database path."),
+    workflow: Optional[str] = typer.Option(None, "--workflow", help="Optional Music.ai workflow slug to verify."),
+    json_output: bool = typer.Option(False, "--json", help="Emit machine-readable JSON result to stdout."),
+) -> None:
+    """Verify Music.ai API key and list available stem separation workflows."""
+    with LibraryDB(db_path) as db:
+        resolved = resolve_stem_config(None, db=db)
+    target_workflow = workflow.strip() if workflow is not None else resolved.musicai_workflow
+    result = check_musicai_connection(
+        api_key=resolved.musicai_api_key or "",
+        workflow=target_workflow,
+        base_url=resolved.musicai_base_url,
     )
     if json_output:
         typer.echo(json.dumps(result))

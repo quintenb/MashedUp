@@ -21,6 +21,7 @@ import {
   type IngestJobDto,
   type MashupSceneDto,
   type MashupSetDto,
+  type SamplePackDto,
   type TrackDto,
 } from "@/types";
 import { LibraryView, type LibraryDockMode } from "./LibraryView";
@@ -76,6 +77,7 @@ interface PerformanceViewProps {
   onChangeDeckCount: (count: DeckCount) => void;
   crossfader: number;
   tracks: TrackDto[];
+  samplePacks: SamplePackDto[];
   ingestJobs: IngestJobDto[];
   masterDeck: DeckId;
   masterBpm: number;
@@ -264,6 +266,7 @@ export const PerformanceView: React.FC<PerformanceViewProps> = React.memo(
     onChangeDeckCount,
     crossfader,
     tracks,
+    samplePacks,
     ingestJobs,
     masterDeck,
     masterBpm,
@@ -885,6 +888,7 @@ export const PerformanceView: React.FC<PerformanceViewProps> = React.memo(
 
           <LibraryView
             tracks={tracks}
+            samplePacks={samplePacks}
             ingestJobs={ingestJobs}
             deckCount={deckCount}
             masterCamelot={masterCamelot}

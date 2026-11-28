@@ -1,0 +1,43 @@
+import { NextRequest, NextResponse } from "next/server";
+import { incrementPackInstalls, isValidPackId } from "@/lib/storage";
+
+export const dynamic = "force-dynamic";
+
+const CORS_HEADERS = {
+  "Access-Control-Allow-Origin": "*",
+  "Access-Control-Allow-Methods": "POST, OPTIONS",
+  "Access-Control-Allow-Headers": "Content-Type",
+};
+
+export function OPTIONS() {
+  return new NextResponse(null, { status: 204, headers: CORS_HEADERS });
+}
+
+export async function POST(
+  _request: NextRequest,
+  context: { params: Promise<{ id: string }> }
+) {
+  try {
+    const { id } = await context.params;
+    if (!isValidPackId(id)) {
+      return NextResponse.json(
+        { error: "Invalid pack id" },
+        { status: 400, headers: CORS_HEADERS }
+      );
+    }
+    const installs = await incrementPackInstalls(id);
+    if (installs === null) {
+      return NextResponse.json(
+        { error: "Pack not found" },
+        { status: 404, headers: CORS_HEADERS }
+      );
+    }
+    return NextResponse.json({ ok: true, installs }, { headers: CORS_HEADERS });
+  } catch (err) {
+    console.error("POST /api/packs/[id]/install-hit failed:", err);
+    return NextResponse.json(
+      { error: "Failed to record install" },
+      { status: 500, headers: CORS_HEADERS }
+    );
+  }
+}

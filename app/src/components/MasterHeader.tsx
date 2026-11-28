@@ -3,9 +3,10 @@ import {
   Disc3,
   Headphones,
   Library,
+  Package,
   Pause,
   Play,
-  Sliders,
+  Settings,
   Square,
   Wand2,
 } from "lucide-react";
@@ -36,11 +37,12 @@ import {
   type RecorderFormat,
 } from "@/types";
 
-export type AppView = "performance" | "library" | "prep" | "hardware";
+export type AppView = "performance" | "library" | "packs" | "prep" | "hardware";
 
 interface MasterHeaderProps {
   view: AppView;
   onChangeView: (v: AppView) => void;
+  onOpenHardwareSettings?: () => void;
   playing: boolean;
   masterDeck: DeckId;
   masterBpm: number;
@@ -49,6 +51,7 @@ interface MasterHeaderProps {
   recording: boolean;
   hardware: HardwareStatusDto | null;
   activeIngestCount: number;
+  samplePackCount: number;
   onNotify: (msg: string) => void;
 }
 
@@ -139,6 +142,7 @@ export const MasterHeader: React.FC<MasterHeaderProps> = React.memo(
   ({
     view,
     onChangeView,
+    onOpenHardwareSettings,
     playing,
     masterDeck,
     masterBpm,
@@ -147,6 +151,7 @@ export const MasterHeader: React.FC<MasterHeaderProps> = React.memo(
     recording,
     hardware,
     activeIngestCount,
+    samplePackCount,
     onNotify,
   }) => {
     const [recFormat, setRecFormat] = useState<RecorderFormat>("wav");
@@ -218,13 +223,22 @@ export const MasterHeader: React.FC<MasterHeaderProps> = React.memo(
                 </Badge>
               )}
             </TabsTrigger>
+            <TabsTrigger value="packs" className="gap-1.5 px-2 text-xs">
+              <Package className="size-3.5" />
+              Sample Packs
+              {samplePackCount > 0 && (
+                <Badge variant="secondary" className="h-4 px-1.5 text-[10px] font-semibold text-sky-300">
+                  {samplePackCount}
+                </Badge>
+              )}
+            </TabsTrigger>
             <TabsTrigger value="prep" className="gap-1.5 px-2 text-xs">
               <Wand2 className="size-3.5" />
               Prep / Loop Editor
             </TabsTrigger>
             <TabsTrigger value="hardware" className="gap-1.5 px-2 text-xs">
-              <Sliders className="size-3.5" />
-              Audio, AI &amp; Hardware
+              <Settings className="size-3.5" />
+              Settings
             </TabsTrigger>
           </TabsList>
         </Tabs>
@@ -400,7 +414,9 @@ export const MasterHeader: React.FC<MasterHeaderProps> = React.memo(
                 <Button
                   size="xs"
                   variant="secondary"
-                  onClick={() => onChangeView("hardware")}
+                  onClick={() =>
+                    onOpenHardwareSettings ? onOpenHardwareSettings() : onChangeView("hardware")
+                  }
                   className="gap-1.5 font-mono text-[11px] font-semibold"
                 />
               }
@@ -415,7 +431,7 @@ export const MasterHeader: React.FC<MasterHeaderProps> = React.memo(
               F1:{f1Count}
               {hardware?.connected_midi_port ? " · MIDI" : ""}
             </TooltipTrigger>
-            <TooltipContent>Audio &amp; Hardware Settings</TooltipContent>
+            <TooltipContent>Open Controllers &amp; MIDI Settings</TooltipContent>
           </Tooltip>
         </div>
       </header>

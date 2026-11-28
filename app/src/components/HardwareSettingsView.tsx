@@ -1,11 +1,17 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import {
   AudioWaveform,
+  Check,
   CheckCircle2,
+  ChevronDown,
+  ChevronRight,
+  Cloud,
+  Cpu,
   Eye,
   EyeOff,
   Gamepad2,
   Headphones,
+  Layers,
   Loader2,
   Radio,
   RefreshCw,
@@ -24,7 +30,14 @@ import { RockerSwitch } from "@/components/audio-ui/rocker-switch";
 import { ValueDisplay } from "@/components/audio-ui/value-display";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { Card, CardAction, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import {
+  Card,
+  CardAction,
+  CardContent,
+  CardDescription,
+  CardHeader,
+  CardTitle,
+} from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import {
   Select,
@@ -33,7 +46,6 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
-import { Separator } from "@/components/ui/separator";
 import {
   Table,
   TableBody,
@@ -48,13 +60,23 @@ import type {
   AudioDeviceInfo,
   AudioRoutingConfig,
   HardwareStatusDto,
+  LalalAiExtractionLevel,
+  LalalAiSplitter,
+  LalalAiTestResultDto,
+  MusicAiTestResultDto,
   OpenRouterTestResultDto,
+  StemSeparatorBackend,
+  StemSeparatorSettingsDto,
 } from "@/types";
+
+export type SettingsSection = "audio" | "stems" | "ai" | "controllers";
 
 interface HardwareSettingsViewProps {
   audioRunning: boolean;
   activeDevice: string | null;
   hardware: HardwareStatusDto | null;
+  section?: SettingsSection;
+  onChangeSection?: (section: SettingsSection) => void;
   onHardwareChanged: (h: HardwareStatusDto) => void;
   onNotify: (msg: string) => void;
 }
@@ -87,807 +109,1912 @@ const DEFAULT_DEVICE_VALUE = "__default__";
 const DISCONNECTED_MIDI_VALUE = "__none__";
 const CUSTOM_MODEL_VALUE = "__custom__";
 
-const OPENROUTER_AUDIO_MODELS: { id: string; label: string }[] = [
-  { id: "google/gemini-2.5-flash", label: "Gemini 2.5 Flash (Recommended · Fast & ~$0.01/track)" },
-  { id: "google/gemini-2.5-pro", label: "Gemini 2.5 Pro (Highest accuracy · ~$0.03/track)" },
-  { id: "google/gemini-3-flash-preview", label: "Gemini 3 Flash Preview (Audio)" },
-  { id: "google/gemini-3.1-pro-preview", label: "Gemini 3.1 Pro Preview (Audio)" },
-  { id: "openai/gpt-audio-mini", label: "OpenAI GPT-Audio Mini" },
-  { id: "openai/gpt-audio", label: "OpenAI GPT-Audio" },
+const OPENROUTER_AUDIO_MODELS: { id: string; label: string; meta: string }[] = [
+  { id: "google/gemini-2.5-flash", label: "Gemini 2.5 Flash", meta: "Recommended · ~$0.01/track" },
+  { id: "google/gemini-2.5-pro", label: "Gemini 2.5 Pro", meta: "High accuracy · ~$0.03/track" },
+  { id: "google/gemini-3-flash-preview", label: "Gemini 3 Flash Preview", meta: "Fast · ~$0.015/track" },
+  { id: "google/gemini-3.1-pro-preview", label: "Gemini 3.1 Pro Preview", meta: "Highest accuracy · ~$0.05/track" },
+  { id: "openai/gpt-audio-mini", label: "OpenAI GPT-Audio Mini", meta: "~$0.03/track" },
+  { id: "openai/gpt-audio", label: "OpenAI GPT-Audio", meta: "~$0.09/track" },
 ];
 
-export const HardwareSettingsView: React.FC<HardwareSettingsViewProps> = React.memo(({
-  audioRunning,
-  activeDevice,
-  hardware,
-  onHardwareChanged,
-  onNotify,
-}) => {
-  const [devices, setDevices] = useState<AudioDeviceInfo[]>([]);
-  const [routing, setRouting] = useState<AudioRoutingConfig | null>(null);
-  const [selectedLearnIdx, setSelectedLearnIdx] = useState(0);
-  const [aiSettings, setAiSettings] = useState<AiSelectorSettingsDto | null>(null);
-  const [showApiKey, setShowApiKey] = useState(false);
-  const [savingAi, setSavingAi] = useState(false);
-  const [testingAi, setTestingAi] = useState(false);
-  const [aiTestResult, setAiTestResult] = useState<OpenRouterTestResultDto | null>(null);
+const LALALAI_SPLITTERS: { id: LalalAiSplitter; label: string; detail: string }[] = [
+  { id: "andromeda", label: "Andromeda v6", detail: "Recommended · 3-pass cascade" },
+  { id: "perseus", label: "Perseus v5", detail: "Fast 1-pass multistem" },
+  { id: "orion", label: "Orion v4", detail: "Vintage / noisy tracks" },
+  { id: "phoenix", label: "Phoenix v3", detail: "Classic multistem" },
+];
 
-  const loadAudio = async () => {
-    try {
-      const [devs, r, ai] = await Promise.all([
-        api.listAudioDevices(),
-        api.getAudioRouting(),
-        api.getAiSelectorSettings(),
-      ]);
-      setDevices(devs);
-      setRouting(r);
-      setAiSettings(ai);
-    } catch (e) {
-      console.error(e);
-    }
-  };
+const LALALAI_EXTRACTION_LEVELS: { id: LalalAiExtractionLevel; label: string }[] = [
+  { id: "deep_extraction", label: "Deep Extraction (Richer detail)" },
+  { id: "clear_cut", label: "Clear Cut (Minimal bleed)" },
+];
 
-  useEffect(() => {
-    loadAudio();
-  }, []);
+const F1_MAPPING_ITEMS: { control: string; action: string }[] = [
+  { control: "4×4 RGB Pads", action: "4 stem columns × 4 visible slots" },
+  { control: "Browse Encoder", action: "Switch Bank 1 (1–4) / Bank 2 (5–8)" },
+  { control: "Browse Push", action: "Toggle Deck A↔C or B↔D" },
+  { control: "4 Faders", action: "Stem column volumes" },
+  { control: "4 Knobs", action: "Bipolar HP / LP filters" },
+  { control: "4 Stop Buttons", action: "Column mute / punch-in" },
+  { control: "Quant / Sync / Capture", action: "Global quantize, sync & scene capture" },
+];
 
-  const saveAiSettings = async (next: AiSelectorSettingsDto, quiet = false) => {
-    setAiSettings(next);
-    setSavingAi(true);
-    try {
-      const saved = await api.setAiSelectorSettings({
-        enabled: next.enabled,
-        api_key: next.api_key,
-        model: next.model,
-        update_sections: next.update_sections,
-      });
-      setAiSettings(saved);
-      if (!quiet) {
-        onNotify(`Saved OpenRouter AI sample selection settings (${saved.model})`);
-      }
-    } catch (e) {
-      onNotify(`Failed to save AI settings: ${String(e)}`);
-    } finally {
-      setSavingAi(false);
-    }
-  };
+const STEM_PROVIDERS: {
+  id: StemSeparatorBackend;
+  title: string;
+  cost: string;
+  summary: string;
+  icon: React.ComponentType<{ className?: string }>;
+  accent: string;
+}[] = [
+  {
+    id: "local",
+    title: "Local (Apple Silicon)",
+    cost: "Free · Offline",
+    summary: "2-stage RoFormer + Apollo restoration directly on this Mac.",
+    icon: Cpu,
+    accent: "text-emerald-400",
+  },
+  {
+    id: "lalalai",
+    title: "LALAL.AI",
+    cost: "~$0.72–0.96 / track",
+    summary: "Cloud API v1 using Andromeda cascade or multistem splitters.",
+    icon: Cloud,
+    accent: "text-cyan-400",
+  },
+  {
+    id: "musicai",
+    title: "Music.ai (Moises)",
+    cost: "~$0.28 / track",
+    summary: "Single-pass cloud 4-stem or 6-stem Moises workflows.",
+    icon: Cloud,
+    accent: "text-violet-400",
+  },
+];
 
-  const handleTestOpenRouter = async () => {
-    if (!aiSettings) return;
-    setTestingAi(true);
-    setAiTestResult(null);
-    try {
-      const res = await api.testOpenrouterConnection(aiSettings.api_key, aiSettings.model);
-      setAiTestResult(res);
-      onNotify(res.message);
-    } catch (e) {
-      const msg = String(e);
-      setAiTestResult({
-        ok: false,
-        model: aiSettings.model,
-        supports_audio: false,
-        key_label: null,
-        message: msg,
-      });
-      onNotify(`OpenRouter test failed: ${msg}`);
-    } finally {
-      setTestingAi(false);
-    }
-  };
-
-  const isPresetModel = aiSettings
-    ? OPENROUTER_AUDIO_MODELS.some((m) => m.id === aiSettings.model)
-    : true;
-  const aiConfigured = Boolean(
-    aiSettings && (aiSettings.api_key.trim().length > 0 || aiSettings.env_key_present)
-  );
-
-  const applyRouting = async (next: AudioRoutingConfig) => {
-    setRouting(next);
-    try {
-      await api.setAudioRouting(next);
-      onNotify("Updated CoreAudio Master & Headphone Cue routing");
-    } catch (e) {
-      onNotify(`Audio routing error: ${String(e)}`);
-    }
-  };
-
-  const selectedDevice =
-    devices.find((d) => d.name === routing?.device_name) ?? devices.find((d) => d.is_default);
-  const maxPairs = Math.max(2, Math.floor((selectedDevice?.channels ?? 4) / 2));
-  const pairOptions = Array.from(
-    { length: maxPairs },
-    (_, i) => [i * 2, i * 2 + 1] as [number, number]
-  );
-
+function SettingRow({
+  label,
+  description,
+  badge,
+  children,
+  align = "center",
+}: {
+  label: string;
+  description?: string;
+  badge?: React.ReactNode;
+  children: React.ReactNode;
+  align?: "center" | "start";
+}) {
   return (
-    <div className="grid min-h-0 flex-1 grid-cols-1 gap-3 overflow-y-auto lg:grid-cols-2">
-      {/* 0. OpenRouter AI Sample Selection */}
-      <Card size="sm" className="border border-border lg:col-span-2">
-        <CardHeader className="border-b border-border pb-2.5">
-          <CardTitle className="flex items-center gap-2 text-xs font-bold tracking-wider uppercase">
-            <Sparkles className="size-4 text-amber-400" />
-            AI Sample Selection (OpenRouter Multimodal Audio)
-            {aiSettings && (
-              <Badge
-                variant="outline"
-                className={cn(
-                  "h-4.5 px-1.5 font-mono text-[10px]",
-                  aiSettings.enabled && aiConfigured
-                    ? "border-emerald-500/60 bg-emerald-500/15 text-emerald-200"
-                    : "border-border bg-secondary text-muted-foreground"
-                )}
-              >
-                {aiSettings.enabled && aiConfigured
-                  ? "ACTIVE"
-                  : aiSettings.enabled
-                    ? "NEEDS API KEY"
-                    : "DISABLED (DSP FALLBACK)"}
-              </Badge>
-            )}
-          </CardTitle>
-          <CardAction className="flex gap-1.5">
-            <Button
-              size="xs"
-              variant="outline"
-              disabled={!aiSettings || testingAi}
-              onClick={handleTestOpenRouter}
-              className="gap-1"
-            >
-              {testingAi ? (
-                <Loader2 className="size-3 animate-spin" />
-              ) : (
-                <Sparkles className="size-3 text-amber-400" />
-              )}
-              {testingAi ? "Testing…" : "Test Connection"}
-            </Button>
-            <Button
-              size="xs"
-              disabled={!aiSettings || savingAi}
-              onClick={() => aiSettings && saveAiSettings(aiSettings)}
-              className="gap-1"
-            >
-              {savingAi ? <Loader2 className="size-3 animate-spin" /> : <Save className="size-3" />}
-              Save
-            </Button>
-          </CardAction>
-        </CardHeader>
+    <div
+      className={cn(
+        "flex flex-col justify-between gap-2.5 py-3 first:pt-0 last:pb-0 sm:flex-row sm:gap-4",
+        align === "center" ? "sm:items-center" : "sm:items-start"
+      )}
+    >
+      <div className="flex min-w-0 flex-col gap-0.5">
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="text-xs font-medium text-foreground">{label}</span>
+          {badge}
+        </div>
+        {description && (
+          <span className="text-[11px] leading-relaxed text-muted-foreground">{description}</span>
+        )}
+      </div>
+      <div className="shrink-0 sm:w-72">{children}</div>
+    </div>
+  );
+}
 
-        <CardContent className="flex flex-col gap-3">
-          <p className="text-xs leading-relaxed text-muted-foreground">
-            Sends a compact mono MP3 of the track along with the exact beatgrid bar map and per-bar
-            4-stem activity levels to an audio-capable model on{" "}
-            <strong className="text-foreground">OpenRouter</strong> so it listens to the actual
-            music and picks iconic vocal hooks, choruses, basslines, synth riffs, and clean drum
-            grooves—then snaps every pick onto the exact beatgrid. Falls back to local DSP when
-            disabled or unconfigured.
-          </p>
+function TestResultBanner({ ok, message }: { ok: boolean; message: string }) {
+  return (
+    <div
+      className={cn(
+        "flex items-start gap-2 rounded-lg border px-3 py-2 text-xs leading-relaxed",
+        ok
+          ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-200"
+          : "border-destructive/50 bg-destructive/10 text-red-200"
+      )}
+    >
+      {ok ? (
+        <CheckCircle2 className="mt-0.5 size-3.5 shrink-0 text-emerald-400" />
+      ) : (
+        <XCircle className="mt-0.5 size-3.5 shrink-0 text-destructive" />
+      )}
+      <span>{message}</span>
+    </div>
+  );
+}
 
-          {aiSettings && (
-            <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
-              <div className="flex flex-col gap-1.5">
-                <div className="flex items-center justify-between">
-                  <label className="text-xs font-medium text-foreground">
-                    OpenRouter API Key
-                  </label>
-                  {aiSettings.env_key_present && !aiSettings.api_key && (
-                    <Badge
-                      variant="outline"
-                      className="h-4.5 border-sky-500/50 bg-sky-500/10 px-1.5 font-mono text-[10px] text-sky-300"
-                    >
-                      Using OPENROUTER_API_KEY env
-                    </Badge>
-                  )}
-                </div>
-                <div className="flex gap-1.5">
-                  <Input
-                    type={showApiKey ? "text" : "password"}
-                    className="h-8 bg-background/80 font-mono text-xs"
-                    placeholder="sk-or-v1-..."
-                    value={aiSettings.api_key}
-                    onChange={(e) =>
-                      setAiSettings((prev) =>
-                        prev ? { ...prev, api_key: e.target.value } : prev
-                      )
-                    }
-                  />
-                  <Button
-                    size="icon-sm"
-                    variant="outline"
-                    className="h-8 w-8 shrink-0"
-                    onClick={() => setShowApiKey((v) => !v)}
-                    aria-label={showApiKey ? "Hide API key" : "Show API key"}
-                  >
-                    {showApiKey ? <EyeOff className="size-3.5" /> : <Eye className="size-3.5" />}
-                  </Button>
-                </div>
-              </div>
+export const HardwareSettingsView: React.FC<HardwareSettingsViewProps> = React.memo(
+  ({
+    audioRunning,
+    activeDevice,
+    hardware,
+    section,
+    onChangeSection,
+    onHardwareChanged,
+    onNotify,
+  }) => {
+    const [internalSection, setInternalSection] = useState<SettingsSection>(section ?? "audio");
+    const activeSection = section ?? internalSection;
+    const setActiveSection = (next: SettingsSection) => {
+      setInternalSection(next);
+      onChangeSection?.(next);
+    };
 
-              <div className="flex flex-col gap-1.5">
-                <label className="text-xs font-medium text-foreground">
-                  Audio-Capable Model
-                </label>
-                <div className="flex gap-1.5">
-                  <Select
-                    value={isPresetModel ? aiSettings.model : CUSTOM_MODEL_VALUE}
-                    onValueChange={(val) => {
-                      if (!val) return;
-                      if (val === CUSTOM_MODEL_VALUE) {
-                        if (isPresetModel) {
-                          setAiSettings((prev) => (prev ? { ...prev, model: "" } : prev));
-                        }
-                        return;
-                      }
-                      void saveAiSettings({ ...aiSettings, model: val }, true);
-                    }}
-                  >
-                    <SelectTrigger size="sm" className="h-8 flex-1 bg-background/80 text-xs">
-                      <SelectValue>
-                        {OPENROUTER_AUDIO_MODELS.find((m) => m.id === aiSettings.model)?.label ??
-                          "Custom OpenRouter Model ID"}
-                      </SelectValue>
-                    </SelectTrigger>
-                    <SelectContent align="start">
-                      {OPENROUTER_AUDIO_MODELS.map((m) => (
-                        <SelectItem key={m.id} value={m.id} className="text-xs">
-                          {m.label}
-                        </SelectItem>
-                      ))}
-                      <SelectItem value={CUSTOM_MODEL_VALUE} className="text-xs">
-                        Custom Model ID…
-                      </SelectItem>
-                    </SelectContent>
-                  </Select>
-                </div>
-                {!isPresetModel && (
-                  <Input
-                    className="h-7 bg-background/80 font-mono text-xs"
-                    placeholder="e.g. google/gemini-3.6-flash"
-                    value={aiSettings.model}
-                    onChange={(e) =>
-                      setAiSettings((prev) =>
-                        prev ? { ...prev, model: e.target.value } : prev
-                      )
-                    }
-                  />
-                )}
-              </div>
+    const [devices, setDevices] = useState<AudioDeviceInfo[]>([]);
+    const [routing, setRouting] = useState<AudioRoutingConfig | null>(null);
+    const [selectedLearnIdx, setSelectedLearnIdx] = useState(0);
+    const [showF1Reference, setShowF1Reference] = useState(false);
 
-              <div className="flex items-center justify-between gap-3 rounded-lg border border-border/70 bg-background/50 px-3 py-2">
-                <div className="flex flex-col">
-                  <span className="text-xs font-medium text-foreground">
-                    Use AI on Track Ingest
-                  </span>
-                  <span className="text-[11px] text-muted-foreground">
-                    Automatically curate samples via OpenRouter when adding tracks
-                  </span>
-                </div>
-                <RockerSwitch
-                  aria-label="Enable OpenRouter AI Sample Selection"
-                  orientation="horizontal"
-                  size="sm"
-                  offLabel="OFF"
-                  onLabel="ON"
-                  checked={aiSettings.enabled}
-                  onCheckedChange={(checked) =>
-                    void saveAiSettings({ ...aiSettings, enabled: checked }, true)
-                  }
-                />
-              </div>
+    const [aiSettings, setAiSettings] = useState<AiSelectorSettingsDto | null>(null);
+    const [savedAiSettings, setSavedAiSettings] = useState<AiSelectorSettingsDto | null>(null);
+    const [showApiKey, setShowApiKey] = useState(false);
+    const [savingAi, setSavingAi] = useState(false);
+    const [testingAi, setTestingAi] = useState(false);
+    const [aiTestResult, setAiTestResult] = useState<OpenRouterTestResultDto | null>(null);
 
-              <div className="flex items-center justify-between gap-3 rounded-lg border border-border/70 bg-background/50 px-3 py-2">
-                <div className="flex flex-col">
-                  <span className="text-xs font-medium text-foreground">
-                    Refine Song Sections
-                  </span>
-                  <span className="text-[11px] text-muted-foreground">
-                    Update intro / verse / break / chorus / drop markers from AI
-                  </span>
-                </div>
-                <RockerSwitch
-                  aria-label="Refine Song Sections with AI"
-                  orientation="horizontal"
-                  size="sm"
-                  offLabel="OFF"
-                  onLabel="ON"
-                  checked={aiSettings.update_sections}
-                  onCheckedChange={(checked) =>
-                    void saveAiSettings({ ...aiSettings, update_sections: checked }, true)
-                  }
-                />
-              </div>
-            </div>
-          )}
+    const [stemSettings, setStemSettings] = useState<StemSeparatorSettingsDto | null>(null);
+    const [savedStemSettings, setSavedStemSettings] = useState<StemSeparatorSettingsDto | null>(
+      null
+    );
+    const [showLalalKey, setShowLalalKey] = useState(false);
+    const [showMusicAiKey, setShowMusicAiKey] = useState(false);
+    const [savingStems, setSavingStems] = useState(false);
+    const [testingLalal, setTestingLalal] = useState(false);
+    const [lalalTestResult, setLalalTestResult] = useState<LalalAiTestResultDto | null>(null);
+    const [testingMusicAi, setTestingMusicAi] = useState(false);
+    const [musicAiTestResult, setMusicAiTestResult] = useState<MusicAiTestResultDto | null>(null);
 
-          {aiTestResult && (
-            <div
-              className={cn(
-                "flex items-center gap-2 rounded-lg border px-3 py-2 text-xs",
-                aiTestResult.ok
-                  ? "border-emerald-500/50 bg-emerald-500/10 text-emerald-200"
-                  : "border-destructive/60 bg-destructive/10 text-red-200"
-              )}
-            >
-              {aiTestResult.ok ? (
-                <CheckCircle2 className="size-4 shrink-0 text-emerald-400" />
-              ) : (
-                <XCircle className="size-4 shrink-0 text-destructive" />
-              )}
-              <span>{aiTestResult.message}</span>
-            </div>
-          )}
-        </CardContent>
-      </Card>
+    const loadSettings = async () => {
+      try {
+        const [devs, r, ai, st] = await Promise.all([
+          api.listAudioDevices(),
+          api.getAudioRouting(),
+          api.getAiSelectorSettings(),
+          api.getStemSeparatorSettings(),
+        ]);
+        setDevices(devs);
+        setRouting(r);
+        setAiSettings(ai);
+        setSavedAiSettings(ai);
+        setStemSettings(st);
+        setSavedStemSettings(st);
+      } catch (e) {
+        console.error(e);
+      }
+    };
 
-      {/* 1. CoreAudio Multi-Channel Audio Routing */}
-      <Card size="sm" className="border border-border">
-        <CardHeader className="border-b border-border pb-2.5">
-          <CardTitle className="flex items-center gap-2 text-xs font-bold tracking-wider uppercase">
-            <AudioWaveform className="size-4 text-sky-400" />
-            CoreAudio Multi-Channel Routing
-          </CardTitle>
-          <CardAction>
-            <Button size="xs" variant="outline" onClick={loadAudio} className="gap-1">
-              <RefreshCw className="size-3" />
-              Refresh
-            </Button>
-          </CardAction>
-        </CardHeader>
+    useEffect(() => {
+      loadSettings();
+    }, []);
 
-        <CardContent className="flex flex-col gap-3">
-          <div className="audio-screen flex items-center justify-between rounded-lg border border-border/70 px-3 py-2">
-            <div className="flex items-center gap-2">
-              <Led
-                label="CoreAudio stream"
-                on={audioRunning}
-                className={audioRunning ? "text-emerald-400" : "text-amber-400"}
-              />
-              <span className="text-xs text-muted-foreground">Active Stream</span>
-            </div>
-            <span
-              className={cn(
-                "font-mono text-xs font-bold",
-                audioRunning ? "text-emerald-400" : "text-amber-400"
-              )}
-            >
-              {audioRunning ? activeDevice ?? "Running" : "Standby"}
+    const saveAiSettings = async (next: AiSelectorSettingsDto, quiet = false) => {
+      setAiSettings(next);
+      setSavingAi(true);
+      try {
+        const saved = await api.setAiSelectorSettings({
+          enabled: next.enabled,
+          api_key: next.api_key,
+          model: next.model,
+          update_sections: next.update_sections,
+        });
+        setAiSettings(saved);
+        setSavedAiSettings(saved);
+        if (!quiet) {
+          onNotify(`Saved AI sample selection settings (${saved.model})`);
+        }
+      } catch (e) {
+        onNotify(`Failed to save AI settings: ${String(e)}`);
+      } finally {
+        setSavingAi(false);
+      }
+    };
+
+    const handleTestOpenRouter = async () => {
+      if (!aiSettings) return;
+      setTestingAi(true);
+      setAiTestResult(null);
+      try {
+        const res = await api.testOpenrouterConnection(aiSettings.api_key, aiSettings.model);
+        setAiTestResult(res);
+        onNotify(res.message);
+      } catch (e) {
+        const msg = String(e);
+        setAiTestResult({
+          ok: false,
+          model: aiSettings.model,
+          supports_audio: false,
+          key_label: null,
+          message: msg,
+        });
+        onNotify(`OpenRouter test failed: ${msg}`);
+      } finally {
+        setTestingAi(false);
+      }
+    };
+
+    const saveStemSettings = async (next: StemSeparatorSettingsDto, quiet = false) => {
+      setStemSettings(next);
+      setSavingStems(true);
+      try {
+        const saved = await api.setStemSeparatorSettings({
+          backend: next.backend,
+          lalalai_api_key: next.lalalai_api_key,
+          lalalai_splitter: next.lalalai_splitter,
+          lalalai_extraction_level: next.lalalai_extraction_level,
+          lalalai_dereverb: next.lalalai_dereverb,
+          musicai_api_key: next.musicai_api_key,
+          musicai_workflow: next.musicai_workflow,
+        });
+        setStemSettings(saved);
+        setSavedStemSettings(saved);
+        if (!quiet) {
+          onNotify(
+            saved.backend === "lalalai"
+              ? `Saved LALAL.AI settings (${saved.lalalai_splitter})`
+              : saved.backend === "musicai"
+                ? `Saved Music.ai settings${saved.musicai_workflow ? ` (${saved.musicai_workflow})` : ""}`
+                : "Switched stem separation to Local Apple Silicon"
+          );
+        }
+      } catch (e) {
+        onNotify(`Failed to save stem separation settings: ${String(e)}`);
+      } finally {
+        setSavingStems(false);
+      }
+    };
+
+    const handleTestLalalAi = async () => {
+      if (!stemSettings) return;
+      setTestingLalal(true);
+      setLalalTestResult(null);
+      try {
+        const res = await api.testLalalAiConnection(stemSettings.lalalai_api_key);
+        setLalalTestResult(res);
+        onNotify(res.message);
+      } catch (e) {
+        const msg = String(e);
+        setLalalTestResult({
+          ok: false,
+          minutes_left: null,
+          estimated_tracks_3min: null,
+          message: msg,
+        });
+        onNotify(`LALAL.AI test failed: ${msg}`);
+      } finally {
+        setTestingLalal(false);
+      }
+    };
+
+    const handleTestMusicAi = async () => {
+      if (!stemSettings) return;
+      setTestingMusicAi(true);
+      setMusicAiTestResult(null);
+      try {
+        const res = await api.testMusicAiConnection(
+          stemSettings.musicai_api_key,
+          stemSettings.musicai_workflow
+        );
+        setMusicAiTestResult(res);
+        onNotify(res.message);
+      } catch (e) {
+        const msg = String(e);
+        setMusicAiTestResult({
+          ok: false,
+          application_name: null,
+          workflow: stemSettings.musicai_workflow,
+          workflow_found: false,
+          available_workflows: [],
+          message: msg,
+        });
+        onNotify(`Music.ai test failed: ${msg}`);
+      } finally {
+        setTestingMusicAi(false);
+      }
+    };
+
+    const applyRouting = async (next: AudioRoutingConfig) => {
+      setRouting(next);
+      try {
+        await api.setAudioRouting(next);
+        onNotify("Updated CoreAudio routing");
+      } catch (e) {
+        onNotify(`Audio routing error: ${String(e)}`);
+      }
+    };
+
+    const isPresetModel = aiSettings
+      ? OPENROUTER_AUDIO_MODELS.some((m) => m.id === aiSettings.model)
+      : true;
+    const aiConfigured = Boolean(
+      aiSettings && (aiSettings.api_key.trim().length > 0 || aiSettings.env_key_present)
+    );
+    const lalalConfigured = Boolean(
+      stemSettings &&
+        (stemSettings.lalalai_api_key.trim().length > 0 || stemSettings.env_key_present)
+    );
+    const musicAiConfigured = Boolean(
+      stemSettings &&
+        (stemSettings.musicai_api_key.trim().length > 0 || stemSettings.musicai_env_key_present)
+    );
+    const lalalUsesCascade =
+      stemSettings?.lalalai_splitter === "andromeda" || stemSettings?.lalalai_splitter === "auto";
+
+    const stemDirty = useMemo(() => {
+      if (!stemSettings || !savedStemSettings) return false;
+      return (
+        stemSettings.lalalai_api_key !== savedStemSettings.lalalai_api_key ||
+        stemSettings.musicai_api_key !== savedStemSettings.musicai_api_key ||
+        stemSettings.musicai_workflow !== savedStemSettings.musicai_workflow
+      );
+    }, [stemSettings, savedStemSettings]);
+
+    const aiDirty = useMemo(() => {
+      if (!aiSettings || !savedAiSettings) return false;
+      return (
+        aiSettings.api_key !== savedAiSettings.api_key ||
+        aiSettings.model !== savedAiSettings.model
+      );
+    }, [aiSettings, savedAiSettings]);
+
+    const selectedDevice =
+      devices.find((d) => d.name === routing?.device_name) ?? devices.find((d) => d.is_default);
+    const deviceChannels = selectedDevice?.channels ?? 4;
+    const maxPairs = Math.max(2, Math.floor(deviceChannels / 2));
+    const pairOptions = Array.from(
+      { length: maxPairs },
+      (_, i) => [i * 2, i * 2 + 1] as [number, number]
+    );
+
+    const f1Count = hardware?.f1_units.length ?? 0;
+    const midiConnected = Boolean(hardware?.connected_midi_port);
+    const midiBindings = hardware?.midi_bindings ?? [];
+
+    const navItems: {
+      id: SettingsSection;
+      label: string;
+      status: string;
+      dot: "ok" | "warn" | "muted";
+      icon: React.ComponentType<{ className?: string }>;
+    }[] = [
+      {
+        id: "audio",
+        label: "Audio Output",
+        status: audioRunning ? activeDevice ?? "Running" : "Standby",
+        dot: audioRunning ? "ok" : "warn",
+        icon: AudioWaveform,
+      },
+      {
+        id: "stems",
+        label: "Stem Separation",
+        status:
+          stemSettings?.backend === "lalalai"
+            ? lalalConfigured
+              ? "LALAL.AI"
+              : "LALAL.AI · Needs key"
+            : stemSettings?.backend === "musicai"
+              ? musicAiConfigured
+                ? "Music.ai"
+                : "Music.ai · Needs key"
+              : "Local (Apple Silicon)",
+        dot:
+          stemSettings?.backend === "lalalai"
+            ? lalalConfigured
+              ? "ok"
+              : "warn"
+            : stemSettings?.backend === "musicai"
+              ? musicAiConfigured
+                ? "ok"
+                : "warn"
+              : "ok",
+        icon: Layers,
+      },
+      {
+        id: "ai",
+        label: "AI Curation",
+        status: aiSettings?.enabled
+          ? aiConfigured
+            ? "Active"
+            : "Needs API key"
+          : "Off (DSP fallback)",
+        dot: aiSettings?.enabled ? (aiConfigured ? "ok" : "warn") : "muted",
+        icon: Sparkles,
+      },
+      {
+        id: "controllers",
+        label: "Controllers & MIDI",
+        status:
+          f1Count > 0 || midiConnected
+            ? [f1Count > 0 ? `${f1Count}× F1` : null, midiConnected ? "MIDI" : null]
+                .filter(Boolean)
+                .join(" · ")
+            : "None connected",
+        dot: f1Count > 0 || midiConnected ? "ok" : "muted",
+        icon: Gamepad2,
+      },
+    ];
+
+    const currentLatencyMs = routing
+      ? (((routing.buffer_size ?? 256) / (routing.sample_rate || 44100)) * 1000).toFixed(1)
+      : "5.8";
+
+    return (
+      <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-hidden md:flex-row">
+        {/* Left Navigation Sidebar */}
+        <aside className="flex shrink-0 flex-col gap-1.5 rounded-xl border border-border bg-card/80 p-2 md:w-60">
+          <div className="hidden items-center justify-between px-2.5 pt-1 pb-1.5 md:flex">
+            <span className="text-[11px] font-semibold tracking-wider text-muted-foreground uppercase">
+              Settings
             </span>
           </div>
 
-          {routing && (
-            <div className="flex flex-col divide-y divide-border/60">
-              <div className="flex items-center justify-between gap-3 py-2.5">
-                <span className="text-xs text-foreground">Audio Interface (CoreAudio)</span>
-                <Select
-                  value={routing.device_name ?? DEFAULT_DEVICE_VALUE}
-                  onValueChange={(val) => {
-                    if (!val) return;
-                    applyRouting({
-                      ...routing,
-                      device_name: val === DEFAULT_DEVICE_VALUE ? null : val,
-                    });
-                  }}
+          <nav
+            aria-label="Settings sections"
+            className="flex gap-1 overflow-x-auto md:flex-col md:overflow-x-visible"
+          >
+            {navItems.map((item) => {
+              const Icon = item.icon;
+              const isActive = activeSection === item.id;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => setActiveSection(item.id)}
+                  className={cn(
+                    "group flex shrink-0 items-center gap-2.5 rounded-lg border px-2.5 py-2 text-left transition-colors md:w-full",
+                    isActive
+                      ? "border-primary/40 bg-primary/10 text-foreground"
+                      : "border-transparent text-muted-foreground hover:bg-muted/50 hover:text-foreground"
+                  )}
                 >
-                  <SelectTrigger size="sm" className="h-7 min-w-[210px] bg-background/80 text-xs">
-                    <SelectValue>
-                      {routing.device_name ?? "System Default Output"}
-                    </SelectValue>
-                  </SelectTrigger>
-                  <SelectContent align="end">
-                    <SelectItem value={DEFAULT_DEVICE_VALUE} className="text-xs">
-                      System Default Output
-                    </SelectItem>
-                    {devices.map((d) => (
-                      <SelectItem key={d.name} value={d.name} className="text-xs">
-                        {d.name} ({d.channels} ch · {d.default_sample_rate} Hz)
-                      </SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
-              </div>
-
-              <div className="flex items-center justify-between gap-3 py-2.5">
-                <span className="text-xs text-foreground">Master Bus Output</span>
-                <Select
-                  value={`${routing.master_channels[0]}-${routing.master_channels[1]}`}
-                  onValueChange={(val) => {
-                    if (!val) return;
-                    const [a, b] = val.split("-").map(Number);
-                    applyRouting({ ...routing, master_channels: [a, b] });
-                  }}
-                >
-                  <SelectTrigger size="sm" className="h-7 min-w-[160px] bg-background/80 text-xs">
-                    <SelectValue>
-                      Ch {routing.master_channels[0] + 1}–{routing.master_channels[1] + 1} (Main Out)
-                    </SelectValue>
-                  </SelectTrigger>
-                  <SelectContent align="end">
-                    {pairOptions.map(([a, b]) => (
-                      <SelectItem key={`${a}-${b}`} value={`${a}-${b}`} className="text-xs">
-                        Ch {a + 1}–{b + 1} (Main Out)
-                      </SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
-              </div>
-
-              <div className="flex items-center justify-between gap-3 py-2.5">
-                <span className="text-xs text-foreground">Headphone Cue Bus Output</span>
-                <Select
-                  value={`${routing.cue_channels[0]}-${routing.cue_channels[1]}`}
-                  onValueChange={(val) => {
-                    if (!val) return;
-                    const [a, b] = val.split("-").map(Number);
-                    applyRouting({ ...routing, cue_channels: [a, b] });
-                  }}
-                >
-                  <SelectTrigger size="sm" className="h-7 min-w-[160px] bg-background/80 text-xs">
-                    <SelectValue>
-                      Ch {routing.cue_channels[0] + 1}–{routing.cue_channels[1] + 1} (Cue Out)
-                    </SelectValue>
-                  </SelectTrigger>
-                  <SelectContent align="end">
-                    {pairOptions.map(([a, b]) => (
-                      <SelectItem key={`${a}-${b}`} value={`${a}-${b}`} className="text-xs">
-                        Ch {a + 1}–{b + 1} (Cue Out)
-                      </SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
-              </div>
-
-              <div className="flex items-center justify-between gap-3 py-2.5">
-                <div className="flex items-center gap-1.5 text-xs text-foreground">
-                  <Headphones className="size-3.5 text-muted-foreground" />
-                  <span>Headphone Cue / Master Mix</span>
-                  <ValueDisplay
-                    kind="percent"
-                    size="sm"
-                    value={routing.cue_mix}
-                    className="ml-1 text-xs text-primary"
+                  <Icon
+                    className={cn(
+                      "size-4 shrink-0 transition-colors",
+                      isActive ? "text-primary" : "text-muted-foreground group-hover:text-foreground"
+                    )}
                   />
-                </div>
-                <div className="w-40">
-                  <Fader
-                    aria-label="Headphone Cue / Master Mix"
-                    orientation="horizontal"
-                    size="sm"
-                    min={0}
-                    max={1}
-                    step={0.02}
-                    defaultValue={0.25}
-                    value={routing.cue_mix}
-                    valueLabel="auto"
-                    formatValue={(v) => `${Math.round(v * 100)}% Master`}
-                    onValueChange={(v) => applyRouting({ ...routing, cue_mix: v })}
-                  />
-                </div>
-              </div>
+                  <div className="flex min-w-0 flex-1 flex-col">
+                    <span className="truncate text-xs font-medium">{item.label}</span>
+                    <span className="hidden items-center gap-1.5 truncate text-[11px] text-muted-foreground md:flex">
+                      <span
+                        className={cn(
+                          "size-1.5 shrink-0 rounded-full",
+                          item.dot === "ok" && "bg-emerald-400",
+                          item.dot === "warn" && "bg-amber-400",
+                          item.dot === "muted" && "bg-muted-foreground/45"
+                        )}
+                      />
+                      <span className="truncate">{item.status}</span>
+                    </span>
+                  </div>
+                </button>
+              );
+            })}
+          </nav>
+        </aside>
 
-              <div className="flex items-center justify-between gap-3 py-2.5">
-                <div className="flex flex-col">
-                  <span className="text-xs text-foreground">Split Cue</span>
-                  <span className="text-[11px] text-muted-foreground">
-                    Cue Mono L / Master Mono R
-                  </span>
+        {/* Main Content Area */}
+        <div className="min-h-0 flex-1 overflow-y-auto pr-0.5">
+          <div className="mx-auto flex w-full max-w-3xl flex-col gap-4 pb-6">
+            {/* ===================== 1. AUDIO OUTPUT ===================== */}
+            {activeSection === "audio" && (
+              <>
+                <div className="flex flex-wrap items-start justify-between gap-3 px-0.5 pt-1">
+                  <div>
+                    <h2 className="text-base font-semibold tracking-tight text-foreground">
+                      Audio Output &amp; Routing
+                    </h2>
+                    <p className="mt-0.5 text-xs text-muted-foreground">
+                      Select your CoreAudio interface, map master and headphone channels, and tune
+                      buffer latency.
+                    </p>
+                  </div>
+                  <Button size="sm" variant="outline" onClick={loadSettings} className="gap-1.5">
+                    <RefreshCw className="size-3.5" />
+                    Refresh Devices
+                  </Button>
                 </div>
-                <div className="flex items-center gap-2">
-                  <span className="font-mono text-[11px] text-muted-foreground">
-                    {routing.split_cue ? "SPLIT" : "STEREO"}
-                  </span>
-                  <RockerSwitch
-                    aria-label="Split Cue"
-                    orientation="horizontal"
-                    size="sm"
-                    offLabel="ST"
-                    onLabel="SP"
-                    checked={routing.split_cue}
-                    onCheckedChange={(checked) => applyRouting({ ...routing, split_cue: checked })}
-                  />
+
+                {/* Live Audio Engine Status */}
+                <div className="audio-screen flex flex-wrap items-center justify-between gap-3 rounded-xl border border-border/80 px-4 py-3">
+                  <div className="flex items-center gap-2.5">
+                    <Led
+                      label="CoreAudio stream"
+                      on={audioRunning}
+                      className={audioRunning ? "text-emerald-400" : "text-amber-400"}
+                    />
+                    <div className="flex flex-col">
+                      <span className="text-xs font-semibold text-foreground">
+                        {audioRunning ? activeDevice ?? "Audio Engine Running" : "Audio Standby"}
+                      </span>
+                      <span className="text-[11px] text-muted-foreground">
+                        {audioRunning ? "CoreAudio stream active" : "Waiting for audio output"}
+                      </span>
+                    </div>
+                  </div>
+                  {routing && (
+                    <div className="flex items-center gap-2 font-mono text-[11px] text-muted-foreground">
+                      <Badge variant="outline" className="h-5 font-mono text-[10px]">
+                        {Math.round((routing.sample_rate || 44100) / 100) / 10} kHz
+                      </Badge>
+                      <Badge variant="outline" className="h-5 font-mono text-[10px]">
+                        {routing.buffer_size ?? 256} smp · ~{currentLatencyMs} ms
+                      </Badge>
+                    </div>
+                  )}
                 </div>
-              </div>
 
-              <div className="flex items-center justify-between gap-3 py-2.5">
-                <span className="text-xs text-foreground">CoreAudio Buffer Size</span>
-                <Select
-                  value={String(routing.buffer_size ?? 256)}
-                  onValueChange={(val) => {
-                    if (!val) return;
-                    applyRouting({ ...routing, buffer_size: parseInt(val, 10) });
-                  }}
-                >
-                  <SelectTrigger size="sm" className="h-7 min-w-[180px] bg-background/80 font-mono text-xs">
-                    <SelectValue>
-                      {routing.buffer_size ?? 256} samples (~
-                      {(((routing.buffer_size ?? 256) / (routing.sample_rate || 44100)) * 1000).toFixed(1)}
-                      ms)
-                    </SelectValue>
-                  </SelectTrigger>
-                  <SelectContent align="end">
-                    {[128, 256, 512, 1024].map((bs) => (
-                      <SelectItem key={bs} value={String(bs)} className="font-mono text-xs">
-                        {bs} samples (~{((bs / (routing.sample_rate || 44100)) * 1000).toFixed(1)}ms)
-                      </SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
-              </div>
-            </div>
-          )}
-        </CardContent>
-      </Card>
-
-      {/* 2. Native USB HID: 2× NI Traktor Kontrol F1 */}
-      <Card size="sm" className="border border-border">
-        <CardHeader className="border-b border-border pb-2.5">
-          <CardTitle className="flex items-center gap-2 text-xs font-bold tracking-wider uppercase">
-            <Gamepad2 className="size-4 text-purple-400" />
-            2× NI Traktor Kontrol F1 (Native USB HID)
-          </CardTitle>
-          <CardAction className="flex gap-1.5">
-            <Button
-              size="xs"
-              variant="outline"
-              onClick={async () => {
-                const st = await api.rescanHardware();
-                onHardwareChanged(st);
-                onNotify(`Scanned USB HID: ${st.f1_units.length} Kontrol F1 unit(s) detected`);
-              }}
-              className="gap-1"
-            >
-              <RefreshCw className="size-3" />
-              Rescan USB
-            </Button>
-            <Button
-              size="xs"
-              variant="secondary"
-              disabled={!hardware || hardware.f1_units.length === 0}
-              onClick={async () => {
-                const st = await api.swapF1DeckPairs();
-                onHardwareChanged(st);
-                onNotify("Swapped Kontrol F1 Deck A/C <-> B/D assignment");
-              }}
-            >
-              Swap A/C ↔ B/D
-            </Button>
-          </CardAction>
-        </CardHeader>
-
-        <CardContent className="flex flex-col gap-3">
-          {!hardware || hardware.f1_units.length === 0 ? (
-            <div className="rounded-lg border border-dashed border-border bg-background/60 p-3.5 text-xs leading-relaxed text-muted-foreground">
-              No Native Instruments Traktor Kontrol F1 detected via USB HID (
-              <code className="font-mono text-foreground">0x17CC:0x1120</code>).
-              <br />
-              Plug in 1 or 2 Kontrol F1 units and click{" "}
-              <strong className="text-foreground">Rescan USB</strong> — MashedUp distinguishes them
-              by USB serial number (
-              <code className="font-mono text-foreground">F1 #1 → Deck A/C</code>,{" "}
-              <code className="font-mono text-foreground">F1 #2 → Deck B/D</code>), drives all 16
-              RGB pads (dim = loaded, bright = playing, blinking = queued), and renders active Deck
-              + Bank on the 7-segment display.
-            </div>
-          ) : (
-            <div className="flex flex-col gap-2">
-              {hardware.f1_units.map((u, idx) => {
-                const activeDeck =
-                  u.pair === "AC"
-                    ? u.secondary_active
-                      ? "C"
-                      : "A"
-                    : u.secondary_active
-                      ? "D"
-                      : "B";
-                return (
-                  <div
-                    key={u.serial}
-                    className="flex items-center justify-between gap-3 rounded-lg border border-border bg-background/70 p-2.5"
-                  >
-                    <div className="flex flex-col gap-1">
-                      <div className="flex items-center gap-2">
-                        <Led
-                          size="sm"
-                          label={`Kontrol F1 ${idx + 1} connected`}
-                          on={u.connected}
-                          className="text-emerald-400"
-                        />
-                        <strong className="text-xs text-foreground">
-                          Kontrol F1 #{idx + 1} · Serial {u.serial}
-                        </strong>
-                        <Badge
-                          variant="outline"
-                          className="h-4.5 border-emerald-500/60 bg-emerald-500/15 px-1.5 font-mono text-[10px] text-emerald-200"
+                {routing && (
+                  <>
+                    {/* Interface & Latency */}
+                    <Card className="border border-border">
+                      <CardHeader className="border-b border-border/70 pb-3">
+                        <CardTitle className="text-sm font-semibold">
+                          Interface &amp; Performance
+                        </CardTitle>
+                        <CardDescription className="text-xs">
+                          Choose the hardware output device and CoreAudio buffer size.
+                        </CardDescription>
+                      </CardHeader>
+                      <CardContent className="divide-y divide-border/60">
+                        <SettingRow
+                          label="Audio Interface"
+                          description={
+                            selectedDevice
+                              ? `${selectedDevice.channels} output channels · ${selectedDevice.default_sample_rate} Hz default`
+                              : "CoreAudio output device"
+                          }
                         >
-                          CONNECTED
-                        </Badge>
-                      </div>
-                      <div className="text-xs text-muted-foreground">
-                        Assigned Pair:{" "}
-                        <strong className="text-foreground">
-                          Deck {u.pair === "AC" ? "A / C" : "B / D"}
-                        </strong>{" "}
-                        · Slots {u.bank === 0 ? "1–4" : "5–8"}
-                      </div>
+                          <Select
+                            value={routing.device_name ?? DEFAULT_DEVICE_VALUE}
+                            onValueChange={(val) => {
+                              if (!val) return;
+                              applyRouting({
+                                ...routing,
+                                device_name: val === DEFAULT_DEVICE_VALUE ? null : val,
+                              });
+                            }}
+                          >
+                            <SelectTrigger size="sm" className="h-8 w-full bg-background/80 text-xs">
+                              <SelectValue>
+                                {routing.device_name ?? "System Default Output"}
+                              </SelectValue>
+                            </SelectTrigger>
+                            <SelectContent align="end">
+                              <SelectItem value={DEFAULT_DEVICE_VALUE} className="text-xs">
+                                System Default Output
+                              </SelectItem>
+                              {devices.map((d) => (
+                                <SelectItem key={d.name} value={d.name} className="text-xs">
+                                  {d.name} ({d.channels} ch · {d.default_sample_rate} Hz)
+                                </SelectItem>
+                              ))}
+                            </SelectContent>
+                          </Select>
+                        </SettingRow>
+
+                        <SettingRow
+                          label="Buffer Size"
+                          description="Lower reduces latency; raise if you hear clicks or dropouts."
+                        >
+                          <Select
+                            value={String(routing.buffer_size ?? 256)}
+                            onValueChange={(val) => {
+                              if (!val) return;
+                              applyRouting({ ...routing, buffer_size: parseInt(val, 10) });
+                            }}
+                          >
+                            <SelectTrigger
+                              size="sm"
+                              className="h-8 w-full bg-background/80 font-mono text-xs"
+                            >
+                              <SelectValue>
+                                {routing.buffer_size ?? 256} samples (~{currentLatencyMs} ms)
+                              </SelectValue>
+                            </SelectTrigger>
+                            <SelectContent align="end">
+                              {[128, 256, 512, 1024].map((bs) => (
+                                <SelectItem key={bs} value={String(bs)} className="font-mono text-xs">
+                                  {bs} samples (~
+                                  {((bs / (routing.sample_rate || 44100)) * 1000).toFixed(1)} ms)
+                                </SelectItem>
+                              ))}
+                            </SelectContent>
+                          </Select>
+                        </SettingRow>
+                      </CardContent>
+                    </Card>
+
+                    {/* Output Channels & Headphone Monitoring */}
+                    <Card className="border border-border">
+                      <CardHeader className="border-b border-border/70 pb-3">
+                        <CardTitle className="flex items-center gap-2 text-sm font-semibold">
+                          <Headphones className="size-4 text-sky-400" />
+                          Channels &amp; Headphone Cue
+                        </CardTitle>
+                        <CardDescription className="text-xs">
+                          Route main speakers and pre-fader headphone cue to separate stereo pairs.
+                        </CardDescription>
+                      </CardHeader>
+                      <CardContent className="divide-y divide-border/60">
+                        <SettingRow
+                          label="Master Output"
+                          description="Stereo channel pair sent to your main speakers."
+                        >
+                          <Select
+                            value={`${routing.master_channels[0]}-${routing.master_channels[1]}`}
+                            onValueChange={(val) => {
+                              if (!val) return;
+                              const [a, b] = val.split("-").map(Number);
+                              applyRouting({ ...routing, master_channels: [a, b] });
+                            }}
+                          >
+                            <SelectTrigger size="sm" className="h-8 w-full bg-background/80 text-xs">
+                              <SelectValue>
+                                Channels {routing.master_channels[0] + 1}–
+                                {routing.master_channels[1] + 1}
+                              </SelectValue>
+                            </SelectTrigger>
+                            <SelectContent align="end">
+                              {pairOptions.map(([a, b]) => (
+                                <SelectItem key={`${a}-${b}`} value={`${a}-${b}`} className="text-xs">
+                                  Channels {a + 1}–{b + 1}
+                                </SelectItem>
+                              ))}
+                            </SelectContent>
+                          </Select>
+                        </SettingRow>
+
+                        <SettingRow
+                          label="Headphone Cue Output"
+                          description={
+                            deviceChannels < 4
+                              ? "Use a 4+ channel interface to separate cue from master."
+                              : "Stereo channel pair for pre-listening decks and loops."
+                          }
+                        >
+                          <Select
+                            value={`${routing.cue_channels[0]}-${routing.cue_channels[1]}`}
+                            onValueChange={(val) => {
+                              if (!val) return;
+                              const [a, b] = val.split("-").map(Number);
+                              applyRouting({ ...routing, cue_channels: [a, b] });
+                            }}
+                          >
+                            <SelectTrigger size="sm" className="h-8 w-full bg-background/80 text-xs">
+                              <SelectValue>
+                                Channels {routing.cue_channels[0] + 1}–
+                                {routing.cue_channels[1] + 1}
+                              </SelectValue>
+                            </SelectTrigger>
+                            <SelectContent align="end">
+                              {pairOptions.map(([a, b]) => (
+                                <SelectItem key={`${a}-${b}`} value={`${a}-${b}`} className="text-xs">
+                                  Channels {a + 1}–{b + 1}
+                                </SelectItem>
+                              ))}
+                            </SelectContent>
+                          </Select>
+                        </SettingRow>
+
+                        <SettingRow
+                          label="Cue / Master Blend"
+                          description="Balance between cued stems and the live master mix in headphones."
+                          badge={
+                            <ValueDisplay
+                              kind="percent"
+                              size="sm"
+                              value={routing.cue_mix}
+                              className="text-xs text-primary"
+                            />
+                          }
+                        >
+                          <div className="flex items-center gap-2.5">
+                            <span className="font-mono text-[10px] font-semibold text-muted-foreground">
+                              CUE
+                            </span>
+                            <div className="flex-1">
+                              <Fader
+                                aria-label="Headphone Cue / Master Mix"
+                                orientation="horizontal"
+                                size="sm"
+                                min={0}
+                                max={1}
+                                step={0.02}
+                                defaultValue={0.25}
+                                value={routing.cue_mix}
+                                valueLabel="auto"
+                                formatValue={(v) => `${Math.round(v * 100)}% Master`}
+                                onValueChange={(v) => applyRouting({ ...routing, cue_mix: v })}
+                              />
+                            </div>
+                            <span className="font-mono text-[10px] font-semibold text-muted-foreground">
+                              MST
+                            </span>
+                          </div>
+                        </SettingRow>
+
+                        <SettingRow
+                          label="Split Cue"
+                          description="Monitor Cue in the left ear and Master in the right ear (mono)."
+                        >
+                          <div className="flex items-center justify-end gap-2.5">
+                            <span className="font-mono text-[11px] text-muted-foreground">
+                              {routing.split_cue ? "Split Mono" : "Stereo Blend"}
+                            </span>
+                            <RockerSwitch
+                              aria-label="Split Cue"
+                              orientation="horizontal"
+                              size="sm"
+                              offLabel="ST"
+                              onLabel="SP"
+                              checked={routing.split_cue}
+                              onCheckedChange={(checked) =>
+                                applyRouting({ ...routing, split_cue: checked })
+                              }
+                            />
+                          </div>
+                        </SettingRow>
+                      </CardContent>
+                    </Card>
+                  </>
+                )}
+              </>
+            )}
+
+            {/* ===================== 2. STEM SEPARATION ===================== */}
+            {activeSection === "stems" && (
+              <>
+                <div className="flex flex-wrap items-start justify-between gap-3 px-0.5 pt-1">
+                  <div>
+                    <h2 className="text-base font-semibold tracking-tight text-foreground">
+                      Stem Separation
+                    </h2>
+                    <p className="mt-0.5 text-xs text-muted-foreground">
+                      Choose how tracks are split into Drums, Bass, Melody, and Vocals. Re-separate
+                      any track from Library or Prep Editor to compare.
+                    </p>
+                  </div>
+                </div>
+
+                {stemSettings && (
+                  <>
+                    {/* Provider Selection Cards */}
+                    <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
+                      {STEM_PROVIDERS.map((p) => {
+                        const Icon = p.icon;
+                        const selected = stemSettings.backend === p.id;
+                        return (
+                          <button
+                            key={p.id}
+                            type="button"
+                            onClick={() => {
+                              if (selected) return;
+                              void saveStemSettings({ ...stemSettings, backend: p.id });
+                            }}
+                            className={cn(
+                              "relative flex flex-col gap-2 rounded-xl border p-3.5 text-left transition-all",
+                              selected
+                                ? "border-primary bg-primary/8 ring-1 ring-primary/30"
+                                : "border-border bg-card hover:border-border/80 hover:bg-muted/30"
+                            )}
+                          >
+                            <div className="flex items-center justify-between gap-2">
+                              <Icon className={cn("size-4 shrink-0", p.accent)} />
+                              {selected && (
+                                <span className="inline-flex size-4 items-center justify-center rounded-full bg-primary text-primary-foreground">
+                                  <Check className="size-2.5 stroke-[3]" />
+                                </span>
+                              )}
+                            </div>
+                            <div className="flex flex-col gap-0.5">
+                              <span className="text-xs font-semibold text-foreground">
+                                {p.title}
+                              </span>
+                              <span className="font-mono text-[10px] text-muted-foreground">
+                                {p.cost}
+                              </span>
+                            </div>
+                            <p className="text-[11px] leading-relaxed text-muted-foreground">
+                              {p.summary}
+                            </p>
+                          </button>
+                        );
+                      })}
                     </div>
 
-                    <Lcd
-                      size="sm"
-                      label="7-SEG"
-                      className="audio-screen border border-border/70 bg-transparent text-primary"
-                    >
-                      {activeDeck}.{u.bank + 1}
-                    </Lcd>
+                    {/* Active Provider Details — only shows the selected provider */}
+                    {stemSettings.backend === "local" && (
+                      <Card className="border border-border">
+                        <CardHeader className="border-b border-border/70 pb-3">
+                          <CardTitle className="flex items-center gap-2 text-sm font-semibold">
+                            <Cpu className="size-4 text-emerald-400" />
+                            Local Apple Silicon Pipeline
+                          </CardTitle>
+                          <CardAction>
+                            <Badge
+                              variant="outline"
+                              className="border-emerald-500/50 bg-emerald-500/10 font-mono text-[10px] text-emerald-300"
+                            >
+                              READY · OFFLINE
+                            </Badge>
+                          </CardAction>
+                          <CardDescription className="text-xs">
+                            No API keys or internet connection required.
+                          </CardDescription>
+                        </CardHeader>
+                        <CardContent>
+                          <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
+                            <div className="rounded-lg border border-border/70 bg-background/50 p-3">
+                              <div className="text-[11px] font-medium text-muted-foreground">
+                                Stage 1
+                              </div>
+                              <div className="mt-0.5 text-xs font-semibold text-foreground">
+                                Mel-Band RoFormer
+                              </div>
+                              <div className="mt-1 text-[11px] text-muted-foreground">
+                                High-precision vocal &amp; instrumental isolation
+                              </div>
+                            </div>
+                            <div className="rounded-lg border border-border/70 bg-background/50 p-3">
+                              <div className="text-[11px] font-medium text-muted-foreground">
+                                Stage 2
+                              </div>
+                              <div className="mt-0.5 text-xs font-semibold text-foreground">
+                                BS-RoFormer-SW
+                              </div>
+                              <div className="mt-1 text-[11px] text-muted-foreground">
+                                Splits instrumental into Drums, Bass &amp; Melody
+                              </div>
+                            </div>
+                            <div className="rounded-lg border border-border/70 bg-background/50 p-3">
+                              <div className="text-[11px] font-medium text-muted-foreground">
+                                Post-Processing
+                              </div>
+                              <div className="mt-0.5 text-xs font-semibold text-foreground">
+                                Apollo Restoration
+                              </div>
+                              <div className="mt-1 text-[11px] text-muted-foreground">
+                                Restores high-frequency clarity on separated stems
+                              </div>
+                            </div>
+                          </div>
+                        </CardContent>
+                      </Card>
+                    )}
+
+                    {stemSettings.backend === "lalalai" && (
+                      <Card className="border border-border">
+                        <CardHeader className="border-b border-border/70 pb-3">
+                          <CardTitle className="flex flex-wrap items-center gap-2 text-sm font-semibold">
+                            <Cloud className="size-4 text-cyan-400" />
+                            LALAL.AI Configuration
+                            {lalalTestResult?.ok && lalalTestResult.minutes_left !== null && (
+                              <Badge
+                                variant="outline"
+                                className="border-emerald-500/50 bg-emerald-500/10 font-mono text-[10px] text-emerald-300"
+                              >
+                                {lalalTestResult.minutes_left.toFixed(1)} min left
+                              </Badge>
+                            )}
+                            {!lalalConfigured && (
+                              <Badge
+                                variant="outline"
+                                className="border-amber-500/50 bg-amber-500/10 font-mono text-[10px] text-amber-200"
+                              >
+                                Needs key
+                              </Badge>
+                            )}
+                          </CardTitle>
+                          <CardDescription className="text-xs">
+                            Uses LALAL.AI API v1 (3× track duration balance for 4-stem cascade).
+                          </CardDescription>
+                          <CardAction className="flex items-center gap-1.5">
+                            <Button
+                              size="sm"
+                              variant="outline"
+                              disabled={testingLalal}
+                              onClick={handleTestLalalAi}
+                              className="gap-1.5"
+                            >
+                              {testingLalal ? (
+                                <Loader2 className="size-3.5 animate-spin" />
+                              ) : (
+                                <Cloud className="size-3.5 text-cyan-400" />
+                              )}
+                              {testingLalal ? "Checking…" : "Test Key"}
+                            </Button>
+                            <Button
+                              size="sm"
+                              variant={stemDirty ? "default" : "secondary"}
+                              disabled={savingStems || !stemDirty}
+                              onClick={() => saveStemSettings(stemSettings)}
+                              className="gap-1.5"
+                            >
+                              {savingStems ? (
+                                <Loader2 className="size-3.5 animate-spin" />
+                              ) : (
+                                <Save className="size-3.5" />
+                              )}
+                              {stemDirty ? "Save Key" : "Saved"}
+                            </Button>
+                          </CardAction>
+                        </CardHeader>
+
+                        <CardContent className="flex flex-col gap-3">
+                          <div className="divide-y divide-border/60">
+                            <SettingRow
+                              label="License Key"
+                              description="Find your API key in your account at lalal.ai/profile."
+                              badge={
+                                stemSettings.env_key_present && !stemSettings.lalalai_api_key ? (
+                                  <Badge
+                                    variant="outline"
+                                    className="h-4.5 border-sky-500/50 bg-sky-500/10 px-1.5 font-mono text-[10px] text-sky-300"
+                                  >
+                                    LALALAI_API_KEY env
+                                  </Badge>
+                                ) : undefined
+                              }
+                            >
+                              <div className="flex gap-1.5">
+                                <Input
+                                  type={showLalalKey ? "text" : "password"}
+                                  className="h-8 bg-background/80 font-mono text-xs"
+                                  placeholder="Paste LALAL.AI license key…"
+                                  value={stemSettings.lalalai_api_key}
+                                  onChange={(e) =>
+                                    setStemSettings((prev) =>
+                                      prev ? { ...prev, lalalai_api_key: e.target.value } : prev
+                                    )
+                                  }
+                                  onKeyDown={(e) => {
+                                    if (e.key === "Enter" && stemDirty) {
+                                      void saveStemSettings(stemSettings);
+                                    }
+                                  }}
+                                />
+                                <Button
+                                  size="icon-sm"
+                                  variant="outline"
+                                  className="h-8 w-8 shrink-0"
+                                  onClick={() => setShowLalalKey((v) => !v)}
+                                  aria-label={
+                                    showLalalKey ? "Hide LALAL.AI key" : "Show LALAL.AI key"
+                                  }
+                                >
+                                  {showLalalKey ? (
+                                    <EyeOff className="size-3.5" />
+                                  ) : (
+                                    <Eye className="size-3.5" />
+                                  )}
+                                </Button>
+                              </div>
+                            </SettingRow>
+
+                            <SettingRow
+                              label="Splitter Model"
+                              description="Andromeda gives the cleanest vocals via 3-pass cascade."
+                            >
+                              <Select
+                                value={
+                                  stemSettings.lalalai_splitter === "auto"
+                                    ? "andromeda"
+                                    : stemSettings.lalalai_splitter
+                                }
+                                onValueChange={(val) => {
+                                  if (!val) return;
+                                  void saveStemSettings(
+                                    { ...stemSettings, lalalai_splitter: val as LalalAiSplitter },
+                                    true
+                                  );
+                                }}
+                              >
+                                <SelectTrigger size="sm" className="h-8 w-full bg-background/80 text-xs">
+                                  <SelectValue>
+                                    {LALALAI_SPLITTERS.find(
+                                      (s) =>
+                                        s.id ===
+                                        (stemSettings.lalalai_splitter === "auto"
+                                          ? "andromeda"
+                                          : stemSettings.lalalai_splitter)
+                                    )?.label ?? stemSettings.lalalai_splitter}
+                                  </SelectValue>
+                                </SelectTrigger>
+                                <SelectContent align="end">
+                                  {LALALAI_SPLITTERS.map((s) => (
+                                    <SelectItem key={s.id} value={s.id} className="text-xs">
+                                      <span className="font-medium">{s.label}</span>
+                                      <span className="text-muted-foreground">· {s.detail}</span>
+                                    </SelectItem>
+                                  ))}
+                                </SelectContent>
+                              </Select>
+                            </SettingRow>
+
+                            {lalalUsesCascade ? (
+                              <SettingRow
+                                label="Vocal De-Reverb"
+                                description="Remove room echo from isolated vocals during pass 1."
+                              >
+                                <div className="flex justify-end">
+                                  <RockerSwitch
+                                    aria-label="Enable LALAL.AI Vocal De-Reverb"
+                                    orientation="horizontal"
+                                    size="sm"
+                                    offLabel="OFF"
+                                    onLabel="ON"
+                                    checked={stemSettings.lalalai_dereverb}
+                                    onCheckedChange={(checked) =>
+                                      void saveStemSettings(
+                                        { ...stemSettings, lalalai_dereverb: checked },
+                                        true
+                                      )
+                                    }
+                                  />
+                                </div>
+                              </SettingRow>
+                            ) : (
+                              <SettingRow
+                                label="Extraction Level"
+                                description="Trade off richer harmonic detail vs. minimal cross-bleed."
+                              >
+                                <Select
+                                  value={stemSettings.lalalai_extraction_level}
+                                  onValueChange={(val) => {
+                                    if (!val) return;
+                                    void saveStemSettings(
+                                      {
+                                        ...stemSettings,
+                                        lalalai_extraction_level: val as LalalAiExtractionLevel,
+                                      },
+                                      true
+                                    );
+                                  }}
+                                >
+                                  <SelectTrigger
+                                    size="sm"
+                                    className="h-8 w-full bg-background/80 text-xs"
+                                  >
+                                    <SelectValue>
+                                      {LALALAI_EXTRACTION_LEVELS.find(
+                                        (x) => x.id === stemSettings.lalalai_extraction_level
+                                      )?.label ?? stemSettings.lalalai_extraction_level}
+                                    </SelectValue>
+                                  </SelectTrigger>
+                                  <SelectContent align="end">
+                                    {LALALAI_EXTRACTION_LEVELS.map((x) => (
+                                      <SelectItem key={x.id} value={x.id} className="text-xs">
+                                        {x.label}
+                                      </SelectItem>
+                                    ))}
+                                  </SelectContent>
+                                </Select>
+                              </SettingRow>
+                            )}
+                          </div>
+
+                          {lalalTestResult && (
+                            <TestResultBanner
+                              ok={lalalTestResult.ok}
+                              message={lalalTestResult.message}
+                            />
+                          )}
+                        </CardContent>
+                      </Card>
+                    )}
+
+                    {stemSettings.backend === "musicai" && (
+                      <Card className="border border-border">
+                        <CardHeader className="border-b border-border/70 pb-3">
+                          <CardTitle className="flex flex-wrap items-center gap-2 text-sm font-semibold">
+                            <Cloud className="size-4 text-violet-400" />
+                            Music.ai Configuration
+                            {musicAiTestResult?.ok && musicAiTestResult.application_name && (
+                              <Badge
+                                variant="outline"
+                                className="border-violet-500/50 bg-violet-500/10 font-mono text-[10px] text-violet-200"
+                              >
+                                {musicAiTestResult.application_name}
+                              </Badge>
+                            )}
+                            {!musicAiConfigured && (
+                              <Badge
+                                variant="outline"
+                                className="border-amber-500/50 bg-amber-500/10 font-mono text-[10px] text-amber-200"
+                              >
+                                Needs key
+                              </Badge>
+                            )}
+                          </CardTitle>
+                          <CardDescription className="text-xs">
+                            Connect your studio.music.ai account and select a 4-stem or 6-stem
+                            workflow.
+                          </CardDescription>
+                          <CardAction className="flex items-center gap-1.5">
+                            <Button
+                              size="sm"
+                              variant="outline"
+                              disabled={testingMusicAi}
+                              onClick={handleTestMusicAi}
+                              className="gap-1.5"
+                            >
+                              {testingMusicAi ? (
+                                <Loader2 className="size-3.5 animate-spin" />
+                              ) : (
+                                <Cloud className="size-3.5 text-violet-400" />
+                              )}
+                              {testingMusicAi ? "Checking…" : "Test & Fetch Workflows"}
+                            </Button>
+                            <Button
+                              size="sm"
+                              variant={stemDirty ? "default" : "secondary"}
+                              disabled={savingStems || !stemDirty}
+                              onClick={() => saveStemSettings(stemSettings)}
+                              className="gap-1.5"
+                            >
+                              {savingStems ? (
+                                <Loader2 className="size-3.5 animate-spin" />
+                              ) : (
+                                <Save className="size-3.5" />
+                              )}
+                              {stemDirty ? "Save" : "Saved"}
+                            </Button>
+                          </CardAction>
+                        </CardHeader>
+
+                        <CardContent className="flex flex-col gap-3">
+                          <div className="divide-y divide-border/60">
+                            <SettingRow
+                              label="API Key"
+                              description="Create or copy your API key from studio.music.ai."
+                              badge={
+                                stemSettings.musicai_env_key_present &&
+                                !stemSettings.musicai_api_key ? (
+                                  <Badge
+                                    variant="outline"
+                                    className="h-4.5 border-sky-500/50 bg-sky-500/10 px-1.5 font-mono text-[10px] text-sky-300"
+                                  >
+                                    MUSICAI_API_KEY env
+                                  </Badge>
+                                ) : undefined
+                              }
+                            >
+                              <div className="flex gap-1.5">
+                                <Input
+                                  type={showMusicAiKey ? "text" : "password"}
+                                  className="h-8 bg-background/80 font-mono text-xs"
+                                  placeholder="Paste Music.ai API key…"
+                                  value={stemSettings.musicai_api_key}
+                                  onChange={(e) =>
+                                    setStemSettings((prev) =>
+                                      prev ? { ...prev, musicai_api_key: e.target.value } : prev
+                                    )
+                                  }
+                                  onKeyDown={(e) => {
+                                    if (e.key === "Enter" && stemDirty) {
+                                      void saveStemSettings(stemSettings);
+                                    }
+                                  }}
+                                />
+                                <Button
+                                  size="icon-sm"
+                                  variant="outline"
+                                  className="h-8 w-8 shrink-0"
+                                  onClick={() => setShowMusicAiKey((v) => !v)}
+                                  aria-label={
+                                    showMusicAiKey ? "Hide Music.ai key" : "Show Music.ai key"
+                                  }
+                                >
+                                  {showMusicAiKey ? (
+                                    <EyeOff className="size-3.5" />
+                                  ) : (
+                                    <Eye className="size-3.5" />
+                                  )}
+                                </Button>
+                              </div>
+                            </SettingRow>
+
+                            <SettingRow
+                              label="Workflow Slug"
+                              description="Leave blank to auto-detect, or test your key to pick one below."
+                              align="start"
+                            >
+                              <div className="flex flex-col gap-2">
+                                <Input
+                                  className="h-8 bg-background/80 font-mono text-xs"
+                                  placeholder="Auto-detect (or e.g. my-4-stem-workflow)"
+                                  value={stemSettings.musicai_workflow}
+                                  onChange={(e) =>
+                                    setStemSettings((prev) =>
+                                      prev ? { ...prev, musicai_workflow: e.target.value } : prev
+                                    )
+                                  }
+                                  onKeyDown={(e) => {
+                                    if (e.key === "Enter" && stemDirty) {
+                                      void saveStemSettings(stemSettings);
+                                    }
+                                  }}
+                                />
+                                {musicAiTestResult?.ok &&
+                                  musicAiTestResult.available_workflows.length > 0 && (
+                                    <div className="flex flex-wrap gap-1.5">
+                                      {musicAiTestResult.available_workflows.map((wf) => {
+                                        const selected = stemSettings.musicai_workflow === wf.slug;
+                                        return (
+                                          <Button
+                                            key={wf.slug}
+                                            type="button"
+                                            size="xs"
+                                            variant={selected ? "default" : "outline"}
+                                            className="h-6 font-mono text-[10px]"
+                                            title={wf.name}
+                                            onClick={() =>
+                                              void saveStemSettings(
+                                                { ...stemSettings, musicai_workflow: wf.slug },
+                                                true
+                                              )
+                                            }
+                                          >
+                                            {wf.slug}
+                                          </Button>
+                                        );
+                                      })}
+                                    </div>
+                                  )}
+                              </div>
+                            </SettingRow>
+                          </div>
+
+                          {musicAiTestResult && (
+                            <TestResultBanner
+                              ok={musicAiTestResult.ok}
+                              message={musicAiTestResult.message}
+                            />
+                          )}
+                        </CardContent>
+                      </Card>
+                    )}
+                  </>
+                )}
+              </>
+            )}
+
+            {/* ===================== 3. AI CURATION ===================== */}
+            {activeSection === "ai" && (
+              <>
+                <div className="flex flex-wrap items-start justify-between gap-3 px-0.5 pt-1">
+                  <div>
+                    <div className="flex items-center gap-2">
+                      <h2 className="text-base font-semibold tracking-tight text-foreground">
+                        AI Sample Selection
+                      </h2>
+                      {aiSettings && (
+                        <Badge
+                          variant="outline"
+                          className={cn(
+                            "h-5 px-2 font-mono text-[10px]",
+                            aiSettings.enabled && aiConfigured
+                              ? "border-emerald-500/50 bg-emerald-500/10 text-emerald-300"
+                              : aiSettings.enabled
+                                ? "border-amber-500/50 bg-amber-500/10 text-amber-200"
+                                : "border-border bg-secondary text-muted-foreground"
+                          )}
+                        >
+                          {aiSettings.enabled && aiConfigured
+                            ? "ACTIVE"
+                            : aiSettings.enabled
+                              ? "NEEDS API KEY"
+                              : "OFF · DSP FALLBACK"}
+                        </Badge>
+                      )}
+                    </div>
+                    <p className="mt-0.5 text-xs text-muted-foreground">
+                      Uses an audio-capable OpenRouter model to listen to tracks and pick hooks,
+                      choruses, basslines, and grooves snapped to your beatgrid.
+                    </p>
                   </div>
-                );
-              })}
-            </div>
-          )}
+                </div>
 
-          <Separator />
+                {aiSettings && (
+                  <>
+                    {/* Behavior */}
+                    <Card className="border border-border">
+                      <CardHeader className="border-b border-border/70 pb-3">
+                        <CardTitle className="text-sm font-semibold">Behavior</CardTitle>
+                        <CardDescription className="text-xs">
+                          Falls back automatically to local DSP if disabled or unconfigured.
+                        </CardDescription>
+                      </CardHeader>
+                      <CardContent className="divide-y divide-border/60">
+                        <SettingRow
+                          label="Use AI on Track Ingest"
+                          description="Automatically curate loop picks via OpenRouter when adding new tracks."
+                        >
+                          <div className="flex justify-end">
+                            <RockerSwitch
+                              aria-label="Enable OpenRouter AI Sample Selection"
+                              orientation="horizontal"
+                              size="sm"
+                              offLabel="OFF"
+                              onLabel="ON"
+                              checked={aiSettings.enabled}
+                              onCheckedChange={(checked) =>
+                                void saveAiSettings({ ...aiSettings, enabled: checked }, true)
+                              }
+                            />
+                          </div>
+                        </SettingRow>
 
-          <p className="text-xs leading-relaxed text-muted-foreground">
-            <strong className="text-foreground">Hardware Mapping:</strong> 4×4 RGB Pads = 4 Stem
-            Columns × 4 visible slots · Browse Encoder = Bank 1 (Slots 1–4) / Bank 2 (Slots 5–8) ·
-            Browse Push = Deck A↔C / B↔D · 4 Faders = Stem Volumes · 4 Knobs = Bipolar HP/LP Filters
-            · 4 Stop Buttons = Mute/Punch-in · Quant / Sync / Capture = Global Quantize, Deck Sync
-            &amp; Scene Capture.
-          </p>
-        </CardContent>
-      </Card>
+                        <SettingRow
+                          label="Refine Song Sections"
+                          description="Update intro, verse, break, chorus, and drop markers from AI."
+                        >
+                          <div className="flex justify-end">
+                            <RockerSwitch
+                              aria-label="Refine Song Sections with AI"
+                              orientation="horizontal"
+                              size="sm"
+                              offLabel="OFF"
+                              onLabel="ON"
+                              checked={aiSettings.update_sections}
+                              onCheckedChange={(checked) =>
+                                void saveAiSettings(
+                                  { ...aiSettings, update_sections: checked },
+                                  true
+                                )
+                              }
+                            />
+                          </div>
+                        </SettingRow>
+                      </CardContent>
+                    </Card>
 
-      {/* 3. Pioneer DDJ-FLX10 + Generic MIDI-Learn Engine */}
-      <Card size="sm" className="border border-border lg:col-span-2">
-        <CardHeader className="border-b border-border pb-2.5">
-          <CardTitle className="flex items-center gap-2 text-xs font-bold tracking-wider uppercase">
-            <Sliders className="size-4 text-amber-400" />
-            Pioneer DDJ-FLX10 &amp; Generic MIDI-Learn (CoreMIDI)
-          </CardTitle>
-          <CardAction>
-            <Button
-              size="xs"
-              variant="outline"
-              onClick={async () => {
-                await api.resetDdjFlx10Preset();
-                const st = await api.getHardwareStatus();
-                onHardwareChanged(st);
-                onNotify("Restored bundled Pioneer DDJ-FLX10 4-channel + Scenes preset");
-              }}
-              className="gap-1.5"
-            >
-              <RotateCcw className="size-3" />
-              Load DDJ-FLX10 Preset
-            </Button>
-          </CardAction>
-        </CardHeader>
+                    {/* OpenRouter Connection */}
+                    <Card className="border border-border">
+                      <CardHeader className="border-b border-border/70 pb-3">
+                        <CardTitle className="flex items-center gap-2 text-sm font-semibold">
+                          <Sparkles className="size-4 text-amber-400" />
+                          OpenRouter Connection
+                        </CardTitle>
+                        <CardDescription className="text-xs">
+                          Sends a compact mono MP3 with beatgrid &amp; stem activity to your chosen
+                          model.
+                        </CardDescription>
+                        <CardAction className="flex items-center gap-1.5">
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            disabled={testingAi}
+                            onClick={handleTestOpenRouter}
+                            className="gap-1.5"
+                          >
+                            {testingAi ? (
+                              <Loader2 className="size-3.5 animate-spin" />
+                            ) : (
+                              <Sparkles className="size-3.5 text-amber-400" />
+                            )}
+                            {testingAi ? "Testing…" : "Test Connection"}
+                          </Button>
+                          <Button
+                            size="sm"
+                            variant={aiDirty ? "default" : "secondary"}
+                            disabled={savingAi || !aiDirty}
+                            onClick={() => saveAiSettings(aiSettings)}
+                            className="gap-1.5"
+                          >
+                            {savingAi ? (
+                              <Loader2 className="size-3.5 animate-spin" />
+                            ) : (
+                              <Save className="size-3.5" />
+                            )}
+                            {aiDirty ? "Save" : "Saved"}
+                          </Button>
+                        </CardAction>
+                      </CardHeader>
 
-        <CardContent className="flex flex-col gap-3">
-          <div className="audio-body flex flex-wrap items-center gap-2.5 rounded-lg border border-border p-2.5">
-            <span className="audio-print font-bold">MIDI PORT</span>
-            <Select
-              value={hardware?.connected_midi_port ?? DISCONNECTED_MIDI_VALUE}
-              onValueChange={async (val) => {
-                if (!val) return;
-                const port = val === DISCONNECTED_MIDI_VALUE ? "" : val;
-                try {
-                  const st = port ? await api.connectMidiPort(port) : await api.disconnectMidi();
-                  onHardwareChanged(st);
-                  onNotify(port ? `Connected MIDI: ${port}` : "Disconnected MIDI");
-                } catch (err) {
-                  onNotify(`MIDI connect error: ${String(err)}`);
-                }
-              }}
-            >
-              <SelectTrigger size="sm" className="h-7 min-w-[200px] bg-background/80 text-xs">
-                <SelectValue>{hardware?.connected_midi_port ?? "(Not connected)"}</SelectValue>
-              </SelectTrigger>
-              <SelectContent align="start">
-                <SelectItem value={DISCONNECTED_MIDI_VALUE} className="text-xs">
-                  (Not connected)
-                </SelectItem>
-                {(hardware?.midi_ports ?? []).map((p) => (
-                  <SelectItem key={p} value={p} className="text-xs">
-                    {p}
-                  </SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
+                      <CardContent className="flex flex-col gap-3">
+                        <div className="divide-y divide-border/60">
+                          <SettingRow
+                            label="OpenRouter API Key"
+                            description="Stored locally on this machine."
+                            badge={
+                              aiSettings.env_key_present && !aiSettings.api_key ? (
+                                <Badge
+                                  variant="outline"
+                                  className="h-4.5 border-sky-500/50 bg-sky-500/10 px-1.5 font-mono text-[10px] text-sky-300"
+                                >
+                                  OPENROUTER_API_KEY env
+                                </Badge>
+                              ) : undefined
+                            }
+                          >
+                            <div className="flex gap-1.5">
+                              <Input
+                                type={showApiKey ? "text" : "password"}
+                                className="h-8 bg-background/80 font-mono text-xs"
+                                placeholder="sk-or-v1-…"
+                                value={aiSettings.api_key}
+                                onChange={(e) =>
+                                  setAiSettings((prev) =>
+                                    prev ? { ...prev, api_key: e.target.value } : prev
+                                  )
+                                }
+                                onKeyDown={(e) => {
+                                  if (e.key === "Enter" && aiDirty) {
+                                    void saveAiSettings(aiSettings);
+                                  }
+                                }}
+                              />
+                              <Button
+                                size="icon-sm"
+                                variant="outline"
+                                className="h-8 w-8 shrink-0"
+                                onClick={() => setShowApiKey((v) => !v)}
+                                aria-label={showApiKey ? "Hide API key" : "Show API key"}
+                              >
+                                {showApiKey ? (
+                                  <EyeOff className="size-3.5" />
+                                ) : (
+                                  <Eye className="size-3.5" />
+                                )}
+                              </Button>
+                            </div>
+                          </SettingRow>
 
-            <span className="audio-print ml-2 font-bold">LEARN TARGET</span>
-            <Select
-              value={String(selectedLearnIdx)}
-              onValueChange={(val) => {
-                if (val !== null) setSelectedLearnIdx(parseInt(val, 10));
-              }}
-            >
-              <SelectTrigger size="sm" className="h-7 min-w-[200px] bg-background/80 text-xs">
-                <SelectValue>{LEARNABLE_TARGETS[selectedLearnIdx]?.label}</SelectValue>
-              </SelectTrigger>
-              <SelectContent align="start">
-                {LEARNABLE_TARGETS.map((t, i) => (
-                  <SelectItem key={t.label} value={String(i)} className="text-xs">
-                    {t.label}
-                  </SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
+                          <SettingRow
+                            label="Audio-Capable Model"
+                            description="Gemini 2.5 Flash offers the best balance of speed and cost."
+                            align="start"
+                          >
+                            <div className="flex flex-col gap-2">
+                              <Select
+                                value={isPresetModel ? aiSettings.model : CUSTOM_MODEL_VALUE}
+                                onValueChange={(val) => {
+                                  if (!val) return;
+                                  if (val === CUSTOM_MODEL_VALUE) {
+                                    if (isPresetModel) {
+                                      setAiSettings((prev) =>
+                                        prev ? { ...prev, model: "" } : prev
+                                      );
+                                    }
+                                    return;
+                                  }
+                                  void saveAiSettings({ ...aiSettings, model: val }, true);
+                                }}
+                              >
+                                <SelectTrigger size="sm" className="h-8 w-full bg-background/80 text-xs">
+                                  <SelectValue>
+                                    {OPENROUTER_AUDIO_MODELS.find((m) => m.id === aiSettings.model)
+                                      ?.label ?? "Custom Model ID"}
+                                  </SelectValue>
+                                </SelectTrigger>
+                                <SelectContent align="end">
+                                  {OPENROUTER_AUDIO_MODELS.map((m) => (
+                                    <SelectItem key={m.id} value={m.id} className="text-xs">
+                                      <span className="font-medium">{m.label}</span>
+                                      <span className="text-muted-foreground">· {m.meta}</span>
+                                    </SelectItem>
+                                  ))}
+                                  <SelectItem value={CUSTOM_MODEL_VALUE} className="text-xs">
+                                    Custom Model ID…
+                                  </SelectItem>
+                                </SelectContent>
+                              </Select>
 
-            {hardware?.learning_label ? (
-              <Button
-                size="sm"
-                variant="destructive"
-                className="gap-1.5 bg-destructive text-xs text-destructive-foreground"
-                onClick={async () => {
-                  const st = await api.cancelMidiLearn();
-                  onHardwareChanged(st);
-                }}
-              >
-                <Led size="sm" label="MIDI Learn armed" tone="destructive" blink on />
-                <Radio className="size-3.5" />
-                Waiting for MIDI ({hardware.learning_label}) — Cancel
-              </Button>
-            ) : (
-              <Button
-                size="sm"
-                className="gap-1.5 text-xs"
-                onClick={async () => {
-                  const item = LEARNABLE_TARGETS[selectedLearnIdx];
-                  const st = await api.armMidiLearn(item.target, item.label);
-                  onHardwareChanged(st);
-                  onNotify(`MIDI-Learn armed for "${item.label}" — move any knob/fader/pad now`);
-                }}
-              >
-                <Radio className="size-3.5" />
-                Arm MIDI-Learn
-              </Button>
+                              {!isPresetModel && (
+                                <Input
+                                  className="h-8 bg-background/80 font-mono text-xs"
+                                  placeholder="e.g. google/gemini-3-flash-preview"
+                                  value={aiSettings.model}
+                                  onChange={(e) =>
+                                    setAiSettings((prev) =>
+                                      prev ? { ...prev, model: e.target.value } : prev
+                                    )
+                                  }
+                                  onKeyDown={(e) => {
+                                    if (e.key === "Enter" && aiDirty) {
+                                      void saveAiSettings(aiSettings);
+                                    }
+                                  }}
+                                />
+                              )}
+                            </div>
+                          </SettingRow>
+                        </div>
+
+                        {aiTestResult && (
+                          <TestResultBanner ok={aiTestResult.ok} message={aiTestResult.message} />
+                        )}
+                      </CardContent>
+                    </Card>
+                  </>
+                )}
+              </>
+            )}
+
+            {/* ===================== 4. CONTROLLERS & MIDI ===================== */}
+            {activeSection === "controllers" && (
+              <>
+                <div className="flex flex-wrap items-start justify-between gap-3 px-0.5 pt-1">
+                  <div>
+                    <h2 className="text-base font-semibold tracking-tight text-foreground">
+                      Controllers &amp; MIDI
+                    </h2>
+                    <p className="mt-0.5 text-xs text-muted-foreground">
+                      Manage native USB HID Traktor Kontrol F1 units and CoreMIDI controller
+                      mappings.
+                    </p>
+                  </div>
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    onClick={async () => {
+                      const st = await api.rescanHardware();
+                      onHardwareChanged(st);
+                      onNotify(
+                        `Hardware rescan: ${st.f1_units.length} Kontrol F1 unit(s), ${st.midi_ports.length} MIDI port(s)`
+                      );
+                    }}
+                    className="gap-1.5"
+                  >
+                    <RefreshCw className="size-3.5" />
+                    Rescan Hardware
+                  </Button>
+                </div>
+
+                {/* Traktor Kontrol F1 (USB HID) */}
+                <Card className="border border-border">
+                  <CardHeader className="border-b border-border/70 pb-3">
+                    <CardTitle className="flex items-center gap-2 text-sm font-semibold">
+                      <Gamepad2 className="size-4 text-purple-400" />
+                      NI Traktor Kontrol F1
+                      <Badge
+                        variant="outline"
+                        className={cn(
+                          "h-5 font-mono text-[10px]",
+                          f1Count > 0
+                            ? "border-emerald-500/50 bg-emerald-500/10 text-emerald-300"
+                            : "text-muted-foreground"
+                        )}
+                      >
+                        {f1Count > 0 ? `${f1Count} Connected` : "Not Detected"}
+                      </Badge>
+                    </CardTitle>
+                    <CardDescription className="text-xs">
+                      Native USB HID support for up to 2 units (F1 #1 → Deck A/C, F1 #2 → Deck
+                      B/D).
+                    </CardDescription>
+                    {f1Count > 0 && (
+                      <CardAction>
+                        <Button
+                          size="sm"
+                          variant="secondary"
+                          onClick={async () => {
+                            const st = await api.swapF1DeckPairs();
+                            onHardwareChanged(st);
+                            onNotify("Swapped Kontrol F1 Deck A/C ↔ B/D assignment");
+                          }}
+                        >
+                          Swap A/C ↔ B/D
+                        </Button>
+                      </CardAction>
+                    )}
+                  </CardHeader>
+
+                  <CardContent className="flex flex-col gap-3">
+                    {f1Count === 0 ? (
+                      <div className="rounded-lg border border-dashed border-border bg-background/50 px-3.5 py-3 text-xs leading-relaxed text-muted-foreground">
+                        Plug in 1 or 2 Kontrol F1 controllers via USB and click{" "}
+                        <strong className="text-foreground">Rescan Hardware</strong>. Units are
+                        matched by serial number with full RGB pad feedback and 7-segment display.
+                      </div>
+                    ) : (
+                      <div className="flex flex-col gap-2">
+                        {hardware?.f1_units.map((u, idx) => {
+                          const activeDeck =
+                            u.pair === "AC"
+                              ? u.secondary_active
+                                ? "C"
+                                : "A"
+                              : u.secondary_active
+                                ? "D"
+                                : "B";
+                          return (
+                            <div
+                              key={u.serial}
+                              className="flex items-center justify-between gap-3 rounded-lg border border-border bg-background/60 px-3 py-2.5"
+                            >
+                              <div className="flex flex-col gap-0.5">
+                                <div className="flex items-center gap-2">
+                                  <Led
+                                    size="sm"
+                                    label={`Kontrol F1 ${idx + 1} connected`}
+                                    on={u.connected}
+                                    className="text-emerald-400"
+                                  />
+                                  <span className="text-xs font-semibold text-foreground">
+                                    Kontrol F1 #{idx + 1}
+                                  </span>
+                                  <span className="font-mono text-[11px] text-muted-foreground">
+                                    {u.serial}
+                                  </span>
+                                </div>
+                                <div className="text-[11px] text-muted-foreground">
+                                  Deck Pair{" "}
+                                  <strong className="text-foreground">
+                                    {u.pair === "AC" ? "A / C" : "B / D"}
+                                  </strong>{" "}
+                                  · Slots {u.bank === 0 ? "1–4" : "5–8"}
+                                </div>
+                              </div>
+
+                              <Lcd
+                                size="sm"
+                                label="7-SEG"
+                                className="audio-screen border border-border/70 bg-transparent text-primary"
+                              >
+                                {activeDeck}.{u.bank + 1}
+                              </Lcd>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+
+                    {/* Collapsible Hardware Mapping Reference */}
+                    <div className="rounded-lg border border-border/70 bg-background/40">
+                      <button
+                        type="button"
+                        onClick={() => setShowF1Reference((v) => !v)}
+                        className="flex w-full items-center justify-between px-3 py-2 text-xs font-medium text-muted-foreground transition-colors hover:text-foreground"
+                      >
+                        <span>Kontrol F1 Control Reference</span>
+                        {showF1Reference ? (
+                          <ChevronDown className="size-3.5" />
+                        ) : (
+                          <ChevronRight className="size-3.5" />
+                        )}
+                      </button>
+                      {showF1Reference && (
+                        <div className="grid grid-cols-1 gap-x-6 gap-y-1.5 border-t border-border/60 px-3 py-2.5 text-xs sm:grid-cols-2">
+                          {F1_MAPPING_ITEMS.map((item) => (
+                            <div
+                              key={item.control}
+                              className="flex items-baseline justify-between gap-2"
+                            >
+                              <span className="font-medium text-foreground">{item.control}</span>
+                              <span className="text-right text-[11px] text-muted-foreground">
+                                {item.action}
+                              </span>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  </CardContent>
+                </Card>
+
+                {/* MIDI Controller & Learn */}
+                <Card className="border border-border">
+                  <CardHeader className="border-b border-border/70 pb-3">
+                    <CardTitle className="flex items-center gap-2 text-sm font-semibold">
+                      <Sliders className="size-4 text-amber-400" />
+                      MIDI Controller &amp; Learn
+                      {midiConnected && (
+                        <Badge
+                          variant="outline"
+                          className="h-5 border-emerald-500/50 bg-emerald-500/10 font-mono text-[10px] text-emerald-300"
+                        >
+                          Connected
+                        </Badge>
+                      )}
+                    </CardTitle>
+                    <CardDescription className="text-xs">
+                      Connect a CoreMIDI controller (e.g. Pioneer DDJ-FLX10) or assign custom
+                      controls.
+                    </CardDescription>
+                    <CardAction>
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        onClick={async () => {
+                          await api.resetDdjFlx10Preset();
+                          const st = await api.getHardwareStatus();
+                          onHardwareChanged(st);
+                          onNotify("Restored Pioneer DDJ-FLX10 4-channel + Scenes preset");
+                        }}
+                        className="gap-1.5"
+                      >
+                        <RotateCcw className="size-3.5" />
+                        Load DDJ-FLX10 Preset
+                      </Button>
+                    </CardAction>
+                  </CardHeader>
+
+                  <CardContent className="flex flex-col gap-4">
+                    <div className="divide-y divide-border/60">
+                      <SettingRow
+                        label="MIDI Input Port"
+                        description="Select your controller's CoreMIDI input port."
+                      >
+                        <Select
+                          value={hardware?.connected_midi_port ?? DISCONNECTED_MIDI_VALUE}
+                          onValueChange={async (val) => {
+                            if (!val) return;
+                            const port = val === DISCONNECTED_MIDI_VALUE ? "" : val;
+                            try {
+                              const st = port
+                                ? await api.connectMidiPort(port)
+                                : await api.disconnectMidi();
+                              onHardwareChanged(st);
+                              onNotify(port ? `Connected MIDI: ${port}` : "Disconnected MIDI");
+                            } catch (err) {
+                              onNotify(`MIDI connect error: ${String(err)}`);
+                            }
+                          }}
+                        >
+                          <SelectTrigger size="sm" className="h-8 w-full bg-background/80 text-xs">
+                            <SelectValue>
+                              {hardware?.connected_midi_port ?? "Not connected"}
+                            </SelectValue>
+                          </SelectTrigger>
+                          <SelectContent align="end">
+                            <SelectItem value={DISCONNECTED_MIDI_VALUE} className="text-xs">
+                              Not connected
+                            </SelectItem>
+                            {(hardware?.midi_ports ?? []).map((p) => (
+                              <SelectItem key={p} value={p} className="text-xs">
+                                {p}
+                              </SelectItem>
+                            ))}
+                          </SelectContent>
+                        </Select>
+                      </SettingRow>
+
+                      <SettingRow
+                        label="MIDI Learn"
+                        description="Pick a parameter, arm learn, then move any knob, fader, or pad."
+                        align="start"
+                      >
+                        <div className="flex flex-col gap-2">
+                          <Select
+                            value={String(selectedLearnIdx)}
+                            onValueChange={(val) => {
+                              if (val !== null) setSelectedLearnIdx(parseInt(val, 10));
+                            }}
+                          >
+                            <SelectTrigger size="sm" className="h-8 w-full bg-background/80 text-xs">
+                              <SelectValue>{LEARNABLE_TARGETS[selectedLearnIdx]?.label}</SelectValue>
+                            </SelectTrigger>
+                            <SelectContent align="end">
+                              {LEARNABLE_TARGETS.map((t, i) => (
+                                <SelectItem key={t.label} value={String(i)} className="text-xs">
+                                  {t.label}
+                                </SelectItem>
+                              ))}
+                            </SelectContent>
+                          </Select>
+
+                          {hardware?.learning_label ? (
+                            <Button
+                              size="sm"
+                              variant="destructive"
+                              className="w-full gap-1.5 bg-destructive text-xs text-destructive-foreground"
+                              onClick={async () => {
+                                const st = await api.cancelMidiLearn();
+                                onHardwareChanged(st);
+                              }}
+                            >
+                              <Led size="sm" label="MIDI Learn armed" tone="destructive" blink on />
+                              Listening ({hardware.learning_label}) — Cancel
+                            </Button>
+                          ) : (
+                            <Button
+                              size="sm"
+                              className="w-full gap-1.5 text-xs"
+                              onClick={async () => {
+                                const item = LEARNABLE_TARGETS[selectedLearnIdx];
+                                const st = await api.armMidiLearn(item.target, item.label);
+                                onHardwareChanged(st);
+                                onNotify(
+                                  `MIDI Learn armed for "${item.label}" — move any control now`
+                                );
+                              }}
+                            >
+                              <Radio className="size-3.5" />
+                              Arm MIDI Learn
+                            </Button>
+                          )}
+                        </div>
+                      </SettingRow>
+                    </div>
+
+                    {/* Active Mappings Table */}
+                    <div className="flex flex-col gap-2">
+                      <div className="flex items-center justify-between">
+                        <span className="text-xs font-medium text-foreground">Active Mappings</span>
+                        <span className="font-mono text-[11px] text-muted-foreground">
+                          {midiBindings.length}{" "}
+                          {midiBindings.length === 1 ? "mapping" : "mappings"}
+                        </span>
+                      </div>
+
+                      {midiBindings.length === 0 ? (
+                        <div className="rounded-lg border border-dashed border-border bg-background/40 px-3.5 py-5 text-center text-xs text-muted-foreground">
+                          No MIDI mappings yet. Load the DDJ-FLX10 preset or arm MIDI Learn above.
+                        </div>
+                      ) : (
+                        <div className="max-h-64 overflow-auto rounded-lg border border-border bg-background/50">
+                          <Table className="text-xs">
+                            <TableHeader className="sticky top-0 z-10 bg-card">
+                              <TableRow>
+                                <TableHead className="text-[11px] uppercase">Parameter</TableHead>
+                                <TableHead className="w-14 text-[11px] uppercase">Ch</TableHead>
+                                <TableHead className="w-20 text-[11px] uppercase">Type</TableHead>
+                                <TableHead className="w-28 text-[11px] uppercase">
+                                  CC / Note
+                                </TableHead>
+                                <TableHead className="w-24 text-[11px] uppercase">Mode</TableHead>
+                                <TableHead className="w-10" />
+                              </TableRow>
+                            </TableHeader>
+                            <TableBody>
+                              {midiBindings.map((b) => (
+                                <TableRow key={b.id}>
+                                  <TableCell className="font-medium text-foreground">
+                                    {b.label}
+                                  </TableCell>
+                                  <TableCell className="font-mono text-muted-foreground">
+                                    {b.channel + 1}
+                                  </TableCell>
+                                  <TableCell>
+                                    <Badge
+                                      variant="secondary"
+                                      className="h-5 px-1.5 font-mono text-[10px]"
+                                    >
+                                      {b.kind === "control_change" ? "CC" : "Note"}
+                                    </Badge>
+                                  </TableCell>
+                                  <TableCell className="font-mono text-muted-foreground">
+                                    0x{b.number.toString(16).toUpperCase().padStart(2, "0")} (
+                                    {b.number})
+                                  </TableCell>
+                                  <TableCell className="font-mono text-muted-foreground">
+                                    {b.mode}
+                                  </TableCell>
+                                  <TableCell className="text-right">
+                                    <Button
+                                      size="icon-xs"
+                                      variant="ghost"
+                                      className="text-muted-foreground hover:bg-destructive/15 hover:text-destructive"
+                                      aria-label={`Remove ${b.label}`}
+                                      onClick={async () => {
+                                        const st = await api.removeMidiBinding(b.id);
+                                        onHardwareChanged(st);
+                                      }}
+                                    >
+                                      <Trash2 className="size-3" />
+                                    </Button>
+                                  </TableCell>
+                                </TableRow>
+                              ))}
+                            </TableBody>
+                          </Table>
+                        </div>
+                      )}
+                    </div>
+                  </CardContent>
+                </Card>
+              </>
             )}
           </div>
-
-          <div className="max-h-60 overflow-auto rounded-lg border border-border bg-background/50">
-            <Table className="text-xs">
-              <TableHeader className="sticky top-0 z-10 bg-card">
-                <TableRow>
-                  <TableHead className="text-[11px] uppercase">Mapping Label</TableHead>
-                  <TableHead className="w-16 text-[11px] uppercase">Ch</TableHead>
-                  <TableHead className="w-20 text-[11px] uppercase">Type</TableHead>
-                  <TableHead className="w-32 text-[11px] uppercase">CC / Note</TableHead>
-                  <TableHead className="w-24 text-[11px] uppercase">Mode</TableHead>
-                  <TableHead className="w-12" />
-                </TableRow>
-              </TableHeader>
-              <TableBody>
-                {(hardware?.midi_bindings ?? []).map((b) => (
-                  <TableRow key={b.id}>
-                    <TableCell className="font-semibold text-foreground">{b.label}</TableCell>
-                    <TableCell className="font-mono">{b.channel + 1}</TableCell>
-                    <TableCell>
-                      <Badge variant="secondary" className="h-5 px-1.5 font-mono text-[11px]">
-                        {b.kind === "control_change" ? "CC" : "Note"}
-                      </Badge>
-                    </TableCell>
-                    <TableCell className="font-mono">
-                      0x{b.number.toString(16).toUpperCase().padStart(2, "0")} ({b.number})
-                    </TableCell>
-                    <TableCell className="font-mono text-muted-foreground">{b.mode}</TableCell>
-                    <TableCell className="text-right">
-                      <Button
-                        size="icon-xs"
-                        variant="destructive"
-                        aria-label={`Remove ${b.label}`}
-                        onClick={async () => {
-                          const st = await api.removeMidiBinding(b.id);
-                          onHardwareChanged(st);
-                        }}
-                      >
-                        <Trash2 className="size-3" />
-                      </Button>
-                    </TableCell>
-                  </TableRow>
-                ))}
-              </TableBody>
-            </Table>
-          </div>
-        </CardContent>
-      </Card>
-    </div>
-  );
-});
+        </div>
+      </div>
+    );
+  }
+);

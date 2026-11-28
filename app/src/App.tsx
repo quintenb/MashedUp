@@ -1,11 +1,12 @@
 import { useCallback, useEffect, useState } from "react";
 import { toast } from "sonner";
 import { api, isTauri } from "./api";
-import { HardwareSettingsView } from "./components/HardwareSettingsView";
+import { HardwareSettingsView, type SettingsSection } from "./components/HardwareSettingsView";
 import { LibraryView } from "./components/LibraryView";
 import { MasterHeader, type AppView } from "./components/MasterHeader";
 import { PerformanceView } from "./components/PerformanceView";
 import { PrepEditorView } from "./components/PrepEditorView";
+import { SamplePacksView } from "./components/SamplePacksView";
 import { Toaster } from "./components/ui/sonner";
 import { TooltipProvider } from "./components/ui/tooltip";
 import { pushLiveMeterFrame, syncMetersFromTelemetry } from "./lib/liveMeters";
@@ -19,6 +20,7 @@ import {
   type IngestJobDto,
   type MashupSceneDto,
   type MashupSetDto,
+  type SamplePackDto,
   type TrackDto,
 } from "./types";
 
@@ -219,9 +221,11 @@ function mergeTelemetryStable(prev: EngineTelemetry, next: EngineTelemetry): Eng
 
 export default function App() {
   const [view, setView] = useState<AppView>("performance");
+  const [settingsSection, setSettingsSection] = useState<SettingsSection>("audio");
   const [deckCount, setDeckCount] = useState<DeckCount>(readInitialDeckCount);
   const [telemetry, setTelemetry] = useState<EngineTelemetry>(createInitialTelemetry);
   const [tracks, setTracks] = useState<TrackDto[]>([]);
+  const [samplePacks, setSamplePacks] = useState<SamplePackDto[]>([]);
   const [scenes, setScenes] = useState<MashupSceneDto[]>([]);
   const [sets, setSets] = useState<MashupSetDto[]>([]);
   const [ingestJobs, setIngestJobs] = useState<IngestJobDto[]>([]);
@@ -244,14 +248,16 @@ export default function App() {
   const refreshLibrary = useCallback(async () => {
     if (!isTauri()) return;
     try {
-      const [trk, sc, st, jobs, hw] = await Promise.all([
+      const [trk, pks, sc, st, jobs, hw] = await Promise.all([
         api.listTracks(),
+        api.listSamplePacks(),
         api.getScenes(),
         api.listMashupSets(),
         api.getIngestJobs(),
         api.getHardwareStatus(),
       ]);
       setTracks(trk);
+      setSamplePacks(pks);
       setScenes(sc);
       setSets(st);
       setIngestJobs(jobs);
@@ -264,6 +270,11 @@ export default function App() {
   const handleOpenPrep = useCallback((id: string) => {
     setPrepTrackId(id);
     setView("prep");
+  }, []);
+
+  const handleOpenHardwareSettings = useCallback(() => {
+    setSettingsSection("controllers");
+    setView("hardware");
   }, []);
 
   useEffect(() => {
@@ -304,6 +315,7 @@ export default function App() {
         <MasterHeader
           view={view}
           onChangeView={setView}
+          onOpenHardwareSettings={handleOpenHardwareSettings}
           playing={telemetry.playing}
           masterDeck={telemetry.master_deck}
           masterBpm={telemetry.master_bpm}
@@ -312,6 +324,7 @@ export default function App() {
           recording={telemetry.recording}
           hardware={hardware}
           activeIngestCount={activeIngestCount}
+          samplePackCount={samplePacks.length}
           onNotify={notify}
         />
 
@@ -324,6 +337,7 @@ export default function App() {
               onChangeDeckCount={handleChangeDeckCount}
               crossfader={telemetry.crossfader}
               tracks={tracks}
+              samplePacks={samplePacks}
               ingestJobs={ingestJobs}
               masterDeck={telemetry.master_deck}
               masterBpm={telemetry.master_bpm}
@@ -344,10 +358,24 @@ export default function App() {
           {view === "library" && (
             <LibraryView
               tracks={tracks}
+              samplePacks={samplePacks}
               ingestJobs={ingestJobs}
               deckCount={deckCount}
               masterCamelot={telemetry.master_camelot}
               cuePreviewLoopId={telemetry.cue_preview_loop_id}
+              trackPreviewTrackId={telemetry.track_preview_track_id}
+              trackPreviewPlaying={telemetry.track_preview_playing}
+              onRefreshLibrary={refreshLibrary}
+              onOpenPrep={handleOpenPrep}
+              onNotify={notify}
+            />
+          )}
+
+          {view === "packs" && (
+            <SamplePacksView
+              tracks={tracks}
+              samplePacks={samplePacks}
+              deckCount={deckCount}
               trackPreviewTrackId={telemetry.track_preview_track_id}
               trackPreviewPlaying={telemetry.track_preview_playing}
               onRefreshLibrary={refreshLibrary}
@@ -377,6 +405,8 @@ export default function App() {
               audioRunning={telemetry.audio_running}
               activeDevice={telemetry.active_device}
               hardware={hardware}
+              section={settingsSection}
+              onChangeSection={setSettingsSection}
               onHardwareChanged={setHardware}
               onNotify={notify}
             />

@@ -30,8 +30,10 @@ from mashedup_ingest.config import (
 from mashedup_ingest.db import LibraryDB
 from mashedup_ingest.djay import DjayTrackImport, lookup_djay_track
 from mashedup_ingest.key_detection import detect_harmonic_key
+from mashedup_ingest.lalalai import resolve_stem_config, separate_stems_lalalai
 from mashedup_ingest.loop_extractor import extract_instrumental_loops
 from mashedup_ingest.models import AnalysisResult, BeatGrid, LoopRecord, StemPaths, TrackRecord, WordToken
+from mashedup_ingest.musicai import separate_stems_musicai
 from mashedup_ingest.report import generate_audition_report
 from mashedup_ingest.stems import load_preseparated_stems, separate_stems_two_stage
 from mashedup_ingest.structure import analyze_structure
@@ -224,18 +226,38 @@ def run_ingest_pipeline(
             if work_audio_path != audio_path:
                 _log(f"Decoded {audio_path.suffix.lower()} container to temporary lossless WAV...")
 
-            # 1. Two-stage stem separation (or pre-separated stems)
+            # 1. Stem separation (Local 2-stage RoFormer, LALAL.AI Cloud, or Music.ai Cloud)
             if preseparated_stems_dir is not None:
                 _log(f"Loading pre-separated stems from {preseparated_stems_dir}...")
                 stems = load_preseparated_stems(preseparated_stems_dir)
             else:
-                stems = separate_stems_two_stage(
-                    audio_path=work_audio_path,
-                    track_id=track_id,
-                    stems_cache_dir=cfg.stems_cache_dir,
-                    config=cfg.stems,
-                    progress_cb=progress_cb,
-                )
+                resolved_stem_cfg = resolve_stem_config(cfg.stems, db=db)
+                if resolved_stem_cfg.backend == "lalalai":
+                    stems = separate_stems_lalalai(
+                        audio_path=work_audio_path,
+                        track_id=track_id,
+                        stems_cache_dir=cfg.stems_cache_dir,
+                        config=resolved_stem_cfg,
+                        progress_cb=progress_cb,
+                        original_audio_path=audio_path,
+                    )
+                elif resolved_stem_cfg.backend == "musicai":
+                    stems = separate_stems_musicai(
+                        audio_path=work_audio_path,
+                        track_id=track_id,
+                        stems_cache_dir=cfg.stems_cache_dir,
+                        config=resolved_stem_cfg,
+                        progress_cb=progress_cb,
+                        original_audio_path=audio_path,
+                    )
+                else:
+                    stems = separate_stems_two_stage(
+                        audio_path=work_audio_path,
+                        track_id=track_id,
+                        stems_cache_dir=cfg.stems_cache_dir,
+                        config=resolved_stem_cfg,
+                        progress_cb=progress_cb,
+                    )
             track.stems_dir = str(stems.stems_dir.resolve())
 
             # 2. Dynamic Beatgrid + Phrase Structure (prefer djay Pro when available)

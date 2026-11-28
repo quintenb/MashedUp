@@ -15,6 +15,7 @@ import {
   Minimize2,
   MoreHorizontal,
   Music2,
+  Package,
   Pause,
   Play,
   Plus,
@@ -67,6 +68,7 @@ import {
   type IngestJobDto,
   type LibraryRowDto,
   type LoopDto,
+  type SamplePackDto,
   type StemType,
   type TrackDto,
 } from "@/types";
@@ -75,6 +77,7 @@ export type LibraryDockMode = "collapsed" | "small" | "large";
 
 interface LibraryViewProps {
   tracks: TrackDto[];
+  samplePacks?: SamplePackDto[];
   ingestJobs: IngestJobDto[];
   deckCount: DeckCount;
   masterCamelot: string;
@@ -97,6 +100,7 @@ interface LibraryViewProps {
 
 type LibrarySource =
   | { kind: "folder"; path: string; name: string }
+  | { kind: "pack"; packId: string; name: string }
   | { kind: "analyzed" }
   | { kind: "all" }
   | { kind: "loops" };
@@ -174,7 +178,8 @@ function readStoredSource(): LibrarySource | null {
       (parsed.kind === "analyzed" ||
         parsed.kind === "all" ||
         parsed.kind === "loops" ||
-        (parsed.kind === "folder" && typeof parsed.path === "string"))
+        (parsed.kind === "folder" && typeof parsed.path === "string") ||
+        (parsed.kind === "pack" && typeof parsed.packId === "string"))
     ) {
       return parsed;
     }
@@ -438,6 +443,7 @@ const FolderTreeNode: React.FC<FolderTreeNodeProps> = ({
 export const LibraryView: React.FC<LibraryViewProps> = React.memo(
   ({
     tracks,
+    samplePacks = [],
     ingestJobs,
     deckCount,
     masterCamelot,
@@ -599,6 +605,8 @@ export const LibraryView: React.FC<LibraryViewProps> = React.memo(
         let fetched: LibraryRowDto[];
         if (source.kind === "folder") {
           fetched = await api.scanFolderTracks(source.path, true);
+        } else if (source.kind === "pack") {
+          fetched = await api.listPackLibraryRows(source.packId);
         } else {
           const allRows = await api.listLibraryRows();
           fetched =
@@ -982,11 +990,13 @@ export const LibraryView: React.FC<LibraryViewProps> = React.memo(
     const headerTitle =
       source.kind === "folder"
         ? source.name
-        : source.kind === "analyzed"
-          ? "Analyzed Stems"
-          : source.kind === "all"
-            ? "All Library"
-            : "Smart Loops & Lyrics";
+        : source.kind === "pack"
+          ? samplePacks.find((p) => p.id === source.packId)?.name ?? source.name
+          : source.kind === "analyzed"
+            ? "Analyzed Stems"
+            : source.kind === "all"
+              ? "All Library"
+              : "Smart Loops & Lyrics";
 
     const activeSearchValue = source.kind === "loops" ? loopSearchText : trackSearch;
     const activeKeyMatch = source.kind === "loops" ? compatibleOnly : keyMatchTracksOnly;
@@ -1028,6 +1038,8 @@ export const LibraryView: React.FC<LibraryViewProps> = React.memo(
             </span>
             {source.kind === "analyzed" ? (
               <Layers className="size-3.5 shrink-0 text-emerald-400" />
+            ) : source.kind === "pack" ? (
+              <Package className="size-3.5 shrink-0 text-amber-400" />
             ) : source.kind === "all" ? (
               <Library className="size-3.5 shrink-0 text-zinc-300" />
             ) : source.kind === "loops" ? (
@@ -1292,6 +1304,44 @@ export const LibraryView: React.FC<LibraryViewProps> = React.memo(
                 <span className="truncate text-left">{isSmallDock ? "Loops" : "Loops & Lyrics"}</span>
               </button>
             </div>
+
+            {samplePacks.length > 0 && (
+              <div className={cn("mt-1.5 border-t border-white/[0.06] pt-1.5")}>
+                {!isSmallDock && (
+                  <div className="mb-1 px-2 text-[10.5px] font-semibold tracking-wider text-zinc-500 uppercase">
+                    Sample Packs
+                  </div>
+                )}
+                <div className="flex max-h-28 flex-col gap-0.5 overflow-y-auto">
+                  {samplePacks.map((pack) => {
+                    const active = source.kind === "pack" && source.packId === pack.id;
+                    return (
+                      <button
+                        key={pack.id}
+                        type="button"
+                        onClick={() =>
+                          setSource({ kind: "pack", packId: pack.id, name: pack.name })
+                        }
+                        title={`${pack.name} (${pack.track_count} tracks)`}
+                        className={cn(
+                          "flex items-center gap-1.5 rounded-[6px] transition-colors",
+                          isSmallDock ? "h-6 px-1.5 text-[11px]" : "h-[26px] px-2 text-[12px]",
+                          active
+                            ? "bg-[#3c3c41] text-white"
+                            : "text-zinc-300 hover:bg-white/[0.06]"
+                        )}
+                      >
+                        <Package className="size-3 shrink-0 text-amber-400" />
+                        <span className="min-w-0 flex-1 truncate text-left">{pack.name}</span>
+                        <span className="shrink-0 font-mono text-[10.5px] text-zinc-400">
+                          {pack.track_count}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
           </div>
 
           {/* Compact Utility Footer (shown in large/full mode or when ingest is active) */}
@@ -1819,6 +1869,39 @@ export const LibraryView: React.FC<LibraryViewProps> = React.memo(
                                             </DropdownMenuItem>
                                           ))}
                                         </DropdownMenuGroup>
+                                        {samplePacks.length > 0 && (
+                                          <>
+                                            <DropdownMenuSeparator />
+                                            <DropdownMenuGroup>
+                                              <DropdownMenuLabel>Add to Sample Pack</DropdownMenuLabel>
+                                              {samplePacks.slice(0, 6).map((pack) => {
+                                                const alreadyIn = pack.track_ids.includes(
+                                                  row.track_id!
+                                                );
+                                                return (
+                                                  <DropdownMenuItem
+                                                    key={pack.id}
+                                                    disabled={alreadyIn}
+                                                    onClick={async () => {
+                                                      await api.addTracksToSamplePack(pack.id, [
+                                                        row.track_id!,
+                                                      ]);
+                                                      onRefreshLibrary();
+                                                      onNotify(
+                                                        `Added "${row.title}" to pack "${pack.name}"`
+                                                      );
+                                                    }}
+                                                  >
+                                                    <Package className="text-amber-400" />
+                                                    {alreadyIn
+                                                      ? `${pack.name} (Added)`
+                                                      : pack.name}
+                                                  </DropdownMenuItem>
+                                                );
+                                              })}
+                                            </DropdownMenuGroup>
+                                          </>
+                                        )}
                                         {!row.track_id.startsWith("demo_") && (
                                           <>
                                             <DropdownMenuSeparator />
