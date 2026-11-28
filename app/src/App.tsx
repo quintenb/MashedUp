@@ -303,10 +303,21 @@ export default function App() {
     api.getTelemetry().then(applyTelemetry).catch(() => {});
     refreshLibrary();
 
+    const reportedIngestErrors = new Set<string>();
     const unlisteners: Promise<() => void>[] = [
       api.onTelemetry(applyTelemetry),
       api.onMeters(pushLiveMeterFrame),
-      api.onIngestUpdate(setIngestJobs),
+      api.onIngestUpdate((jobs) => {
+        // Surface failed jobs as toasts: the ingest banner is hidden once nothing is processing,
+        // so an instant failure (e.g. missing Python worker) would otherwise be invisible.
+        for (const j of jobs) {
+          if (j.status === "error" && !reportedIngestErrors.has(j.id)) {
+            reportedIngestErrors.add(j.id);
+            toast.error(`Analysis failed for "${j.file_name}": ${j.message}`);
+          }
+        }
+        setIngestJobs(jobs);
+      }),
       api.onLibraryUpdated(() => refreshLibrary()),
       api.onScenesUpdated(setScenes),
       api.onMidiLearned((binding) => {
