@@ -98,6 +98,7 @@ interface LibraryViewProps {
   trackPreviewPlaying: boolean;
   onRefreshLibrary: () => void;
   onOpenPrep: (trackId: string) => void;
+  onOpenSongForPrepare?: (filePath: string) => void;
   onNotify: (msg: string) => void;
   /** When embedded at the bottom of PerformanceView, controls compact/large/collapsed dock presentation. */
   dockMode?: LibraryDockMode;
@@ -654,16 +655,11 @@ const TrackTableRow: React.FC<TrackTableRowProps> = React.memo(
 
     return (
       <tr
-        onPointerDown={
-          onStartDrag
-            ? (e) => onStartDrag({ kind: "track", row, isReady, isIngesting }, e)
-            : undefined
-        }
         onClick={() => onSelect(row.file_path)}
         onDoubleClick={() => onPreview(row)}
+        title="Click to open in Prepare Mode"
         className={cn(
-          "group transition-colors",
-          hasDrag ? "cursor-grab active:cursor-grabbing" : "cursor-default",
+          "group cursor-pointer transition-colors",
           isSmallDock ? "h-[34px]" : "h-[46px]",
           isSelected
             ? "bg-[#282932]"
@@ -789,31 +785,38 @@ const TrackTableRow: React.FC<TrackTableRowProps> = React.memo(
           {formatAddedDate(row.added_at)}
         </td>
 
-        {/* Compact MashedUp Analyze / Overflow Actions */}
+        {/* Compact MashedUp Sample Count / Prepare / Overflow Actions */}
         <td
-          className="w-[104px] px-2 text-right"
+          className="w-[128px] px-2 text-right"
           onClick={(e) => e.stopPropagation()}
           onDoubleClick={(e) => e.stopPropagation()}
         >
-          <div className="flex items-center justify-end gap-1">
-            {isReady && row.track_id ? null : isIngesting ? (
+          <div className="flex items-center justify-end gap-1.5">
+            {isIngesting ? (
               <span className="shrink-0 whitespace-nowrap font-mono text-[10px] font-semibold text-amber-300">
                 STEMS…
               </span>
+            ) : row.loop_count > 0 ? (
+              <button
+                type="button"
+                onClick={() => onSelect(row.file_path)}
+                title={`${row.loop_count} sample${row.loop_count === 1 ? "" : "s"} — click to open Prepare Mode`}
+                className="h-5 shrink-0 whitespace-nowrap rounded border border-emerald-500/30 bg-emerald-500/10 px-1.5 font-mono text-[10px] font-medium text-emerald-300 transition-colors hover:bg-emerald-500/20"
+              >
+                {row.loop_count} {row.loop_count === 1 ? "sample" : "samples"}
+              </button>
             ) : (
               <button
                 type="button"
-                onClick={() => onAnalyze(row)}
+                onClick={() => onSelect(row.file_path)}
                 className={cn(
                   "h-6 shrink-0 whitespace-nowrap rounded px-2 text-[11px] font-medium transition-colors",
                   isError
                     ? "bg-red-500/15 text-red-300 ring-1 ring-red-500/40 hover:bg-red-500/25"
-                    : isSelected
-                      ? "bg-white/10 text-zinc-100 hover:bg-[#3b82f6] hover:text-white"
-                      : "bg-white/[0.04] text-zinc-400 opacity-0 group-hover:opacity-100 hover:bg-[#3b82f6] hover:text-white"
+                    : "bg-white/[0.04] text-zinc-400 opacity-0 group-hover:opacity-100 hover:bg-[#3b82f6] hover:text-white"
                 )}
               >
-                {isError ? "Retry" : "Analyze"}
+                {isError ? "Retry" : "Prepare"}
               </button>
             )}
 
@@ -857,6 +860,7 @@ export const LibraryView: React.FC<LibraryViewProps> = React.memo(
     trackPreviewPlaying,
     onRefreshLibrary,
     onOpenPrep,
+    onOpenSongForPrepare,
     onNotify,
     dockMode,
     onChangeDockMode,
@@ -1329,9 +1333,20 @@ export const LibraryView: React.FC<LibraryViewProps> = React.memo(
       [onNotify]
     );
 
-    const handleSelectRow = useCallback((filePath: string) => {
-      setSelectedFilePath(filePath);
-    }, []);
+    const handleSelectRow = useCallback(
+      (filePath: string) => {
+        setSelectedFilePath(filePath);
+        if (onOpenSongForPrepare) {
+          onOpenSongForPrepare(filePath);
+        } else {
+          const match = rows.find((r) => r.file_path === filePath);
+          if (match?.track_id) {
+            onOpenPrep(match.track_id);
+          }
+        }
+      },
+      [onOpenSongForPrepare, onOpenPrep, rows]
+    );
 
     const handleToggleColorPicker = useCallback((filePath: string) => {
       setOpenColorPickerPath((prev) => (prev === filePath ? null : filePath));
@@ -2302,10 +2317,14 @@ export const LibraryView: React.FC<LibraryViewProps> = React.memo(
                       {isReady && row.track_id ? (
                         <>
                           <DropdownMenuItem
-                            onClick={() => onOpenPrep(row.track_id!)}
+                            onClick={() =>
+                              onOpenSongForPrepare
+                                ? onOpenSongForPrepare(row.file_path)
+                                : onOpenPrep(row.track_id!)
+                            }
                           >
                             <Wand2 className="text-zinc-300" />
-                            Open in Prep / Loop Editor
+                            Open in Prepare Mode
                           </DropdownMenuItem>
                           <DropdownMenuItem
                             onClick={() => handleToggleRowPreview(row)}
@@ -2317,21 +2336,6 @@ export const LibraryView: React.FC<LibraryViewProps> = React.memo(
                             )}
                             {isPreviewing ? "Stop Preview" : "Preview Track"}
                           </DropdownMenuItem>
-                          <DropdownMenuSeparator />
-                          <DropdownMenuGroup>
-                            <DropdownMenuLabel>Load 4 Stems</DropdownMenuLabel>
-                            {visibleDeckIds.map((d) => (
-                              <DropdownMenuItem
-                                key={d}
-                                onClick={() =>
-                                  handleLoadTrackToDeck(d, row.track_id!, row.title)
-                                }
-                              >
-                                <Disc3 className="text-sky-400" />
-                                Load into Deck {d}
-                              </DropdownMenuItem>
-                            ))}
-                          </DropdownMenuGroup>
                           {samplePacks.length > 0 && (
                             <>
                               <DropdownMenuSeparator />
@@ -2369,19 +2373,6 @@ export const LibraryView: React.FC<LibraryViewProps> = React.memo(
                             <>
                               <DropdownMenuSeparator />
                               <DropdownMenuItem
-                                disabled={reselectingTrackId !== null}
-                                onClick={() => void handleAiReselectRow(row)}
-                              >
-                                {reselectingTrackId === row.track_id ? (
-                                  <Loader2 className="animate-spin text-amber-400" />
-                                ) : (
-                                  <Sparkles className="text-amber-400" />
-                                )}
-                                {reselectingTrackId === row.track_id
-                                  ? "AI Re-Selecting Loops…"
-                                  : "AI Re-Select Loops"}
-                              </DropdownMenuItem>
-                              <DropdownMenuItem
                                 onClick={() => handleAnalyzeRow(row, true)}
                               >
                                 <RefreshCw className="text-zinc-300" />
@@ -2407,6 +2398,16 @@ export const LibraryView: React.FC<LibraryViewProps> = React.memo(
                       ) : isIngesting ? (
                         <>
                           <DropdownMenuItem
+                            onClick={() =>
+                              onOpenSongForPrepare
+                                ? onOpenSongForPrepare(row.file_path)
+                                : row.track_id && onOpenPrep(row.track_id)
+                            }
+                          >
+                            <Wand2 className="text-zinc-300" />
+                            Open in Prepare Mode
+                          </DropdownMenuItem>
+                          <DropdownMenuItem
                             onClick={() => handleToggleRowPreview(row)}
                           >
                             {isPreviewing ? (
@@ -2419,26 +2420,20 @@ export const LibraryView: React.FC<LibraryViewProps> = React.memo(
                           <DropdownMenuSeparator />
                           <DropdownMenuItem disabled>
                             <Loader2 className="animate-spin text-amber-400" />
-                            Analyzing stems…
+                            Separating stems…
                           </DropdownMenuItem>
                         </>
                       ) : (
                         <>
                           <DropdownMenuItem
-                            onClick={() => handleAnalyzeRow(row, false)}
+                            onClick={() =>
+                              onOpenSongForPrepare
+                                ? onOpenSongForPrepare(row.file_path)
+                                : handleAnalyzeRow(row, false)
+                            }
                           >
-                            {isError ? (
-                              <RefreshCw className="text-red-300" />
-                            ) : (
-                              <Sparkles className="text-emerald-400" />
-                            )}
-                            {isError ? "Retry Stem Analysis" : "Analyze Stems"}
-                          </DropdownMenuItem>
-                          <DropdownMenuItem
-                            onClick={() => void handleQuickSplitMlxRow(row)}
-                          >
-                            <Zap className="text-emerald-400" />
-                            Quick Split (MLX Fast · ~4s)
+                            <Wand2 className="text-emerald-400" />
+                            Open in Prepare Mode
                           </DropdownMenuItem>
                           <DropdownMenuItem
                             onClick={() => handleToggleRowPreview(row)}

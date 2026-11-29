@@ -27,11 +27,11 @@ use crate::quantizer::{MasterClock, QuantizedAction, QuantizerQueue};
 use crate::recorder::{LiveSetRecorder, RecorderTap};
 use crate::rt_pool::{mix_add_in_place, RtDeckPool};
 use crate::types::{
-    canonicalize_active_stems, lufs_to_auto_gain_linear, stems_to_mask, AudioDeviceInfo,
-    AudioRoutingConfig, BeatDivision, BeatFxKind, BeatGridData, ColorFxKind, ColumnSnapshot,
-    CrossfaderAssign, DeckId, DeckSnapshot, EngineTelemetry, FxUnitSnapshot, LiveMeterFrame,
-    LoopSlotMeta, QuantizeMode, RecorderFormat, SlotSnapshot, SlotState, StemType, WarpMode,
-    FX_ALL_STEMS_MASK, FX_MASTER_BIT,
+    canonicalize_active_stems, has_pitched_stem, lufs_to_auto_gain_linear, stems_to_mask,
+    AudioDeviceInfo, AudioRoutingConfig, BeatDivision, BeatFxKind, BeatGridData, ColorFxKind,
+    ColumnSnapshot, CrossfaderAssign, DeckId, DeckSnapshot, EngineTelemetry, FxUnitSnapshot,
+    LiveMeterFrame, LoopSlotMeta, QuantizeMode, RecorderFormat, SamplePlayMode, SlotSnapshot,
+    SlotState, StemType, WarpMode, FX_ALL_STEMS_MASK, FX_MASTER_BIT,
 };
 use crate::voice::{DroppedVoiceResources, LoadedSlotAudio, StemVoice};
 
@@ -56,6 +56,14 @@ pub enum AudioCommand {
         stem: StemType,
         slot: usize,
     },
+    MoveOrSwapSlot {
+        src_deck: DeckId,
+        src_col: usize,
+        src_slot: usize,
+        dst_deck: DeckId,
+        dst_col: usize,
+        dst_slot: usize,
+    },
     TriggerSlot {
         deck: DeckId,
         stem: StemType,
@@ -65,6 +73,7 @@ pub enum AudioCommand {
         deck: DeckId,
         stem: StemType,
         slot: usize,
+        immediate: bool,
     },
     StopColumn {
         deck: DeckId,
@@ -110,6 +119,30 @@ pub enum AudioCommand {
         stem: StemType,
         slot: usize,
         semitones: i32,
+    },
+    SetSlotKeySync {
+        deck: DeckId,
+        stem: StemType,
+        slot: usize,
+        key_sync: bool,
+    },
+    SetSlotPlayMode {
+        deck: DeckId,
+        stem: StemType,
+        slot: usize,
+        play_mode: SamplePlayMode,
+    },
+    SetSlotQuantizeOneshot {
+        deck: DeckId,
+        stem: StemType,
+        slot: usize,
+        quantize_oneshot: bool,
+    },
+    SetSlotWarpEnabled {
+        deck: DeckId,
+        stem: StemType,
+        slot: usize,
+        warp_enabled: bool,
     },
     SetDeckVolume {
         deck: DeckId,
@@ -202,6 +235,7 @@ pub enum AudioCommand {
         stem_type: StemType,
         audio: LoadedSlotAudio,
         sync_to_master: bool,
+        seq: u32,
     },
     /// Smoothly toggle active stems on the currently auditioning Cue Preview loop (6ms ramp).
     SetCuePreviewStemMask(u8),
@@ -259,6 +293,7 @@ pub struct AudioStateFrame {
     pub col_peak: [[f32; 4]; 4],
     pub cue_preview_active: bool,
     pub cue_preview_position_sec: f64,
+    pub cue_preview_seq: u32,
     pub track_preview_playing: bool,
     pub track_preview_position_sec: f64,
     pub track_preview_seq: u32,
@@ -285,6 +320,7 @@ impl Default for AudioStateFrame {
             col_peak: [[0.0; 4]; 4],
             cue_preview_active: false,
             cue_preview_position_sec: 0.0,
+            cue_preview_seq: 0,
             track_preview_playing: false,
             track_preview_position_sec: 0.0,
             track_preview_seq: 0,
@@ -389,6 +425,7 @@ pub struct AudioKernel {
     decks: [RtDeck; 4],
     cue_preview: StemVoice,
     cue_preview_sync_to_master: bool,
+    cue_preview_seq: u32,
     cue_preview_buf: Vec<f32>,
     track_preview_buf: Option<Arc<StereoBuffer>>,
     track_preview_stems: [Option<Arc<StereoBuffer>>; 4],
@@ -446,6 +483,7 @@ impl AudioKernel {
             ],
             cue_preview: StemVoice::new_cue_preview(StemType::Melody, sr),
             cue_preview_sync_to_master: true,
+            cue_preview_seq: 0,
             cue_preview_buf: vec![0.0; MAX_CALLBACK_FRAMES * 2],
             track_preview_buf: None,
             track_preview_stems: [None, None, None, None],
@@ -625,31 +663,39 @@ impl AudioKernel {
         })
     }
 
+    fn launch_slot_now_rt(&mut self, deck: DeckId, stem: StemType, slot: usize) {
+        let di = deck.index();
+        if !self.any_deck_active() {
+            // Align master & deck downbeat to beat 0 so the first loop starts with zero delay
+            // and all subsequent quantized loops lock cleanly to it.
+            self.clock.beat_pos = 0.0;
+            for d in &mut self.decks {
+                d.clock.beat_pos = 0.0;
+            }
+        }
+        self.decks[di].quantizer.clear_column(deck, stem);
+        let (cam, len) = self.deck_effective_camelot(di);
+        let cam_str = std::str::from_utf8(&cam[..len as usize]).unwrap_or("8A");
+        let allow_adjacent = !self.decks[di].manual_key;
+        let old = self.decks[di].voices[stem.index()].trigger_slot(
+            slot,
+            cam_str,
+            true,
+            allow_adjacent,
+        );
+        self.defer_drop(old);
+    }
+
     fn trigger_slot_rt(&mut self, deck: DeckId, stem: StemType, slot: usize) {
         let di = deck.index();
-        let immediate = self.quantize == QuantizeMode::Off
+        let si = stem.index();
+        let is_unquantized_oneshot = self.decks[di].voices[si].slot_is_unquantized_oneshot(slot);
+        let immediate = is_unquantized_oneshot
+            || self.quantize == QuantizeMode::Off
             || !self.clock.playing
             || !self.any_deck_active();
         if immediate {
-            if !self.any_deck_active() {
-                // Align master & deck downbeat to beat 0 so the first loop starts with zero delay
-                // and all subsequent quantized loops lock cleanly to it.
-                self.clock.beat_pos = 0.0;
-                for d in &mut self.decks {
-                    d.clock.beat_pos = 0.0;
-                }
-            }
-            self.decks[di].quantizer.clear_column(deck, stem);
-            let (cam, len) = self.deck_effective_camelot(di);
-            let cam_str = std::str::from_utf8(&cam[..len as usize]).unwrap_or("8A");
-            let allow_adjacent = !self.decks[di].manual_key;
-            let old = self.decks[di].voices[stem.index()].trigger_slot(
-                slot,
-                cam_str,
-                true,
-                allow_adjacent,
-            );
-            self.defer_drop(old);
+            self.launch_slot_now_rt(deck, stem, slot);
         } else {
             let synced = di == self.master_deck.index() || self.decks[di].sync;
             let target = if synced {
@@ -677,16 +723,81 @@ impl AudioKernel {
                     self.defer_drop(old);
                 }
                 AudioCommand::ClearSlot { deck, stem, slot } => {
-                    let old = self.decks[deck.index()].voices[stem.index()].clear_slot(slot);
+                    let di = deck.index();
+                    if self.decks[di].quantizer.queued_slot(deck, stem) == Some(slot) {
+                        self.decks[di].quantizer.clear_column(deck, stem);
+                    }
+                    let old = self.decks[di].voices[stem.index()].clear_slot(slot);
                     self.defer_drop(old);
+                }
+                AudioCommand::MoveOrSwapSlot {
+                    src_deck,
+                    src_col,
+                    src_slot,
+                    dst_deck,
+                    dst_col,
+                    dst_slot,
+                } => {
+                    if src_col >= 4 || dst_col >= 4 || src_slot >= 8 || dst_slot >= 8 {
+                        continue;
+                    }
+                    if src_deck == dst_deck && src_col == dst_col && src_slot == dst_slot {
+                        continue;
+                    }
+                    let sdi = src_deck.index();
+                    let ddi = dst_deck.index();
+                    let src_stem = StemType::ALL[src_col];
+                    let dst_stem = StemType::ALL[dst_col];
+
+                    if src_deck == dst_deck && src_col == dst_col {
+                        self.decks[sdi].voices[src_col].swap_slots_within(src_slot, dst_slot);
+                        self.decks[sdi].quantizer.swap_queued_slots(
+                            src_deck,
+                            src_stem,
+                            src_slot,
+                            dst_slot,
+                        );
+                    } else {
+                        if self.decks[sdi].quantizer.queued_slot(src_deck, src_stem)
+                            == Some(src_slot)
+                        {
+                            self.decks[sdi].quantizer.clear_column(src_deck, src_stem);
+                        }
+                        if self.decks[ddi].quantizer.queued_slot(dst_deck, dst_stem)
+                            == Some(dst_slot)
+                        {
+                            self.decks[ddi].quantizer.clear_column(dst_deck, dst_stem);
+                        }
+                        let src_audio =
+                            self.decks[sdi].voices[src_col].take_slot_for_move(src_slot);
+                        let dst_audio =
+                            self.decks[ddi].voices[dst_col].take_slot_for_move(dst_slot);
+                        let old_dst =
+                            self.decks[ddi].voices[dst_col].put_slot_from_move(dst_slot, src_audio);
+                        let old_src =
+                            self.decks[sdi].voices[src_col].put_slot_from_move(src_slot, dst_audio);
+                        self.defer_drop(old_dst);
+                        self.defer_drop(old_src);
+                    }
                 }
                 AudioCommand::TriggerSlot { deck, stem, slot } => {
                     self.trigger_slot_rt(deck, stem, slot);
                 }
-                AudioCommand::ToggleSlot { deck, stem, slot } => {
+                AudioCommand::ToggleSlot {
+                    deck,
+                    stem,
+                    slot,
+                    immediate,
+                } => {
                     let di = deck.index();
                     let si = stem.index();
-                    if self.decks[di].quantizer.queued_slot(deck, stem) == Some(slot) {
+                    let is_unquantized_oneshot =
+                        self.decks[di].voices[si].slot_is_unquantized_oneshot(slot);
+                    if immediate {
+                        // Shift + Click / Shift + F1 Pad: start this sample immediately,
+                        // bypassing both end-of-loop waiting and global quantize!
+                        self.launch_slot_now_rt(deck, stem, slot);
+                    } else if self.decks[di].quantizer.queued_slot(deck, stem) == Some(slot) {
                         // Pressing a queued pad again cancels the queued launch immediately.
                         self.decks[di].quantizer.clear_column(deck, stem);
                     } else if self.decks[di].voices[si].active_slot == Some(slot)
@@ -695,6 +806,17 @@ impl AudioKernel {
                         // Pressing the currently playing pad again stops it immediately!
                         self.decks[di].quantizer.clear_column(deck, stem);
                         self.decks[di].voices[si].stop();
+                    } else if is_unquantized_oneshot {
+                        // One-shots with quantize off fire immediately (choking the column)!
+                        self.launch_slot_now_rt(deck, stem, slot);
+                    } else if self.decks[di].voices[si].active_slot.is_some()
+                        && !self.decks[di].voices[si].is_stopping()
+                    {
+                        // Another sample is currently playing in this column -> queue the new one
+                        // to start directly when the currently playing sample finishes its loop!
+                        self.decks[di]
+                            .quantizer
+                            .schedule_on_loop_end(QuantizedAction::TriggerSlot { deck, stem, slot });
                     } else {
                         self.trigger_slot_rt(deck, stem, slot);
                     }
@@ -762,6 +884,51 @@ impl AudioKernel {
                         true,
                         allow_adjacent,
                     );
+                }
+                AudioCommand::SetSlotKeySync {
+                    deck,
+                    stem,
+                    slot,
+                    key_sync,
+                } => {
+                    let di = deck.index();
+                    let (cam, len) = self.deck_effective_camelot(di);
+                    let cam_str = std::str::from_utf8(&cam[..len as usize]).unwrap_or("8A");
+                    let allow_adjacent = !self.decks[di].manual_key;
+                    self.decks[di].voices[stem.index()].set_slot_key_sync(
+                        slot,
+                        key_sync,
+                        cam_str,
+                        true,
+                        allow_adjacent,
+                    );
+                }
+                AudioCommand::SetSlotPlayMode {
+                    deck,
+                    stem,
+                    slot,
+                    play_mode,
+                } => {
+                    self.decks[deck.index()].voices[stem.index()]
+                        .set_slot_play_mode(slot, play_mode);
+                }
+                AudioCommand::SetSlotQuantizeOneshot {
+                    deck,
+                    stem,
+                    slot,
+                    quantize_oneshot,
+                } => {
+                    self.decks[deck.index()].voices[stem.index()]
+                        .set_slot_quantize_oneshot(slot, quantize_oneshot);
+                }
+                AudioCommand::SetSlotWarpEnabled {
+                    deck,
+                    stem,
+                    slot,
+                    warp_enabled,
+                } => {
+                    self.decks[deck.index()].voices[stem.index()]
+                        .set_slot_warp_enabled(slot, warp_enabled);
                 }
                 AudioCommand::SetDeckVolume { deck, volume } => {
                     self.decks[deck.index()].volume = volume.clamp(0.0, 1.0);
@@ -944,7 +1111,9 @@ impl AudioKernel {
                     stem_type,
                     audio,
                     sync_to_master,
+                    seq,
                 } => {
+                    self.cue_preview_seq = seq;
                     self.track_preview_playing = false;
                     self.cue_preview_sync_to_master = sync_to_master;
                     self.cue_preview.stem_type = stem_type;
@@ -1172,6 +1341,47 @@ impl AudioKernel {
                     }
                 }
             }
+
+            // End-of-loop handoffs: start queued next sample directly when the playing sample finishes!
+            let deck_id = DeckId::ALL[di];
+            let deck_bpm = self.deck_effective_bpm(di);
+            for si in 0..4 {
+                let stem = StemType::ALL[si];
+                if let Some(queued_slot) = self.decks[di].quantizer.queued_on_loop_end(deck_id, stem) {
+                    let voice = &self.decks[di].voices[si];
+                    let split_opt = if voice.active_slot.is_none() || voice.is_stopping() {
+                        Some(0)
+                    } else {
+                        voice
+                            .frames_until_loop_end(deck_bpm)
+                            .filter(|&rem| rem <= frames)
+                    };
+                    if let Some(split_frame) = split_opt {
+                        self.decks[di].quantizer.take_on_loop_end(deck_id, stem);
+                        let (cam, len) = self.deck_effective_camelot(di);
+                        let allow_adjacent = !self.decks[di].manual_key;
+                        if split_frame == 0 {
+                            let cam_str =
+                                std::str::from_utf8(&cam[..len as usize]).unwrap_or("8A");
+                            let old = self.decks[di].voices[si].trigger_slot(
+                                queued_slot,
+                                cam_str,
+                                true,
+                                allow_adjacent,
+                            );
+                            self.defer_drop(old);
+                        } else {
+                            self.decks[di].voices[si].schedule_split_handoff(
+                                split_frame,
+                                queued_slot,
+                                cam,
+                                len,
+                                allow_adjacent,
+                            );
+                        }
+                    }
+                }
+            }
         }
 
         // 2. Clear Master & Headphone Cue accumulation buses
@@ -1211,7 +1421,7 @@ impl AudioKernel {
             let any_active = deck
                 .voices
                 .iter()
-                .any(|v| v.active_slot.is_some() || v.has_fx_tail())
+                .any(|v| v.active_slot.is_some() || v.has_pending_handoff() || v.has_fx_tail())
                 || deck.color_fx.has_tail();
             if !any_active {
                 // Fast path for completely idle decks: decay peak meters & advance smoother without
@@ -1258,6 +1468,19 @@ impl AudioKernel {
         } else if active_job_count == 1 {
             let (ptr, bpm, f, xf, taps) = active_jobs[0];
             unsafe { render_single_deck_job(ptr, bpm, f, xf, taps) };
+        }
+
+        // Drain any voice resources replaced during sample-accurate end-of-loop split handoffs
+        for deck in &mut self.decks {
+            for voice in &mut deck.voices {
+                let old = voice.take_pending_drop();
+                for b in old.0.into_iter().flatten() {
+                    let _ = self.garbage_tx.push(DeferredDrop::Buffer(b));
+                }
+                if let Some(g) = old.1 {
+                    let _ = self.garbage_tx.push(DeferredDrop::BeatGrid(g));
+                }
+            }
         }
 
         // Vector-sum all active decks' Master & Headphone Cue outputs via Apple vDSP / NEON
@@ -1545,6 +1768,7 @@ impl AudioKernel {
                 cue_peak_r: self.cue_peak_r.level(),
                 cue_preview_active: self.cue_preview.active_slot.is_some(),
                 cue_preview_position_sec: self.cue_preview.position_sec(),
+                cue_preview_seq: self.cue_preview_seq,
                 track_preview_playing: self.track_preview_playing,
                 track_preview_position_sec: track_preview_pos_sec,
                 track_preview_seq: self.track_preview_seq,
@@ -1673,6 +1897,7 @@ fn soft_clip(x: f32) -> f32 {
 
 /// Non-RT mirror of controller state merged with real-time `AudioStateFrame` to build `EngineTelemetry`.
 struct MirrorColumn {
+    label: Option<String>,
     volume: f32,
     filter: f32,
     color_fx: ColorFxKind,
@@ -1695,6 +1920,7 @@ impl MirrorColumn {
 }
 
 struct MirrorDeck {
+    name: Option<String>,
     volume: f32,
     trim: f32,
     eq_low: f32,
@@ -1716,6 +1942,7 @@ struct MirrorDeck {
 impl MirrorDeck {
     fn new(default_synced: bool) -> Self {
         Self {
+            name: None,
             volume: 0.9,
             trim: 0.5,
             eq_low: 0.5,
@@ -1732,6 +1959,7 @@ impl MirrorDeck {
             key_sync: default_synced,
             crossfader_assign: CrossfaderAssign::Thru,
             columns: std::array::from_fn(|_| MirrorColumn {
+                label: None,
                 volume: 0.9,
                 filter: 0.0,
                 color_fx: ColorFxKind::Filter,
@@ -1782,6 +2010,8 @@ struct EngineInner {
     fx_units: [FxUnitSnapshot; 4],
     cue_preview_loop_id: Option<String>,
     cue_preview_loaded_mask: u8,
+    cue_preview_position_sec: f64,
+    cue_preview_seq: u32,
     track_preview_track_id: Option<String>,
     track_preview_playing: bool,
     track_preview_position_sec: f64,
@@ -1860,6 +2090,8 @@ impl AudioEngine {
             fx_units: std::array::from_fn(FxUnitSnapshot::default_unit),
             cue_preview_loop_id: None,
             cue_preview_loaded_mask: 0,
+            cue_preview_position_sec: 0.0,
+            cue_preview_seq: 0,
             track_preview_track_id: None,
             track_preview_playing: false,
             track_preview_position_sec: 0.0,
@@ -2114,29 +2346,47 @@ impl AudioEngine {
         self.inner.lock().unwrap().routing.clone()
     }
 
-    /// Decode (or fetch from shared `AudioBufferCache`) all active stem files for a loop into RAM
-    /// (off the audio thread) and load it into `(deck, stem, slot)`.
-    pub fn load_loop_into_slot(&self, deck: DeckId, slot: usize, mut meta: LoopSlotMeta) -> Result<()> {
+    /// Decode (or fetch from shared `AudioBufferCache`) all active stem files for a sample into RAM
+    /// (off the audio thread) and load it into ANY numbered column (`col: 0..4`) and slot (`slot: 0..8`).
+    pub fn load_sample_into_slot(
+        &self,
+        deck: DeckId,
+        col: usize,
+        slot: usize,
+        mut meta: LoopSlotMeta,
+    ) -> Result<()> {
+        if col >= 4 {
+            return Err(anyhow!("Invalid column index {col} (expected 0..4)"));
+        }
         if slot >= 8 {
             return Err(anyhow!("Invalid slot index {slot} (expected 0..8)"));
         }
-        let stem = meta.stem_type;
+        let col_stem = StemType::from_index(col).unwrap();
         meta.slot_order = slot;
-        meta.active_stems = canonicalize_active_stems(stem, &meta.active_stems);
+        meta.active_stems = canonicalize_active_stems(meta.stem_type, &meta.active_stems);
 
         let stem_buffers = decode_meta_stem_buffers(&self.buffer_cache, &meta, false)?;
-        let grid = Arc::new(meta.beatgrid.clone());
-        let audio = build_loaded_slot_audio(stem_buffers, grid, &meta);
+        let eff_grid = Arc::new(effective_sample_beatgrid(&meta));
+        let audio = build_loaded_slot_audio(stem_buffers, Arc::clone(&eff_grid), &meta);
         let waveform = compute_slot_waveform_peaks(
             &audio.stem_buffers,
             audio.active_stem_mask,
             &audio.beatgrid,
             audio.start_beat,
             audio.end_beat,
+            audio.start_sec,
+            audio.end_sec,
             SLOT_WAVEFORM_BINS,
         );
-        let loop_bpm = meta.beatgrid.avg_bpm;
-        let loop_cam = meta.camelot_key.clone();
+        let sample_bpm = meta
+            .bpm
+            .filter(|b| b.is_finite() && *b >= 40.0 && *b <= 240.0)
+            .unwrap_or(eff_grid.avg_bpm);
+        let sample_cam = if meta.key_sync && has_pitched_stem(&meta.active_stems) {
+            meta.camelot_key.clone()
+        } else {
+            None
+        };
 
         let mut inner = self.inner.lock().unwrap();
         drain_garbage(&mut inner);
@@ -2144,34 +2394,52 @@ impl AudioEngine {
             .columns
             .iter()
             .all(|c| c.slots.iter().all(|s| s.is_none()));
-        inner.decks[deck.index()].columns[stem.index()].set_slot(slot, meta, waveform);
+        inner.decks[deck.index()].columns[col].set_slot(slot, meta, waveform);
         let _ = inner.cmd_tx.push(AudioCommand::LoadSlot {
             deck,
-            stem,
+            stem: col_stem,
             slot,
             audio,
         });
-        // When dropping the first loop onto an empty deck, adopt its native BPM & Key
+        // When dropping the first sample onto an empty deck, adopt its BPM & Key
+        // ONLY on unsynced axes (or if this deck is the Master Deck), ignoring key for unpitched/drums!
         if deck_was_empty {
-            adopt_deck_native_tempo_key(&mut inner, deck, Some(loop_bpm), loop_cam.as_deref());
+            let is_master = deck == inner.master_deck;
+            let adopt_bpm = if is_master || !inner.decks[deck.index()].sync {
+                Some(sample_bpm)
+            } else {
+                None
+            };
+            let adopt_cam = if is_master || !inner.decks[deck.index()].key_sync {
+                sample_cam.as_deref()
+            } else {
+                None
+            };
+            adopt_deck_native_tempo_key(&mut inner, deck, adopt_bpm, adopt_cam);
         }
         self.bump_waveform_rev();
         self.bump_rev();
         Ok(())
     }
 
-    /// Refresh any Remix Deck slot(s) currently holding `meta.loop_id` after edits in Prep Editor.
+    /// Legacy convenience wrapper loading a loop into its stem column index.
+    pub fn load_loop_into_slot(&self, deck: DeckId, slot: usize, meta: LoopSlotMeta) -> Result<()> {
+        let col = meta.stem_type.index();
+        self.load_sample_into_slot(deck, col, slot, meta)
+    }
+
+    /// Refresh any Remix Deck slot(s) currently holding `meta.loop_id` after edits in Prep Editor or Slot Inspector.
     pub fn refresh_loop_if_loaded(&self, mut meta: LoopSlotMeta) -> Result<bool> {
         meta.active_stems = canonicalize_active_stems(meta.stem_type, &meta.active_stems);
-        let targets: Vec<(DeckId, StemType, usize, i32)> = {
+        let targets: Vec<(DeckId, usize, usize, i32)> = {
             let inner = self.inner.lock().unwrap();
             let mut found = Vec::new();
             for (di, deck) in DeckId::ALL.into_iter().enumerate() {
-                for (si, stem) in StemType::ALL.into_iter().enumerate() {
+                for ci in 0..4 {
                     for slot in 0..8 {
-                        if let Some(existing) = &inner.decks[di].columns[si].slots[slot] {
+                        if let Some(existing) = &inner.decks[di].columns[ci].slots[slot] {
                             if existing.loop_id == meta.loop_id {
-                                found.push((deck, stem, slot, existing.semitone_override));
+                                found.push((deck, ci, slot, existing.semitone_override));
                             }
                         }
                     }
@@ -2185,7 +2453,7 @@ impl AudioEngine {
         }
 
         let stem_buffers = decode_meta_stem_buffers(&self.buffer_cache, &meta, false)?;
-        let grid = Arc::new(meta.beatgrid.clone());
+        let grid = Arc::new(effective_sample_beatgrid(&meta));
         let active_stem_mask = stems_to_mask(&meta.active_stems);
         let waveform = compute_slot_waveform_peaks(
             &stem_buffers,
@@ -2193,24 +2461,27 @@ impl AudioEngine {
             &grid,
             meta.start_beat,
             meta.end_beat,
+            meta.start_sec,
+            meta.end_sec,
             SLOT_WAVEFORM_BINS,
         );
 
         let mut inner = self.inner.lock().unwrap();
         drain_garbage(&mut inner);
-        for (deck, stem, slot, semitone_override) in targets {
+        for (deck, ci, slot, semitone_override) in targets {
+            let col_stem = StemType::from_index(ci).unwrap();
             let mut slot_meta = meta.clone();
             slot_meta.slot_order = slot;
             slot_meta.semitone_override = semitone_override;
             let audio = build_loaded_slot_audio(stem_buffers.clone(), Arc::clone(&grid), &slot_meta);
-            inner.decks[deck.index()].columns[stem.index()].set_slot(
+            inner.decks[deck.index()].columns[ci].set_slot(
                 slot,
                 slot_meta,
                 waveform.clone(),
             );
             let _ = inner.cmd_tx.push(AudioCommand::LoadSlot {
                 deck,
-                stem,
+                stem: col_stem,
                 slot,
                 audio,
             });
@@ -2320,6 +2591,8 @@ impl AudioEngine {
                 &audio.beatgrid,
                 audio.start_beat,
                 audio.end_beat,
+                audio.start_sec,
+                audio.end_sec,
                 SLOT_WAVEFORM_BINS,
             );
             prepared.push((stem, slot, meta, audio, waveform));
@@ -2379,6 +2652,113 @@ impl AudioEngine {
         self.bump_rev();
     }
 
+    /// Move a loaded sample from `(src_deck, src_col, src_slot)` to `(dst_deck, dst_col, dst_slot)`,
+    /// swapping if the destination slot is already occupied. Returns `Ok(true)` if swapped, `Ok(false)` if moved or no-op.
+    pub fn move_or_swap_slot(
+        &self,
+        src_deck: DeckId,
+        src_col: usize,
+        src_slot: usize,
+        dst_deck: DeckId,
+        dst_col: usize,
+        dst_slot: usize,
+    ) -> Result<bool> {
+        if src_col >= 4 || dst_col >= 4 {
+            return Err(anyhow!(
+                "Invalid column index (src={src_col}, dst={dst_col}, expected 0..4)"
+            ));
+        }
+        if src_slot >= 8 || dst_slot >= 8 {
+            return Err(anyhow!(
+                "Invalid slot index (src={src_slot}, dst={dst_slot}, expected 0..8)"
+            ));
+        }
+        if src_deck == dst_deck && src_col == dst_col && src_slot == dst_slot {
+            return Ok(false);
+        }
+
+        let mut inner = self.inner.lock().unwrap();
+        drain_garbage(&mut inner);
+
+        if inner.decks[src_deck.index()].columns[src_col].slots[src_slot].is_none() {
+            return Ok(false);
+        }
+
+        let dst_deck_was_empty = src_deck != dst_deck
+            && inner.decks[dst_deck.index()]
+                .columns
+                .iter()
+                .all(|c| c.slots.iter().all(|s| s.is_none()));
+
+        let mut src_meta = inner.decks[src_deck.index()].columns[src_col].slots[src_slot].take();
+        let src_wf = std::mem::take(
+            &mut inner.decks[src_deck.index()].columns[src_col].slot_waveforms[src_slot],
+        );
+
+        let mut dst_meta = inner.decks[dst_deck.index()].columns[dst_col].slots[dst_slot].take();
+        let dst_wf = std::mem::take(
+            &mut inner.decks[dst_deck.index()].columns[dst_col].slot_waveforms[dst_slot],
+        );
+
+        let swapped = dst_meta.is_some();
+
+        let (sample_bpm, sample_cam) = if let Some(m) = &src_meta {
+            let bpm = m
+                .bpm
+                .filter(|b| b.is_finite() && *b >= 40.0 && *b <= 240.0)
+                .unwrap_or(m.beatgrid.avg_bpm);
+            let cam = if m.key_sync && has_pitched_stem(&m.active_stems) {
+                m.camelot_key.clone()
+            } else {
+                None
+            };
+            (Some(bpm), cam)
+        } else {
+            (None, None)
+        };
+
+        if let Some(m) = &mut src_meta {
+            m.slot_order = dst_slot;
+        }
+        if let Some(m) = &mut dst_meta {
+            m.slot_order = src_slot;
+        }
+
+        inner.decks[dst_deck.index()].columns[dst_col].slots[dst_slot] = src_meta;
+        inner.decks[dst_deck.index()].columns[dst_col].slot_waveforms[dst_slot] = src_wf;
+
+        inner.decks[src_deck.index()].columns[src_col].slots[src_slot] = dst_meta;
+        inner.decks[src_deck.index()].columns[src_col].slot_waveforms[src_slot] = dst_wf;
+
+        let _ = inner.cmd_tx.push(AudioCommand::MoveOrSwapSlot {
+            src_deck,
+            src_col,
+            src_slot,
+            dst_deck,
+            dst_col,
+            dst_slot,
+        });
+
+        if dst_deck_was_empty {
+            let is_master = dst_deck == inner.master_deck;
+            let adopt_bpm = if is_master || !inner.decks[dst_deck.index()].sync {
+                sample_bpm
+            } else {
+                None
+            };
+            let adopt_cam = if is_master || !inner.decks[dst_deck.index()].key_sync {
+                sample_cam.as_deref()
+            } else {
+                None
+            };
+            adopt_deck_native_tempo_key(&mut inner, dst_deck, adopt_bpm, adopt_cam);
+        }
+
+        self.bump_waveform_rev();
+        self.bump_rev();
+        Ok(swapped)
+    }
+
     pub fn trigger_slot(&self, deck: DeckId, stem: StemType, slot: usize) {
         let mut inner = self.inner.lock().unwrap();
         drain_garbage(&mut inner);
@@ -2388,11 +2768,16 @@ impl AudioEngine {
         }
     }
 
-    pub fn toggle_slot(&self, deck: DeckId, stem: StemType, slot: usize) {
+    pub fn toggle_slot(&self, deck: DeckId, stem: StemType, slot: usize, immediate: bool) {
         let mut inner = self.inner.lock().unwrap();
         drain_garbage(&mut inner);
         if slot < 8 && inner.decks[deck.index()].columns[stem.index()].slots[slot].is_some() {
-            let _ = inner.cmd_tx.push(AudioCommand::ToggleSlot { deck, stem, slot });
+            let _ = inner.cmd_tx.push(AudioCommand::ToggleSlot {
+                deck,
+                stem,
+                slot,
+                immediate,
+            });
             self.bump_rev();
         }
     }
@@ -2521,6 +2906,117 @@ impl AudioEngine {
             slot,
             semitones: st,
         });
+        self.bump_rev();
+    }
+
+    pub fn set_slot_key_sync(&self, deck: DeckId, stem: StemType, slot: usize, key_sync: bool) {
+        let mut inner = self.inner.lock().unwrap();
+        if let Some(meta) = inner.decks[deck.index()].columns[stem.index()]
+            .slots
+            .get_mut(slot)
+            .and_then(|s| s.as_mut())
+        {
+            meta.key_sync = key_sync;
+        }
+        let _ = inner.cmd_tx.push(AudioCommand::SetSlotKeySync {
+            deck,
+            stem,
+            slot,
+            key_sync,
+        });
+        self.bump_rev();
+    }
+
+    pub fn set_slot_play_mode(
+        &self,
+        deck: DeckId,
+        stem: StemType,
+        slot: usize,
+        play_mode: SamplePlayMode,
+    ) {
+        let mut inner = self.inner.lock().unwrap();
+        if let Some(meta) = inner.decks[deck.index()].columns[stem.index()]
+            .slots
+            .get_mut(slot)
+            .and_then(|s| s.as_mut())
+        {
+            meta.play_mode = play_mode;
+        }
+        let _ = inner.cmd_tx.push(AudioCommand::SetSlotPlayMode {
+            deck,
+            stem,
+            slot,
+            play_mode,
+        });
+        self.bump_rev();
+    }
+
+    pub fn set_slot_quantize_oneshot(
+        &self,
+        deck: DeckId,
+        stem: StemType,
+        slot: usize,
+        quantize_oneshot: bool,
+    ) {
+        let mut inner = self.inner.lock().unwrap();
+        if let Some(meta) = inner.decks[deck.index()].columns[stem.index()]
+            .slots
+            .get_mut(slot)
+            .and_then(|s| s.as_mut())
+        {
+            meta.quantize_oneshot = quantize_oneshot;
+        }
+        let _ = inner.cmd_tx.push(AudioCommand::SetSlotQuantizeOneshot {
+            deck,
+            stem,
+            slot,
+            quantize_oneshot,
+        });
+        self.bump_rev();
+    }
+
+    pub fn set_slot_warp_enabled(
+        &self,
+        deck: DeckId,
+        stem: StemType,
+        slot: usize,
+        warp_enabled: bool,
+    ) {
+        let mut inner = self.inner.lock().unwrap();
+        if let Some(meta) = inner.decks[deck.index()].columns[stem.index()]
+            .slots
+            .get_mut(slot)
+            .and_then(|s| s.as_mut())
+        {
+            meta.warp_enabled = warp_enabled;
+        }
+        let _ = inner.cmd_tx.push(AudioCommand::SetSlotWarpEnabled {
+            deck,
+            stem,
+            slot,
+            warp_enabled,
+        });
+        self.bump_rev();
+    }
+
+    pub fn set_deck_name(&self, deck: DeckId, name: Option<String>) {
+        let mut inner = self.inner.lock().unwrap();
+        let cleaned = name
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        inner.decks[deck.index()].name = cleaned;
+        self.bump_rev();
+    }
+
+    pub fn set_column_label(&self, deck: DeckId, col: usize, label: Option<String>) {
+        if col >= 4 {
+            return;
+        }
+        let mut inner = self.inner.lock().unwrap();
+        let cleaned = label
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        inner.decks[deck.index()].columns[col].label = cleaned;
         self.bump_rev();
     }
 
@@ -2830,14 +3326,25 @@ impl AudioEngine {
                 loaded_mask |= stem.bit();
             }
         }
+        let initial_pos_sec = {
+            let start_sec = match (meta.start_sec, meta.end_sec) {
+                (Some(s), Some(_)) => s.max(0.0),
+                _ => meta.beatgrid.beat_time(meta.start_beat),
+            };
+            let pickup_sec = (meta.pickup_ms / 1000.0).clamp(0.0, 0.75);
+            (start_sec - pickup_sec).max(0.0)
+        };
         let audio = build_loaded_slot_audio(stem_buffers, Arc::new(meta.beatgrid.clone()), &meta);
         let mut inner = self.inner.lock().unwrap();
         if self.cue_preview_gen.load(Ordering::SeqCst) != gen {
             return Ok(());
         }
         drain_garbage(&mut inner);
+        inner.cue_preview_seq = inner.cue_preview_seq.wrapping_add(1);
+        let cue_seq = inner.cue_preview_seq;
         inner.cue_preview_loop_id = Some(meta.loop_id);
         inner.cue_preview_loaded_mask = loaded_mask;
+        inner.cue_preview_position_sec = initial_pos_sec;
         inner.track_preview_playing = false;
         inner.track_preview_seq = inner.track_preview_seq.wrapping_add(1);
         let seq = inner.track_preview_seq;
@@ -2848,6 +3355,7 @@ impl AudioEngine {
             stem_type: meta.stem_type,
             audio,
             sync_to_master,
+            seq: cue_seq,
         });
         self.bump_rev();
         Ok(())
@@ -3108,12 +3616,24 @@ impl AudioEngine {
         } else {
             (inner.track_preview_playing, inner.track_preview_position_sec)
         };
+        let (cue_active, cue_pos_sec) = if inner.cue_preview_loop_id.is_none() {
+            (false, 0.0)
+        } else if f.cue_preview_seq == inner.cue_preview_seq {
+            inner.cue_preview_position_sec = f.cue_preview_position_sec;
+            if !f.cue_preview_active {
+                inner.cue_preview_loop_id = None;
+                inner.cue_preview_loaded_mask = 0;
+            }
+            (f.cue_preview_active, f.cue_preview_position_sec)
+        } else {
+            (true, inner.cue_preview_position_sec)
+        };
 
         let structural_key = (
             rev,
             f.active_slots,
             f.queued_slots,
-            f.cue_preview_active,
+            cue_active,
             tp_playing,
             is_rec,
         );
@@ -3133,8 +3653,8 @@ impl AudioEngine {
                 .as_ref()
                 .map(|r| (r.elapsed_sec() * 2.0).floor() / 2.0)
                 .unwrap_or(0.0);
-            let cue_pos = if f.cue_preview_active {
-                (f.cue_preview_position_sec * 60.0).round() / 60.0
+            let cue_pos = if cue_active {
+                (cue_pos_sec * 60.0).round() / 60.0
             } else {
                 0.0
             };
@@ -3269,14 +3789,53 @@ fn beat_to_sec_lerp(beatgrid: &BeatGridData, beat_f: f64) -> f64 {
     }
 }
 
-/// Compute a beat-aligned `0..=255` peak envelope across `[start_beat, end_beat)` from the slot's
-/// active stem buffer(s) so the Remix Deck card waveform aligns 1:1 with the warped loop playhead.
+/// Build the effective beatgrid for a sample, honoring any per-sample BPM override cleanly.
+fn effective_sample_beatgrid(meta: &LoopSlotMeta) -> BeatGridData {
+    let base = &meta.beatgrid;
+    let Some(override_bpm) = meta
+        .bpm
+        .filter(|b| b.is_finite() && *b >= 40.0 && *b <= 240.0)
+    else {
+        return base.clone();
+    };
+    let nominal = base.nominal_loop_bpm(meta.start_beat, meta.end_beat);
+    if (override_bpm - nominal).abs() < 0.05 && !base.beat_times.is_empty() {
+        return base.clone();
+    }
+    if base.beat_times.is_empty() {
+        return BeatGridData {
+            beat_times: Vec::new(),
+            downbeat_indices: Vec::new(),
+            avg_bpm: override_bpm,
+        };
+    }
+    // Scale beat intervals around `start_beat` so nominal loop BPM matches `override_bpm`
+    // while keeping `start_beat` anchored at its exact audio timestamp!
+    let anchor_sec = base.beat_time(meta.start_beat);
+    let scale = (nominal / override_bpm).clamp(0.25, 4.0);
+    let scaled_times: Vec<f64> = base
+        .beat_times
+        .iter()
+        .map(|&t| (anchor_sec + (t - anchor_sec) * scale).max(0.0))
+        .collect();
+    BeatGridData {
+        beat_times: scaled_times,
+        downbeat_indices: base.downbeat_indices.clone(),
+        avg_bpm: override_bpm,
+    }
+}
+
+/// Compute a beat-aligned (or free-time) `0..=255` peak envelope across the sample span from the slot's
+/// active stem buffer(s) so the Remix Deck card waveform aligns 1:1 with the warped playhead.
+#[allow(clippy::too_many_arguments)]
 fn compute_slot_waveform_peaks(
     stem_buffers: &[Option<Arc<StereoBuffer>>; 4],
     active_stem_mask: u8,
     beatgrid: &BeatGridData,
     start_beat: usize,
     end_beat: usize,
+    free_start_sec: Option<f64>,
+    free_end_sec: Option<f64>,
     num_bins: usize,
 ) -> Vec<u8> {
     if num_bins == 0 {
@@ -3309,6 +3868,24 @@ fn compute_slot_waveform_peaks(
     }
 
     let len_beats = end_beat.saturating_sub(start_beat).max(1) as f64;
+    let free_span = match (free_start_sec, free_end_sec) {
+        (Some(s), Some(e)) if e > s + 0.01 => Some((s.max(0.0), e)),
+        _ => None,
+    };
+    let bin_time_bounds = |bin: usize| -> (f64, f64) {
+        if let Some((fs, fe)) = free_span {
+            let span = fe - fs;
+            let t0 = fs + (bin as f64 / num_bins as f64) * span;
+            let t1 = fs + ((bin + 1) as f64 / num_bins as f64) * span;
+            (t0.max(0.0), t1.max(t0))
+        } else {
+            let b0 = start_beat as f64 + (bin as f64 / num_bins as f64) * len_beats;
+            let b1 = start_beat as f64 + ((bin + 1) as f64 / num_bins as f64) * len_beats;
+            let t0 = beat_to_sec_lerp(beatgrid, b0).max(0.0);
+            let t1 = beat_to_sec_lerp(beatgrid, b1).max(t0);
+            (t0, t1)
+        }
+    };
     let mut raw_peaks = vec![0.0_f32; num_bins];
     let mut max_peak = 0.0_f32;
 
@@ -3317,10 +3894,7 @@ fn compute_slot_waveform_peaks(
         let sr = buf.sample_rate.max(1) as f64;
         let total_frames = buf.num_frames();
         for (bin, slot) in raw_peaks.iter_mut().enumerate() {
-            let b0 = start_beat as f64 + (bin as f64 / num_bins as f64) * len_beats;
-            let b1 = start_beat as f64 + ((bin + 1) as f64 / num_bins as f64) * len_beats;
-            let t0 = beat_to_sec_lerp(beatgrid, b0).max(0.0);
-            let t1 = beat_to_sec_lerp(beatgrid, b1).max(t0);
+            let (t0, t1) = bin_time_bounds(bin);
             let f0 = ((t0 * sr).floor() as usize).min(total_frames.saturating_sub(1));
             let f1 = (((t1 * sr).ceil() as usize).max(f0 + 1)).min(total_frames);
             let span = f1.saturating_sub(f0);
@@ -3347,10 +3921,7 @@ fn compute_slot_waveform_peaks(
             .all(|b| b.sample_rate == ref_buf.sample_rate);
 
         for (bin, slot) in raw_peaks.iter_mut().enumerate() {
-            let b0 = start_beat as f64 + (bin as f64 / num_bins as f64) * len_beats;
-            let b1 = start_beat as f64 + ((bin + 1) as f64 / num_bins as f64) * len_beats;
-            let t0 = beat_to_sec_lerp(beatgrid, b0).max(0.0);
-            let t1 = beat_to_sec_lerp(beatgrid, b1).max(t0);
+            let (t0, t1) = bin_time_bounds(bin);
             let f0 = ((t0 * ref_sr).floor() as usize).min(ref_frames.saturating_sub(1));
             let f1 = (((t1 * ref_sr).ceil() as usize).max(f0 + 1)).min(ref_frames);
             let span = f1.saturating_sub(f0);
@@ -3424,6 +3995,12 @@ fn build_loaded_slot_audio(
         camelot_bytes,
         camelot_len,
         semitone_override: meta.semitone_override,
+        key_sync: meta.key_sync,
+        play_mode: meta.play_mode,
+        quantize_oneshot: meta.quantize_oneshot,
+        warp_enabled: meta.warp_enabled,
+        start_sec: meta.start_sec,
+        end_sec: meta.end_sec,
         auto_gain_linear: lufs_to_auto_gain_linear(meta.integrated_lufs),
     }
 }
@@ -3540,7 +4117,7 @@ fn build_telemetry_locked(inner: &mut EngineInner, include_waveforms: bool) -> E
                     key_sync_stem,
                     meta.camelot_key.as_deref(),
                     &effective_camelot,
-                    true,
+                    meta.key_sync,
                     meta.semitone_override,
                     !md.manual_key,
                 );
@@ -3552,6 +4129,17 @@ fn build_telemetry_locked(inner: &mut EngineInner, include_waveforms: bool) -> E
                         meta.bar_count.saturating_mul(4)
                     }
                 };
+                let sample_bpm = meta
+                    .bpm
+                    .filter(|b| b.is_finite() && *b >= 40.0 && *b <= 240.0)
+                    .or_else(|| {
+                        let b = meta.beatgrid.nominal_loop_bpm(meta.start_beat, meta.end_beat);
+                        if b.is_finite() && b >= 40.0 && b <= 240.0 {
+                            Some(b)
+                        } else {
+                            None
+                        }
+                    });
                 SlotSnapshot {
                     slot_order: slot_idx,
                     state,
@@ -3560,6 +4148,7 @@ fn build_telemetry_locked(inner: &mut EngineInner, include_waveforms: bool) -> E
                     track_title: Some(meta.track_title.clone()),
                     label: Some(meta.label.clone()),
                     lyrics_text: meta.lyrics_text.clone(),
+                    stem_type: Some(meta.stem_type),
                     active_stems,
                     bar_count: meta.bar_count,
                     beat_count,
@@ -3567,11 +4156,19 @@ fn build_telemetry_locked(inner: &mut EngineInner, include_waveforms: bool) -> E
                     energy_score: meta.energy_score,
                     seam_score: meta.seam_score,
                     warp_mode: meta.warp_mode,
+                    bpm: sample_bpm,
                     camelot_key: meta.camelot_key.clone(),
                     semitone_override: meta.semitone_override,
                     auto_semitones: decision.auto_semitones,
                     applied_semitones: decision.total_semitones,
                     key_distance_warning: decision.amber_warning,
+                    key_sync: meta.key_sync,
+                    play_mode: meta.play_mode,
+                    quantize_oneshot: meta.quantize_oneshot,
+                    warp_enabled: meta.warp_enabled,
+                    start_sec: meta.start_sec,
+                    end_sec: meta.end_sec,
+                    color: meta.color.clone(),
                     waveform_peaks: if include_waveforms {
                         Some(mc.slot_waveforms[slot_idx].clone())
                     } else {
@@ -3582,6 +4179,8 @@ fn build_telemetry_locked(inner: &mut EngineInner, include_waveforms: bool) -> E
 
             ColumnSnapshot {
                 stem_type,
+                column_index: si,
+                label: mc.label.clone(),
                 volume: mc.volume,
                 filter: mc.filter,
                 color_fx: mc.color_fx,
@@ -3597,6 +4196,7 @@ fn build_telemetry_locked(inner: &mut EngineInner, include_waveforms: bool) -> E
 
         DeckSnapshot {
             deck_id,
+            name: md.name.clone(),
             volume: md.volume,
             trim: md.trim,
             eq_low: md.eq_low,
@@ -3631,6 +4231,19 @@ fn build_telemetry_locked(inner: &mut EngineInner, include_waveforms: bool) -> E
             )
         };
 
+    let (cue_preview_active, cue_preview_position_sec) = if inner.cue_preview_loop_id.is_none() {
+        (false, 0.0)
+    } else if f.cue_preview_seq == inner.cue_preview_seq {
+        inner.cue_preview_position_sec = f.cue_preview_position_sec;
+        if !f.cue_preview_active {
+            inner.cue_preview_loop_id = None;
+            inner.cue_preview_loaded_mask = 0;
+        }
+        (f.cue_preview_active, f.cue_preview_position_sec)
+    } else {
+        (true, inner.cue_preview_position_sec)
+    };
+
     EngineTelemetry {
         master_deck,
         master_bpm,
@@ -3651,13 +4264,13 @@ fn build_telemetry_locked(inner: &mut EngineInner, include_waveforms: bool) -> E
         recording: inner.recorder.is_some(),
         recording_sec: inner.recorder.as_ref().map(|r| r.elapsed_sec()).unwrap_or(0.0),
         recording_path: inner.last_recording_path.clone(),
-        cue_preview_loop_id: if f.cue_preview_active {
+        cue_preview_loop_id: if cue_preview_active {
             inner.cue_preview_loop_id.clone()
         } else {
             None
         },
-        cue_preview_position_sec: if f.cue_preview_active {
-            f.cue_preview_position_sec
+        cue_preview_position_sec: if cue_preview_active {
+            cue_preview_position_sec
         } else {
             0.0
         },
@@ -3983,6 +4596,7 @@ mod tests {
                     0,
                 ),
                 sync_to_master: true,
+                seq: 1,
             })
             .unwrap();
 
@@ -4443,9 +5057,16 @@ mod tests {
                     camelot_bytes: cam,
                     camelot_len: cam_len,
                     semitone_override: 0,
+                    key_sync: true,
+                    play_mode: SamplePlayMode::Loop,
+                    quantize_oneshot: false,
+                    warp_enabled: true,
+                    start_sec: None,
+                    end_sec: None,
                     auto_gain_linear: 1.0,
                 },
                 sync_to_master: true,
+                seq: 1,
             })
             .unwrap();
 
@@ -4556,6 +5177,7 @@ mod tests {
                 deck: DeckId::A,
                 stem: StemType::Drums,
                 slot: 0,
+                immediate: false,
             })
             .unwrap();
         kernel.process_output(&mut out, 2);
@@ -4565,13 +5187,14 @@ mod tests {
         }
         assert_eq!(last.unwrap().active_slots[0][0], Some(0));
 
-        // While slot 0 is playing with Bar1 quantize, toggling slot 1 queues it;
+        // While slot 0 is playing, toggling slot 1 queues it to start when slot 0 finishes;
         // pressing slot 1 again cancels the queued launch!
         cmd_tx
             .push(AudioCommand::ToggleSlot {
                 deck: DeckId::A,
                 stem: StemType::Drums,
                 slot: 1,
+                immediate: false,
             })
             .unwrap();
         kernel.process_output(&mut out, 2);
@@ -4585,6 +5208,7 @@ mod tests {
                 deck: DeckId::A,
                 stem: StemType::Drums,
                 slot: 1,
+                immediate: false,
             })
             .unwrap();
         kernel.process_output(&mut out, 2);
@@ -4599,6 +5223,7 @@ mod tests {
                 deck: DeckId::A,
                 stem: StemType::Drums,
                 slot: 0,
+                immediate: false,
             })
             .unwrap();
         for _ in 0..4 {
@@ -4608,6 +5233,183 @@ mod tests {
             last = Some(f);
         }
         assert_eq!(last.unwrap().active_slots[0][0], None);
+    }
+
+    #[test]
+    fn selecting_new_sample_waits_for_active_loop_end_and_shift_starts_immediately() {
+        let routing = AudioRoutingConfig::default();
+        let (mut cmd_tx, cmd_rx) = RingBuffer::<AudioCommand>::new(64);
+        let (tel_tx, mut tel_rx) = RingBuffer::<AudioStateFrame>::new(256);
+        let (g_tx, _g_rx) = RingBuffer::<DeferredDrop>::new(32);
+
+        let mut kernel = AudioKernel::new(44100, &routing, cmd_rx, tel_tx, g_tx);
+
+        // 120 BPM = 22,050 frames/beat -> 8-beat (2-bar) loop = 176,400 frames!
+        cmd_tx
+            .push(AudioCommand::SetDeckBpm {
+                deck: DeckId::A,
+                bpm: 120.0,
+                unlock_sync: false,
+            })
+            .unwrap();
+        // Keep default QuantizeMode::Bar1 (4 beats) to prove we wait for the full 8-beat loop end, NOT Bar 1!
+        let mut samples = Vec::with_capacity(44100 * 6 * 2);
+        for i in 0..44100 * 6 {
+            let s = (2.0 * std::f32::consts::PI * 220.0 * i as f32 / 44100.0).sin() * 0.6;
+            samples.push(s);
+            samples.push(s);
+        }
+        let buf = Arc::new(StereoBuffer::new(samples, 44100));
+        let grid = Arc::new(BeatGridData {
+            beat_times: (0..24).map(|i| i as f64 * 0.5).collect(),
+            downbeat_indices: vec![0, 4, 8, 12, 16, 20],
+            avg_bpm: 120.0,
+        });
+        let (cam, cam_len) = LoadedSlotAudio::encode_camelot(Some("8A"));
+
+        for slot in 0..3 {
+            cmd_tx
+                .push(AudioCommand::LoadSlot {
+                    deck: DeckId::A,
+                    stem: StemType::Vocals,
+                    slot,
+                    audio: LoadedSlotAudio::single_stem(
+                        StemType::Vocals,
+                        buf.clone(),
+                        grid.clone(),
+                        0,
+                        8, // 8-beat / 2-bar loop
+                        0.0,
+                        WarpMode::BeatLock,
+                        cam,
+                        cam_len,
+                        0,
+                    ),
+                })
+                .unwrap();
+        }
+
+        let block_frames = 512usize;
+        let mut out = vec![0.0_f32; block_frames * 2];
+
+        // Start slot 0 from silence (immediate)
+        cmd_tx
+            .push(AudioCommand::ToggleSlot {
+                deck: DeckId::A,
+                stem: StemType::Vocals,
+                slot: 0,
+                immediate: false,
+            })
+            .unwrap();
+        kernel.process_output(&mut out, 2);
+
+        // Select slot 1 while slot 0 is playing -> must queue (pulse) until slot 0 finishes all 8 beats!
+        cmd_tx
+            .push(AudioCommand::ToggleSlot {
+                deck: DeckId::A,
+                stem: StemType::Vocals,
+                slot: 1,
+                immediate: false,
+            })
+            .unwrap();
+
+        let mut total_frames = block_frames;
+        let mut last = AudioStateFrame::default();
+        let mut switched_at_frames = None;
+
+        // Render across 2.5 bars (10 beats = 220,500 frames) in 512-frame callbacks
+        while total_frames < 220_500 {
+            kernel.process_output(&mut out, 2);
+            total_frames += block_frames;
+            while let Ok(f) = tel_rx.pop() {
+                last = f;
+            }
+            if switched_at_frames.is_none() && last.active_slots[0][3] == Some(1) {
+                switched_at_frames = Some(total_frames);
+            }
+            // Past 1 bar (88,200 frames) and before 2 bars (176,400 frames): slot 0 MUST still be playing and slot 1 queued!
+            if total_frames >= 100_000 && total_frames <= 170_000 {
+                assert_eq!(
+                    last.active_slots[0][3],
+                    Some(0),
+                    "Slot 0 must keep playing past Bar 1 until its 8-beat loop finishes (at {total_frames} frames)"
+                );
+                assert_eq!(
+                    last.queued_slots[0][3],
+                    Some(1),
+                    "Slot 1 must stay queued/pulsing until slot 0 finishes"
+                );
+            }
+        }
+
+        let sw = switched_at_frames.expect("Slot 1 should have started right when slot 0 finished");
+        // Telemetry emits every ~1470 frames (~30 Hz), so switch is observed right at/after 176,400 frames
+        assert!(
+            sw >= 176_400 && sw <= 176_400 + 3000,
+            "Expected switch right at 8-beat loop end (176,400 frames), observed at {sw}"
+        );
+        assert_eq!(last.active_slots[0][3], Some(1));
+        assert_eq!(last.queued_slots[0][3], None);
+
+        // Even with QuantizeMode::Off, selecting slot 2 while slot 1 is playing STILL queues until slot 1 finishes!
+        cmd_tx
+            .push(AudioCommand::SetQuantize(QuantizeMode::Off))
+            .unwrap();
+        cmd_tx
+            .push(AudioCommand::ToggleSlot {
+                deck: DeckId::A,
+                stem: StemType::Vocals,
+                slot: 2,
+                immediate: false,
+            })
+            .unwrap();
+        for _ in 0..4 {
+            kernel.process_output(&mut out, 2);
+        }
+        while let Ok(f) = tel_rx.pop() {
+            last = f;
+        }
+        assert_eq!(last.active_slots[0][3], Some(1));
+        assert_eq!(last.queued_slots[0][3], Some(2));
+
+        // Shift + Click (immediate: true) on queued slot 2 starts it IMMEDIATELY!
+        cmd_tx
+            .push(AudioCommand::ToggleSlot {
+                deck: DeckId::A,
+                stem: StemType::Vocals,
+                slot: 2,
+                immediate: true,
+            })
+            .unwrap();
+        for _ in 0..4 {
+            kernel.process_output(&mut out, 2);
+        }
+        while let Ok(f) = tel_rx.pop() {
+            last = f;
+        }
+        assert_eq!(last.active_slots[0][3], Some(2));
+        assert_eq!(last.queued_slots[0][3], None);
+
+        // Shift + Click (immediate: true) on slot 0 while slot 2 is playing switches IMMEDIATELY!
+        cmd_tx
+            .push(AudioCommand::SetQuantize(QuantizeMode::Bar1))
+            .unwrap();
+        cmd_tx
+            .push(AudioCommand::ToggleSlot {
+                deck: DeckId::A,
+                stem: StemType::Vocals,
+                slot: 0,
+                immediate: true,
+            })
+            .unwrap();
+        for _ in 0..4 {
+            kernel.process_output(&mut out, 2);
+        }
+        while let Ok(f) = tel_rx.pop() {
+            last = f;
+        }
+        assert_eq!(last.active_slots[0][3], Some(0));
+        assert_eq!(last.queued_slots[0][3], None);
     }
 
     #[test]
@@ -4774,6 +5576,7 @@ mod tests {
                     0,
                 ),
                 sync_to_master: false,
+                seq: 1,
             })
             .unwrap();
 
@@ -4840,6 +5643,8 @@ mod tests {
             &grid,
             0,
             4,
+            None,
+            None,
             32,
         );
         assert_eq!(single_peaks.len(), 32);
@@ -4854,6 +5659,8 @@ mod tests {
             &grid,
             0,
             4,
+            None,
+            None,
             32,
         );
         assert_eq!(multi_peaks.len(), 32);
@@ -5077,6 +5884,335 @@ mod tests {
         assert!(
             relocked_diff.abs() < 0.005,
             "Live SYNC failed to re-align beat phase! a={relocked_a:.4}, b={relocked_b:.4}, diff={relocked_diff:.5}"
+        );
+    }
+
+    #[test]
+    fn oneshot_sample_fires_immediately_and_auto_stops_on_completion() {
+        let routing = AudioRoutingConfig::default();
+        let sr = 44100u32;
+        let (mut cmd_tx, cmd_rx) = RingBuffer::<AudioCommand>::new(128);
+        let (tel_tx, _tel_rx) = RingBuffer::<AudioStateFrame>::new(32);
+        let (g_tx, _g_rx) = RingBuffer::<DeferredDrop>::new(64);
+        let mut kernel = AudioKernel::new(sr, &routing, cmd_rx, tel_tx, g_tx);
+
+        // 0.25s short vocal one-shot loaded into numbered Column 0 (StemType::Drums slot)
+        let buf = Arc::new(StereoBuffer::new(vec![0.4; sr as usize * 2], sr));
+        let grid = Arc::new(BeatGridData {
+            beat_times: (0..5).map(|i| i as f64 * 0.5).collect(),
+            downbeat_indices: vec![0, 4],
+            avg_bpm: 120.0,
+        });
+        let (cam, cam_len) = LoadedSlotAudio::encode_camelot(Some("8A"));
+        let mut slot_audio = LoadedSlotAudio::single_stem(
+            StemType::Vocals,
+            buf,
+            grid,
+            0,
+            2,
+            0.0,
+            WarpMode::BeatLock,
+            cam,
+            cam_len,
+            0,
+        );
+        slot_audio.play_mode = SamplePlayMode::OneShot;
+        slot_audio.quantize_oneshot = false;
+        slot_audio.warp_enabled = false;
+        slot_audio.start_sec = Some(0.0);
+        slot_audio.end_sec = Some(0.20);
+
+        // Even with Bar1 quantize enabled globally, an unquantized one-shot fires immediately!
+        cmd_tx.push(AudioCommand::SetQuantize(QuantizeMode::Bar1)).unwrap();
+        cmd_tx
+            .push(AudioCommand::LoadSlot {
+                deck: DeckId::A,
+                stem: StemType::Drums, // numbered column 0 holding a Vocal one-shot!
+                slot: 0,
+                audio: slot_audio,
+            })
+            .unwrap();
+        cmd_tx
+            .push(AudioCommand::ToggleSlot {
+                deck: DeckId::A,
+                stem: StemType::Drums,
+                slot: 0,
+                immediate: false,
+            })
+            .unwrap();
+
+        let mut out = vec![0.0_f32; 512 * 2];
+        kernel.process_output(&mut out, 2);
+        assert_eq!(
+            kernel.decks[0].voices[0].active_slot,
+            Some(0),
+            "Unquantized one-shot should fire immediately on first block"
+        );
+        let initial_energy: f32 = out.iter().map(|v| v.abs()).sum();
+        assert!(initial_energy > 1.0, "One-shot should output audible signal immediately");
+
+        // Process 25 blocks (~0.29s > 0.20s one-shot duration) -> must auto-stop!
+        for _ in 0..25 {
+            kernel.process_output(&mut out, 2);
+        }
+        assert_eq!(
+            kernel.decks[0].voices[0].active_slot,
+            None,
+            "One-shot sample should auto-stop after finishing instead of looping"
+        );
+    }
+
+    #[test]
+    fn numbered_columns_support_per_sample_key_sync_toggle() {
+        let routing = AudioRoutingConfig::default();
+        let sr = 44100u32;
+        let (mut cmd_tx, cmd_rx) = RingBuffer::<AudioCommand>::new(128);
+        let (tel_tx, _tel_rx) = RingBuffer::<AudioStateFrame>::new(32);
+        let (g_tx, _g_rx) = RingBuffer::<DeferredDrop>::new(64);
+        let mut kernel = AudioKernel::new(sr, &routing, cmd_rx, tel_tx, g_tx);
+
+        let buf = Arc::new(StereoBuffer::new(vec![0.3; sr as usize * 4 * 2], sr));
+        let grid = Arc::new(BeatGridData {
+            beat_times: (0..9).map(|i| i as f64 * 0.5).collect(),
+            downbeat_indices: vec![0, 4, 8],
+            avg_bpm: 120.0,
+        });
+        let (cam, cam_len) = LoadedSlotAudio::encode_camelot(Some("8A"));
+        let mut slot_audio = LoadedSlotAudio::single_stem(
+            StemType::Melody,
+            buf,
+            grid,
+            0,
+            8,
+            0.0,
+            WarpMode::BeatLock,
+            cam,
+            cam_len,
+            0,
+        );
+        slot_audio.key_sync = false;
+
+        // Load Melody sample into numbered Column 0, set Deck A key to 10A (+2 semitones away)
+        cmd_tx
+            .push(AudioCommand::LoadSlot {
+                deck: DeckId::A,
+                stem: StemType::Drums, // Column 0
+                slot: 2,
+                audio: slot_audio,
+            })
+            .unwrap();
+        let (k_bytes, k_len) = encode_camelot_bytes("10A");
+        cmd_tx
+            .push(AudioCommand::SetDeckKey {
+                deck: DeckId::A,
+                camelot_bytes: k_bytes,
+                camelot_len: k_len,
+                unlock_key_sync: false,
+                is_native: false,
+            })
+            .unwrap();
+        cmd_tx
+            .push(AudioCommand::TriggerSlot {
+                deck: DeckId::A,
+                stem: StemType::Drums,
+                slot: 2,
+            })
+            .unwrap();
+
+        let mut out = vec![0.0_f32; 512 * 2];
+        kernel.process_output(&mut out, 2);
+        assert_eq!(kernel.decks[0].voices[0].active_slot, Some(2));
+        assert_eq!(
+            kernel.decks[0].voices[0].warper_pitch_semitones(StemType::Melody),
+            0,
+            "Sample with key_sync=false should not be pitched to deck master key"
+        );
+
+        // Re-enable per-sample key_sync -> should now pitch-shift to match 10A (+2st from 8A)
+        cmd_tx
+            .push(AudioCommand::SetSlotKeySync {
+                deck: DeckId::A,
+                stem: StemType::Drums,
+                slot: 2,
+                key_sync: true,
+            })
+            .unwrap();
+        kernel.process_output(&mut out, 2);
+        assert_eq!(
+            kernel.decks[0].voices[0].warper_pitch_semitones(StemType::Melody),
+            2,
+            "Sample with key_sync=true should pitch-shift +2st from 8A to 10A"
+        );
+    }
+
+    #[test]
+    fn move_or_swap_slot_across_lanes_and_within_lane() {
+        let routing = AudioRoutingConfig::default();
+        let sr = 44100u32;
+        let (mut cmd_tx, cmd_rx) = RingBuffer::<AudioCommand>::new(128);
+        let (tel_tx, _tel_rx) = RingBuffer::<AudioStateFrame>::new(32);
+        let (g_tx, _g_rx) = RingBuffer::<DeferredDrop>::new(64);
+        let mut kernel = AudioKernel::new(sr, &routing, cmd_rx, tel_tx, g_tx);
+
+        let grid = Arc::new(BeatGridData {
+            beat_times: (0..17).map(|i| i as f64 * 0.5).collect(),
+            downbeat_indices: vec![0, 4, 8, 12, 16],
+            avg_bpm: 120.0,
+        });
+        let make_slot = |stem: StemType, amp: f32| {
+            let buf = Arc::new(StereoBuffer::new(vec![amp; sr as usize * 4 * 2], sr));
+            let (cam, cam_len) = LoadedSlotAudio::encode_camelot(Some("8A"));
+            LoadedSlotAudio::single_stem(
+                stem,
+                buf,
+                Arc::clone(&grid),
+                0,
+                8,
+                0.0,
+                WarpMode::BeatLock,
+                cam,
+                cam_len,
+                0,
+            )
+        };
+
+        // Load Bass into Lane 0 Slot 0 and Drums into Lane 0 Slot 1 (exact screenshot scenario!)
+        cmd_tx
+            .push(AudioCommand::LoadSlot {
+                deck: DeckId::A,
+                stem: StemType::Drums, // Col 0
+                slot: 0,
+                audio: make_slot(StemType::Bass, 0.25),
+            })
+            .unwrap();
+        cmd_tx
+            .push(AudioCommand::LoadSlot {
+                deck: DeckId::A,
+                stem: StemType::Drums, // Col 0
+                slot: 1,
+                audio: make_slot(StemType::Drums, 0.45),
+            })
+            .unwrap();
+
+        // Start Slot 0 playing, then click Slot 1 -> queues Slot 1 as NEXT in Lane 0
+        cmd_tx
+            .push(AudioCommand::ToggleSlot {
+                deck: DeckId::A,
+                stem: StemType::Drums,
+                slot: 0,
+                immediate: true,
+            })
+            .unwrap();
+        cmd_tx
+            .push(AudioCommand::ToggleSlot {
+                deck: DeckId::A,
+                stem: StemType::Drums,
+                slot: 1,
+                immediate: false,
+            })
+            .unwrap();
+
+        let mut out = vec![0.0_f32; 512 * 2];
+        kernel.process_output(&mut out, 2);
+        assert_eq!(kernel.decks[0].voices[0].active_slot, Some(0));
+        assert_eq!(
+            kernel.decks[0].quantizer.queued_slot(DeckId::A, StemType::Drums),
+            Some(1)
+        );
+
+        // 1. Move queued Slot 1 from Lane 0 to empty Lane 1 Slot 0:
+        //    Lane 0 Slot 0 must keep playing uninterrupted, queue clears, Lane 1 Slot 0 gets the sample!
+        cmd_tx
+            .push(AudioCommand::MoveOrSwapSlot {
+                src_deck: DeckId::A,
+                src_col: 0,
+                src_slot: 1,
+                dst_deck: DeckId::A,
+                dst_col: 1,
+                dst_slot: 0,
+            })
+            .unwrap();
+        kernel.process_output(&mut out, 2);
+
+        assert_eq!(
+            kernel.decks[0].voices[0].active_slot,
+            Some(0),
+            "Playing sample in Lane 0 Slot 0 must continue uninterrupted"
+        );
+        assert!(!kernel.decks[0].voices[0].is_stopping());
+        assert_eq!(
+            kernel.decks[0].quantizer.queued_slot(DeckId::A, StemType::Drums),
+            None,
+            "Queued NEXT trigger on Lane 0 should clear when queued slot moves out"
+        );
+        assert!(kernel.decks[0].voices[0].slots[1].is_none());
+        assert!(kernel.decks[0].voices[1].slots[0].is_some());
+        assert_eq!(
+            kernel.decks[0].voices[1].slots[0].as_ref().unwrap().active_stem_mask,
+            StemType::Drums.bit()
+        );
+
+        // Trigger the moved sample in Lane 1 Slot 0 -> both Lane 0 and Lane 1 play together!
+        cmd_tx
+            .push(AudioCommand::ToggleSlot {
+                deck: DeckId::A,
+                stem: StemType::Bass, // Col 1
+                slot: 0,
+                immediate: true,
+            })
+            .unwrap();
+        kernel.process_output(&mut out, 2);
+        assert_eq!(kernel.decks[0].voices[0].active_slot, Some(0));
+        assert_eq!(kernel.decks[0].voices[1].active_slot, Some(0));
+
+        // 2. Reorder within Lane 0: move playing Slot 0 to Slot 3 -> active_slot remaps seamlessly!
+        cmd_tx
+            .push(AudioCommand::MoveOrSwapSlot {
+                src_deck: DeckId::A,
+                src_col: 0,
+                src_slot: 0,
+                dst_deck: DeckId::A,
+                dst_col: 0,
+                dst_slot: 3,
+            })
+            .unwrap();
+        kernel.process_output(&mut out, 2);
+        assert_eq!(
+            kernel.decks[0].voices[0].active_slot,
+            Some(3),
+            "Active slot should follow the sample when reordered within the same lane"
+        );
+        assert!(!kernel.decks[0].voices[0].is_stopping());
+        assert!(kernel.decks[0].voices[0].slots[0].is_none());
+        assert!(kernel.decks[0].voices[0].slots[3].is_some());
+
+        // 3. Cross-deck swap: swap Deck A Lane 1 Slot 0 (Drums) with Deck B Lane 2 Slot 2 (Melody)
+        cmd_tx
+            .push(AudioCommand::LoadSlot {
+                deck: DeckId::B,
+                stem: StemType::Melody, // Col 2
+                slot: 2,
+                audio: make_slot(StemType::Melody, 0.35),
+            })
+            .unwrap();
+        cmd_tx
+            .push(AudioCommand::MoveOrSwapSlot {
+                src_deck: DeckId::A,
+                src_col: 1,
+                src_slot: 0,
+                dst_deck: DeckId::B,
+                dst_col: 2,
+                dst_slot: 2,
+            })
+            .unwrap();
+        kernel.process_output(&mut out, 2);
+        assert_eq!(
+            kernel.decks[0].voices[1].slots[0].as_ref().unwrap().active_stem_mask,
+            StemType::Melody.bit()
+        );
+        assert_eq!(
+            kernel.decks[1].voices[2].slots[2].as_ref().unwrap().active_stem_mask,
+            StemType::Drums.bit()
         );
     }
 }

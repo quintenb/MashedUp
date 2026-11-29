@@ -119,6 +119,7 @@ def _write_unified_flacs_from_arrays(
     paths: StemPaths,
     sample_rate: int = 44100,
     max_peak: float = 0.99,
+    on_stem_written: Callable[[str], None] | None = None,
 ) -> None:
     """Apply shared peak limiting across all 4 stems and write 24-bit FLACs atomically."""
     required = ("drums", "bass", "melody", "vocals")
@@ -145,20 +146,20 @@ def _write_unified_flacs_from_arrays(
     work_dir = paths.stems_dir / f".mlx_stems.{uuid.uuid4().hex[:10]}.tmp"
     work_dir.mkdir(parents=True, exist_ok=True)
     try:
-        written: list[tuple[Path, Path]] = []
-
-        def _write_one(name: str) -> tuple[Path, Path]:
+        def _write_one(name: str) -> tuple[str, Path, Path]:
             arr = trimmed[name]
             out_arr = arr if shared_scale == 1.0 else (arr * np.float32(shared_scale))
             tmp_file = work_dir / f"{name}.flac"
             sf.write(str(tmp_file), out_arr, sample_rate, format="FLAC", subtype="PCM_24")
-            return tmp_file, paths.path_for(name)
+            return name, tmp_file, paths.path_for(name)
 
         with ThreadPoolExecutor(max_workers=4) as pool:
             written = list(pool.map(_write_one, required))
 
-        for src_file, dst_file in written:
+        for name, src_file, dst_file in written:
             os.replace(src_file, dst_file)
+            if on_stem_written is not None:
+                on_stem_written(name)
     finally:
         shutil.rmtree(work_dir, ignore_errors=True)
 
@@ -169,6 +170,7 @@ def separate_stems_mlx(
     stems_cache_dir: Path,
     config: StemConfig | None = None,
     progress_cb: Callable[[str], None] | None = None,
+    on_stem_written: Callable[[str], None] | None = None,
 ) -> StemPaths:
     """Run native Apple Silicon MLX 4-stem separation via `demucs-mlx` with 24-bit FLAC caching."""
     cfg = config or StemConfig(backend="local_mlx_fast", backend_explicit=True)
@@ -177,6 +179,9 @@ def separate_stems_mlx(
     if paths.all_exist() and not cfg.force_reseparate:
         if progress_cb:
             progress_cb(f"Using cached 4-stem FLACs in {paths.stems_dir}")
+        if on_stem_written is not None:
+            for name in ("drums", "bass", "melody", "vocals"):
+                on_stem_written(name)
         return paths
 
     model_name = resolve_mlx_model_name(cfg.backend)
@@ -221,6 +226,7 @@ def separate_stems_mlx(
             stem_arrays=stem_arrays,
             paths=paths,
             sample_rate=sr,
+            on_stem_written=on_stem_written,
         )
 
     return paths

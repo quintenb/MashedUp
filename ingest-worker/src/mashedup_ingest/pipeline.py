@@ -177,9 +177,12 @@ def run_ingest_pipeline(
     precomputed_words: list[WordToken] | None = None,
     generate_report: bool = True,
     quick_mode: bool = False,
+    skip_loops: bool = True,
     progress_cb: Callable[[str], None] | None = None,
+    on_stem_written: Callable[[str], None] | None = None,
+    on_meta_ready: Callable[[dict[str, Any]], None] | None = None,
 ) -> AnalysisResult:
-    """Analyze an audio track end-to-end, persist to SQLite, and emit an HTML audition report."""
+    """Analyze an audio track (stems + beatgrid + key + lightweight sections), persist to SQLite."""
     cfg = config or PipelineConfig()
     audio_path = audio_path.resolve()
     if not audio_path.is_file():
@@ -223,10 +226,42 @@ def run_ingest_pipeline(
                 track.integrated_lufs = lufs_val
                 _log(f"Measured integrated loudness: {lufs_val:.1f} LUFS...")
 
-            # 1. Stem separation (Local Studio RoFormer, Local MLX Fast/High, LALAL.AI, or Music.ai)
+            # Fast djay Pro lookup BEFORE stem separation so BPM/Key/Beatgrid appear instantly in Prepare Mode!
+            djay_match: DjayTrackImport | None = None
+            if cfg.beatgrid.use_djay_beatgrid:
+                djay_match = lookup_djay_track(
+                    audio_path=audio_path,
+                    title=meta.title,
+                    artist=meta.artist,
+                    duration_sec=meta.duration_sec,
+                    djay_db_path=cfg.beatgrid.djay_db_path,
+                    metadata_dir=cfg.beatgrid.djay_metadata_dir,
+                )
+            if djay_match is not None:
+                track.avg_bpm = djay_match.beatgrid.avg_bpm
+                track.is_variable_bpm = 1 if djay_match.beatgrid.is_variable_bpm else 0
+                if djay_match.key is not None:
+                    track.musical_key = djay_match.key.musical_key
+                    track.camelot_key = djay_match.key.camelot_key
+                db.upsert_track(track)
+                db.save_beatgrid(track_id, djay_match.beatgrid)
+                if on_meta_ready is not None:
+                    on_meta_ready(
+                        {
+                            "track_id": track_id,
+                            "avg_bpm": track.avg_bpm,
+                            "camelot_key": track.camelot_key,
+                            "musical_key": track.musical_key,
+                        }
+                    )
+
+            # 1. Stem separation (Local MLX Fast/High, Local Studio RoFormer, LALAL.AI, or Music.ai)
             if preseparated_stems_dir is not None:
                 _log(f"Loading pre-separated stems from {preseparated_stems_dir}...")
                 stems = load_preseparated_stems(preseparated_stems_dir)
+                if on_stem_written is not None:
+                    for name in ("drums", "bass", "melody", "vocals"):
+                        on_stem_written(name)
             else:
                 resolved_stem_cfg = resolve_stem_config(cfg.stems, db=db)
                 if resolved_stem_cfg.backend in ("local_mlx_fast", "local_mlx_ft"):
@@ -236,6 +271,7 @@ def run_ingest_pipeline(
                         stems_cache_dir=cfg.stems_cache_dir,
                         config=resolved_stem_cfg,
                         progress_cb=progress_cb,
+                        on_stem_written=on_stem_written,
                     )
                 elif resolved_stem_cfg.backend == "lalalai":
                     stems = separate_stems_lalalai(
@@ -246,6 +282,9 @@ def run_ingest_pipeline(
                         progress_cb=progress_cb,
                         original_audio_path=audio_path,
                     )
+                    if on_stem_written is not None:
+                        for name in ("drums", "bass", "melody", "vocals"):
+                            on_stem_written(name)
                 elif resolved_stem_cfg.backend == "musicai":
                     stems = separate_stems_musicai(
                         audio_path=work_audio_path,
@@ -255,6 +294,9 @@ def run_ingest_pipeline(
                         progress_cb=progress_cb,
                         original_audio_path=audio_path,
                     )
+                    if on_stem_written is not None:
+                        for name in ("drums", "bass", "melody", "vocals"):
+                            on_stem_written(name)
                 else:
                     stems = separate_stems_two_stage(
                         audio_path=work_audio_path,
@@ -263,6 +305,9 @@ def run_ingest_pipeline(
                         config=resolved_stem_cfg,
                         progress_cb=progress_cb,
                     )
+                    if on_stem_written is not None:
+                        for name in ("drums", "bass", "melody", "vocals"):
+                            on_stem_written(name)
                 if resolved_stem_cfg.split_lead_vocals:
                     try:
                         split_lead_backing_vocals(
@@ -277,18 +322,7 @@ def run_ingest_pipeline(
                         logger.warning("Optional lead/backing vocal split failed (%s); keeping full vocals", exc)
             track.stems_dir = str(stems.stems_dir.resolve())
 
-            # 2. Dynamic Beatgrid + Phrase Structure (prefer djay Pro when available)
-            djay_match: DjayTrackImport | None = None
-            if cfg.beatgrid.use_djay_beatgrid:
-                djay_match = lookup_djay_track(
-                    audio_path=audio_path,
-                    title=meta.title,
-                    artist=meta.artist,
-                    duration_sec=meta.duration_sec,
-                    djay_db_path=cfg.beatgrid.djay_db_path,
-                    metadata_dir=cfg.beatgrid.djay_metadata_dir,
-                )
-
+            # 2. Dynamic Beatgrid + lightweight Phrase Structure (prefer djay Pro when available)
             if djay_match is not None:
                 beatgrid = djay_match.beatgrid
                 edits_note = " + manual edits" if djay_match.had_manual_edits else ""
@@ -309,7 +343,7 @@ def run_ingest_pipeline(
             sections, struct_backend = analyze_structure(
                 audio_path=work_audio_path,
                 beatgrid=beatgrid,
-                use_allin1=False if quick_mode else cfg.beatgrid.use_allin1,
+                use_allin1=False if (quick_mode or skip_loops) else cfg.beatgrid.use_allin1,
                 stems=stems,
                 model_name=cfg.beatgrid.allin1_model,
             )
@@ -317,7 +351,7 @@ def run_ingest_pipeline(
             beatgrid.structure_backend = struct_backend
 
             # 3. Harmonic Key & Camelot detection on isolated bass + melody (or djay Pro key)
-            if (cfg.prefer_djay_key or quick_mode) and djay_match is not None and djay_match.key is not None:
+            if (cfg.prefer_djay_key or quick_mode or skip_loops) and djay_match is not None and djay_match.key is not None:
                 key_result = djay_match.key
                 _log(
                     f"Imported harmonic key from djay Pro ({key_result.camelot_key} · {key_result.musical_key})..."
@@ -326,78 +360,84 @@ def run_ingest_pipeline(
                 _log("Detecting harmonic key & Camelot code on bass + melody stems...")
                 key_result = detect_harmonic_key(stems.bass, stems.melody)
 
-            # 4. Vocal word alignment (mlx-whisper + LRCLIB synced lyrics enrichment)
-            if precomputed_words is not None:
-                words = precomputed_words
-            elif quick_mode:
-                _log("Quick deck mode: using fast vocal energy chop detection (skipping ASR)...")
-                words = []
-            else:
-                _log(
-                    "Skipping vocal ASR (--skip-vocals-asr)"
-                    if cfg.vocal_loops.skip_asr
-                    else f"Aligning vocal words with mlx-whisper ({cfg.vocal_loops.whisper_model})..."
-                )
-                words = transcribe_vocals_mlx(stems.vocals, config=cfg.vocal_loops)
-                if cfg.vocal_loops.use_lrclib:
-                    words, lrc_res = enrich_words_with_lrclib(
-                        vocals_path=stems.vocals,
-                        whisper_words=words,
-                        title=track.title,
-                        artist=track.artist,
-                        duration_sec=track.duration_sec,
-                        enabled=True,
-                    )
-                    if lrc_res is not None:
-                        shift_note = (
-                            f", shifted {lrc_res.applied_offset_sec:+.2f}s"
-                            if abs(lrc_res.applied_offset_sec) >= 0.16
-                            else ""
-                        )
-                        _log(
-                            f"Enriched vocal lyrics via LRCLIB ({len(lrc_res.lines)} synced lines{shift_note})..."
-                        )
-
-            # 5. Smart Loop Extraction (OpenRouter AI multimodal selector or local DSP fallback)
             track.avg_bpm = beatgrid.avg_bpm
             track.musical_key = key_result.musical_key
             track.camelot_key = key_result.camelot_key
             track.is_variable_bpm = 1 if beatgrid.is_variable_bpm else 0
 
-            if quick_mode:
-                resolved_ai_cfg = AISelectorConfig(enabled=False, fallback_to_heuristic=True)
-            else:
-                resolved_ai_cfg = resolve_ai_selector_config(cfg.ai_selector, db=db)
-            all_loops, _selector_backend, _sec_upd, _fb_reason = _select_track_loops(
-                audio_path=work_audio_path,
-                stems=stems,
-                beatgrid=beatgrid,
-                track=track,
-                words=words,
-                cfg=cfg,
-                ai_cfg=resolved_ai_cfg,
-                log_fn=_log,
-            )
+            if on_meta_ready is not None:
+                on_meta_ready(
+                    {
+                        "track_id": track_id,
+                        "avg_bpm": track.avg_bpm,
+                        "camelot_key": track.camelot_key,
+                        "musical_key": track.musical_key,
+                    }
+                )
 
-            # 6. Persist to SQLite (tracks, beatgrids, loops + FTS5)
+            # 4 & 5. Manual-first sample workflow: skip automatic loop generation & ASR by default!
+            words: list[WordToken] = precomputed_words or []
+            if skip_loops:
+                all_loops: list[LoopRecord] = []
+                persisted_loops: list[LoopRecord] = []
+            else:
+                if precomputed_words is None and not quick_mode:
+                    _log(
+                        "Skipping vocal ASR (--skip-vocals-asr)"
+                        if cfg.vocal_loops.skip_asr
+                        else f"Aligning vocal words with mlx-whisper ({cfg.vocal_loops.whisper_model})..."
+                    )
+                    words = transcribe_vocals_mlx(stems.vocals, config=cfg.vocal_loops)
+                    if cfg.vocal_loops.use_lrclib:
+                        words, lrc_res = enrich_words_with_lrclib(
+                            vocals_path=stems.vocals,
+                            whisper_words=words,
+                            title=track.title,
+                            artist=track.artist,
+                            duration_sec=track.duration_sec,
+                            enabled=True,
+                        )
+                        if lrc_res is not None:
+                            shift_note = (
+                                f", shifted {lrc_res.applied_offset_sec:+.2f}s"
+                                if abs(lrc_res.applied_offset_sec) >= 0.16
+                                else ""
+                            )
+                            _log(
+                                f"Enriched vocal lyrics via LRCLIB ({len(lrc_res.lines)} synced lines{shift_note})..."
+                            )
+
+                resolved_ai_cfg = AISelectorConfig(enabled=False, fallback_to_heuristic=True)
+                all_loops, _selector_backend, _sec_upd, _fb_reason = _select_track_loops(
+                    audio_path=work_audio_path,
+                    stems=stems,
+                    beatgrid=beatgrid,
+                    track=track,
+                    words=words,
+                    cfg=cfg,
+                    ai_cfg=resolved_ai_cfg,
+                    log_fn=_log,
+                )
+
+            # 6. Persist to SQLite (tracks, beatgrids; preserve any user-created samples!)
             track.analysis_status = "ready"
 
             db.upsert_track(track)
             db.save_beatgrid(track_id, beatgrid)
-            persisted_loops = db.replace_loops(track_id, all_loops, preserve_pinned=True)
-            # Re-attach transient metadata (start_sec, end_sec, section_label) for reporting
-            meta_by_id = {lp.id: lp for lp in all_loops}
-            for lp in persisted_loops:
-                orig = meta_by_id.get(lp.id)
-                if orig:
-                    lp.start_sec = orig.start_sec
-                    lp.end_sec = orig.end_sec
-                    lp.section_label = orig.section_label
-                else:
-                    lp.start_sec = beatgrid.beat_time(lp.start_beat)
-                    lp.end_sec = beatgrid.beat_time(lp.end_beat)
-                    sec = beatgrid.section_at_beat(lp.start_beat)
-                    lp.section_label = sec.label if sec else None
+            if not skip_loops:
+                persisted_loops = db.replace_loops(track_id, all_loops, preserve_pinned=True)
+                meta_by_id = {lp.id: lp for lp in all_loops}
+                for lp in persisted_loops:
+                    orig = meta_by_id.get(lp.id)
+                    if orig:
+                        lp.start_sec = orig.start_sec
+                        lp.end_sec = orig.end_sec
+                        lp.section_label = orig.section_label
+                    else:
+                        lp.start_sec = beatgrid.beat_time(lp.start_beat)
+                        lp.end_sec = beatgrid.beat_time(lp.end_beat)
+                        sec = beatgrid.section_at_beat(lp.start_beat)
+                        lp.section_label = sec.label if sec else None
 
         except Exception:
             db.set_track_status(track_id, "error")

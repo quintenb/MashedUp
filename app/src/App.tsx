@@ -24,7 +24,10 @@ import {
   type IngestJobDto,
   type MashupSceneDto,
   type MashupSetDto,
+  type PrepareProgressEvent,
   type SamplePackDto,
+  type SlotPickerTarget,
+  type StemSeparatorBackend,
   type TrackDto,
 } from "./types";
 
@@ -226,6 +229,7 @@ function carryForwardDeckWaveforms(prevDeck: DeckSnapshot | undefined, nextDeck:
 /** Structural comparison of one DeckSnapshot (ignoring high-frequency peak/progress fields driven by liveMeters). */
 function deckStructurallyEqual(a: DeckSnapshot, b: DeckSnapshot): boolean {
   if (
+    a.name !== b.name ||
     a.volume !== b.volume ||
     a.trim !== b.trim ||
     a.eq_low !== b.eq_low ||
@@ -249,6 +253,7 @@ function deckStructurallyEqual(a: DeckSnapshot, b: DeckSnapshot): boolean {
     const ca = a.columns[ci];
     const cb = b.columns[ci];
     if (
+      ca.label !== cb.label ||
       ca.volume !== cb.volume ||
       ca.filter !== cb.filter ||
       ca.color_fx !== cb.color_fx ||
@@ -268,12 +273,19 @@ function deckStructurallyEqual(a: DeckSnapshot, b: DeckSnapshot): boolean {
         sa.track_id !== sb.track_id ||
         sa.track_title !== sb.track_title ||
         sa.label !== sb.label ||
+        sa.stem_type !== sb.stem_type ||
+        sa.bpm !== sb.bpm ||
         sa.warp_mode !== sb.warp_mode ||
         sa.camelot_key !== sb.camelot_key ||
         sa.semitone_override !== sb.semitone_override ||
         sa.auto_semitones !== sb.auto_semitones ||
         sa.applied_semitones !== sb.applied_semitones ||
         sa.key_distance_warning !== sb.key_distance_warning ||
+        sa.key_sync !== sb.key_sync ||
+        sa.play_mode !== sb.play_mode ||
+        sa.quantize_oneshot !== sb.quantize_oneshot ||
+        sa.warp_enabled !== sb.warp_enabled ||
+        sa.color !== sb.color ||
         sa.bar_count !== sb.bar_count ||
         sa.beat_count !== sb.beat_count ||
         sa.pickup_ms !== sb.pickup_ms ||
@@ -360,6 +372,8 @@ export default function App() {
   const [ingestJobs, setIngestJobs] = useState<IngestJobDto[]>([]);
   const [hardware, setHardware] = useState<HardwareStatusDto | null>(null);
   const [prepTrackId, setPrepTrackId] = useState<string | null>(null);
+  const [prepareProgress, setPrepareProgress] = useState<PrepareProgressEvent | null>(null);
+  const [prepareTargetSlot, setPrepareTargetSlot] = useState<SlotPickerTarget | null>(null);
 
   const handleChangeDeckCount = useCallback((next: DeckCount) => {
     setDeckCount(next);
@@ -403,9 +417,66 @@ export default function App() {
     setView(next);
   }, []);
 
-  const handleOpenPrep = useCallback((id: string) => {
-    setPrepTrackId(id);
-    setView("prep");
+  const handleOpenSongForPrepare = useCallback(
+    async (
+      filePath: string,
+      targetSlot?: SlotPickerTarget | null,
+      opts?: { forceStems?: boolean; backendOverride?: StemSeparatorBackend | null }
+    ) => {
+      setLibraryMounted(true);
+      setPrepareTargetSlot(targetSlot ?? null);
+      setView("library");
+      try {
+        const res = await api.openTrackForPrepare(filePath, opts);
+        setPrepTrackId(res.track_id);
+        if (res.separation_started) {
+          setPrepareProgress({
+            track_id: res.track_id,
+            file_path: filePath,
+            stage: "starting",
+            message: "Detecting BPM/Key and separating stems…",
+            ready_stems: [],
+            done: false,
+            error: null,
+          });
+        } else {
+          setPrepareProgress(null);
+        }
+        refreshLibrary();
+      } catch (e) {
+        toast.error(`Failed to open track for prepare: ${e}`);
+      }
+    },
+    [refreshLibrary]
+  );
+
+  const handleOpenPrep = useCallback(
+    async (id: string) => {
+      setLibraryMounted(true);
+      setPrepareTargetSlot(null);
+      setPrepTrackId(id);
+      setView("library");
+      const existing = tracks.find((t) => t.id === id);
+      if (existing && existing.file_path && existing.analysis_status !== "ready") {
+        await handleOpenSongForPrepare(existing.file_path, null);
+      }
+    },
+    [tracks, handleOpenSongForPrepare]
+  );
+
+  const handleBackToLibrary = useCallback(() => {
+    api.cancelPrepare().catch(() => {});
+    setPrepareProgress(null);
+    setPrepTrackId(null);
+    setPrepareTargetSlot(null);
+  }, []);
+
+  const handleSampleLoadedToTargetSlot = useCallback(() => {
+    api.cancelPrepare().catch(() => {});
+    setPrepareProgress(null);
+    setPrepareTargetSlot(null);
+    setPrepTrackId(null);
+    setView("performance");
   }, []);
 
   const handleOpenHardwareSettings = useCallback(() => {
@@ -428,6 +499,15 @@ export default function App() {
     const unlisteners: Promise<() => void>[] = [
       api.onTelemetry(applyTelemetry),
       api.onMeters(pushLiveMeterFrame),
+      api.onPrepareProgress((ev) => {
+        setPrepareProgress(ev);
+        if (ev.error) {
+          toast.error(`Prepare failed: ${ev.error}`);
+        }
+        if (ev.stage === "meta" || ev.done) {
+          refreshLibrary();
+        }
+      }),
       api.onIngestUpdate((jobs) => {
         // Surface failed jobs as toasts: the ingest banner is hidden once nothing is processing,
         // so an instant failure (e.g. missing Python worker) would otherwise be invisible.
@@ -455,9 +535,9 @@ export default function App() {
     };
   }, [refreshLibrary, notify]);
 
-  const activeIngestCount = ingestJobs.filter(
-    (j) => j.status === "queued" || j.status === "processing"
-  ).length;
+  const activeIngestCount =
+    ingestJobs.filter((j) => j.status === "queued" || j.status === "processing").length +
+    (prepareProgress && !prepareProgress.done ? 1 : 0);
 
   return (
     <TooltipProvider delay={250}>
@@ -487,40 +567,73 @@ export default function App() {
               deckCount={deckCount}
               onChangeDeckCount={handleChangeDeckCount}
               tracks={tracks}
-              samplePacks={samplePacks}
-              ingestJobs={ingestJobs}
               masterDeck={telemetry.master_deck}
               masterBpm={telemetry.master_bpm}
               masterCamelot={telemetry.master_camelot}
               cuePreviewLoopId={telemetry.cue_preview_loop_id}
-              trackPreviewTrackId={telemetry.track_preview_track_id}
-              trackPreviewPlaying={telemetry.track_preview_playing}
               scenes={scenes}
               sets={sets}
               onScenesChanged={setScenes}
               onSetsChanged={refreshLibrary}
-              onRefreshLibrary={refreshLibrary}
               onOpenPrep={handleOpenPrep}
+              onPrepareSongForSlot={(filePath, target) =>
+                handleOpenSongForPrepare(filePath, target)
+              }
               onNotify={notify}
             />
           </div>
 
-          {/* Keep LibraryView mounted after first open so returning to it is < 1 frame and preserves scroll/filter state */}
+          {/* Unified Library & Prepare Workspace */}
           {(libraryMounted || view === "library") && (
             <div className={view === "library" ? "flex min-h-0 flex-1 flex-col" : "hidden"}>
-              <LibraryView
-                tracks={tracks}
-                samplePacks={samplePacks}
-                ingestJobs={ingestJobs}
-                deckCount={deckCount}
-                masterCamelot={telemetry.master_camelot}
-                cuePreviewLoopId={telemetry.cue_preview_loop_id}
-                trackPreviewTrackId={telemetry.track_preview_track_id}
-                trackPreviewPlaying={telemetry.track_preview_playing}
-                onRefreshLibrary={refreshLibrary}
-                onOpenPrep={handleOpenPrep}
-                onNotify={notify}
-              />
+              <div className={prepTrackId ? "hidden" : "flex min-h-0 flex-1 flex-col"}>
+                <LibraryView
+                  tracks={tracks}
+                  samplePacks={samplePacks}
+                  ingestJobs={ingestJobs}
+                  deckCount={deckCount}
+                  masterCamelot={telemetry.master_camelot}
+                  cuePreviewLoopId={telemetry.cue_preview_loop_id}
+                  trackPreviewTrackId={telemetry.track_preview_track_id}
+                  trackPreviewPlaying={telemetry.track_preview_playing}
+                  onRefreshLibrary={refreshLibrary}
+                  onOpenPrep={handleOpenPrep}
+                  onOpenSongForPrepare={(filePath) => handleOpenSongForPrepare(filePath, null)}
+                  onNotify={notify}
+                />
+              </div>
+              {prepTrackId && (
+                <PrepEditorView
+                  tracks={tracks}
+                  ingestJobs={ingestJobs}
+                  selectedTrackId={prepTrackId}
+                  masterBpm={telemetry.master_bpm}
+                  cuePreviewLoopId={telemetry.cue_preview_loop_id}
+                  trackPreviewTrackId={telemetry.track_preview_track_id}
+                  trackPreviewPlaying={telemetry.track_preview_playing}
+                  trackPreviewDurationSec={telemetry.track_preview_duration_sec}
+                  prepareProgress={prepareProgress}
+                  targetSlot={prepareTargetSlot}
+                  onSelectTrack={(id) => {
+                    const trk = tracks.find((t) => t.id === id);
+                    if (trk?.file_path) {
+                      handleOpenSongForPrepare(trk.file_path, prepareTargetSlot);
+                    } else {
+                      setPrepTrackId(id);
+                    }
+                  }}
+                  onUpgradeStems={(filePath, backendOverride) =>
+                    handleOpenSongForPrepare(filePath, prepareTargetSlot, {
+                      forceStems: true,
+                      backendOverride: backendOverride as StemSeparatorBackend,
+                    })
+                  }
+                  onBackToLibrary={handleBackToLibrary}
+                  onSampleLoadedToTargetSlot={handleSampleLoadedToTargetSlot}
+                  onRefreshLibrary={refreshLibrary}
+                  onNotify={notify}
+                />
+              )}
             </div>
           )}
 
@@ -533,22 +646,6 @@ export default function App() {
               trackPreviewPlaying={telemetry.track_preview_playing}
               onRefreshLibrary={refreshLibrary}
               onOpenPrep={handleOpenPrep}
-              onNotify={notify}
-            />
-          )}
-
-          {view === "prep" && (
-            <PrepEditorView
-              tracks={tracks}
-              ingestJobs={ingestJobs}
-              selectedTrackId={prepTrackId}
-              masterBpm={telemetry.master_bpm}
-              cuePreviewLoopId={telemetry.cue_preview_loop_id}
-              trackPreviewTrackId={telemetry.track_preview_track_id}
-              trackPreviewPlaying={telemetry.track_preview_playing}
-              trackPreviewDurationSec={telemetry.track_preview_duration_sec}
-              onSelectTrack={setPrepTrackId}
-              onRefreshLibrary={refreshLibrary}
               onNotify={notify}
             />
           )}

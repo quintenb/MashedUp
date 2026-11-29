@@ -1601,6 +1601,18 @@ fn persist_installed_track(
             track_bpm: trk.avg_bpm,
             track_camelot: trk.camelot_key.clone(),
             track_musical_key: trk.musical_key.clone(),
+            bpm: trk.avg_bpm,
+            camelot_key: trk.camelot_key.clone(),
+            musical_key: trk.musical_key.clone(),
+            bpm_override: None,
+            camelot_override: None,
+            key_sync: true,
+            play_mode: "loop".into(),
+            quantize_oneshot: false,
+            warp_enabled: true,
+            start_sec: None,
+            end_sec: None,
+            color: None,
             stem_type: lp.stem_type.clone(),
             active_stems: if lp.active_stems.is_empty() {
                 vec![lp.stem_type.clone()]

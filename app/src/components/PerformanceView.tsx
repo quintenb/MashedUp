@@ -1,36 +1,144 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Music2 } from "lucide-react";
-import { api, artworkUrl } from "@/api";
-import {
-  hitTestDeckDropTarget,
-  type ActiveLibraryDrag,
-  type LibraryDragPayload,
-} from "@/lib/libraryDrag";
+import { api } from "@/api";
 import { cn } from "@/lib/utils";
 import {
+  CAMELOT_COLORS,
   STEM_META,
   canonicalizeActiveStems,
-  isMultiStemSelection,
+  resolveSampleAccentColor,
   type DeckCount,
   type DeckId,
   type DeckLayoutVariant,
   type DeckSnapshot,
   type FxUnitSnapshot,
-  type IngestJobDto,
+  type LoopDto,
   type MashupSceneDto,
   type MashupSetDto,
-  type SamplePackDto,
+  type SlotPickerTarget,
+  type SlotSnapshot,
+  type StemType,
   type TrackDto,
 } from "@/types";
 import { FxRackBar } from "./FxRackBar";
-import { LibraryView, type LibraryDockMode } from "./LibraryView";
 import { RemixDeck } from "./RemixDeck";
+import { SamplePickerModal } from "./SamplePickerModal";
 import { ScenesBar } from "./ScenesBar";
+
+const VALID_DECK_IDS = new Set<string>(["A", "B", "C", "D"]);
+const SLOT_DRAG_THRESHOLD_PX = 6;
+
+interface SlotDragSource {
+  deck: DeckId;
+  col: number;
+  slot: number;
+  snapshot: SlotSnapshot;
+  fallbackStem: StemType;
+}
+
+interface SlotDragTarget {
+  deck: DeckId;
+  col: number;
+  slot: number;
+  isSwap: boolean;
+}
+
+interface ActiveSlotDrag {
+  source: SlotDragSource;
+  target: SlotDragTarget | null;
+}
+
+function stripTrailingBarTag(label: string): string {
+  const cleaned = label.replace(/\s*·\s*\d+b$/i, "").trim();
+  return cleaned || label;
+}
+
+function slotDragTargetEqual(a: SlotDragTarget | null, b: SlotDragTarget | null): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return a.deck === b.deck && a.col === b.col && a.slot === b.slot && a.isSwap === b.isSwap;
+}
+
+function hitTestSlotDragTarget(
+  clientX: number,
+  clientY: number,
+  source: SlotDragSource,
+  decks: DeckSnapshot[]
+): SlotDragTarget | null {
+  const el = document.elementFromPoint(clientX, clientY);
+  if (!el) return null;
+
+  const slotEl = el.closest<HTMLElement>("[data-drop-slot]");
+  if (slotEl) {
+    const rawDeck = slotEl.dataset.dropDeck;
+    const rawCol = Number(slotEl.dataset.dropCol);
+    const rawSlot = Number(slotEl.dataset.dropSlot);
+    if (
+      rawDeck &&
+      VALID_DECK_IDS.has(rawDeck) &&
+      Number.isInteger(rawCol) &&
+      rawCol >= 0 &&
+      rawCol < 4 &&
+      Number.isInteger(rawSlot) &&
+      rawSlot >= 0 &&
+      rawSlot < 8
+    ) {
+      const deckId = rawDeck as DeckId;
+      if (deckId === source.deck && rawCol === source.col && rawSlot === source.slot) {
+        return null;
+      }
+      const deckSnap = decks.find((d) => d.deck_id === deckId);
+      const dstSlotSnap = deckSnap?.columns[rawCol]?.slots.find((s) => s.slot_order === rawSlot);
+      return {
+        deck: deckId,
+        col: rawCol,
+        slot: rawSlot,
+        isSwap: Boolean(dstSlotSnap && dstSlotSnap.state !== "empty"),
+      };
+    }
+  }
+
+  // Fallback: hovering anywhere inside another lane targets its first empty slot.
+  const colEl = el.closest<HTMLElement>("[data-drop-col]");
+  if (colEl) {
+    const rawDeck = colEl.dataset.dropDeck;
+    const rawCol = Number(colEl.dataset.dropCol);
+    if (
+      rawDeck &&
+      VALID_DECK_IDS.has(rawDeck) &&
+      Number.isInteger(rawCol) &&
+      rawCol >= 0 &&
+      rawCol < 4
+    ) {
+      const deckId = rawDeck as DeckId;
+      if (deckId !== source.deck || rawCol !== source.col) {
+        const deckSnap = decks.find((d) => d.deck_id === deckId);
+        const firstEmpty = deckSnap?.columns[rawCol]?.slots.find((s) => s.state === "empty");
+        if (firstEmpty) {
+          return {
+            deck: deckId,
+            col: rawCol,
+            slot: firstEmpty.slot_order,
+            isSwap: false,
+          };
+        }
+      }
+    }
+  }
+
+  return null;
+}
+
+function positionGhostElement(el: HTMLDivElement | null, clientX: number, clientY: number) {
+  if (!el) return;
+  const vw = typeof window !== "undefined" ? window.innerWidth : 1200;
+  const vh = typeof window !== "undefined" ? window.innerHeight : 800;
+  const x = Math.min(clientX + 14, Math.max(8, vw - 220));
+  const y = Math.min(clientY + 14, Math.max(8, vh - 84));
+  el.style.transform = `translate3d(${x}px, ${y}px, 0)`;
+}
 
 const FOUR_DECK_COMPACT_STORAGE_KEY = "mashedup.fourDeckCompact";
 const FX_RACK_OPEN_STORAGE_KEY = "mashedup.fxRackOpen";
-const DOCK_MODE_STORAGE_KEY = "mashedup.libraryDockMode";
-const DOCK_HEIGHT_STORAGE_KEY = "mashedup.libraryDockHeight";
 
 function readInitialFxRackOpen(): boolean {
   try {
@@ -43,12 +151,6 @@ function readInitialFxRackOpen(): boolean {
   return true;
 }
 
-const DEFAULT_SMALL_DOCK_HEIGHT = 172;
-const MIN_DOCK_HEIGHT = 116;
-const MAX_DOCK_HEIGHT = 520;
-const COLLAPSE_DRAG_THRESHOLD = 84;
-const MIN_DRAG_PREVIEW_HEIGHT = 48;
-
 function readInitialFourDeckCompact(): boolean {
   try {
     const raw = window.localStorage.getItem(FOUR_DECK_COMPACT_STORAGE_KEY);
@@ -60,216 +162,24 @@ function readInitialFourDeckCompact(): boolean {
   return true;
 }
 
-function readInitialDockMode(): LibraryDockMode {
-  try {
-    const raw = window.localStorage.getItem(DOCK_MODE_STORAGE_KEY);
-    if (raw === "collapsed" || raw === "small" || raw === "large") return raw;
-  } catch {
-    // Ignore storage errors
-  }
-  return "collapsed";
-}
-
-function readInitialDockHeight(): number {
-  try {
-    const raw = Number(window.localStorage.getItem(DOCK_HEIGHT_STORAGE_KEY));
-    if (Number.isFinite(raw) && raw >= MIN_DOCK_HEIGHT && raw <= MAX_DOCK_HEIGHT) {
-      return Math.round(raw);
-    }
-  } catch {
-    // Ignore storage errors
-  }
-  return DEFAULT_SMALL_DOCK_HEIGHT;
-}
-
 interface PerformanceViewProps {
   decks: DeckSnapshot[];
   fxUnits: FxUnitSnapshot[];
   deckCount: DeckCount;
   onChangeDeckCount: (count: DeckCount) => void;
   tracks: TrackDto[];
-  samplePacks: SamplePackDto[];
-  ingestJobs: IngestJobDto[];
   masterDeck: DeckId;
   masterBpm: number;
   masterCamelot: string;
   cuePreviewLoopId: string | null;
-  trackPreviewTrackId: string | null;
-  trackPreviewPlaying: boolean;
   scenes: MashupSceneDto[];
   sets: MashupSetDto[];
   onScenesChanged: (s: MashupSceneDto[]) => void;
   onSetsChanged: () => void;
-  onRefreshLibrary: () => void;
   onOpenPrep: (trackId: string) => void;
+  onPrepareSongForSlot: (filePath: string, target: SlotPickerTarget) => void;
   onNotify: (msg: string) => void;
 }
-
-const DECK_DROP_PILL_STYLES: Record<DeckId, string> = {
-  A: "bg-blue-600 text-white",
-  B: "bg-teal-600 text-white",
-  C: "bg-amber-600 text-white",
-  D: "bg-purple-600 text-white",
-};
-
-const DRAG_ACTIVATION_PX = 6;
-
-const LibraryDragOverlay: React.FC<{
-  drag: ActiveLibraryDrag | null;
-  instantDeckSplit: boolean;
-}> = ({ drag, instantDeckSplit }) => {
-  if (!drag) return null;
-
-  const vw = typeof window !== "undefined" ? window.innerWidth : 1440;
-  const vh = typeof window !== "undefined" ? window.innerHeight : 900;
-  const cardWidth = 272;
-  const cardHeight = 56;
-  const x = Math.min(Math.max(8, drag.pointerX + 14), Math.max(8, vw - cardWidth - 12));
-  const y = Math.min(Math.max(8, drag.pointerY + 14), Math.max(8, vh - cardHeight - 12));
-
-  if (drag.payload.kind === "track") {
-    const { row, isReady, isIngesting } = drag.payload;
-    const canInstantSplit = !isReady && !isIngesting && instantDeckSplit;
-    const artSrc = artworkUrl(row.artwork_key);
-    const metaParts = [
-      row.artist,
-      row.bpm ? `${Math.round(row.bpm)} BPM` : null,
-      row.camelot_key,
-    ].filter(Boolean);
-
-    return (
-      <div
-        className="pointer-events-none fixed top-0 left-0 z-50 will-change-transform"
-        style={{ transform: `translate3d(${x}px, ${y}px, 0)` }}
-      >
-        <div
-          className={cn(
-            "flex w-[272px] items-center gap-2.5 rounded-lg border bg-[#14151a]/95 px-2.5 py-2 shadow-2xl backdrop-blur-md",
-            drag.hoverDeck
-              ? isReady || isIngesting
-                ? "border-sky-400/70 ring-1 ring-sky-400/40"
-                : canInstantSplit
-                  ? "border-emerald-400/70 ring-1 ring-emerald-400/40"
-                  : "border-amber-400/60 ring-1 ring-amber-400/30"
-              : "border-white/15"
-          )}
-        >
-          {artSrc ? (
-            <img
-              src={artSrc}
-              alt=""
-              draggable={false}
-              className="size-9 shrink-0 rounded bg-zinc-900 object-cover ring-1 ring-white/10"
-            />
-          ) : (
-            <div className="flex size-9 shrink-0 items-center justify-center rounded bg-zinc-800 text-zinc-400 ring-1 ring-white/10">
-              <Music2 className="size-4" />
-            </div>
-          )}
-
-          <div className="min-w-0 flex-1">
-            <div className="truncate text-xs font-semibold text-white">{row.title}</div>
-            {metaParts.length > 0 && (
-              <div className="truncate font-mono text-[10.5px] text-zinc-400">
-                {metaParts.join(" · ")}
-              </div>
-            )}
-          </div>
-
-          {drag.hoverDeck ? (
-            isReady || isIngesting ? (
-              <span
-                className={cn(
-                  "shrink-0 rounded px-1.5 py-0.5 font-mono text-[10.5px] font-bold shadow-sm",
-                  DECK_DROP_PILL_STYLES[drag.hoverDeck]
-                )}
-              >
-                {isReady ? `→ ${drag.hoverDeck}` : `⏳ ${drag.hoverDeck}`}
-              </span>
-            ) : canInstantSplit ? (
-              <span className="shrink-0 rounded border border-emerald-500/50 bg-emerald-500/20 px-1.5 py-0.5 font-mono text-[10.5px] font-bold text-emerald-300 shadow-sm">
-                ⚡ {drag.hoverDeck}
-              </span>
-            ) : (
-              <span className="shrink-0 rounded border border-amber-500/40 bg-amber-500/15 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-amber-300">
-                Analyze first
-              </span>
-            )
-          ) : (
-            <span className="shrink-0 rounded border border-white/10 bg-white/5 px-1.5 py-0.5 font-mono text-[10px] text-zinc-400">
-              {isReady || isIngesting ? "Deck" : canInstantSplit ? "⚡ Split" : "Unanalyzed"}
-            </span>
-          )}
-        </div>
-      </div>
-    );
-  }
-
-  const { loop } = drag.payload;
-  const meta = STEM_META[loop.stem_type] ?? STEM_META.melody;
-  const loopActiveStems = canonicalizeActiveStems(loop.stem_type, loop.active_stems);
-  const isMultiStem = isMultiStemSelection(loop.stem_type, loopActiveStems);
-  const targetSlotNum =
-    drag.hoverSlot && drag.hoverSlot.deck === drag.hoverDeck
-      ? drag.hoverSlot.slot + 1
-      : loop.slot_order + 1;
-
-  return (
-    <div
-      className="pointer-events-none fixed top-0 left-0 z-50 will-change-transform"
-      style={{ transform: `translate3d(${x}px, ${y}px, 0)` }}
-    >
-      <div
-        className={cn(
-          "flex w-[272px] items-center gap-2.5 rounded-lg border bg-[#14151a]/95 px-2.5 py-2 shadow-2xl backdrop-blur-md",
-          drag.hoverDeck ? "border-sky-400/70 ring-1 ring-sky-400/40" : "border-white/15"
-        )}
-      >
-        <span
-          className="flex shrink-0 items-center gap-1 rounded border px-1.5 py-1 font-mono text-[10.5px] font-bold"
-          style={{
-            background: meta.bg,
-            borderColor: meta.border,
-            color: meta.color,
-          }}
-        >
-          {meta.short}
-          {isMultiStem && (
-            <span className="inline-flex items-center gap-[2px]">
-              {loopActiveStems.map((st) => (
-                <span
-                  key={st}
-                  className="size-1.5 rounded-full"
-                  style={{ backgroundColor: STEM_META[st].color }}
-                />
-              ))}
-            </span>
-          )}
-        </span>
-
-        <div className="min-w-0 flex-1">
-          <div className="truncate text-xs font-semibold text-white">{loop.label}</div>
-          <div className="truncate text-[10.5px] text-zinc-400">{loop.track_title}</div>
-        </div>
-
-        {drag.hoverDeck ? (
-          <span
-            className={cn(
-              "shrink-0 rounded px-1.5 py-0.5 font-mono text-[10.5px] font-bold",
-              DECK_DROP_PILL_STYLES[drag.hoverDeck]
-            )}
-          >
-            {drag.hoverDeck} #{targetSlotNum}
-          </span>
-        ) : (
-          <span className="shrink-0 rounded border border-white/10 bg-white/5 px-1.5 py-0.5 font-mono text-[10px] text-zinc-400">
-            Slot
-          </span>
-        )}
-      </div>
-    </div>
-  );
-};
 
 export const PerformanceView: React.FC<PerformanceViewProps> = React.memo(
   ({
@@ -278,496 +188,249 @@ export const PerformanceView: React.FC<PerformanceViewProps> = React.memo(
     deckCount,
     onChangeDeckCount,
     tracks,
-    samplePacks,
-    ingestJobs,
     masterDeck,
     masterBpm,
     masterCamelot,
     cuePreviewLoopId,
-    trackPreviewTrackId,
-    trackPreviewPlaying,
     scenes,
     sets,
     onScenesChanged,
     onSetsChanged,
-    onRefreshLibrary,
     onOpenPrep,
+    onPrepareSongForSlot,
     onNotify,
   }) => {
     const [compact, setCompact] = useState<boolean>(readInitialFourDeckCompact);
     const [fxRackOpen, setFxRackOpen] = useState<boolean>(readInitialFxRackOpen);
-    const [dockMode, setDockMode] = useState<LibraryDockMode>(readInitialDockMode);
-    const [dockHeight, setDockHeight] = useState<number>(readInitialDockHeight);
-    const [dragPreviewHeight, setDragPreviewHeight] = useState<number | null>(null);
-    const [isDraggingDock, setIsDraggingDock] = useState(false);
-    const [activeDrag, setActiveDrag] = useState<ActiveLibraryDrag | null>(null);
-    const [instantDeckSplit, setInstantDeckSplit] = useState(true);
-    const [instantDeckFastMlx, setInstantDeckFastMlx] = useState(true);
+    const [pickerTarget, setPickerTarget] = useState<SlotPickerTarget | null>(null);
+    const [activeDrag, setActiveDrag] = useState<ActiveSlotDrag | null>(null);
 
-    const dragStartYRef = useRef(0);
-    const dragStartHeightRef = useRef(DEFAULT_SMALL_DOCK_HEIGHT);
-    const dockModeRef = useRef<LibraryDockMode>(dockMode);
-    dockModeRef.current = dockMode;
-    const instantDeckSplitRef = useRef(instantDeckSplit);
-    instantDeckSplitRef.current = instantDeckSplit;
-    const instantDeckFastMlxRef = useRef(instantDeckFastMlx);
-    instantDeckFastMlxRef.current = instantDeckFastMlx;
-    const modeBeforeLargeRef = useRef<"collapsed" | "small">("small");
-    const cleanupLibraryDragRef = useRef<(() => void) | null>(null);
-    const pendingDeckLoadsRef = useRef<Map<string, { deckId: DeckId; title: string }>>(new Map());
+    const decksRef = useRef(decks);
+    decksRef.current = decks;
+    const onNotifyRef = useRef(onNotify);
+    onNotifyRef.current = onNotify;
+    const pendingDragRef = useRef<{
+      source: SlotDragSource;
+      startX: number;
+      startY: number;
+      pointerId: number;
+    } | null>(null);
+    const activeDragRef = useRef<ActiveSlotDrag | null>(null);
+    const ghostRef = useRef<HTMLDivElement | null>(null);
+    const ghostPosRef = useRef<{ x: number; y: number }>({ x: 0, y: 0 });
+    const cleanupListenersRef = useRef<(() => void) | null>(null);
 
-    useEffect(() => {
-      let cancelled = false;
-      api
-        .getStemSeparatorSettings()
-        .then((st) => {
-          if (cancelled) return;
-          setInstantDeckSplit(st.instant_deck_split ?? true);
-          setInstantDeckFastMlx(st.instant_deck_fast_mlx ?? true);
-        })
-        .catch(() => {});
-
-      const onChanged = (ev: Event) => {
-        const detail = (ev as CustomEvent<{
-          instant_deck_split?: boolean;
-          instant_deck_fast_mlx?: boolean;
-        }>).detail;
-        if (!detail) return;
-        if (typeof detail.instant_deck_split === "boolean") {
-          setInstantDeckSplit(detail.instant_deck_split);
-        }
-        if (typeof detail.instant_deck_fast_mlx === "boolean") {
-          setInstantDeckFastMlx(detail.instant_deck_fast_mlx);
-        }
-      };
-      window.addEventListener("mashedup:stem-settings-changed", onChanged);
-      return () => {
-        cancelled = true;
-        window.removeEventListener("mashedup:stem-settings-changed", onChanged);
-      };
-    }, []);
-
-    const updateDockMode = useCallback((next: LibraryDockMode) => {
-      if (next === "large" && dockModeRef.current !== "large") {
-        modeBeforeLargeRef.current =
-          dockModeRef.current === "collapsed" ? "collapsed" : "small";
+    const stopSlotDrag = useCallback((suppressNextClick: boolean) => {
+      cleanupListenersRef.current?.();
+      cleanupListenersRef.current = null;
+      pendingDragRef.current = null;
+      const wasActive = activeDragRef.current !== null;
+      activeDragRef.current = null;
+      if (wasActive) {
+        document.body.style.cursor = "";
+        document.body.style.userSelect = "";
+        setActiveDrag(null);
       }
-      setDockMode(next);
-      try {
-        window.localStorage.setItem(DOCK_MODE_STORAGE_KEY, next);
-      } catch {
-        // Ignore storage errors
+      if (suppressNextClick && wasActive) {
+        const blockClick = (ev: MouseEvent) => {
+          ev.preventDefault();
+          ev.stopPropagation();
+        };
+        window.addEventListener("click", blockClick, { capture: true, once: true });
+        window.setTimeout(() => {
+          window.removeEventListener("click", blockClick, { capture: true });
+        }, 0);
       }
     }, []);
 
-    // Clean up any in-progress library drag if PerformanceView unmounts
     useEffect(() => {
       return () => {
-        cleanupLibraryDragRef.current?.();
+        stopSlotDrag(false);
       };
-    }, []);
+    }, [stopSlotDrag]);
 
-    // Auto-load tracks onto the deck they were dropped on once background stem analysis completes
-    useEffect(() => {
-      const pending = pendingDeckLoadsRef.current;
-      if (pending.size === 0) return;
+    const handleSlotPointerDown = useCallback(
+      (
+        deck: DeckId,
+        col: number,
+        slot: SlotSnapshot,
+        fallbackStem: StemType,
+        e: React.PointerEvent
+      ) => {
+        if (e.button !== 0 || slot.state === "empty") return;
 
-      for (const [filePath, target] of Array.from(pending.entries())) {
-        const readyTrack = tracks.find(
-          (t) => t.file_path === filePath && t.analysis_status === "ready"
-        );
-        if (readyTrack) {
-          pending.delete(filePath);
-          void api
-            .loadTrackToDeck(target.deckId, readyTrack.id)
-            .then((count) => {
-              onNotify(
-                `Loaded ${count} stem loops from "${target.title}" into Deck ${target.deckId}`
-              );
-            })
-            .catch((err) => {
-              onNotify(`Load failed: ${String(err)}`);
-            });
-          continue;
-        }
-
-        const hasActiveJob = ingestJobs.some(
-          (j) =>
-            j.file_path === filePath && (j.status === "queued" || j.status === "processing")
-        );
-        const hasErrorJob = ingestJobs.some(
-          (j) => j.file_path === filePath && j.status === "error"
-        );
-        if (!hasActiveJob && hasErrorJob) {
-          pending.delete(filePath);
-          onNotify(`Stem analysis failed for "${target.title}"`);
-        }
-      }
-    }, [tracks, ingestJobs, onNotify]);
-
-    const handleStartLibraryDrag = useCallback(
-      (payload: LibraryDragPayload, e: React.PointerEvent) => {
-        if (e.button !== 0) return;
-        const target = e.target as HTMLElement | null;
-        if (target?.closest('button, a, input, select, textarea, [data-no-drag="true"]')) {
-          return;
-        }
-
-        // Tear down any stale drag session first
-        cleanupLibraryDragRef.current?.();
-
-        const startX = e.clientX;
-        const startY = e.clientY;
-        let activated = false;
-        let expandedBeforeDrag = false;
-        let latestHoverDeck: DeckId | null = null;
-        let latestHoverSlot: ActiveLibraryDrag["hoverSlot"] = null;
-
-        const clearPendingForDeck = (deckId: DeckId) => {
-          for (const [fp, entry] of Array.from(pendingDeckLoadsRef.current.entries())) {
-            if (entry.deckId === deckId) {
-              pendingDeckLoadsRef.current.delete(fp);
-            }
-          }
+        stopSlotDrag(false);
+        const source: SlotDragSource = {
+          deck,
+          col,
+          slot: slot.slot_order,
+          snapshot: slot,
+          fallbackStem,
+        };
+        pendingDragRef.current = {
+          source,
+          startX: e.clientX,
+          startY: e.clientY,
+          pointerId: e.pointerId,
         };
 
-        const suppressNextClick = () => {
-          const blocker = (clickEvent: MouseEvent) => {
-            clickEvent.preventDefault();
-            clickEvent.stopPropagation();
-          };
-          window.addEventListener("click", blocker, true);
-          window.setTimeout(() => {
-            window.removeEventListener("click", blocker, true);
-          }, 120);
-        };
+        const handlePointerMove = (ev: PointerEvent) => {
+          const pending = pendingDragRef.current;
+          if (!pending || ev.pointerId !== pending.pointerId) return;
 
-        const cleanup = () => {
-          window.removeEventListener("pointermove", onMove);
-          window.removeEventListener("pointerup", onUp);
-          window.removeEventListener("pointercancel", onCancel);
-          window.removeEventListener("keydown", onKeyDown);
-          window.removeEventListener("blur", cancelDrag);
-          document.body.style.cursor = "";
-          cleanupLibraryDragRef.current = null;
-        };
+          if (!activeDragRef.current) {
+            const dx = ev.clientX - pending.startX;
+            const dy = ev.clientY - pending.startY;
+            if (Math.hypot(dx, dy) < SLOT_DRAG_THRESHOLD_PX) return;
 
-        const cancelDrag = () => {
-          cleanup();
-          if (activated) {
-            setActiveDrag(null);
-            if (expandedBeforeDrag) {
-              setDockMode("large");
-            }
-          }
-        };
-
-        const onKeyDown = (ev: KeyboardEvent) => {
-          if (ev.key === "Escape") {
-            ev.preventDefault();
-            cancelDrag();
-          }
-        };
-
-        const onMove = (ev: PointerEvent) => {
-          if (!activated) {
-            if (Math.hypot(ev.clientX - startX, ev.clientY - startY) < DRAG_ACTIVATION_PX) {
-              return;
-            }
-            activated = true;
+            ghostPosRef.current = { x: ev.clientX, y: ev.clientY };
             document.body.style.cursor = "grabbing";
-            if (dockModeRef.current === "large") {
-              expandedBeforeDrag = true;
-              setDockMode("small");
+            document.body.style.userSelect = "none";
+            const initialTarget = hitTestSlotDragTarget(
+              ev.clientX,
+              ev.clientY,
+              pending.source,
+              decksRef.current
+            );
+            const nextDrag: ActiveSlotDrag = {
+              source: pending.source,
+              target: initialTarget,
+            };
+            activeDragRef.current = nextDrag;
+            setActiveDrag(nextDrag);
+            return;
+          }
+
+          ghostPosRef.current = { x: ev.clientX, y: ev.clientY };
+          positionGhostElement(ghostRef.current, ev.clientX, ev.clientY);
+
+          // Gentle edge auto-scroll when dragging near top/bottom of a lane's slot list
+          const elUnder = document.elementFromPoint(ev.clientX, ev.clientY);
+          const scrollEl = elUnder?.closest<HTMLElement>("[data-slot-scroll]");
+          if (scrollEl) {
+            const rect = scrollEl.getBoundingClientRect();
+            const edge = 24;
+            if (ev.clientY < rect.top + edge) {
+              scrollEl.scrollTop -= 8;
+            } else if (ev.clientY > rect.bottom - edge) {
+              scrollEl.scrollTop += 8;
             }
           }
 
-          const hit = hitTestDeckDropTarget(ev.clientX, ev.clientY, payload);
-          const stableSlot =
-            hit.hoverSlot &&
-            latestHoverSlot &&
-            hit.hoverSlot.deck === latestHoverSlot.deck &&
-            hit.hoverSlot.stem === latestHoverSlot.stem &&
-            hit.hoverSlot.slot === latestHoverSlot.slot
-              ? latestHoverSlot
-              : hit.hoverSlot;
-          latestHoverDeck = hit.hoverDeck;
-          latestHoverSlot = stableSlot;
-          setActiveDrag({
-            payload,
-            pointerX: ev.clientX,
-            pointerY: ev.clientY,
-            hoverDeck: hit.hoverDeck,
-            hoverSlot: stableSlot,
-          });
+          const nextTarget = hitTestSlotDragTarget(
+            ev.clientX,
+            ev.clientY,
+            pending.source,
+            decksRef.current
+          );
+          if (!slotDragTargetEqual(activeDragRef.current.target, nextTarget)) {
+            const updated: ActiveSlotDrag = {
+              source: activeDragRef.current.source,
+              target: nextTarget,
+            };
+            activeDragRef.current = updated;
+            setActiveDrag(updated);
+          }
         };
 
-        const onUp = (ev: PointerEvent) => {
-          cleanup();
-          if (!activated) return;
+        const handlePointerUp = (ev: PointerEvent) => {
+          const pending = pendingDragRef.current;
+          if (!pending || ev.pointerId !== pending.pointerId) return;
 
-          suppressNextClick();
-          const finalHit = hitTestDeckDropTarget(ev.clientX, ev.clientY, payload);
-          const dropDeck = finalHit.hoverDeck ?? latestHoverDeck;
-          const dropSlot = finalHit.hoverSlot ?? latestHoverSlot;
-          setActiveDrag(null);
-
-          if (!dropDeck) {
-            if (expandedBeforeDrag) {
-              setDockMode("large");
-            }
+          const active = activeDragRef.current;
+          if (!active) {
+            stopSlotDrag(false);
             return;
           }
 
-          if (
-            payload.kind === "track" &&
-            !payload.isReady &&
-            !payload.isIngesting &&
-            !instantDeckSplitRef.current
-          ) {
-            if (expandedBeforeDrag) {
-              setDockMode("large");
-            }
-            onNotify(
-              `"${payload.row.title}" has no extracted stems yet — click Analyze in Library or enable Drop-and-Play in Settings → Stem Separation`
-            );
-            return;
-          }
+          const finalTarget =
+            hitTestSlotDragTarget(ev.clientX, ev.clientY, active.source, decksRef.current) ??
+            active.target;
+          const src = active.source;
+          stopSlotDrag(true);
 
-          if (expandedBeforeDrag) {
-            const restoreMode = modeBeforeLargeRef.current;
-            setDockMode(restoreMode);
-            try {
-              window.localStorage.setItem(DOCK_MODE_STORAGE_KEY, restoreMode);
-            } catch {
-              // Ignore storage errors
-            }
-          }
+          if (!finalTarget) return;
 
-          if (payload.kind === "track") {
-            const { row, isReady, isIngesting } = payload;
-            clearPendingForDeck(dropDeck);
+          const sampleLabel = src.snapshot.label
+            ? stripTrailingBarTag(src.snapshot.label)
+            : "Sample";
+          const locLabel =
+            finalTarget.deck === src.deck
+              ? `Lane ${finalTarget.col + 1} · #${finalTarget.slot + 1}`
+              : `Deck ${finalTarget.deck} · Lane ${finalTarget.col + 1} · #${finalTarget.slot + 1}`;
 
-            if (isReady && row.track_id) {
-              void api
-                .loadTrackToDeck(dropDeck, row.track_id)
-                .then((count) => {
-                  onNotify(`Loaded ${count} stem loops from "${row.title}" into Deck ${dropDeck}`);
-                })
-                .catch((err) => {
-                  onNotify(`Load error: ${String(err)}`);
-                });
-            } else if (isIngesting) {
-              pendingDeckLoadsRef.current.set(row.file_path, {
-                deckId: dropDeck,
-                title: row.title,
-              });
-              onNotify(`"${row.title}" is analyzing — will load into Deck ${dropDeck} when ready`);
-            } else if (instantDeckSplitRef.current) {
-              const useFastMlx = instantDeckFastMlxRef.current;
-              pendingDeckLoadsRef.current.set(row.file_path, {
-                deckId: dropDeck,
-                title: row.title,
-              });
-              void api
-                .enqueueIngest([row.file_path], false, {
-                  backendOverride: useFastMlx ? "local_mlx_fast" : null,
-                  quickMode: useFastMlx,
-                })
-                .then(() => {
-                  onNotify(
-                    `Splitting "${row.title}" via ${useFastMlx ? "MLX Fast (~4–6s)" : "active stem engine"} — will load into Deck ${dropDeck} automatically`
-                  );
-                })
-                .catch((err) => {
-                  pendingDeckLoadsRef.current.delete(row.file_path);
-                  onNotify(`Instant split failed: ${String(err)}`);
-                });
-            }
-            return;
-          }
-
-          const { loop } = payload;
-          const slotIdx =
-            dropSlot && dropSlot.deck === dropDeck && dropSlot.stem === loop.stem_type
-              ? dropSlot.slot
-              : loop.slot_order;
-          void api
-            .loadLoopToSlot(dropDeck, slotIdx, loop.id)
-            .then(() => {
-              onNotify(
-                `Loaded "${loop.label}" → Deck ${dropDeck} ${loop.stem_type.toUpperCase()} #${slotIdx + 1}`
+          api
+            .moveOrSwapSlot(
+              src.deck,
+              src.col,
+              src.slot,
+              finalTarget.deck,
+              finalTarget.col,
+              finalTarget.slot
+            )
+            .then((swapped) => {
+              onNotifyRef.current(
+                swapped
+                  ? `Swapped “${sampleLabel}” with ${locLabel}`
+                  : `Moved “${sampleLabel}” to ${locLabel}`
               );
             })
             .catch((err) => {
-              onNotify(`Drop load failed: ${String(err)}`);
+              onNotifyRef.current(`Failed to move sample: ${String(err)}`);
             });
         };
 
-        const onCancel = () => {
-          cancelDrag();
+        const handleCancel = () => {
+          stopSlotDrag(false);
         };
 
-        cleanupLibraryDragRef.current = cleanup;
-        window.addEventListener("pointermove", onMove);
-        window.addEventListener("pointerup", onUp);
-        window.addEventListener("pointercancel", onCancel);
-        window.addEventListener("keydown", onKeyDown);
-        window.addEventListener("blur", cancelDrag);
+        const handleKeyDown = (ev: KeyboardEvent) => {
+          if (ev.key === "Escape") {
+            stopSlotDrag(false);
+          }
+        };
+
+        window.addEventListener("pointermove", handlePointerMove, { passive: true });
+        window.addEventListener("pointerup", handlePointerUp);
+        window.addEventListener("pointercancel", handleCancel);
+        window.addEventListener("blur", handleCancel);
+        window.addEventListener("keydown", handleKeyDown);
+
+        cleanupListenersRef.current = () => {
+          window.removeEventListener("pointermove", handlePointerMove);
+          window.removeEventListener("pointerup", handlePointerUp);
+          window.removeEventListener("pointercancel", handleCancel);
+          window.removeEventListener("blur", handleCancel);
+          window.removeEventListener("keydown", handleKeyDown);
+        };
       },
-      [onNotify]
+      [stopSlotDrag]
     );
 
-    const handleTrackLoadedFromDock = useCallback(() => {
-      // Automatically return to the previous dock state (small or closed bar) after picking a track in Large mode
-      setDockMode((prev) => {
-        if (prev === "large") {
-          const restoreMode = modeBeforeLargeRef.current;
-          try {
-            window.localStorage.setItem(DOCK_MODE_STORAGE_KEY, restoreMode);
-          } catch {
-            // Ignore
-          }
-          return restoreMode;
-        }
-        return prev;
-      });
-    }, []);
-
-    // Press Escape while expanded to return to previous dock state (small or closed bar)
-    useEffect(() => {
-      if (dockMode !== "large") return;
-      const onKeyDown = (e: KeyboardEvent) => {
-        if (e.key === "Escape" && !e.defaultPrevented) {
-          updateDockMode(modeBeforeLargeRef.current);
-        }
+    const dragSourceByDeck = useMemo(() => {
+      if (!activeDrag) return null;
+      return {
+        deck: activeDrag.source.deck,
+        value: { col: activeDrag.source.col, slot: activeDrag.source.slot },
       };
-      window.addEventListener("keydown", onKeyDown);
-      return () => window.removeEventListener("keydown", onKeyDown);
-    }, [dockMode, updateDockMode]);
+    }, [activeDrag?.source.deck, activeDrag?.source.col, activeDrag?.source.slot]);
 
-    // Smooth vertical drag-to-resize (pull up to expand to Large, pull down to close to single bar)
-    const handleStartResize = useCallback(
-      (e: React.PointerEvent<HTMLDivElement>) => {
-        if (e.button !== 0) return;
-        e.preventDefault();
-        dragStartYRef.current = e.clientY;
-        dragStartHeightRef.current = dockHeight;
-        setIsDraggingDock(true);
-        setDragPreviewHeight(dockHeight);
-
-        const onMove = (ev: PointerEvent) => {
-          const delta = dragStartYRef.current - ev.clientY;
-          const previewH = Math.max(
-            MIN_DRAG_PREVIEW_HEIGHT,
-            Math.min(MAX_DOCK_HEIGHT, Math.round(dragStartHeightRef.current + delta))
-          );
-          setDragPreviewHeight(previewH);
-        };
-
-        const onUp = (ev: PointerEvent) => {
-          const delta = dragStartYRef.current - ev.clientY;
-          const rawH = Math.round(dragStartHeightRef.current + delta);
-          setIsDraggingDock(false);
-          setDragPreviewHeight(null);
-
-          // Dragging very low collapses to the single bar; dragging very high snaps into Large mode
-          if (rawH <= COLLAPSE_DRAG_THRESHOLD) {
-            updateDockMode("collapsed");
-          } else if (rawH >= MAX_DOCK_HEIGHT - 16) {
-            updateDockMode("large");
-          } else {
-            const finalH = Math.max(MIN_DOCK_HEIGHT, Math.min(MAX_DOCK_HEIGHT, rawH));
-            setDockHeight(finalH);
-            try {
-              window.localStorage.setItem(DOCK_HEIGHT_STORAGE_KEY, String(finalH));
-            } catch {
-              // Ignore
-            }
-          }
-          window.removeEventListener("pointermove", onMove);
-          window.removeEventListener("pointerup", onUp);
-          window.removeEventListener("pointercancel", onUp);
-        };
-
-        window.addEventListener("pointermove", onMove);
-        window.addEventListener("pointerup", onUp);
-        window.addEventListener("pointercancel", onUp);
-      },
-      [dockHeight, updateDockMode]
-    );
-
-    // Pull upward on the closed single bar to smoothly drag the library open
-    const handleDragOpenFromCollapsed = useCallback(
-      (e: React.PointerEvent<HTMLDivElement>) => {
-        if (e.button !== 0) return;
-        const target = e.target as HTMLElement | null;
-        if (target?.closest("button, a, input, select, textarea")) return;
-
-        const startY = e.clientY;
-        let pulledOpen = false;
-
-        const suppressNextClick = () => {
-          const blocker = (clickEvent: MouseEvent) => {
-            clickEvent.preventDefault();
-            clickEvent.stopPropagation();
-          };
-          window.addEventListener("click", blocker, true);
-          window.setTimeout(() => {
-            window.removeEventListener("click", blocker, true);
-          }, 120);
-        };
-
-        const onMove = (ev: PointerEvent) => {
-          const deltaUp = startY - ev.clientY;
-          if (!pulledOpen) {
-            if (deltaUp < 20) return;
-            pulledOpen = true;
-            setIsDraggingDock(true);
-            setDockMode("small");
-          }
-          const previewH = Math.max(
-            MIN_DRAG_PREVIEW_HEIGHT,
-            Math.min(MAX_DOCK_HEIGHT, Math.round(36 + deltaUp))
-          );
-          setDragPreviewHeight(previewH);
-        };
-
-        const onUp = (ev: PointerEvent) => {
-          window.removeEventListener("pointermove", onMove);
-          window.removeEventListener("pointerup", onUp);
-          window.removeEventListener("pointercancel", onUp);
-
-          if (!pulledOpen) return;
-
-          suppressNextClick();
-          const deltaUp = startY - ev.clientY;
-          const rawH = Math.round(36 + deltaUp);
-          setIsDraggingDock(false);
-          setDragPreviewHeight(null);
-
-          if (rawH <= COLLAPSE_DRAG_THRESHOLD) {
-            updateDockMode("collapsed");
-          } else if (rawH >= MAX_DOCK_HEIGHT - 16) {
-            updateDockMode("large");
-          } else {
-            const finalH = Math.max(MIN_DOCK_HEIGHT, Math.min(MAX_DOCK_HEIGHT, rawH));
-            setDockHeight(finalH);
-            updateDockMode("small");
-            try {
-              window.localStorage.setItem(DOCK_HEIGHT_STORAGE_KEY, String(finalH));
-            } catch {
-              // Ignore
-            }
-          }
-        };
-
-        window.addEventListener("pointermove", onMove);
-        window.addEventListener("pointerup", onUp);
-        window.addEventListener("pointercancel", onUp);
-      },
-      [updateDockMode]
-    );
+    const dragTargetByDeck = useMemo(() => {
+      if (!activeDrag?.target) return null;
+      return {
+        deck: activeDrag.target.deck,
+        value: {
+          col: activeDrag.target.col,
+          slot: activeDrag.target.slot,
+          isSwap: activeDrag.target.isSwap,
+        },
+      };
+    }, [
+      activeDrag?.target?.deck,
+      activeDrag?.target?.col,
+      activeDrag?.target?.slot,
+      activeDrag?.target?.isSwap,
+    ]);
 
     const toggleCompact = useCallback(() => {
       setCompact((prev) => {
@@ -792,6 +455,21 @@ export const PerformanceView: React.FC<PerformanceViewProps> = React.memo(
         return next;
       });
     }, []);
+
+    const handlePickSample = useCallback(
+      async (target: SlotPickerTarget, sample: LoopDto) => {
+        try {
+          await api.loadSampleToSlot(target.deck, target.col, target.slot, sample.id);
+          onNotify(
+            `Loaded “${sample.label}” into Deck ${target.deck} · Col ${target.col + 1} · Slot ${target.slot + 1}`
+          );
+        } catch (err) {
+          onNotify(`Failed to load sample: ${String(err)}`);
+          throw err;
+        }
+      },
+      [onNotify]
+    );
 
     const fxActiveCount = useMemo(
       () => fxUnits.filter((u) => u.enabled).length,
@@ -818,147 +496,153 @@ export const PerformanceView: React.FC<PerformanceViewProps> = React.memo(
         );
     }, [decks, deckCount]);
 
-    const isLargeDock = dockMode === "large";
+    const pickerDeck = useMemo(
+      () => (pickerTarget ? decks.find((d) => d.deck_id === pickerTarget.deck) ?? null : null),
+      [decks, pickerTarget]
+    );
 
     return (
-      <div className="flex min-h-0 flex-1 flex-col gap-1.5">
-        {/* Top Decks + Scenes (kept mounted while hidden in Large library mode for <1 frame toggle!) */}
-        <div className={isLargeDock ? "hidden" : "flex min-h-0 flex-1 flex-col gap-2"}>
-          <ScenesBar
-            scenes={scenes}
-            sets={sets}
-            deckCount={deckCount}
-            onChangeDeckCount={onChangeDeckCount}
-            hiddenActiveCount={hiddenActiveCount}
-            compactMode={compact}
-            onToggleCompact={toggleCompact}
-            fxRackOpen={fxRackOpen}
-            onToggleFxRack={toggleFxRack}
-            fxActiveCount={fxActiveCount}
-            onScenesChanged={onScenesChanged}
-            onSetsChanged={onSetsChanged}
-            onNotify={onNotify}
-          />
+      <div className="flex min-h-0 flex-1 flex-col gap-2">
+        <ScenesBar
+          scenes={scenes}
+          sets={sets}
+          deckCount={deckCount}
+          onChangeDeckCount={onChangeDeckCount}
+          hiddenActiveCount={hiddenActiveCount}
+          compactMode={compact}
+          onToggleCompact={toggleCompact}
+          fxRackOpen={fxRackOpen}
+          onToggleFxRack={toggleFxRack}
+          fxActiveCount={fxActiveCount}
+          onScenesChanged={onScenesChanged}
+          onSetsChanged={onSetsChanged}
+          onNotify={onNotify}
+        />
 
-          {fxRackOpen && <FxRackBar fxUnits={fxUnits} deckCount={deckCount} />}
+        {fxRackOpen && <FxRackBar fxUnits={fxUnits} deckCount={deckCount} />}
 
-          <div
-            className={cn(
-              "grid min-h-0 flex-1 gap-2",
-              layout === "two-deck" && "grid-cols-1 md:grid-cols-2 md:grid-rows-1",
-              layout === "four-compact" &&
-                "grid-cols-1 md:grid-cols-2 xl:grid-cols-4 xl:grid-rows-1",
-              layout === "four-grid" && "grid-cols-1 lg:min-h-[480px] lg:grid-cols-2 lg:grid-rows-2"
-            )}
-          >
-            {visibleDecks.map((deck, deckIdx) => {
-              const isDeckTarget = activeDrag?.hoverDeck === deck.deck_id;
-              const dropTargetKind = !isDeckTarget
-                ? null
-                : activeDrag.payload.kind === "loop"
-                  ? "loop"
-                  : activeDrag.payload.isReady
-                    ? "load"
-                    : activeDrag.payload.isIngesting
-                      ? "pending"
-                      : instantDeckSplit
-                        ? "instant"
-                        : "unanalyzed";
-              const dropTargetTitle = !isDeckTarget
-                ? null
-                : activeDrag.payload.kind === "track"
-                  ? activeDrag.payload.row.title
-                  : activeDrag.payload.loop.label;
-              const dropTargetSlot =
-                isDeckTarget &&
-                activeDrag.hoverSlot &&
-                activeDrag.hoverSlot.deck === deck.deck_id
-                  ? activeDrag.hoverSlot
-                  : null;
-
-              return (
-                <RemixDeck
-                  key={deck.deck_id}
-                  deck={deck}
-                  deckIdx={deckIdx}
-                  tracks={tracks}
-                  layout={layout}
-                  masterDeck={masterDeck}
-                  masterBpm={masterBpm}
-                  masterCamelot={masterCamelot}
-                  onOpenPrep={onOpenPrep}
-                  onNotify={onNotify}
-                  isDropTarget={isDeckTarget}
-                  dropTargetKind={dropTargetKind}
-                  dropTargetTitle={dropTargetTitle}
-                  dropTargetSlot={dropTargetSlot}
-                />
-              );
-            })}
-          </div>
-        </div>
-
-        {/* Bottom-Docked Expandable Library Browser */}
         <div
-          style={
-            dockMode === "small"
-              ? { height: `${dragPreviewHeight ?? dockHeight}px` }
-              : undefined
-          }
           className={cn(
-            "flex shrink-0 flex-col",
-            isLargeDock && "min-h-0 flex-1",
-            isDraggingDock && "select-none",
-            isDraggingDock &&
-              dragPreviewHeight !== null &&
-              dragPreviewHeight <= COLLAPSE_DRAG_THRESHOLD &&
-              "opacity-65 transition-opacity"
+            "grid min-h-0 flex-1 gap-2",
+            layout === "two-deck" && "grid-cols-1 md:grid-cols-2 md:grid-rows-1",
+            layout === "four-compact" &&
+              "grid-cols-1 md:grid-cols-2 xl:grid-cols-4 xl:grid-rows-1",
+            layout === "four-grid" && "grid-cols-1 lg:min-h-[480px] lg:grid-cols-2 lg:grid-rows-2"
           )}
         >
-          {/* Draggable Resize Handle (visible in Small mode; drag down to close, up/double-click for Large) */}
-          {dockMode === "small" && (
-            <div
-              onPointerDown={handleStartResize}
-              onDoubleClick={() => updateDockMode("large")}
-              title="Drag up/down to resize · Drag down to close · Double-click for Large"
-              className="group flex h-2.5 shrink-0 cursor-ns-resize items-center justify-center"
-            >
-              <div
-                className={cn(
-                  "h-1 w-12 rounded-full transition-colors",
-                  isDraggingDock &&
-                    dragPreviewHeight !== null &&
-                    dragPreviewHeight <= COLLAPSE_DRAG_THRESHOLD
-                    ? "bg-amber-400"
-                    : isDraggingDock
-                      ? "bg-[#3b82f6]"
-                      : "bg-white/15 group-hover:bg-white/35"
-                )}
-              />
-            </div>
-          )}
-
-          <LibraryView
-            tracks={tracks}
-            samplePacks={samplePacks}
-            ingestJobs={ingestJobs}
-            deckCount={deckCount}
-            masterCamelot={masterCamelot}
-            cuePreviewLoopId={cuePreviewLoopId}
-            trackPreviewTrackId={trackPreviewTrackId}
-            trackPreviewPlaying={trackPreviewPlaying}
-            onRefreshLibrary={onRefreshLibrary}
-            onOpenPrep={onOpenPrep}
-            onNotify={onNotify}
-            dockMode={dockMode}
-            onChangeDockMode={updateDockMode}
-            onCollapsedBarPointerDown={handleDragOpenFromCollapsed}
-            onTrackLoaded={handleTrackLoadedFromDock}
-            onStartDrag={handleStartLibraryDrag}
-          />
+          {visibleDecks.map((deck, deckIdx) => (
+            <RemixDeck
+              key={deck.deck_id}
+              deck={deck}
+              deckIdx={deckIdx}
+              tracks={tracks}
+              layout={layout}
+              masterDeck={masterDeck}
+              masterBpm={masterBpm}
+              masterCamelot={masterCamelot}
+              onOpenSamplePicker={setPickerTarget}
+              onOpenPrep={onOpenPrep}
+              onNotify={onNotify}
+              dragSourceSlot={
+                dragSourceByDeck?.deck === deck.deck_id ? dragSourceByDeck.value : null
+              }
+              dragTargetSlot={
+                dragTargetByDeck?.deck === deck.deck_id ? dragTargetByDeck.value : null
+              }
+              onSlotPointerDown={handleSlotPointerDown}
+            />
+          ))}
         </div>
 
-        <LibraryDragOverlay drag={activeDrag} instantDeckSplit={instantDeckSplit} />
+        {activeDrag && (() => {
+          const { source, target } = activeDrag;
+          const primaryStem = source.snapshot.stem_type ?? source.fallbackStem;
+          const accent = resolveSampleAccentColor(primaryStem, source.snapshot.color);
+          const stems = canonicalizeActiveStems(primaryStem, source.snapshot.active_stems);
+          const stemTag =
+            stems.length === 4
+              ? "MIX"
+              : stems.length > 1
+                ? stems.map((s) => STEM_META[s].short[0]).join("+")
+                : STEM_META[primaryStem].short;
+          const label = source.snapshot.label
+            ? stripTrailingBarTag(source.snapshot.label)
+            : "Sample";
+          const vw = typeof window !== "undefined" ? window.innerWidth : 1200;
+          const vh = typeof window !== "undefined" ? window.innerHeight : 800;
+          const initX = Math.min(ghostPosRef.current.x + 14, Math.max(8, vw - 220));
+          const initY = Math.min(ghostPosRef.current.y + 14, Math.max(8, vh - 84));
+          const targetText = target
+            ? `${target.isSwap ? "Swap ↔" : "Move →"} ${
+                target.deck === source.deck ? "" : `Deck ${target.deck} · `
+              }Lane ${target.col + 1} · #${target.slot + 1}`
+            : "Drop on any lane or slot";
+
+          return (
+            <div
+              ref={ghostRef}
+              className="pointer-events-none fixed top-0 left-0 z-[100] w-[204px] rounded-lg border bg-popover/95 px-2.5 py-2 shadow-2xl backdrop-blur-md"
+              style={{
+                transform: `translate3d(${initX}px, ${initY}px, 0)`,
+                borderColor: target?.isSwap ? "#fbbf24" : accent.border,
+                boxShadow: `0 12px 32px -6px rgba(0,0,0,0.65), 0 0 0 1px ${
+                  target?.isSwap ? "rgba(251,191,36,0.45)" : accent.border
+                }`,
+              }}
+            >
+              <div className="flex items-center gap-1.5 font-mono text-[9.5px]">
+                <span
+                  className="inline-flex shrink-0 items-center rounded border px-1 py-[1px] text-[8.5px] font-bold leading-none"
+                  style={{
+                    backgroundColor: accent.bg,
+                    borderColor: accent.border,
+                    color: accent.color,
+                  }}
+                >
+                  {stemTag}
+                </span>
+                {source.snapshot.camelot_key && (
+                  <span
+                    className="font-bold"
+                    style={{
+                      color:
+                        source.snapshot.key_sync === false
+                          ? undefined
+                          : CAMELOT_COLORS[source.snapshot.camelot_key],
+                    }}
+                  >
+                    {source.snapshot.camelot_key}
+                  </span>
+                )}
+                <span className="ml-auto text-[9px] text-muted-foreground">
+                  L{source.col + 1}·#{source.slot + 1}
+                </span>
+              </div>
+              <div className="mt-0.5 truncate text-xs font-semibold text-foreground">{label}</div>
+              <div
+                className={cn(
+                  "mt-1 truncate font-mono text-[10px] font-medium",
+                  target
+                    ? target.isSwap
+                      ? "text-amber-300"
+                      : "text-sky-300"
+                    : "text-muted-foreground"
+                )}
+              >
+                {targetText}
+              </div>
+            </div>
+          );
+        })()}
+
+        <SamplePickerModal
+          target={pickerTarget}
+          deck={pickerDeck}
+          cuePreviewLoopId={cuePreviewLoopId}
+          onClose={() => setPickerTarget(null)}
+          onPickSample={handlePickSample}
+          onPrepareSongForSlot={onPrepareSongForSlot}
+        />
       </div>
     );
   }

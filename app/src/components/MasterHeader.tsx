@@ -8,7 +8,6 @@ import {
   Play,
   Settings,
   Square,
-  Wand2,
 } from "lucide-react";
 import { api } from "@/api";
 import { MashedUpLogo } from "@/components/MashedUpLogo";
@@ -37,7 +36,7 @@ import {
   type RecorderFormat,
 } from "@/types";
 
-export type AppView = "performance" | "library" | "packs" | "prep" | "hardware";
+export type AppView = "performance" | "library" | "packs" | "hardware";
 
 interface MasterHeaderProps {
   view: AppView;
@@ -231,10 +230,6 @@ export const MasterHeader: React.FC<MasterHeaderProps> = React.memo(
                   {samplePackCount}
                 </Badge>
               )}
-            </TabsTrigger>
-            <TabsTrigger value="prep" className="gap-1.5 px-2 text-xs">
-              <Wand2 className="size-3.5" />
-              Prep / Loop Editor
             </TabsTrigger>
             <TabsTrigger value="hardware" className="gap-1.5 px-2 text-xs">
               <Settings className="size-3.5" />

@@ -4,14 +4,18 @@ import {
   Check,
   ChevronDown,
   Headphones,
-  Music2,
+  MoreHorizontal,
+  Pencil,
+  Plus,
+  RefreshCw,
   SlidersHorizontal,
   Square,
+  Trash2,
   Volume2,
   VolumeX,
-  Wand2,
+  Zap,
 } from "lucide-react";
-import { api, artworkUrl } from "@/api";
+import { api } from "@/api";
 import { Fader } from "@/components/audio-ui/fader";
 import { Knob } from "@/components/audio-ui/knob";
 import { Led } from "@/components/audio-ui/led";
@@ -37,6 +41,7 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
+import { Input } from "@/components/ui/input";
 import {
   Select,
   SelectContent,
@@ -44,10 +49,10 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
+import { Switch } from "@/components/ui/switch";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { liveMeters } from "@/lib/liveMeters";
-import { partitionTracksByAnalysis } from "@/lib/tracks";
 import { cn } from "@/lib/utils";
 import { SlotWaveform } from "./SlotWaveform";
 import {
@@ -56,15 +61,18 @@ import {
   COLOR_FX_LIST,
   COLOR_FX_META,
   STEM_META,
+  TRACK_COLOR_PALETTE,
   canonicalizeActiveStems,
   formatActiveStemsShort,
   isCamelotAdjacent,
-  isMultiStemSelection,
+  resolveSampleAccentColor,
   type ColorFxKind,
   type ColumnSnapshot,
   type DeckId,
   type DeckLayoutVariant,
   type DeckSnapshot,
+  type SamplePlayMode,
+  type SlotPickerTarget,
   type SlotSnapshot,
   type StemType,
   type TrackDto,
@@ -78,173 +86,23 @@ interface RemixDeckProps {
   masterDeck: DeckId;
   masterBpm: number;
   masterCamelot: string;
-  onOpenPrep: (trackId: string) => void;
+  onOpenSamplePicker: (target: SlotPickerTarget) => void;
+  onOpenPrep?: (trackId: string) => void;
   onNotify: (msg: string) => void;
   isDropTarget?: boolean;
   dropTargetKind?: "load" | "pending" | "instant" | "unanalyzed" | "loop" | null;
   dropTargetTitle?: string | null;
   dropTargetSlot?: { stem: StemType; slot: number } | null;
+  dragSourceSlot?: { col: number; slot: number } | null;
+  dragTargetSlot?: { col: number; slot: number; isSwap: boolean } | null;
+  onSlotPointerDown?: (
+    deckId: DeckId,
+    colIdx: number,
+    slot: SlotSnapshot,
+    fallbackStem: StemType,
+    e: React.PointerEvent
+  ) => void;
 }
-
-interface DeckTrackInfo {
-  id: string;
-  title: string;
-  artist: string | null;
-  artworkKey: string | null;
-  nativeBpm: number | null;
-  camelotKey: string | null;
-  musicalKey: string | null;
-  autoSemitones: number;
-  keyDistanceWarning: boolean;
-  playingCount: number;
-  otherTrackCount: number;
-}
-
-function getDeckPrimaryTrack(
-  deck: DeckSnapshot,
-  tracks: TrackDto[]
-): DeckTrackInfo | null {
-  const knownById = new Map(tracks.map((t) => [t.id, t]));
-  const counts = new Map<
-    string,
-    {
-      count: number;
-      playingCount: number;
-      queuedCount: number;
-      title: string;
-      camelotKey: string | null;
-      autoSemitones: number;
-      keyDistanceWarning: boolean;
-      hasPitchedSync: boolean;
-    }
-  >();
-
-  for (const col of deck.columns) {
-    for (const slot of col.slots) {
-      if (slot.state === "empty" || !slot.track_id) continue;
-      if (tracks.length > 0 && !knownById.has(slot.track_id)) continue;
-      const slotStems = canonicalizeActiveStems(col.stem_type, slot.active_stems);
-      const isPitched = slotStems.some((s) => s !== "drums");
-      const existing = counts.get(slot.track_id);
-      const isPlaying = slot.state === "playing";
-      const isQueued = slot.state === "queued";
-      if (existing) {
-        existing.count += 1;
-        if (isPlaying) existing.playingCount += 1;
-        if (isQueued) existing.queuedCount += 1;
-        if (!existing.camelotKey && slot.camelot_key) {
-          existing.camelotKey = slot.camelot_key;
-        }
-        if (isPitched && (!existing.hasPitchedSync || isPlaying)) {
-          existing.autoSemitones = slot.auto_semitones;
-          existing.keyDistanceWarning = slot.key_distance_warning;
-          existing.hasPitchedSync = true;
-        }
-      } else {
-        const track = knownById.get(slot.track_id);
-        counts.set(slot.track_id, {
-          count: 1,
-          playingCount: isPlaying ? 1 : 0,
-          queuedCount: isQueued ? 1 : 0,
-          title: track?.title ?? slot.track_title ?? "Track",
-          camelotKey: track?.camelot_key ?? slot.camelot_key ?? null,
-          autoSemitones: isPitched ? slot.auto_semitones : 0,
-          keyDistanceWarning: isPitched ? slot.key_distance_warning : false,
-          hasPitchedSync: isPitched,
-        });
-      }
-    }
-  }
-
-  let best: {
-    id: string;
-    title: string;
-    count: number;
-    playingCount: number;
-    queuedCount: number;
-    camelotKey: string | null;
-    autoSemitones: number;
-    keyDistanceWarning: boolean;
-  } | null = null;
-  for (const [id, info] of counts) {
-    if (
-      !best ||
-      info.playingCount > best.playingCount ||
-      (info.playingCount === best.playingCount && info.queuedCount > best.queuedCount) ||
-      (info.playingCount === best.playingCount &&
-        info.queuedCount === best.queuedCount &&
-        info.count > best.count)
-    ) {
-      best = { id, ...info };
-    }
-  }
-
-  if (!best) return null;
-  const track = knownById.get(best.id);
-  const camelotKey = best.camelotKey;
-  const musicalKey =
-    track?.musical_key ??
-    (camelotKey ? CAMELOT_KEYS.find((k) => k.code === camelotKey)?.name ?? null : null);
-
-  return {
-    id: best.id,
-    title: best.title,
-    artist: track?.artist ?? null,
-    artworkKey: track?.artwork_key ?? null,
-    nativeBpm: track?.avg_bpm ?? null,
-    camelotKey,
-    musicalKey,
-    autoSemitones: best.autoSemitones,
-    keyDistanceWarning: best.keyDistanceWarning,
-    playingCount: best.playingCount,
-    otherTrackCount: Math.max(0, counts.size - 1),
-  };
-}
-
-const DeckTrackArt: React.FC<{
-  artworkKey: string | null;
-  title: string;
-  sizeClass: string;
-  iconClass?: string;
-  activeRingClass?: string;
-}> = React.memo(({ artworkKey, title, sizeClass, iconClass = "size-4", activeRingClass }) => {
-  const [failed, setFailed] = useState(false);
-  const src = !failed ? artworkUrl(artworkKey) : null;
-
-  useEffect(() => {
-    setFailed(false);
-  }, [artworkKey]);
-
-  if (!src) {
-    return (
-      <div
-        className={cn(
-          sizeClass,
-          "flex shrink-0 items-center justify-center rounded-md bg-gradient-to-br from-zinc-800 to-zinc-900 text-zinc-500 ring-1 ring-white/12 transition-shadow",
-          activeRingClass
-        )}
-      >
-        <Music2 className={iconClass} />
-      </div>
-    );
-  }
-
-  return (
-    <img
-      src={src}
-      alt={title}
-      draggable={false}
-      loading="lazy"
-      decoding="async"
-      onError={() => setFailed(true)}
-      className={cn(
-        sizeClass,
-        "shrink-0 rounded-md bg-zinc-900 object-cover ring-1 ring-white/15 transition-shadow",
-        activeRingClass
-      )}
-    />
-  );
-});
 
 interface FormattedLoopLength {
   beats: number;
@@ -390,31 +248,64 @@ export const RemixDeck: React.FC<RemixDeckProps> = React.memo(
   ({
     deck,
     deckIdx,
-    tracks,
     layout,
     masterDeck,
     masterBpm,
     masterCamelot,
+    onOpenSamplePicker,
     onOpenPrep,
     onNotify,
     isDropTarget = false,
     dropTargetKind = null,
     dropTargetTitle = null,
     dropTargetSlot = null,
+    dragSourceSlot = null,
+    dragTargetSlot = null,
+    onSlotPointerDown,
   }) => {
   const isTwoDeck = layout === "two-deck";
   const isNarrow = layout === "four-compact";
   const isShortRow = layout === "four-grid";
   const dropStyle = DECK_DROP_STYLES[deck.deck_id];
-  const [editingSlot, setEditingSlot] = useState<{ stem: StemType; slot: SlotSnapshot } | null>(
-    null
-  );
+  const [editingSlot, setEditingSlot] = useState<{
+    colIdx: number;
+    stem: StemType;
+    slot: SlotSnapshot;
+  } | null>(null);
+  const [slotMenuState, setSlotMenuState] = useState<{
+    colIdx: number;
+    stem: StemType;
+    slot: SlotSnapshot;
+    x: number;
+    y: number;
+  } | null>(null);
+  const [editingDeckName, setEditingDeckName] = useState(false);
+  const [deckNameDraft, setDeckNameDraft] = useState("");
+  const [editingColIdx, setEditingColIdx] = useState<number | null>(null);
+  const [colLabelDraft, setColLabelDraft] = useState("");
 
-  const loadedTrack = useMemo(() => getDeckPrimaryTrack(deck, tracks), [deck, tracks]);
-  const { analyzed: analyzedTracks, toBeAnalyzed: toBeAnalyzedTracks } = useMemo(
-    () => partitionTracksByAnalysis(tracks),
-    [tracks]
-  );
+  // Sample edit dialog local fields
+  const [editLabelDraft, setEditLabelDraft] = useState("");
+  const [editBpmDraft, setEditBpmDraft] = useState("");
+  const [editKeyDraft, setEditKeyDraft] = useState("");
+
+  useEffect(() => {
+    if (!editingSlot) return;
+    setEditLabelDraft(editingSlot.slot.label ?? "");
+    setEditBpmDraft(editingSlot.slot.bpm ? editingSlot.slot.bpm.toFixed(1) : "");
+    setEditKeyDraft(editingSlot.slot.camelot_key ?? "");
+  }, [editingSlot?.slot.loop_id, editingSlot?.colIdx, editingSlot?.slot.slot_order]);
+
+  useEffect(() => {
+    if (!slotMenuState) return;
+    const close = () => setSlotMenuState(null);
+    window.addEventListener("pointerdown", close);
+    window.addEventListener("keydown", close);
+    return () => {
+      window.removeEventListener("pointerdown", close);
+      window.removeEventListener("keydown", close);
+    };
+  }, [slotMenuState]);
 
   const activeCamelot = useMemo(
     () => CAMELOT_KEYS.find((k) => k.code === deck.effective_camelot),
@@ -428,8 +319,10 @@ export const RemixDeck: React.FC<RemixDeckProps> = React.memo(
     deck.effective_camelot !== masterCamelot &&
     isCamelotAdjacent(deck.effective_camelot, masterCamelot);
 
-  const stemActivity = useMemo(() => {
-    const items = deck.columns.map((col) => {
+  const deckStats = useMemo(() => {
+    let loadedCount = 0;
+    let playingCount = 0;
+    const items = deck.columns.map((col, idx) => {
       const playingSlot =
         col.active_slot !== null
           ? col.slots.find((s) => s.slot_order === col.active_slot) ?? null
@@ -438,57 +331,72 @@ export const RemixDeck: React.FC<RemixDeckProps> = React.memo(
         col.queued_slot !== null
           ? col.slots.find((s) => s.slot_order === col.queued_slot) ?? null
           : null;
-      const hasLoaded = col.slots.some((s) => s.state !== "empty");
+      const colLoaded = col.slots.filter((s) => s.state !== "empty").length;
+      loadedCount += colLoaded;
+      if (playingSlot) playingCount += 1;
+      const accent = playingSlot
+        ? resolveSampleAccentColor(playingSlot.stem_type ?? col.stem_type, playingSlot.color)
+        : queuedSlot
+          ? resolveSampleAccentColor(queuedSlot.stem_type ?? col.stem_type, queuedSlot.color)
+          : { color: "#38bdf8", bg: "rgba(56,189,248,0.16)", border: "rgba(56,189,248,0.5)" };
       return {
-        stem: col.stem_type,
-        meta: STEM_META[col.stem_type],
+        colIdx: idx,
+        colNum: idx + 1,
+        label: col.label?.trim() || `Col ${idx + 1}`,
+        color: accent.color,
         playing: playingSlot !== null,
         queued: queuedSlot !== null,
-        hasLoaded,
+        hasLoaded: colLoaded > 0,
         activeLabel: playingSlot?.label ? stripTrailingBarTag(playingSlot.label) : null,
       };
     });
     const playingItems = items.filter((i) => i.playing);
     return {
       items,
-      isPlaying: playingItems.length > 0,
-      playingCount: playingItems.length,
+      loadedCount,
+      playingCount,
+      isPlaying: playingCount > 0,
       tooltip:
         playingItems.length > 0
-          ? `Running: ${playingItems
-              .map((i) => (i.activeLabel ? `${i.meta.short} (${i.activeLabel})` : i.meta.short))
+          ? `Playing: ${playingItems
+              .map((i) => (i.activeLabel ? `${i.label} (${i.activeLabel})` : i.label))
               .join(" · ")}`
-          : loadedTrack
-            ? `Deck ${deck.deck_id} loaded — trigger a loop pad to play`
-            : `Deck ${deck.deck_id} empty`,
+          : loadedCount > 0
+            ? `${loadedCount} ${loadedCount === 1 ? "sample" : "samples"} loaded — click a pad to play`
+            : `Deck ${deck.deck_id} empty — click any slot to pick a sample`,
     };
-  }, [deck.columns, deck.deck_id, loadedTrack]);
-
-  const handleLoadTrack = async (trackId: string | null) => {
-    if (!trackId) return;
-    try {
-      const count = await api.loadTrackToDeck(deck.deck_id, trackId);
-      onNotify(`Loaded ${count} stem loops into Deck ${deck.deck_id}`);
-    } catch (e) {
-      onNotify(`Load failed: ${String(e)}`);
-    }
-  };
+  }, [deck.columns, deck.deck_id]);
 
   const handleDropOnSlot = async (
     e: React.DragEvent,
-    stem: StemType,
+    colIdx: number,
     slotIdx: number
   ) => {
     e.preventDefault();
     const loopId = e.dataTransfer.getData("application/x-mashedup-loop-id");
     if (!loopId) return;
     try {
-      await api.loadLoopToSlot(deck.deck_id, slotIdx, loopId);
-      onNotify(`Loaded loop into Deck ${deck.deck_id} ${stem.toUpperCase()} Slot ${slotIdx + 1}`);
+      await api.loadSampleToSlot(deck.deck_id, colIdx, slotIdx, loopId);
+      onNotify(`Loaded sample into Deck ${deck.deck_id} · Col ${colIdx + 1} · Slot ${slotIdx + 1}`);
     } catch (err) {
       onNotify(`Drop load failed: ${String(err)}`);
     }
   };
+
+  const commitDeckName = () => {
+    setEditingDeckName(false);
+    const cleaned = deckNameDraft.trim();
+    const defaultName = `Deck ${deck.deck_id}`;
+    api.setDeckName(deck.deck_id, !cleaned || cleaned === defaultName ? null : cleaned);
+  };
+
+  const commitColLabel = (colIdx: number) => {
+    setEditingColIdx(null);
+    const cleaned = colLabelDraft.trim();
+    api.setColumnLabel(deck.deck_id, colIdx, cleaned || null);
+  };
+
+  const deckDisplayName = deck.name?.trim() || `Deck ${deck.deck_id}`;
 
   return (
     <section
@@ -496,282 +404,120 @@ export const RemixDeck: React.FC<RemixDeckProps> = React.memo(
       className={cn(
         "relative flex min-h-0 flex-col overflow-hidden rounded-xl border border-border bg-card shadow-sm transition-shadow",
         isTwoDeck ? "gap-2 p-2.5" : isShortRow ? "gap-1.5 p-1.5" : "gap-1.5 p-2",
-        isDropTarget &&
-          (dropTargetKind === "unanalyzed"
-            ? "ring-2 ring-amber-500/60"
-            : dropTargetKind === "instant"
-              ? "ring-2 ring-emerald-400/70"
-              : dropStyle.ring)
+        isDropTarget && dropStyle.ring
       )}
     >
-      {isDropTarget && dropTargetKind && !dropTargetSlot && (
+      {isDropTarget && dropTargetKind === "loop" && !dropTargetSlot && (
         <div
           className={cn(
             "pointer-events-none absolute inset-0 z-20 flex items-center justify-center rounded-xl backdrop-blur-[2px]",
-            dropTargetKind === "unanalyzed"
-              ? "bg-amber-500/10"
-              : dropTargetKind === "instant"
-                ? "bg-emerald-500/10"
-                : dropStyle.overlay
+            dropStyle.overlay
           )}
         >
           <div
             className={cn(
               "flex max-w-[85%] items-center gap-2.5 rounded-xl border bg-[#0e1015]/95 px-4 py-2.5 shadow-2xl",
-              dropTargetKind === "unanalyzed"
-                ? "border-amber-500/50"
-                : dropTargetKind === "instant"
-                  ? "border-emerald-400/60"
-                  : dropStyle.pillBorder
+              dropStyle.pillBorder
             )}
           >
             <span
               className={cn(
                 "inline-flex size-7 shrink-0 items-center justify-center rounded-md text-sm font-extrabold",
-                dropTargetKind === "unanalyzed"
-                  ? "bg-amber-500/20 text-amber-300 ring-1 ring-amber-500/40"
-                  : dropTargetKind === "instant"
-                    ? "bg-emerald-500/20 text-emerald-300 ring-1 ring-emerald-400/50"
-                    : DECK_BADGE_STYLES[deck.deck_id]
+                DECK_BADGE_STYLES[deck.deck_id]
               )}
             >
-              {dropTargetKind === "unanalyzed"
-                ? "!"
-                : dropTargetKind === "instant"
-                  ? "⚡"
-                  : deck.deck_id}
+              {deck.deck_id}
             </span>
             <div className="min-w-0">
-              <div
-                className={cn(
-                  "text-xs font-bold tracking-wide uppercase",
-                  dropTargetKind === "unanalyzed"
-                    ? "text-amber-200"
-                    : dropTargetKind === "instant"
-                      ? "text-emerald-200"
-                      : "text-white"
-                )}
-              >
-                {dropTargetKind === "unanalyzed"
-                  ? "Extract Stems First"
-                  : dropTargetKind === "instant"
-                    ? `Split & Load into Deck ${deck.deck_id}`
-                    : dropTargetKind === "pending"
-                      ? `Load into Deck ${deck.deck_id} When Ready`
-                      : dropTargetKind === "loop"
-                        ? `Drop Loop into Deck ${deck.deck_id}`
-                        : `Drop to Load into Deck ${deck.deck_id}`}
+              <div className="text-xs font-bold tracking-wide text-white uppercase">
+                Drop Sample onto a Slot in {deckDisplayName}
               </div>
               {dropTargetTitle && (
-                <div className="truncate text-[11px] text-zinc-300">
-                  {dropTargetKind === "unanalyzed"
-                    ? `${dropTargetTitle} — click Analyze in Library`
-                    : dropTargetKind === "instant"
-                      ? `${dropTargetTitle} · Instant 4-stem split`
-                      : dropTargetTitle}
-                </div>
+                <div className="truncate text-[11px] text-zinc-300">{dropTargetTitle}</div>
               )}
             </div>
           </div>
         </div>
       )}
-      {/* Deck Header — djay Pro-inspired Track Banner */}
+
+      {/* Deck Header — Sample Deck Name + Loaded/Playing Count + Master, Cue & Stop */}
       <div
         className={cn(
           "flex shrink-0 items-center justify-between gap-2 border-b border-border/80",
           isShortRow ? "pb-1.5" : "pb-2"
         )}
       >
-        {/* Left: Artwork + Deck Badge + Two-Line Track Title / Artist | BPM | Key */}
-        <DropdownMenu>
-          <DropdownMenuTrigger
+        {/* Left: Deck Badge + Editable Deck Name + Sample Count */}
+        <div className="flex min-w-0 flex-1 items-center gap-2">
+          <span
             className={cn(
-              "group flex min-w-0 flex-1 items-center rounded-lg px-1 py-0.5 text-left transition-colors outline-none hover:bg-white/[0.04] focus-visible:ring-2 focus-visible:ring-ring/60",
-              isTwoDeck ? "gap-2.5" : "gap-2"
+              "inline-flex shrink-0 items-center justify-center rounded-md font-extrabold shadow-sm ring-1 ring-white/15",
+              isTwoDeck ? "size-8 text-sm" : "size-7 text-xs",
+              DECK_BADGE_STYLES[deck.deck_id],
+              deckStats.isPlaying && DECK_PLAYING_ART_RING[deck.deck_id]
             )}
-            aria-label={`Load track into Deck ${deck.deck_id}`}
-            title={
-              loadedTrack
-                ? `${loadedTrack.title}${loadedTrack.artist ? ` — ${loadedTrack.artist}` : ""}${loadedTrack.nativeBpm ? ` · Native ${loadedTrack.nativeBpm.toFixed(1)} BPM` : ""} (click to switch track)`
-                : `Load a track into Deck ${deck.deck_id}`
-            }
           >
-            {/* Album Artwork with Anchored Deck Letter Badge */}
-            <div className="relative mt-0.5 ml-0.5 shrink-0">
-              <DeckTrackArt
-                artworkKey={loadedTrack?.artworkKey ?? null}
-                title={loadedTrack?.title ?? `Deck ${deck.deck_id}`}
-                sizeClass={isTwoDeck ? "size-10" : "size-9"}
-                iconClass={isTwoDeck ? "size-4" : "size-3.5"}
-                activeRingClass={
-                  stemActivity.isPlaying ? DECK_PLAYING_ART_RING[deck.deck_id] : undefined
-                }
+            {deck.deck_id}
+          </span>
+
+          <div className="flex min-w-0 flex-1 flex-col justify-center">
+            {editingDeckName ? (
+              <Input
+                value={deckNameDraft}
+                onChange={(e) => setDeckNameDraft(e.target.value)}
+                onBlur={commitDeckName}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") commitDeckName();
+                  if (e.key === "Escape") setEditingDeckName(false);
+                }}
+                className="h-6 max-w-[180px] bg-background/90 px-1.5 text-xs font-semibold"
+                autoFocus
+                maxLength={28}
               />
-              <span
-                className={cn(
-                  "absolute -top-1.5 -left-1.5 inline-flex size-[18px] items-center justify-center rounded-[5px] text-[10px] font-extrabold leading-none shadow-sm ring-2 ring-card",
-                  DECK_BADGE_STYLES[deck.deck_id]
-                )}
+            ) : (
+              <button
+                type="button"
+                onClick={() => {
+                  setDeckNameDraft(deck.name?.trim() || `Deck ${deck.deck_id}`);
+                  setEditingDeckName(true);
+                }}
+                className="group inline-flex min-w-0 max-w-full items-center gap-1 text-left"
+                title="Click to rename deck"
               >
-                {deck.deck_id}
-              </span>
-            </div>
-
-            {/* Two-Line Track Title & Metadata */}
-            {loadedTrack ? (
-              <div className="flex min-w-0 flex-1 flex-col justify-center gap-0.5">
-                <div className="flex min-w-0 items-center gap-1.5">
-                  <span
-                    className={cn(
-                      "truncate font-semibold tracking-[-0.01em] text-foreground",
-                      isTwoDeck
-                        ? "text-[15px] leading-snug"
-                        : isNarrow
-                          ? "text-[13px] leading-tight"
-                          : "text-[14px] leading-snug"
-                    )}
-                  >
-                    {loadedTrack.title}
-                  </span>
-                  {loadedTrack.otherTrackCount > 0 && (
-                    <span
-                      className="shrink-0 rounded bg-white/[0.08] px-1 py-0.5 font-mono text-[10px] font-medium leading-none text-muted-foreground"
-                      title={`Loops from ${loadedTrack.otherTrackCount + 1} tracks loaded on this deck`}
-                    >
-                      +{loadedTrack.otherTrackCount}
-                    </span>
-                  )}
-                  <ChevronDown className="size-3.5 shrink-0 text-muted-foreground/45 transition-colors group-hover:text-foreground" />
-                </div>
-
-                <div
+                <span
                   className={cn(
-                    "flex min-w-0 items-center gap-1.5 leading-tight text-muted-foreground",
-                    isNarrow ? "text-[11px]" : "text-xs"
+                    "truncate font-semibold tracking-[-0.01em] text-foreground",
+                    isTwoDeck ? "text-sm" : "text-xs"
                   )}
                 >
-                  {loadedTrack.artist && (
-                    <>
-                      <span className="truncate">{loadedTrack.artist}</span>
-                      <span className="h-2.5 w-px shrink-0 bg-white/20" aria-hidden="true" />
-                    </>
-                  )}
-                  <span className="shrink-0 font-mono tabular-nums text-muted-foreground/95">
-                    {deck.effective_bpm.toFixed(1)}
+                  {deckDisplayName}
+                </span>
+                <Pencil className="size-2.5 shrink-0 text-muted-foreground/40 opacity-0 transition-opacity group-hover:opacity-100" />
+              </button>
+            )}
+
+            <div className="flex min-w-0 items-center gap-1.5 font-mono text-[10.5px] leading-tight text-muted-foreground">
+              {deckStats.loadedCount > 0 ? (
+                <>
+                  <span>
+                    {deckStats.loadedCount} {deckStats.loadedCount === 1 ? "sample" : "samples"}
                   </span>
-                  {!isNarrow && (
-                    <>
-                      <span className="h-2.5 w-px shrink-0 bg-white/20" aria-hidden="true" />
-                      <span
-                        className="shrink-0 font-mono font-semibold"
-                        style={effectiveCamelotColor ? { color: effectiveCamelotColor } : undefined}
-                      >
-                        {deck.effective_camelot}
-                      </span>
-                    </>
-                  )}
-                  {isNarrow && stemActivity.isPlaying && (
-                    <span className="ml-0.5 inline-flex shrink-0 items-center gap-0.5">
-                      {stemActivity.items.map((item) => (
-                        <span
-                          key={item.stem}
-                          className="size-1.5 rounded-full"
-                          style={{
-                            backgroundColor: item.playing
-                              ? item.meta.color
-                              : "rgba(255,255,255,0.14)",
-                          }}
-                        />
-                      ))}
+                  {deckStats.playingCount > 0 && (
+                    <span className="font-semibold text-emerald-400">
+                      · {deckStats.playingCount} playing
                     </span>
                   )}
-                </div>
-              </div>
-            ) : (
-              <div className="flex min-w-0 flex-1 flex-col justify-center gap-0.5">
-                <div className="flex min-w-0 items-center gap-1">
-                  <span
-                    className={cn(
-                      "truncate font-medium text-muted-foreground transition-colors group-hover:text-foreground",
-                      isTwoDeck ? "text-sm" : "text-xs"
-                    )}
-                  >
-                    Load Track…
-                  </span>
-                  <ChevronDown className="size-3.5 shrink-0 text-muted-foreground/50 transition-colors group-hover:text-foreground" />
-                </div>
-                {!isNarrow && (
-                  <span className="truncate text-[11px] leading-tight text-muted-foreground/60">
-                    Click to choose or drag from Library
-                  </span>
-                )}
-              </div>
-            )}
-          </DropdownMenuTrigger>
+                </>
+              ) : (
+                <span className="truncate text-muted-foreground/65">
+                  Click any empty slot to add a sample
+                </span>
+              )}
+            </div>
+          </div>
+        </div>
 
-          <DropdownMenuContent align="start" sideOffset={6} className="max-h-[360px] w-[340px]">
-            {analyzedTracks.length === 0 ? (
-              <div className="px-2.5 py-2 text-xs text-muted-foreground">No tracks analyzed</div>
-            ) : (
-              <DropdownMenuGroup>
-                <DropdownMenuLabel className="flex items-center gap-1.5 font-mono text-[10px] font-semibold tracking-wider text-emerald-400 uppercase">
-                  <span className="inline-block size-1.5 rounded-full bg-emerald-400" />
-                  Analyzed ({analyzedTracks.length})
-                </DropdownMenuLabel>
-                {analyzedTracks.map((t) => {
-                  const isCurrent = loadedTrack?.id === t.id;
-                  const keyColor = t.camelot_key ? CAMELOT_COLORS[t.camelot_key] : undefined;
-                  return (
-                    <DropdownMenuItem
-                      key={t.id}
-                      onClick={() => handleLoadTrack(t.id)}
-                      className={cn("flex items-center gap-2 py-1.5", isCurrent && "bg-accent/60")}
-                    >
-                      <DeckTrackArt
-                        artworkKey={t.artwork_key}
-                        title={t.title}
-                        sizeClass="size-7"
-                        iconClass="size-3"
-                      />
-                      <div className="min-w-0 flex-1">
-                        <div className="truncate text-xs font-medium text-foreground">
-                          {t.title}
-                        </div>
-                        {t.artist && (
-                          <div className="truncate text-[11px] text-muted-foreground">
-                            {t.artist}
-                          </div>
-                        )}
-                      </div>
-                      <div className="flex shrink-0 items-center gap-1.5 font-mono text-[11px]">
-                        <span className="tabular-nums text-muted-foreground">
-                          {t.avg_bpm?.toFixed(0) ?? "?"}
-                        </span>
-                        <span
-                          className="w-6 text-right font-semibold"
-                          style={keyColor ? { color: keyColor } : undefined}
-                        >
-                          {t.camelot_key ?? "—"}
-                        </span>
-                        {isCurrent && <Check className="size-3 text-emerald-400" />}
-                      </div>
-                    </DropdownMenuItem>
-                  );
-                })}
-              </DropdownMenuGroup>
-            )}
-            {toBeAnalyzedTracks.length > 0 && (
-              <>
-                <DropdownMenuSeparator />
-                <div className="px-2 py-1 font-mono text-[11px] text-muted-foreground">
-                  {toBeAnalyzedTracks.length} to be analyzed in Library
-                </div>
-              </>
-            )}
-          </DropdownMenuContent>
-        </DropdownMenu>
-
-        {/* Right: Live 4-Stem Activity | Prep | Master, Cue & Stop */}
+        {/* Right: Live 4-Column Activity | Master, Cue & Stop */}
         <div className="flex shrink-0 items-center gap-1.5">
           {!isNarrow && (
             <>
@@ -781,15 +527,15 @@ export const RemixDeck: React.FC<RemixDeckProps> = React.memo(
                     <div
                       className={cn(
                         "flex h-6 items-end gap-[3px] rounded-md px-1.5 py-1 transition-colors",
-                        stemActivity.isPlaying ? "bg-white/[0.05]" : "opacity-55"
+                        deckStats.isPlaying ? "bg-white/[0.05]" : "opacity-55"
                       )}
-                      aria-label={stemActivity.tooltip}
+                      aria-label={deckStats.tooltip}
                     />
                   }
                 >
-                  {stemActivity.items.map((item, idx) => (
+                  {deckStats.items.map((item, idx) => (
                     <span
-                      key={item.stem}
+                      key={item.colIdx}
                       className={cn(
                         "w-[3px] rounded-full transition-all",
                         item.playing
@@ -803,7 +549,7 @@ export const RemixDeck: React.FC<RemixDeckProps> = React.memo(
                       style={
                         item.playing || item.queued
                           ? {
-                              backgroundColor: item.meta.color,
+                              backgroundColor: item.color,
                               animationDelay: `${idx * 140}ms`,
                             }
                           : undefined
@@ -811,40 +557,12 @@ export const RemixDeck: React.FC<RemixDeckProps> = React.memo(
                     />
                   ))}
                 </TooltipTrigger>
-                <TooltipContent>{stemActivity.tooltip}</TooltipContent>
+                <TooltipContent>{deckStats.tooltip}</TooltipContent>
               </Tooltip>
 
               <span className="h-5 w-px bg-border/80" aria-hidden="true" />
             </>
           )}
-
-          <Tooltip>
-            <TooltipTrigger render={<span className="inline-flex shrink-0" />}>
-              <Button
-                size="icon-xs"
-                variant="ghost"
-                className="size-6 text-muted-foreground hover:text-foreground"
-                disabled={!loadedTrack}
-                onClick={() => {
-                  if (loadedTrack) onOpenPrep(loadedTrack.id);
-                }}
-                aria-label={
-                  loadedTrack
-                    ? `Open ${loadedTrack.title} in Prep mode`
-                    : `Open Deck ${deck.deck_id} track in Prep mode`
-                }
-              >
-                <Wand2 className="size-3.5" />
-              </Button>
-            </TooltipTrigger>
-            <TooltipContent>
-              {loadedTrack
-                ? `Open "${loadedTrack.title}" in Prep / Loop Editor`
-                : `Load a track into Deck ${deck.deck_id} to open Prep mode`}
-            </TooltipContent>
-          </Tooltip>
-
-          <span className="h-5 w-px bg-border/80" aria-hidden="true" />
 
           <div className="flex shrink-0 items-center gap-1">
             <Tooltip>
@@ -875,8 +593,8 @@ export const RemixDeck: React.FC<RemixDeckProps> = React.memo(
               </TooltipTrigger>
               <TooltipContent>
                 {deck.is_master
-                  ? `Deck ${deck.deck_id} is the Master Deck — synced decks follow its BPM (${deck.effective_bpm.toFixed(1)}) & Key (${deck.effective_camelot})`
-                  : `Make Deck ${deck.deck_id} the Master Deck`}
+                  ? `${deckDisplayName} is the Master Deck — synced decks follow its BPM (${deck.effective_bpm.toFixed(1)}) & Key (${deck.effective_camelot})`
+                  : `Make ${deckDisplayName} the Master Deck`}
               </TooltipContent>
             </Tooltip>
 
@@ -903,7 +621,7 @@ export const RemixDeck: React.FC<RemixDeckProps> = React.memo(
                   <Button
                     size="icon-xs"
                     variant="destructive"
-                    className={cn("size-6", !stemActivity.isPlaying && "opacity-70 hover:opacity-100")}
+                    className={cn("size-6", !deckStats.isPlaying && "opacity-70 hover:opacity-100")}
                     onClick={() => api.stopDeck(deck.deck_id)}
                     aria-label={`Stop Deck ${deck.deck_id}`}
                   />
@@ -911,17 +629,16 @@ export const RemixDeck: React.FC<RemixDeckProps> = React.memo(
               >
                 <Square className="size-2.5 fill-current" />
               </TooltipTrigger>
-              <TooltipContent>Stop Deck {deck.deck_id}</TooltipContent>
+              <TooltipContent>Stop {deckDisplayName}</TooltipContent>
             </Tooltip>
           </div>
         </div>
       </div>
 
-      {/* Per-Deck Tempo (BPM + Sync) & Harmonic Key (Key + Key Sync) Strip */}
+      {/* Per-Deck Master BPM (+ Sync) & Master Key (+ Key Sync) Strip */}
       <div
         className={cn(
-          "audio-body flex shrink-0 flex-wrap items-center justify-between gap-1.5 rounded-lg border px-2",
-          isShortRow ? "py-1" : "py-1",
+          "audio-body flex shrink-0 flex-wrap items-center justify-between gap-1.5 rounded-lg border px-2 py-1",
           deck.is_master ? "border-amber-500/40" : "border-border/80"
         )}
       >
@@ -952,10 +669,10 @@ export const RemixDeck: React.FC<RemixDeckProps> = React.memo(
             </TooltipTrigger>
             <TooltipContent>
               {deck.is_master
-                ? `Master Deck ${deck.deck_id} BPM: ${deck.bpm.toFixed(1)}${loadedTrack?.nativeBpm ? ` (track native: ${loadedTrack.nativeBpm.toFixed(1)})` : ""} — drag BPM to scrub`
+                ? `Master ${deckDisplayName} BPM: ${deck.bpm.toFixed(1)} — all samples on this deck sync to this BPM`
                 : isBpmSynced
-                  ? `Synced to Master Deck ${masterDeck} (${masterBpm.toFixed(1)} BPM) · Deck own BPM: ${deck.bpm.toFixed(1)} — edit to unlock`
-                  : `Independent Deck ${deck.deck_id} BPM: ${deck.bpm.toFixed(1)}${loadedTrack?.nativeBpm ? ` (track native: ${loadedTrack.nativeBpm.toFixed(1)})` : ""} — drag BPM to scrub`}
+                  ? `Synced to Master Deck ${masterDeck} (${masterBpm.toFixed(1)} BPM) — edit to unlock`
+                  : `${deckDisplayName} BPM: ${deck.bpm.toFixed(1)} — all samples on this deck sync to this BPM`}
             </TooltipContent>
           </Tooltip>
 
@@ -980,10 +697,10 @@ export const RemixDeck: React.FC<RemixDeckProps> = React.memo(
             </TooltipTrigger>
             <TooltipContent>
               {deck.is_master
-                ? `Deck ${deck.deck_id} is Master — other decks sync BPM to this deck`
+                ? `${deckDisplayName} is Master — other decks sync BPM to this deck`
                 : isBpmSynced
                   ? `BPM synced to Master Deck ${masterDeck} (${masterBpm.toFixed(1)} BPM) — click to unlock`
-                  : `Sync Deck ${deck.deck_id} BPM to Master Deck ${masterDeck} (${masterBpm.toFixed(1)} BPM)`}
+                  : `Sync ${deckDisplayName} BPM to Master Deck ${masterDeck} (${masterBpm.toFixed(1)} BPM)`}
             </TooltipContent>
           </Tooltip>
         </div>
@@ -1002,30 +719,17 @@ export const RemixDeck: React.FC<RemixDeckProps> = React.memo(
               className={cn(
                 "h-6 bg-background/80 px-1.5 font-mono text-[11px] font-semibold",
                 isNarrow ? "min-w-[54px]" : "min-w-[104px]",
-                loadedTrack?.keyDistanceWarning &&
-                  "border-amber-500/70 bg-amber-500/15 text-amber-200",
-                !loadedTrack?.keyDistanceWarning && isKeySynced && "border-sky-500/50",
-                !loadedTrack?.keyDistanceWarning && deck.is_master && "border-amber-500/50"
+                isKeySynced && "border-sky-500/50",
+                deck.is_master && "border-amber-500/50"
               )}
               aria-label={`Deck ${deck.deck_id} Key`}
-              title={
-                loadedTrack
-                  ? `Deck ${deck.deck_id} Key: ${deck.effective_camelot}${activeCamelot ? ` (${activeCamelot.name})` : ""} · Track native: ${loadedTrack.camelotKey ?? "?"}${loadedTrack.autoSemitones !== 0 ? ` (${loadedTrack.autoSemitones > 0 ? "+" : ""}${loadedTrack.autoSemitones} st)` : isAdjacentToMaster ? ` (Adjacent to Master ${masterCamelot} · 0 st)` : " (In Key)"}`
-                  : `Deck ${deck.deck_id} Key: ${deck.effective_camelot}`
-              }
+              title={`${deckDisplayName} Master Key: ${deck.effective_camelot}${activeCamelot ? ` (${activeCamelot.name})` : ""} — pitched samples sync to this key`}
             >
               <SelectValue>
                 <span className="inline-flex items-center gap-1 truncate">
-                  {loadedTrack?.keyDistanceWarning && (
-                    <AlertTriangle className="size-3 shrink-0 text-amber-300" />
-                  )}
                   <span
                     className="font-bold"
-                    style={
-                      !loadedTrack?.keyDistanceWarning && effectiveCamelotColor
-                        ? { color: effectiveCamelotColor }
-                        : undefined
-                    }
+                    style={effectiveCamelotColor ? { color: effectiveCamelotColor } : undefined}
                   >
                     {deck.effective_camelot}
                   </span>
@@ -1034,41 +738,21 @@ export const RemixDeck: React.FC<RemixDeckProps> = React.memo(
                       · {activeCamelot.name}
                     </span>
                   )}
-                  {loadedTrack && loadedTrack.autoSemitones !== 0 && (
-                    <span
-                      className={cn(
-                        "text-[10px] font-bold",
-                        loadedTrack.keyDistanceWarning ? "text-amber-200" : "text-primary"
-                      )}
-                    >
-                      {loadedTrack.autoSemitones > 0
-                        ? `+${loadedTrack.autoSemitones}`
-                        : loadedTrack.autoSemitones}
-                    </span>
-                  )}
                 </span>
               </SelectValue>
             </SelectTrigger>
             <SelectContent align="end">
-              {CAMELOT_KEYS.map((k) => {
-                const isNative = loadedTrack?.camelotKey === k.code;
-                return (
-                  <SelectItem key={k.code} value={k.code} className="text-xs">
-                    <span
-                      className="font-mono font-bold"
-                      style={{ color: CAMELOT_COLORS[k.code] }}
-                    >
-                      {k.code}
-                    </span>
-                    <span className="text-muted-foreground">· {k.name}</span>
-                    {isNative && (
-                      <span className="ml-auto rounded bg-secondary px-1 font-mono text-[10px] text-secondary-foreground">
-                        Native
-                      </span>
-                    )}
-                  </SelectItem>
-                );
-              })}
+              {CAMELOT_KEYS.map((k) => (
+                <SelectItem key={k.code} value={k.code} className="text-xs">
+                  <span
+                    className="font-mono font-bold"
+                    style={{ color: CAMELOT_COLORS[k.code] }}
+                  >
+                    {k.code}
+                  </span>
+                  <span className="text-muted-foreground">· {k.name}</span>
+                </SelectItem>
+              ))}
             </SelectContent>
           </Select>
 
@@ -1093,14 +777,12 @@ export const RemixDeck: React.FC<RemixDeckProps> = React.memo(
             </TooltipTrigger>
             <TooltipContent>
               {deck.is_master
-                ? `Deck ${deck.deck_id} is Key Master — other decks sync key to ${deck.effective_camelot}`
+                ? `${deckDisplayName} is Key Master — other decks sync key to ${deck.effective_camelot}`
                 : isKeySynced
                   ? isAdjacentToMaster
-                    ? `Harmonic match with Master Deck ${masterDeck} (${masterCamelot}) — ${deck.effective_camelot} is adjacent on the Camelot wheel (no pitch shift needed) — click to unlock`
-                    : `Key synced to Master Deck ${masterDeck} (${masterCamelot}) with relative major/minor & vocal formants — click to unlock`
-                  : isAdjacentToMaster
-                    ? `${deck.effective_camelot} is already adjacent to Master Deck ${masterDeck} (${masterCamelot}) on the Camelot wheel — no pitch shift needed (click to enable Key Sync)`
-                    : `Sync Deck ${deck.deck_id} key to Master Deck ${masterDeck} (${masterCamelot})`}
+                    ? `Harmonic match with Master Deck ${masterDeck} (${masterCamelot}) — click to unlock`
+                    : `Key synced to Master Deck ${masterDeck} (${masterCamelot}) — click to unlock`
+                  : `Sync ${deckDisplayName} key to Master Deck ${masterDeck} (${masterCamelot})`}
             </TooltipContent>
           </Tooltip>
         </div>
@@ -1238,7 +920,7 @@ export const RemixDeck: React.FC<RemixDeckProps> = React.memo(
         </div>
       </div>
 
-      {/* 4 Stem Columns × 8 Energy Slots */}
+      {/* 4 Numbered Columns (1–4) × 8 Sample Slots */}
       <div
         className={cn(
           "grid min-h-0 flex-1 grid-cols-4 overflow-hidden",
@@ -1246,42 +928,94 @@ export const RemixDeck: React.FC<RemixDeckProps> = React.memo(
         )}
       >
         {deck.columns.map((col: ColumnSnapshot, colIdx: number) => {
-          const meta = STEM_META[col.stem_type];
+          const colNum = colIdx + 1;
           const isColPlaying = col.active_slot !== null;
+          const activeSlotObj =
+            col.active_slot !== null
+              ? col.slots.find((s) => s.slot_order === col.active_slot) ?? null
+              : null;
+          const colAccentColor = activeSlotObj
+            ? resolveSampleAccentColor(
+                activeSlotObj.stem_type ?? col.stem_type,
+                activeSlotObj.color
+              ).color
+            : "#38bdf8";
+          const isLaneDropTarget =
+            dragTargetSlot !== null &&
+            dragTargetSlot.col === colIdx &&
+            !(dragSourceSlot && dragSourceSlot.col === colIdx);
+
           return (
             <div
-              key={col.stem_type}
+              key={colIdx}
+              data-drop-deck={deck.deck_id}
+              data-drop-col={colIdx}
               className={cn(
                 "flex min-h-0 min-w-0 flex-col gap-1 overflow-hidden rounded-lg border transition-colors",
-                col.muted
-                  ? "border-destructive/60 bg-destructive/[0.04]"
-                  : "border-border bg-background/80",
+                isLaneDropTarget
+                  ? dragTargetSlot?.isSwap
+                    ? "border-amber-400/60 bg-amber-500/[0.04]"
+                    : "border-sky-400/60 bg-sky-500/[0.04]"
+                  : col.muted
+                    ? "border-destructive/60 bg-destructive/[0.04]"
+                    : "border-border bg-background/80",
                 isTwoDeck ? "p-2" : "p-1.5"
               )}
               style={
                 {
-                  "--stem-color": meta.color,
-                  "--stem-bg": meta.bg,
-                  "--audio-accent": meta.color,
+                  "--audio-accent": colAccentColor,
                 } as React.CSSProperties
               }
             >
-              {/* Stem Header */}
+              {/* Numbered Column Header (1..4 + optional custom label) */}
               <div className="flex shrink-0 flex-wrap items-center justify-between gap-x-1 gap-y-0.5">
-                <span className="flex items-center gap-1 text-[10px] font-bold tracking-wider">
+                <div className="flex min-w-0 flex-1 items-center gap-1">
                   <Led
                     size="sm"
-                    label={`${meta.label} active`}
+                    label={`Column ${colNum} active`}
                     on={isColPlaying && !col.muted}
-                    style={{ color: meta.color }}
+                    style={{ color: colAccentColor }}
                   />
-                  <span style={{ color: meta.color }}>{meta.short}</span>
+                  {editingColIdx === colIdx ? (
+                    <Input
+                      value={colLabelDraft}
+                      onChange={(e) => setColLabelDraft(e.target.value)}
+                      onBlur={() => commitColLabel(colIdx)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter") commitColLabel(colIdx);
+                        if (e.key === "Escape") setEditingColIdx(null);
+                      }}
+                      placeholder={`Col ${colNum}`}
+                      className="h-4.5 min-w-0 flex-1 bg-background px-1 font-mono text-[10px]"
+                      autoFocus
+                      maxLength={14}
+                    />
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setColLabelDraft(col.label ?? "");
+                        setEditingColIdx(colIdx);
+                      }}
+                      className="group inline-flex min-w-0 items-center gap-1 truncate rounded px-0.5 text-left font-mono text-[10px] font-bold tracking-wider text-foreground/90 hover:bg-white/[0.05]"
+                      title={`Column ${colNum}${col.label ? ` · ${col.label}` : ""} — click to set custom label`}
+                    >
+                      <span className="inline-flex size-4 shrink-0 items-center justify-center rounded bg-white/[0.08] text-[10px] font-extrabold text-foreground">
+                        {colNum}
+                      </span>
+                      {col.label && (
+                        <span className="truncate font-sans text-[10px] font-semibold tracking-normal text-muted-foreground">
+                          {col.label}
+                        </span>
+                      )}
+                    </button>
+                  )}
                   {col.muted && (
                     <span className="rounded bg-destructive/20 px-1 py-[1px] font-mono text-[9px] font-bold leading-none text-destructive ring-1 ring-destructive/40">
                       MUTE
                     </span>
                   )}
-                </span>
+                </div>
                 <div className="flex shrink-0 items-center gap-0.5">
                   <Button
                     size="icon-xs"
@@ -1291,7 +1025,7 @@ export const RemixDeck: React.FC<RemixDeckProps> = React.memo(
                       !col.muted && "text-muted-foreground hover:text-foreground"
                     )}
                     onClick={() => api.setColumnMute(deck.deck_id, col.stem_type, !col.muted)}
-                    aria-label={`Mute Deck ${deck.deck_id} ${meta.label}`}
+                    aria-label={`Mute Deck ${deck.deck_id} Column ${colNum}`}
                     aria-pressed={col.muted}
                     title="Mute / Punch-in"
                   >
@@ -1305,7 +1039,7 @@ export const RemixDeck: React.FC<RemixDeckProps> = React.memo(
                       !col.cue && "text-muted-foreground hover:text-foreground"
                     )}
                     onClick={() => api.setColumnCue(deck.deck_id, col.stem_type, !col.cue)}
-                    aria-label={`Cue Deck ${deck.deck_id} ${meta.label}`}
+                    aria-label={`Cue Deck ${deck.deck_id} Column ${colNum}`}
                     aria-pressed={col.cue}
                     title="Column Headphone Cue"
                   >
@@ -1319,46 +1053,52 @@ export const RemixDeck: React.FC<RemixDeckProps> = React.memo(
                       "text-muted-foreground hover:text-foreground"
                     )}
                     onClick={() => api.stopColumn(deck.deck_id, col.stem_type)}
-                    aria-label={`Stop Deck ${deck.deck_id} ${meta.label}`}
-                    title={`Stop ${meta.label}`}
+                    aria-label={`Stop Deck ${deck.deck_id} Column ${colNum}`}
+                    title={`Stop Column ${colNum}`}
                   >
                     <Square className="size-2 fill-current" />
                   </Button>
                 </div>
               </div>
 
-              {/* Loop Pads: Slots 1–8 with visual separation before Page 2 (rows 5–8) */}
+              {/* Sample Pads: Slots 1–8 with visual separation before Page 2 (rows 5–8) */}
               <div
+                data-slot-scroll="true"
                 className={cn(
                   "flex min-h-0 flex-1 flex-col gap-1 overflow-y-auto pr-0.5 transition-opacity [scrollbar-width:thin]",
                   col.muted && "opacity-55"
                 )}
               >
                 {col.slots.map((slot, slotIdx) => {
-                  const lengthInfo =
-                    slot.state === "empty"
-                      ? null
-                      : formatLoopLength(slot.beat_count, slot.bar_count);
+                  const isEmpty = slot.state === "empty";
+                  const primaryStem = slot.stem_type ?? col.stem_type;
+                  const sampleAccent = resolveSampleAccentColor(primaryStem, slot.color);
+                  const lengthInfo = isEmpty
+                    ? null
+                    : formatLoopLength(slot.beat_count, slot.bar_count);
                   const displayLabel = slot.label ? stripTrailingBarTag(slot.label) : "";
-                  const slotActiveStems =
-                    slot.state === "empty"
-                      ? []
-                      : canonicalizeActiveStems(col.stem_type, slot.active_stems);
-                  const isMultiStem =
-                    slot.state !== "empty" &&
-                    isMultiStemSelection(col.stem_type, slotActiveStems);
-                  const slotHasPitched = slotActiveStems.some((s) => s !== "drums");
-                  const hasKeyMismatch = Boolean(
-                    slotHasPitched &&
-                      slot.camelot_key &&
-                      loadedTrack?.camelotKey &&
-                      slot.camelot_key !== loadedTrack.camelotKey
-                  );
-                  const hasManualPitch = slotHasPitched && slot.semitone_override !== 0;
+                  const slotActiveStems = isEmpty
+                    ? []
+                    : canonicalizeActiveStems(primaryStem, slot.active_stems);
+                  const isOneShot = !isEmpty && slot.play_mode === "one_shot";
+                  const isKeySyncOff = !isEmpty && slot.key_sync === false;
+                  const slotHasPitched =
+                    slotActiveStems.some((s) => s !== "drums") && !isKeySyncOff;
+                  const hasKeyShift = slotHasPitched && slot.applied_semitones !== 0;
+                  const isDragSource =
+                    dragSourceSlot !== null &&
+                    dragSourceSlot.col === colIdx &&
+                    dragSourceSlot.slot === slot.slot_order;
+                  const isDragTarget =
+                    dragTargetSlot !== null &&
+                    dragTargetSlot.col === colIdx &&
+                    dragTargetSlot.slot === slot.slot_order;
+                  const isSwapTarget = isDragTarget && Boolean(dragTargetSlot?.isSwap);
                   const isSlotDropTarget =
-                    dropTargetSlot !== null &&
-                    dropTargetSlot.stem === col.stem_type &&
-                    dropTargetSlot.slot === slot.slot_order;
+                    (dropTargetSlot !== null &&
+                      dropTargetSlot.stem === col.stem_type &&
+                      dropTargetSlot.slot === slot.slot_order) ||
+                    (isDragTarget && !isSwapTarget);
 
                   return (
                     <React.Fragment key={slot.slot_order}>
@@ -1378,135 +1118,202 @@ export const RemixDeck: React.FC<RemixDeckProps> = React.memo(
                       )}
                       <div
                         role="button"
-                        tabIndex={slot.state === "empty" ? -1 : 0}
+                        tabIndex={0}
                         data-drop-deck={deck.deck_id}
                         data-drop-stem={col.stem_type}
+                        data-drop-col={colIdx}
                         data-drop-slot={slot.slot_order}
                         onDragOver={(e) => e.preventDefault()}
-                        onDrop={(e) => handleDropOnSlot(e, col.stem_type, slot.slot_order)}
-                        onClick={() => {
-                          if (slot.state === "empty") return;
-                          api.toggleSlot(deck.deck_id, col.stem_type, slot.slot_order);
+                        onDrop={(e) => handleDropOnSlot(e, colIdx, slot.slot_order)}
+                        onPointerDown={(e) => {
+                          if (isEmpty || !onSlotPointerDown) return;
+                          if (e.button !== 0) return;
+                          if ((e.target as HTMLElement).closest("button")) return;
+                          onSlotPointerDown(deck.deck_id, colIdx, slot, col.stem_type, e);
+                        }}
+                        onClick={(e) => {
+                          if (isEmpty) {
+                            onOpenSamplePicker({
+                              deck: deck.deck_id,
+                              col: colIdx,
+                              slot: slot.slot_order,
+                            });
+                            return;
+                          }
+                          api.toggleSlot(deck.deck_id, col.stem_type, slot.slot_order, e.shiftKey);
+                        }}
+                        onContextMenu={(e) => {
+                          if (isEmpty) return;
+                          e.preventDefault();
+                          e.stopPropagation();
+                          setSlotMenuState({
+                            colIdx,
+                            stem: col.stem_type,
+                            slot,
+                            x: e.clientX,
+                            y: e.clientY,
+                          });
                         }}
                         onKeyDown={(e) => {
                           if (e.key !== "Enter" && e.key !== " ") return;
-                          if (slot.state === "empty") return;
                           e.preventDefault();
-                          api.toggleSlot(deck.deck_id, col.stem_type, slot.slot_order);
+                          if (isEmpty) {
+                            onOpenSamplePicker({
+                              deck: deck.deck_id,
+                              col: colIdx,
+                              slot: slot.slot_order,
+                            });
+                            return;
+                          }
+                          api.toggleSlot(deck.deck_id, col.stem_type, slot.slot_order, e.shiftKey);
                         }}
                         className={cn(
-                          "@container relative flex shrink-0 cursor-pointer flex-col gap-0.5 overflow-hidden rounded-md border px-1.5 py-1 transition-all",
+                          "group/slot @container relative flex shrink-0 cursor-pointer flex-col gap-0.5 overflow-hidden rounded-md border px-1.5 py-1 select-none outline-none transition-all focus-visible:ring-1 focus-visible:ring-ring",
                           isShortRow ? "h-[64px]" : "h-[88px]",
-                          slot.state === "empty" &&
-                            "items-center justify-center border-dashed border-border/70 bg-card/30 opacity-40 hover:opacity-65",
+                          isEmpty &&
+                            "items-center justify-center border-dashed border-border/70 bg-card/30 opacity-50 hover:border-primary/50 hover:bg-primary/[0.06] hover:opacity-100",
                           slot.state === "loaded" &&
                             "border-border border-l-[3px] bg-card/90 hover:border-border/90 hover:bg-accent/70",
                           slot.state === "playing" &&
-                            "border-[color:var(--stem-color)] bg-[color:var(--stem-bg)] shadow-[0_0_12px_-3px_var(--stem-color)]",
+                            "border-[color:var(--slot-color)] bg-[color:var(--slot-bg)] shadow-[0_0_12px_-3px_var(--slot-color)]",
                           slot.state === "queued" &&
-                            "animate-pad-queued border-[color:var(--stem-color)]",
+                            "animate-pad-queued border-[color:var(--slot-color)]",
+                          isDragSource && "scale-[0.98] border-dashed opacity-40",
                           isSlotDropTarget &&
-                            "!opacity-100 border-solid border-[color:var(--stem-color)] bg-[color:var(--stem-bg)] ring-2 ring-[color:var(--stem-color)]"
+                            "!opacity-100 border-solid border-sky-400 bg-sky-500/15 ring-2 ring-sky-400/70",
+                          isSwapTarget &&
+                            "!opacity-100 border-solid border-amber-400 bg-amber-500/15 ring-2 ring-amber-400/70"
                         )}
                         style={
-                          slot.state === "loaded"
-                            ? { borderLeftColor: meta.color }
+                          !isEmpty
+                            ? ({
+                                "--slot-color": sampleAccent.color,
+                                "--slot-bg": sampleAccent.bg,
+                                ...(slot.state === "loaded"
+                                  ? { borderLeftColor: sampleAccent.color }
+                                  : {}),
+                              } as React.CSSProperties)
                             : undefined
                         }
                         title={
-                          slot.label && lengthInfo
-                            ? `${displayLabel} (${lengthInfo.full})${isMultiStem ? `\nStems: ${formatActiveStemsShort(slotActiveStems)}` : ""}${slot.lyrics_text ? `\n“${slot.lyrics_text}”` : ""}\nWarp: ${slot.warp_mode}${slot.camelot_key ? ` · Key: ${slot.camelot_key}` : ""} · Shift: ${slot.applied_semitones >= 0 ? "+" : ""}${slot.applied_semitones}st`
-                            : "Drag a loop here from Library"
+                          !isEmpty && slot.label && lengthInfo
+                            ? `${displayLabel}${slot.track_title ? ` — ${slot.track_title}` : ""}\nStems: ${formatActiveStemsShort(slotActiveStems)} · Mode: ${isOneShot ? "One-Shot" : `Loop (${lengthInfo.full})`}${slot.bpm ? `\nNative: ${slot.bpm.toFixed(1)} BPM` : ""}${slot.camelot_key ? ` · ${slot.camelot_key}` : ""}${isKeySyncOff ? " (Key-Sync OFF)" : ` · Shift: ${slot.applied_semitones >= 0 ? "+" : ""}${slot.applied_semitones}st`}\nLeft-click: play/stop · Drag: move/swap lane · Right-click or …: Replace / Edit / Clear`
+                            : `Click to pick a sample for Deck ${deck.deck_id} · Col ${colNum} · Slot ${slot.slot_order + 1}`
                         }
                       >
-                        {slot.state === "empty" ? (
-                          <span className="font-mono text-[10px] text-muted-foreground">
-                            #{slot.slot_order + 1}
-                          </span>
+                        {isEmpty ? (
+                          <div
+                            className={cn(
+                              "flex items-center gap-1 font-mono text-[10px] transition-colors",
+                              isDragTarget
+                                ? "font-semibold text-sky-300"
+                                : "text-muted-foreground group-hover/slot:text-primary"
+                            )}
+                          >
+                            {isDragTarget ? (
+                              <span>Drop · #{slot.slot_order + 1}</span>
+                            ) : (
+                              <>
+                                <Plus className="size-3 opacity-60 group-hover/slot:opacity-100" />
+                                <span>#{slot.slot_order + 1}</span>
+                              </>
+                            )}
+                          </div>
                         ) : (
                           <>
+                            {isSwapTarget && (
+                              <span className="pointer-events-none absolute right-1.5 bottom-1.5 z-10 rounded bg-amber-400 px-1.5 py-0.5 font-mono text-[8.5px] font-extrabold tracking-wider text-slate-950 shadow-sm">
+                                SWAP
+                              </span>
+                            )}
                             <div className="flex items-center justify-between gap-1 font-mono text-[10px] text-muted-foreground">
                               <div className="flex min-w-0 items-center gap-1 overflow-hidden">
-                                <span className="shrink-0">#{slot.slot_order + 1}</span>
-                                {isMultiStem && (
-                                  <span
-                                    className="inline-flex shrink-0 items-center gap-[3px] rounded bg-background/80 px-1 py-[2px] ring-1 ring-white/12"
-                                    title={`Multi-stem loop: ${formatActiveStemsShort(slotActiveStems)}`}
-                                  >
-                                    {slotActiveStems.map((st) => (
-                                      <span
-                                        key={st}
-                                        className="size-1.5 rounded-full"
-                                        style={{ backgroundColor: STEM_META[st].color }}
-                                      />
-                                    ))}
+                                <span
+                                  className="inline-flex shrink-0 items-center rounded border px-1 py-[1px] font-mono text-[8.5px] font-bold leading-none"
+                                  style={{
+                                    backgroundColor: sampleAccent.bg,
+                                    borderColor: sampleAccent.border,
+                                    color: sampleAccent.color,
+                                  }}
+                                >
+                                  {slotActiveStems.length === 4
+                                    ? "MIX"
+                                    : slotActiveStems.length > 1
+                                      ? slotActiveStems
+                                          .map((s) => STEM_META[s].short[0])
+                                          .join("+")
+                                      : STEM_META[primaryStem].short}
+                                </span>
+                                {isOneShot && (
+                                  <span className="inline-flex shrink-0 items-center rounded bg-amber-500/20 px-1 py-[1px] font-mono text-[8.5px] font-bold leading-none text-amber-300">
+                                    1S
                                   </span>
                                 )}
-                                {isShortRow && lengthInfo && (
-                                  <span
-                                    className="inline-flex shrink-0 items-center rounded bg-secondary/90 px-1 py-0.5 font-mono text-[10px] font-semibold leading-none text-secondary-foreground"
-                                    title={`Loop length: ${lengthInfo.full}`}
-                                  >
-                                    <span className="hidden @[160px]:inline">
-                                      {lengthInfo.medium}
-                                    </span>
-                                    <span className="@[160px]:hidden">{lengthInfo.compact}</span>
+                                {slot.bpm && (
+                                  <span className="hidden shrink-0 font-mono text-[9.5px] tabular-nums text-muted-foreground @[135px]:inline">
+                                    {Math.round(slot.bpm)}
                                   </span>
                                 )}
-                                {isShortRow && hasKeyMismatch && slot.camelot_key && (
+                                {slot.camelot_key && (
                                   <span
-                                    className={cn(
-                                      "inline-flex shrink-0 items-center rounded px-1 py-0.5 font-mono text-[10px] font-semibold leading-none",
-                                      slot.key_distance_warning
-                                        ? "border border-amber-500/70 bg-amber-500/20 text-amber-200"
-                                        : "border border-border/70 bg-background/70 text-muted-foreground"
-                                    )}
-                                    title={`Different track key: ${slot.camelot_key}`}
+                                    className="shrink-0 font-mono text-[9.5px] font-bold"
+                                    style={{
+                                      color: isKeySyncOff
+                                        ? undefined
+                                        : CAMELOT_COLORS[slot.camelot_key],
+                                    }}
                                   >
-                                    {slot.key_distance_warning && (
-                                      <AlertTriangle className="mr-0.5 size-2.5" />
-                                    )}
                                     {slot.camelot_key}
                                   </span>
                                 )}
-                                {isShortRow && hasManualPitch && (
+                                {hasKeyShift && (
                                   <span
-                                    className="shrink-0 rounded bg-primary/20 px-1 py-0.5 font-mono text-[10px] font-semibold leading-none text-primary"
-                                    title={`Manual pitch override: ${slot.semitone_override > 0 ? "+" : ""}${slot.semitone_override} semitones`}
+                                    className={cn(
+                                      "shrink-0 rounded px-0.5 font-mono text-[9px] font-bold leading-none",
+                                      slot.key_distance_warning
+                                        ? "bg-amber-500/20 text-amber-200"
+                                        : "bg-primary/20 text-primary"
+                                    )}
                                   >
-                                    {slot.semitone_override > 0
-                                      ? `+${slot.semitone_override}`
-                                      : slot.semitone_override}
-                                    st
+                                    {slot.applied_semitones > 0
+                                      ? `+${slot.applied_semitones}`
+                                      : slot.applied_semitones}
                                   </span>
                                 )}
-                                {isShortRow && slot.warp_mode === "bar_lock" && (
-                                  <span className="shrink-0 rounded bg-secondary px-1 py-0.5 font-mono text-[10px] font-semibold leading-none text-secondary-foreground">
-                                    BAR
+                                {isKeySyncOff && (
+                                  <span className="shrink-0 rounded bg-zinc-800 px-1 py-[1px] font-mono text-[8.5px] leading-none text-zinc-400">
+                                    OFF
                                   </span>
                                 )}
                               </div>
                               <div className="flex shrink-0 items-center gap-0.5">
-                                {lengthInfo && (
+                                {lengthInfo && !isOneShot && (
                                   <SlotBeatCountdown
                                     deckIdx={deckIdx}
                                     colIdx={colIdx}
                                     totalBeats={lengthInfo.beats}
                                     playing={slot.state === "playing"}
                                     queued={slot.state === "queued"}
-                                    color={meta.color}
+                                    color={sampleAccent.color}
                                   />
                                 )}
                                 <button
                                   type="button"
-                                  className="inline-flex size-4 items-center justify-center rounded bg-background/60 text-muted-foreground hover:bg-background hover:text-foreground"
+                                  className="inline-flex size-4 items-center justify-center rounded bg-background/60 text-muted-foreground opacity-0 transition-opacity hover:bg-background hover:text-foreground group-hover/slot:opacity-100 focus:opacity-100"
                                   onClick={(e) => {
                                     e.stopPropagation();
-                                    setEditingSlot({ stem: col.stem_type, slot });
+                                    const rect = e.currentTarget.getBoundingClientRect();
+                                    setSlotMenuState({
+                                      colIdx,
+                                      stem: col.stem_type,
+                                      slot,
+                                      x: rect.left,
+                                      y: rect.bottom + 4,
+                                    });
                                   }}
-                                  title="Warp mode (Beat-Lock / Bar-Lock) & Semitone override"
+                                  title="Replace, Edit, or Clear sample"
                                 >
-                                  <SlidersHorizontal className="size-2.5" />
+                                  <MoreHorizontal className="size-3" />
                                 </button>
                               </div>
                             </div>
@@ -1515,53 +1322,18 @@ export const RemixDeck: React.FC<RemixDeckProps> = React.memo(
                               {displayLabel}
                             </div>
 
-                            {!isShortRow && lengthInfo && (
+                            {!isShortRow && (
                               <div className="flex flex-nowrap items-center gap-1 overflow-hidden">
-                                <span
-                                  className="inline-flex shrink-0 items-center rounded bg-secondary/90 px-1 py-0.5 font-mono text-[10px] font-semibold leading-none text-secondary-foreground"
-                                  title={`Loop length: ${lengthInfo.full}`}
-                                >
-                                  <span className="hidden @[126px]:inline">{lengthInfo.full}</span>
-                                  <span className="hidden @[102px]:inline @[126px]:hidden">
-                                    {lengthInfo.medium}
-                                  </span>
-                                  <span className="@[102px]:hidden">{lengthInfo.compact}</span>
-                                </span>
-                                {hasKeyMismatch && slot.camelot_key && (
-                                  <span
-                                    className={cn(
-                                      "inline-flex shrink-0 items-center rounded px-1 py-0.5 font-mono text-[10px] font-semibold leading-none",
-                                      slot.key_distance_warning
-                                        ? "border border-amber-500/70 bg-amber-500/20 text-amber-200"
-                                        : "border border-border/70 bg-background/70 text-muted-foreground"
-                                    )}
-                                    title={`Different track key: ${slot.camelot_key}`}
-                                  >
-                                    {slot.key_distance_warning && (
-                                      <AlertTriangle className="mr-0.5 size-2.5" />
-                                    )}
-                                    {slot.camelot_key}
+                                {slot.track_title && (
+                                  <span className="truncate text-[10px] text-muted-foreground/80">
+                                    {slot.track_title}
                                   </span>
                                 )}
-                                {hasManualPitch && (
-                                  <span
-                                    className="shrink-0 rounded bg-primary/20 px-1 py-0.5 font-mono text-[10px] font-semibold leading-none text-primary"
-                                    title={`Manual pitch override: ${slot.semitone_override > 0 ? "+" : ""}${slot.semitone_override} semitones`}
-                                  >
-                                    {slot.semitone_override > 0
-                                      ? `+${slot.semitone_override}`
-                                      : slot.semitone_override}
-                                    st
-                                  </span>
-                                )}
-                                {slot.warp_mode === "bar_lock" && (
-                                  <span className="shrink-0 rounded bg-secondary px-1 py-0.5 font-mono text-[10px] font-semibold leading-none text-secondary-foreground">
-                                    BAR
-                                  </span>
-                                )}
-                                {slot.pickup_ms > 5 && (
-                                  <span className="shrink-0 rounded bg-secondary px-1 py-0.5 font-mono text-[10px] leading-none text-muted-foreground">
-                                    +{Math.round(slot.pickup_ms)}ms
+                                {lengthInfo && (
+                                  <span className="ml-auto inline-flex shrink-0 items-center rounded bg-secondary/80 px-1 py-0.5 font-mono text-[9.5px] font-semibold leading-none text-secondary-foreground">
+                                    {isOneShot && slot.start_sec != null && slot.end_sec != null
+                                      ? `${(slot.end_sec - slot.start_sec).toFixed(1)}s`
+                                      : `${lengthInfo.bars}b`}
                                   </span>
                                 )}
                               </div>
@@ -1575,7 +1347,7 @@ export const RemixDeck: React.FC<RemixDeckProps> = React.memo(
                               effectiveBpm={deck.effective_bpm}
                               playing={slot.state === "playing"}
                               queued={slot.state === "queued"}
-                              color={meta.color}
+                              color={sampleAccent.color}
                               energyScore={slot.energy_score}
                               compact={isShortRow}
                             />
@@ -1608,7 +1380,7 @@ export const RemixDeck: React.FC<RemixDeckProps> = React.memo(
                         }
                       >
                         <Knob
-                          aria-label={`Deck ${deck.deck_id} ${meta.label} ${colFxMeta.label}`}
+                          aria-label={`Deck ${deck.deck_id} Column ${colNum} ${colFxMeta.label}`}
                           size="xs"
                           dragMode="vertical"
                           min={-1}
@@ -1625,7 +1397,7 @@ export const RemixDeck: React.FC<RemixDeckProps> = React.memo(
                         />
                         <ColorFxPicker
                           kind={colFxKind}
-                          ariaLabel={`Select Deck ${deck.deck_id} ${meta.label} Color FX`}
+                          ariaLabel={`Select Deck ${deck.deck_id} Column ${colNum} Color FX`}
                           onChange={(next) =>
                             api.setColumnColorFx(deck.deck_id, col.stem_type, next)
                           }
@@ -1636,7 +1408,7 @@ export const RemixDeck: React.FC<RemixDeckProps> = React.memo(
 
                   <div className="flex flex-col items-center gap-1 pt-1.5">
                     <VolumeKnob
-                      aria-label={`Deck ${deck.deck_id} ${meta.label} Volume`}
+                      aria-label={`Deck ${deck.deck_id} Column ${colNum} Volume`}
                       size="xs"
                       dragMode="vertical"
                       min={0}
@@ -1662,229 +1434,570 @@ export const RemixDeck: React.FC<RemixDeckProps> = React.memo(
         })}
       </div>
 
-      {/* Per-Slot Warp & Key Override Dialog */}
+      {/* Right-click / … Floating Slot Context Menu */}
+      {slotMenuState && (
+        <div
+          className="fixed z-50 min-w-[180px] rounded-lg border border-border bg-popover p-1 text-xs shadow-2xl"
+          style={{
+            left: Math.min(slotMenuState.x, (typeof window !== "undefined" ? window.innerWidth : 1200) - 200),
+            top: Math.min(slotMenuState.y, (typeof window !== "undefined" ? window.innerHeight : 800) - 180),
+          }}
+          onPointerDown={(e) => e.stopPropagation()}
+        >
+          <div className="px-2 py-1 font-mono text-[10px] font-semibold text-muted-foreground">
+            {deckDisplayName} · Col {slotMenuState.colIdx + 1} · Slot {slotMenuState.slot.slot_order + 1}
+          </div>
+          <button
+            type="button"
+            className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left hover:bg-accent"
+            onClick={() => {
+              const { colIdx, slot } = slotMenuState;
+              setSlotMenuState(null);
+              onOpenSamplePicker({ deck: deck.deck_id, col: colIdx, slot: slot.slot_order });
+            }}
+          >
+            <RefreshCw className="size-3.5 text-sky-400" />
+            <span>Replace Sample…</span>
+          </button>
+          <button
+            type="button"
+            className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left hover:bg-accent"
+            onClick={() => {
+              const { colIdx, stem, slot } = slotMenuState;
+              setSlotMenuState(null);
+              setEditingSlot({ colIdx, stem, slot });
+            }}
+          >
+            <SlidersHorizontal className="size-3.5 text-primary" />
+            <span>Edit Sample…</span>
+          </button>
+          {onOpenPrep && slotMenuState.slot.track_id && (
+            <button
+              type="button"
+              className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left hover:bg-accent"
+              onClick={() => {
+                const tid = slotMenuState.slot.track_id;
+                setSlotMenuState(null);
+                if (tid) onOpenPrep(tid);
+              }}
+            >
+              <Pencil className="size-3.5 text-muted-foreground" />
+              <span>Open Song in Prepare</span>
+            </button>
+          )}
+          <div className="my-1 h-px bg-border/70" />
+          <button
+            type="button"
+            className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-destructive hover:bg-destructive/15"
+            onClick={() => {
+              const { stem, slot } = slotMenuState;
+              setSlotMenuState(null);
+              api.clearSlot(deck.deck_id, stem, slot.slot_order);
+            }}
+          >
+            <Trash2 className="size-3.5" />
+            <span>Clear Slot</span>
+          </button>
+        </div>
+      )}
+
+      {/* Per-Slot Sample Inspector Dialog (BPM, Key, Key-Sync, Loop vs One-Shot, Warp, Pitch, Color) */}
       <Dialog open={editingSlot !== null} onOpenChange={(open) => !open && setEditingSlot(null)}>
-        <DialogContent className="sm:max-w-sm">
-          {editingSlot && (
-            <>
-              <DialogHeader>
-                <div className="flex flex-wrap items-center gap-1.5">
-                  <Badge
-                    variant="outline"
-                    style={{
-                      color: STEM_META[editingSlot.stem].color,
-                      borderColor: STEM_META[editingSlot.stem].border,
-                      background: STEM_META[editingSlot.stem].bg,
-                    }}
-                  >
-                    DECK {deck.deck_id} · {editingSlot.stem.toUpperCase()} #{editingSlot.slot.slot_order + 1}
-                  </Badge>
-                  {(() => {
-                    const activeStems = canonicalizeActiveStems(
-                      editingSlot.stem,
-                      editingSlot.slot.active_stems
-                    );
-                    if (!isMultiStemSelection(editingSlot.stem, activeStems)) return null;
-                    return (
-                      <div className="flex items-center gap-1">
-                        {activeStems.map((st) => (
-                          <Badge
-                            key={st}
-                            variant="outline"
-                            className="h-5 px-1.5 font-mono text-[10px]"
-                            style={{
-                              color: STEM_META[st].color,
-                              borderColor: STEM_META[st].border,
-                              background: STEM_META[st].bg,
-                            }}
-                          >
-                            {STEM_META[st].short}
-                          </Badge>
-                        ))}
-                      </div>
-                    );
-                  })()}
-                  <Badge variant="secondary" className="font-mono text-[11px]">
-                    {formatLoopLength(editingSlot.slot.beat_count, editingSlot.slot.bar_count).full}
-                  </Badge>
-                  {editingSlot.slot.camelot_key && (
-                    <Badge variant="outline" className="font-mono text-[11px]">
-                      {editingSlot.slot.camelot_key}
+        <DialogContent className="sm:max-w-md">
+          {editingSlot && (() => {
+            const { colIdx, stem, slot } = editingSlot;
+            const primaryStem = slot.stem_type ?? stem;
+            const accent = resolveSampleAccentColor(primaryStem, slot.color);
+            const activeStems = canonicalizeActiveStems(primaryStem, slot.active_stems);
+            const isOneShot = slot.play_mode === "one_shot";
+            const isKeySyncOn = slot.key_sync !== false;
+            const isWarpOn = slot.warp_enabled !== false;
+            const isPitchedSample = activeStems.some((s) => s !== "drums");
+
+            const persistMetaUpdate = async (patch: Parameters<typeof api.updateLoop>[0]) => {
+              if (!slot.loop_id) return;
+              try {
+                await api.updateLoop(patch);
+              } catch (err) {
+                onNotify(`Failed to update sample: ${String(err)}`);
+              }
+            };
+
+            return (
+              <>
+                <DialogHeader>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <Badge
+                      variant="outline"
+                      style={{
+                        color: accent.color,
+                        borderColor: accent.border,
+                        background: accent.bg,
+                      }}
+                    >
+                      {deckDisplayName} · COL {colIdx + 1} · SLOT #{slot.slot_order + 1}
                     </Badge>
-                  )}
-                </div>
-                <DialogTitle className="text-sm">
-                  {editingSlot.slot.label ? stripTrailingBarTag(editingSlot.slot.label) : ""}
-                </DialogTitle>
-                <DialogDescription className="text-xs">
-                  Configure dynamic beatgrid warp behavior and manual pitch override for this pad.
-                </DialogDescription>
-              </DialogHeader>
+                    <Badge variant="secondary" className="font-mono text-[10px]">
+                      {formatActiveStemsShort(activeStems)}
+                    </Badge>
+                    <Badge variant="outline" className="font-mono text-[10px]">
+                      {isOneShot ? "ONE-SHOT" : formatLoopLength(slot.beat_count, slot.bar_count).compact}
+                    </Badge>
+                  </div>
+                  <DialogTitle className="text-sm">Edit Sample</DialogTitle>
+                  <DialogDescription className="text-xs">
+                    {slot.track_title
+                      ? `From “${slot.track_title}” — changes update this sample's BPM, Key & playback rules.`
+                      : "Configure this sample's BPM, Key, Key-Sync, and Loop / One-Shot behavior."}
+                  </DialogDescription>
+                </DialogHeader>
 
-              <div className="flex flex-col gap-4 py-1">
-                <div className="flex items-center justify-between gap-2">
-                  <span className="text-xs font-medium text-muted-foreground">
-                    Dynamic Beatgrid Warp
-                  </span>
-                  <ToggleGroup
-                    spacing={0}
-                    variant="outline"
-                    size="sm"
-                    value={[editingSlot.slot.warp_mode]}
-                    onValueChange={(vals) => {
-                      const mode = vals[0] as "beat_lock" | "bar_lock" | undefined;
-                      if (!mode) return;
-                      api.setSlotWarpMode(
-                        deck.deck_id,
-                        editingSlot.stem,
-                        editingSlot.slot.slot_order,
-                        mode
-                      );
-                      setEditingSlot({
-                        ...editingSlot,
-                        slot: { ...editingSlot.slot, warp_mode: mode },
-                      });
-                    }}
-                  >
-                    <ToggleGroupItem
-                      value="beat_lock"
-                      className="h-7 px-2.5 text-xs data-pressed:bg-primary data-pressed:text-primary-foreground"
-                    >
-                      Beat-Lock
-                    </ToggleGroupItem>
-                    <ToggleGroupItem
-                      value="bar_lock"
-                      className="h-7 px-2.5 text-xs data-pressed:bg-primary data-pressed:text-primary-foreground"
-                    >
-                      Bar-Lock (Swing)
-                    </ToggleGroupItem>
-                  </ToggleGroup>
-                </div>
+                <div className="flex flex-col gap-3.5 py-1">
+                  {/* Label */}
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-medium text-muted-foreground">Name</span>
+                    <Input
+                      value={editLabelDraft}
+                      onChange={(e) => setEditLabelDraft(e.target.value)}
+                      onBlur={() => {
+                        const clean = editLabelDraft.trim();
+                        if (clean && clean !== slot.label && slot.loop_id) {
+                          void persistMetaUpdate({ id: slot.loop_id, label: clean });
+                          setEditingSlot({
+                            ...editingSlot,
+                            slot: { ...slot, label: clean },
+                          });
+                        }
+                      }}
+                      className="h-7 w-[220px] text-xs"
+                    />
+                  </div>
 
-                {canonicalizeActiveStems(
-                  editingSlot.stem,
-                  editingSlot.slot.active_stems
-                ).some((s) => s !== "drums") && (
-                  <div className="flex flex-col gap-3 rounded-lg border border-border bg-card/70 p-3">
-                    <div className="flex items-center justify-between">
-                      <span className="text-xs font-medium text-muted-foreground">
-                        Manual Semitone Override
+                  {/* Per-Sample BPM & Key Overrides */}
+                  <div className="grid grid-cols-2 gap-2.5 rounded-lg border border-border/80 bg-card/60 p-2.5">
+                    <div className="space-y-1">
+                      <span className="text-[11px] font-medium text-muted-foreground">
+                        Sample BPM
                       </span>
-                      <ValueDisplay
-                        kind="semitones"
-                        size="sm"
-                        value={editingSlot.slot.semitone_override}
-                        className="font-bold text-primary"
-                      />
+                      <div className="flex items-center gap-1">
+                        <Input
+                          type="number"
+                          step="0.1"
+                          min={40}
+                          max={240}
+                          value={editBpmDraft}
+                          onChange={(e) => setEditBpmDraft(e.target.value)}
+                          onBlur={() => {
+                            const val = Number(editBpmDraft);
+                            if (slot.loop_id && Number.isFinite(val) && val >= 40 && val <= 240) {
+                              void persistMetaUpdate({ id: slot.loop_id, bpm_override: val });
+                              setEditingSlot({
+                                ...editingSlot,
+                                slot: { ...slot, bpm: val },
+                              });
+                            }
+                          }}
+                          className="h-7 font-mono text-xs"
+                        />
+                        <Button
+                          size="xs"
+                          variant="ghost"
+                          className="h-7 px-1.5 text-[10px] text-muted-foreground"
+                          title="Reset to song BPM"
+                          onClick={() => {
+                            if (slot.loop_id) {
+                              void persistMetaUpdate({ id: slot.loop_id, clear_bpm_override: true });
+                            }
+                          }}
+                        >
+                          Auto
+                        </Button>
+                      </div>
                     </div>
 
-                    <div className="px-1">
-                      <Fader
-                        aria-label="Manual Semitone Override"
-                        orientation="horizontal"
-                        size="sm"
-                        min={-12}
-                        max={12}
-                        step={1}
-                        anchor={0}
-                        defaultValue={0}
-                        marks={SEMITONE_MARKS}
-                        value={Math.max(-12, Math.min(12, editingSlot.slot.semitone_override))}
-                        formatValue={(v) => `${v > 0 ? "+" : ""}${v} st`}
-                        onValueChange={(st) => {
-                          api.setSlotSemitoneOverride(
-                            deck.deck_id,
-                            editingSlot.stem,
-                            editingSlot.slot.slot_order,
-                            st
-                          );
-                          setEditingSlot({
-                            ...editingSlot,
-                            slot: { ...editingSlot.slot, semitone_override: st },
-                          });
-                        }}
-                      />
-                    </div>
-
-                    <div className="flex items-center justify-end gap-1.5">
-                      <Button
-                        size="xs"
-                        variant="outline"
-                        onClick={() => {
-                          const next = Math.max(-24, editingSlot.slot.semitone_override - 12);
-                          api.setSlotSemitoneOverride(
-                            deck.deck_id,
-                            editingSlot.stem,
-                            editingSlot.slot.slot_order,
-                            next
-                          );
-                          setEditingSlot({
-                            ...editingSlot,
-                            slot: { ...editingSlot.slot, semitone_override: next },
-                          });
+                    <div className="space-y-1">
+                      <span className="text-[11px] font-medium text-muted-foreground">
+                        Sample Key
+                      </span>
+                      <Select
+                        value={editKeyDraft || "__auto__"}
+                        onValueChange={(val) => {
+                          if (!val || !slot.loop_id) return;
+                          if (val === "__auto__") {
+                            setEditKeyDraft("");
+                            void persistMetaUpdate({
+                              id: slot.loop_id,
+                              clear_camelot_override: true,
+                            });
+                          } else {
+                            setEditKeyDraft(val);
+                            void persistMetaUpdate({ id: slot.loop_id, camelot_override: val });
+                            setEditingSlot({
+                              ...editingSlot,
+                              slot: { ...slot, camelot_key: val },
+                            });
+                          }
                         }}
                       >
-                        -12 (Oct)
-                      </Button>
-                      <Button
-                        size="xs"
-                        variant="secondary"
-                        onClick={() => {
-                          api.setSlotSemitoneOverride(
-                            deck.deck_id,
-                            editingSlot.stem,
-                            editingSlot.slot.slot_order,
-                            0
-                          );
-                          setEditingSlot({
-                            ...editingSlot,
-                            slot: { ...editingSlot.slot, semitone_override: 0 },
-                          });
-                        }}
-                      >
-                        Reset
-                      </Button>
-                      <Button
-                        size="xs"
-                        variant="outline"
-                        onClick={() => {
-                          const next = Math.min(24, editingSlot.slot.semitone_override + 12);
-                          api.setSlotSemitoneOverride(
-                            deck.deck_id,
-                            editingSlot.stem,
-                            editingSlot.slot.slot_order,
-                            next
-                          );
-                          setEditingSlot({
-                            ...editingSlot,
-                            slot: { ...editingSlot.slot, semitone_override: next },
-                          });
-                        }}
-                      >
-                        +12 (Oct)
-                      </Button>
+                        <SelectTrigger size="sm" className="h-7 font-mono text-xs">
+                          <SelectValue>
+                            {editKeyDraft ? (
+                              <span
+                                className="font-bold"
+                                style={{ color: CAMELOT_COLORS[editKeyDraft] }}
+                              >
+                                {editKeyDraft}
+                              </span>
+                            ) : (
+                              "Song Key"
+                            )}
+                          </SelectValue>
+                        </SelectTrigger>
+                        <SelectContent>
+                          <SelectItem value="__auto__" className="text-xs">
+                            Inherit Song Key
+                          </SelectItem>
+                          {CAMELOT_KEYS.map((k) => (
+                            <SelectItem key={k.code} value={k.code} className="text-xs">
+                              <span
+                                className="font-mono font-bold"
+                                style={{ color: CAMELOT_COLORS[k.code] }}
+                              >
+                                {k.code}
+                              </span>{" "}
+                              <span className="text-muted-foreground">· {k.name}</span>
+                            </SelectItem>
+                          ))}
+                        </SelectContent>
+                      </Select>
                     </div>
                   </div>
-                )}
-              </div>
 
-              <DialogFooter className="sm:justify-between">
-                <Button
-                  size="sm"
-                  variant="destructive"
-                  onClick={() => {
-                    api.clearSlot(deck.deck_id, editingSlot.stem, editingSlot.slot.slot_order);
-                    setEditingSlot(null);
-                  }}
-                >
-                  Clear Slot
-                </Button>
-                <Button size="sm" onClick={() => setEditingSlot(null)}>
-                  Done
-                </Button>
-              </DialogFooter>
-            </>
-          )}
+                  {/* Playback Mode: Loop vs One-Shot */}
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-medium text-muted-foreground">Playback Mode</span>
+                    <ToggleGroup
+                      spacing={0}
+                      variant="outline"
+                      size="sm"
+                      value={[isOneShot ? "one_shot" : "loop"]}
+                      onValueChange={(vals) => {
+                        const nextMode = vals[0] as SamplePlayMode | undefined;
+                        if (!nextMode) return;
+                        api.setSlotPlayMode(deck.deck_id, stem, slot.slot_order, nextMode);
+                        if (slot.loop_id) {
+                          void persistMetaUpdate({ id: slot.loop_id, play_mode: nextMode });
+                        }
+                        setEditingSlot({
+                          ...editingSlot,
+                          slot: { ...slot, play_mode: nextMode },
+                        });
+                      }}
+                    >
+                      <ToggleGroupItem
+                        value="loop"
+                        className="h-7 px-2.5 text-xs data-pressed:bg-primary data-pressed:text-primary-foreground"
+                      >
+                        Loop
+                      </ToggleGroupItem>
+                      <ToggleGroupItem
+                        value="one_shot"
+                        className="h-7 gap-1 px-2.5 text-xs data-pressed:bg-amber-500 data-pressed:text-slate-950"
+                      >
+                        <Zap className="size-3" />
+                        One-Shot
+                      </ToggleGroupItem>
+                    </ToggleGroup>
+                  </div>
+
+                  {/* One-Shot Options (Quantize + Warp) */}
+                  {isOneShot && (
+                    <div className="flex flex-col gap-2 rounded-lg border border-amber-500/30 bg-amber-500/[0.06] p-2.5">
+                      <div className="flex items-center justify-between">
+                        <div>
+                          <div className="text-xs font-medium text-foreground">
+                            Quantize One-Shot Trigger
+                          </div>
+                          <div className="text-[10.5px] text-muted-foreground">
+                            Off = fires immediately; On = waits for global Quantize grid
+                          </div>
+                        </div>
+                        <Switch
+                          checked={Boolean(slot.quantize_oneshot)}
+                          onCheckedChange={(checked) => {
+                            api.setSlotQuantizeOneshot(deck.deck_id, stem, slot.slot_order, checked);
+                            if (slot.loop_id) {
+                              void persistMetaUpdate({
+                                id: slot.loop_id,
+                                quantize_oneshot: checked,
+                              });
+                            }
+                            setEditingSlot({
+                              ...editingSlot,
+                              slot: { ...slot, quantize_oneshot: checked },
+                            });
+                          }}
+                        />
+                      </div>
+                      <div className="flex items-center justify-between">
+                        <div>
+                          <div className="text-xs font-medium text-foreground">
+                            Tempo Warp to Deck BPM
+                          </div>
+                          <div className="text-[10.5px] text-muted-foreground">
+                            Off = plays at original native speed
+                          </div>
+                        </div>
+                        <Switch
+                          checked={isWarpOn}
+                          onCheckedChange={(checked) => {
+                            api.setSlotWarpEnabled(deck.deck_id, stem, slot.slot_order, checked);
+                            if (slot.loop_id) {
+                              void persistMetaUpdate({ id: slot.loop_id, warp_enabled: checked });
+                            }
+                            setEditingSlot({
+                              ...editingSlot,
+                              slot: { ...slot, warp_enabled: checked },
+                            });
+                          }}
+                        />
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Dynamic Beatgrid Warp (when warping enabled) */}
+                  {isWarpOn && (
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-xs font-medium text-muted-foreground">
+                        Beatgrid Warp
+                      </span>
+                      <ToggleGroup
+                        spacing={0}
+                        variant="outline"
+                        size="sm"
+                        value={[slot.warp_mode]}
+                        onValueChange={(vals) => {
+                          const mode = vals[0] as "beat_lock" | "bar_lock" | undefined;
+                          if (!mode) return;
+                          api.setSlotWarpMode(deck.deck_id, stem, slot.slot_order, mode);
+                          if (slot.loop_id) {
+                            void persistMetaUpdate({ id: slot.loop_id, warp_mode: mode });
+                          }
+                          setEditingSlot({
+                            ...editingSlot,
+                            slot: { ...slot, warp_mode: mode },
+                          });
+                        }}
+                      >
+                        <ToggleGroupItem
+                          value="beat_lock"
+                          className="h-7 px-2.5 text-xs data-pressed:bg-primary data-pressed:text-primary-foreground"
+                        >
+                          Beat-Lock
+                        </ToggleGroupItem>
+                        <ToggleGroupItem
+                          value="bar_lock"
+                          className="h-7 px-2.5 text-xs data-pressed:bg-primary data-pressed:text-primary-foreground"
+                        >
+                          Bar-Lock (Swing)
+                        </ToggleGroupItem>
+                      </ToggleGroup>
+                    </div>
+                  )}
+
+                  {/* Per-Sample Key-Sync Toggle & Semitone Override */}
+                  {isPitchedSample && (
+                    <div className="flex flex-col gap-3 rounded-lg border border-border bg-card/70 p-3">
+                      <div className="flex items-center justify-between">
+                        <div>
+                          <div className="text-xs font-medium text-foreground">
+                            Auto Key-Sync to Deck ({deck.effective_camelot})
+                          </div>
+                          <div className="text-[10.5px] text-muted-foreground">
+                            Turn off to keep original pitch (e.g. FX / unpitched chops)
+                          </div>
+                        </div>
+                        <Switch
+                          checked={isKeySyncOn}
+                          onCheckedChange={(checked) => {
+                            api.setSlotKeySync(deck.deck_id, stem, slot.slot_order, checked);
+                            if (slot.loop_id) {
+                              void persistMetaUpdate({ id: slot.loop_id, key_sync: checked });
+                            }
+                            setEditingSlot({
+                              ...editingSlot,
+                              slot: { ...slot, key_sync: checked },
+                            });
+                          }}
+                        />
+                      </div>
+
+                      <div className="flex items-center justify-between">
+                        <span className="text-xs font-medium text-muted-foreground">
+                          Manual Semitone Override
+                        </span>
+                        <ValueDisplay
+                          kind="semitones"
+                          size="sm"
+                          value={slot.semitone_override}
+                          className="font-bold text-primary"
+                        />
+                      </div>
+
+                      <div className="px-1">
+                        <Fader
+                          aria-label="Manual Semitone Override"
+                          orientation="horizontal"
+                          size="sm"
+                          min={-12}
+                          max={12}
+                          step={1}
+                          anchor={0}
+                          defaultValue={0}
+                          marks={SEMITONE_MARKS}
+                          value={Math.max(-12, Math.min(12, slot.semitone_override))}
+                          formatValue={(v) => `${v > 0 ? "+" : ""}${v} st`}
+                          onValueChange={(st) => {
+                            api.setSlotSemitoneOverride(deck.deck_id, stem, slot.slot_order, st);
+                            setEditingSlot({
+                              ...editingSlot,
+                              slot: { ...slot, semitone_override: st },
+                            });
+                          }}
+                        />
+                      </div>
+
+                      <div className="flex items-center justify-end gap-1.5">
+                        <Button
+                          size="xs"
+                          variant="outline"
+                          onClick={() => {
+                            const next = Math.max(-24, slot.semitone_override - 12);
+                            api.setSlotSemitoneOverride(deck.deck_id, stem, slot.slot_order, next);
+                            setEditingSlot({
+                              ...editingSlot,
+                              slot: { ...slot, semitone_override: next },
+                            });
+                          }}
+                        >
+                          -12 (Oct)
+                        </Button>
+                        <Button
+                          size="xs"
+                          variant="secondary"
+                          onClick={() => {
+                            api.setSlotSemitoneOverride(deck.deck_id, stem, slot.slot_order, 0);
+                            setEditingSlot({
+                              ...editingSlot,
+                              slot: { ...slot, semitone_override: 0 },
+                            });
+                          }}
+                        >
+                          Reset
+                        </Button>
+                        <Button
+                          size="xs"
+                          variant="outline"
+                          onClick={() => {
+                            const next = Math.min(24, slot.semitone_override + 12);
+                            api.setSlotSemitoneOverride(deck.deck_id, stem, slot.slot_order, next);
+                            setEditingSlot({
+                              ...editingSlot,
+                              slot: { ...slot, semitone_override: next },
+                            });
+                          }}
+                        >
+                          +12 (Oct)
+                        </Button>
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Custom Pad & LED Color */}
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-medium text-muted-foreground">
+                      Pad &amp; F1 LED Color
+                    </span>
+                    <div className="flex items-center gap-1">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (slot.loop_id) {
+                            void persistMetaUpdate({ id: slot.loop_id, clear_color: true });
+                          }
+                          setEditingSlot({
+                            ...editingSlot,
+                            slot: { ...slot, color: null },
+                          });
+                        }}
+                        className={cn(
+                          "rounded border px-1.5 py-0.5 font-mono text-[10px]",
+                          !slot.color
+                            ? "border-primary bg-primary/20 text-primary"
+                            : "border-border text-muted-foreground hover:text-foreground"
+                        )}
+                      >
+                        Auto
+                      </button>
+                      {TRACK_COLOR_PALETTE.map((c) => (
+                        <button
+                          key={c.id}
+                          type="button"
+                          title={c.label}
+                          onClick={() => {
+                            if (slot.loop_id) {
+                              void persistMetaUpdate({ id: slot.loop_id, color: c.id });
+                            }
+                            setEditingSlot({
+                              ...editingSlot,
+                              slot: { ...slot, color: c.id },
+                            });
+                          }}
+                          className={cn(
+                            "size-4 rounded-full transition-transform hover:scale-110",
+                            slot.color === c.id && "ring-2 ring-white ring-offset-1 ring-offset-background"
+                          )}
+                          style={{ backgroundColor: c.hex }}
+                        />
+                      ))}
+                    </div>
+                  </div>
+                </div>
+
+                <DialogFooter className="sm:justify-between">
+                  <div className="flex items-center gap-1.5">
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      onClick={() => {
+                        setEditingSlot(null);
+                        onOpenSamplePicker({
+                          deck: deck.deck_id,
+                          col: colIdx,
+                          slot: slot.slot_order,
+                        });
+                      }}
+                    >
+                      Replace…
+                    </Button>
+                    <Button
+                      size="sm"
+                      variant="destructive"
+                      onClick={() => {
+                        api.clearSlot(deck.deck_id, stem, slot.slot_order);
+                        setEditingSlot(null);
+                      }}
+                    >
+                      Clear Slot
+                    </Button>
+                  </div>
+                  <Button size="sm" onClick={() => setEditingSlot(null)}>
+                    Done
+                  </Button>
+                </DialogFooter>
+              </>
+            );
+          })()}
         </DialogContent>
       </Dialog>
     </section>
@@ -1940,12 +2053,28 @@ const SlotBeatCountdown: React.FC<{
   }, [deckIdx, colIdx, playing, totalBeats]);
 
   if (!playing) {
+    if (queued) {
+      return (
+        <span
+          className="inline-flex h-4 shrink-0 items-center gap-1 rounded border px-1 font-mono text-[9px] font-bold tracking-wider uppercase leading-none"
+          style={{
+            color,
+            backgroundColor: `color-mix(in srgb, ${color} 18%, rgba(9, 12, 18, 0.88))`,
+            borderColor: `color-mix(in srgb, ${color} 60%, transparent)`,
+          }}
+          title={`Queued next (${totalBeats} ${totalBeats === 1 ? "beat" : "beats"}) — Shift+Click to start directly`}
+        >
+          <span
+            className="size-1.5 rounded-full animate-pulse"
+            style={{ backgroundColor: color }}
+          />
+          NEXT
+        </span>
+      );
+    }
     return (
       <span
-        className={cn(
-          "inline-flex h-4 shrink-0 items-center rounded bg-background/60 px-1 font-mono text-[10px] font-semibold leading-none tabular-nums",
-          queued ? "text-foreground/90" : "text-muted-foreground"
-        )}
+        className="inline-flex h-4 shrink-0 items-center rounded bg-background/60 px-1 font-mono text-[10px] font-semibold leading-none tabular-nums text-muted-foreground"
         title={`${totalBeats} ${totalBeats === 1 ? "beat" : "beats"}`}
       >
         {totalBeats}

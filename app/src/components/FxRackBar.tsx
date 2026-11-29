@@ -440,8 +440,8 @@ const FxModuleCard: React.FC<{
             )}
             title={
               isMaster
-                ? "Stem isolation applies when routing individual decks (A–D)"
-                : "Isolate this effect to specific stems (e.g. Vocals or Drums only)"
+                ? "Column isolation applies when routing individual decks (A–D)"
+                : "Isolate this effect to specific deck columns (1–4)"
             }
           >
             <button
@@ -457,8 +457,8 @@ const FxModuleCard: React.FC<{
             >
               ALL
             </button>
-            {STEM_TYPES.map((st) => {
-              const sm = STEM_META[st];
+            {STEM_TYPES.map((st, colIdx) => {
+              const colNum = colIdx + 1;
               const on = !allStemsActive && (unit.stem_mask & FX_STEM_BITS[st]) !== 0;
               return (
                 <button
@@ -468,28 +468,19 @@ const FxModuleCard: React.FC<{
                   aria-pressed={on}
                   title={
                     allStemsActive
-                      ? `Isolate ${style.label} to ${sm.label} only`
+                      ? `Isolate ${style.label} to Column ${colNum} only`
                       : on
-                        ? `Remove ${sm.label} from ${style.label}`
-                        : `Add ${sm.label} to ${style.label}`
+                        ? `Remove Column ${colNum} from ${style.label}`
+                        : `Add Column ${colNum} to ${style.label}`
                   }
                   className={cn(
-                    "inline-flex h-4.5 items-center justify-center rounded border px-1 font-mono text-[9px] font-bold transition-colors",
+                    "inline-flex h-4.5 min-w-[22px] items-center justify-center rounded border px-1 font-mono text-[9px] font-bold transition-colors",
                     on
-                      ? "text-white"
+                      ? "border-sky-400/70 bg-sky-500/25 text-sky-200"
                       : "border-transparent text-muted-foreground/80 hover:bg-white/5 hover:text-foreground"
                   )}
-                  style={
-                    on
-                      ? {
-                          backgroundColor: sm.bg,
-                          borderColor: sm.border,
-                          color: sm.color,
-                        }
-                      : undefined
-                  }
                 >
-                  {sm.short}
+                  C{colNum}
                 </button>
               );
             })}

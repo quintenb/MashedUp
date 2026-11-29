@@ -6,6 +6,7 @@ use std::f32::consts::PI;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Instant;
@@ -23,6 +24,17 @@ pub struct IngestJobDto {
     pub file_name: String,
     pub status: String, // queued | processing | done | error
     pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PrepareProgressEvent {
+    pub track_id: String,
+    pub file_path: String,
+    pub stage: String, // starting | meta | separating | ready | error | cancelled
+    pub message: String,
+    pub ready_stems: Vec<String>,
+    pub done: bool,
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -376,6 +388,10 @@ impl PersistentWorker {
         matches!(self.child.try_wait(), Ok(None))
     }
 
+    fn pid(&self) -> u32 {
+        self.child.id()
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn run_analyze(
         &mut self,
@@ -387,6 +403,36 @@ impl PersistentWorker {
         backend_override: Option<&str>,
         quick_mode: bool,
         on_line: impl FnMut(&str) + Send + 'static,
+    ) -> Result<()> {
+        self.run_analyze_streaming(
+            audio_path,
+            db_path,
+            stems_dir,
+            reports_dir,
+            force_stems,
+            backend_override,
+            quick_mode,
+            true,
+            on_line,
+            |_| {},
+            || {},
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_analyze_streaming(
+        &mut self,
+        audio_path: &str,
+        db_path: &Path,
+        stems_dir: &Path,
+        reports_dir: &Path,
+        force_stems: bool,
+        backend_override: Option<&str>,
+        quick_mode: bool,
+        skip_loops: bool,
+        on_line: impl FnMut(&str) + Send + 'static,
+        mut on_stem_ready: impl FnMut(&str),
+        mut on_meta_ready: impl FnMut(),
     ) -> Result<()> {
         {
             let mut st = self.stderr_state.lock().unwrap();
@@ -404,6 +450,7 @@ impl PersistentWorker {
             "force_stems": force_stems,
             "backend_override": backend_override,
             "quick_mode": quick_mode,
+            "skip_loops": skip_loops,
             "no_report": true,
         });
         let write_res = writeln!(self.stdin, "{req}").and_then(|_| self.stdin.flush());
@@ -443,6 +490,14 @@ impl PersistentWorker {
                             }
                         }
                     }
+                }
+                Some("stem_ready") => {
+                    if let Some(stem) = frame.get("stem").and_then(|v| v.as_str()) {
+                        on_stem_ready(stem);
+                    }
+                }
+                Some("meta_ready") => {
+                    on_meta_ready();
                 }
                 Some("done") => {
                     self.stderr_state.lock().unwrap().on_progress = None;
@@ -487,6 +542,8 @@ struct QueueState {
 pub struct IngestManager {
     state: Arc<Mutex<QueueState>>,
     persistent_worker: Arc<Mutex<Option<PersistentWorker>>>,
+    prepare_gen: Arc<AtomicU64>,
+    active_prepare_pid: Arc<Mutex<Option<u32>>>,
     worker_bin: PathBuf,
     db_path: PathBuf,
     stems_cache_dir: PathBuf,
@@ -513,11 +570,253 @@ impl IngestManager {
                 running: false,
             })),
             persistent_worker: Arc::new(Mutex::new(None)),
+            prepare_gen: Arc::new(AtomicU64::new(0)),
+            active_prepare_pid: Arc::new(Mutex::new(None)),
             worker_bin,
             db_path,
             stems_cache_dir,
             reports_dir,
         }
+    }
+
+    /// Cancel any in-flight Prepare Mode stem separation immediately (so switching songs never wastes GPU/CPU).
+    pub fn cancel_prepare(&self) {
+        self.prepare_gen.fetch_add(1, Ordering::SeqCst);
+        let pid_opt = self.active_prepare_pid.lock().unwrap().take();
+        if let Some(pid) = pid_opt {
+            let _ = Command::new("kill").arg("-9").arg(pid.to_string()).status();
+        }
+    }
+
+    /// Start fast, cancellable Prepare Mode BPM/Key + quick MLX stem separation (no automatic samples!).
+    /// Streams `mashedup://prepare-progress` events as metadata & individual stems complete.
+    pub fn start_prepare(
+        &self,
+        track_id: String,
+        file_path: String,
+        force_stems: bool,
+        backend_override: Option<String>,
+        app: AppHandle,
+    ) {
+        // Cancel any previous in-flight prepare separation immediately
+        self.cancel_prepare();
+        let gen = self.prepare_gen.fetch_add(1, Ordering::SeqCst) + 1;
+
+        let prepare_gen = Arc::clone(&self.prepare_gen);
+        let active_prepare_pid = Arc::clone(&self.active_prepare_pid);
+        let persistent_worker = Arc::clone(&self.persistent_worker);
+        let worker_bin = self.worker_bin.clone();
+        let db_path = self.db_path.clone();
+        let stems_dir = self.stems_cache_dir.clone();
+        let reports_dir = self.reports_dir.clone();
+
+        let backend = backend_override
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "local_mlx_fast".to_string());
+
+        let _ = app.emit(
+            "mashedup://prepare-progress",
+            PrepareProgressEvent {
+                track_id: track_id.clone(),
+                file_path: file_path.clone(),
+                stage: "starting".into(),
+                message: if force_stems && backend != "local_mlx_fast" {
+                    format!("Upgrading stems ({backend})...")
+                } else {
+                    "Detecting BPM/Key & separating 4 stems...".into()
+                },
+                ready_stems: Vec::new(),
+                done: false,
+                error: None,
+            },
+        );
+
+        thread::Builder::new()
+            .name("mashedup-prepare-worker".into())
+            .spawn(move || {
+                if prepare_gen.load(Ordering::SeqCst) != gen {
+                    return;
+                }
+
+                let mut guard = persistent_worker.lock().unwrap();
+                if prepare_gen.load(Ordering::SeqCst) != gen {
+                    return;
+                }
+
+                let alive = guard.as_mut().map(|w| w.is_alive()).unwrap_or(false);
+                if !alive {
+                    *guard = None;
+                    match PersistentWorker::spawn(&worker_bin) {
+                        Ok(w) => *guard = Some(w),
+                        Err(err) => {
+                            if prepare_gen.load(Ordering::SeqCst) == gen {
+                                let _ = app.emit(
+                                    "mashedup://prepare-progress",
+                                    PrepareProgressEvent {
+                                        track_id,
+                                        file_path,
+                                        stage: "error".into(),
+                                        message: format!("{err}"),
+                                        ready_stems: Vec::new(),
+                                        done: true,
+                                        error: Some(format!("{err}")),
+                                    },
+                                );
+                            }
+                            return;
+                        }
+                    }
+                }
+
+                let pid = guard.as_ref().map(|w| w.pid());
+                *active_prepare_pid.lock().unwrap() = pid;
+
+                let ready_stems = Arc::new(Mutex::new(Vec::<String>::new()));
+
+                let gen_p = Arc::clone(&prepare_gen);
+                let app_p = app.clone();
+                let tid_p = track_id.clone();
+                let fp_p = file_path.clone();
+                let rs_p = Arc::clone(&ready_stems);
+                let on_progress = move |msg: &str| {
+                    if gen_p.load(Ordering::SeqCst) != gen {
+                        return;
+                    }
+                    let rs = rs_p.lock().unwrap().clone();
+                    let _ = app_p.emit(
+                        "mashedup://prepare-progress",
+                        PrepareProgressEvent {
+                            track_id: tid_p.clone(),
+                            file_path: fp_p.clone(),
+                            stage: "separating".into(),
+                            message: msg.to_string(),
+                            ready_stems: rs,
+                            done: false,
+                            error: None,
+                        },
+                    );
+                };
+
+                let gen_s = Arc::clone(&prepare_gen);
+                let app_s = app.clone();
+                let tid_s = track_id.clone();
+                let fp_s = file_path.clone();
+                let rs_s = Arc::clone(&ready_stems);
+                let on_stem = move |stem: &str| {
+                    if gen_s.load(Ordering::SeqCst) != gen {
+                        return;
+                    }
+                    let rs = {
+                        let mut lock = rs_s.lock().unwrap();
+                        if !lock.iter().any(|s| s == stem) {
+                            lock.push(stem.to_string());
+                        }
+                        lock.clone()
+                    };
+                    let _ = app_s.emit(
+                        "mashedup://prepare-progress",
+                        PrepareProgressEvent {
+                            track_id: tid_s.clone(),
+                            file_path: fp_s.clone(),
+                            stage: "separating".into(),
+                            message: format!("Stem ready: {stem}"),
+                            ready_stems: rs,
+                            done: false,
+                            error: None,
+                        },
+                    );
+                };
+
+                let gen_m = Arc::clone(&prepare_gen);
+                let app_m = app.clone();
+                let tid_m = track_id.clone();
+                let fp_m = file_path.clone();
+                let rs_m = Arc::clone(&ready_stems);
+                let on_meta = move || {
+                    if gen_m.load(Ordering::SeqCst) != gen {
+                        return;
+                    }
+                    let rs = rs_m.lock().unwrap().clone();
+                    let _ = app_m.emit(
+                        "mashedup://prepare-progress",
+                        PrepareProgressEvent {
+                            track_id: tid_m.clone(),
+                            file_path: fp_m.clone(),
+                            stage: "meta".into(),
+                            message: "BPM & Key detected — separating stems...".into(),
+                            ready_stems: rs,
+                            done: false,
+                            error: None,
+                        },
+                    );
+                    let _ = app_m.emit("mashedup://library-updated", true);
+                };
+
+                let res = guard.as_mut().unwrap().run_analyze_streaming(
+                    &file_path,
+                    &db_path,
+                    &stems_dir,
+                    &reports_dir,
+                    force_stems,
+                    Some(&backend),
+                    true,
+                    true,
+                    on_progress,
+                    on_stem,
+                    on_meta,
+                );
+
+                *active_prepare_pid.lock().unwrap() = None;
+
+                if res.is_err() {
+                    *guard = None;
+                }
+                drop(guard);
+
+                // If superseded/cancelled by another song click, stay silent!
+                if prepare_gen.load(Ordering::SeqCst) != gen {
+                    return;
+                }
+
+                match res {
+                    Ok(()) => {
+                        let _ = app.emit(
+                            "mashedup://prepare-progress",
+                            PrepareProgressEvent {
+                                track_id,
+                                file_path,
+                                stage: "ready".into(),
+                                message: "Stems & beatgrid ready".into(),
+                                ready_stems: vec![
+                                    "drums".into(),
+                                    "bass".into(),
+                                    "melody".into(),
+                                    "vocals".into(),
+                                ],
+                                done: true,
+                                error: None,
+                            },
+                        );
+                        let _ = app.emit("mashedup://library-updated", true);
+                    }
+                    Err(err) => {
+                        let _ = app.emit(
+                            "mashedup://prepare-progress",
+                            PrepareProgressEvent {
+                                track_id,
+                                file_path,
+                                stage: "error".into(),
+                                message: format!("{err}"),
+                                ready_stems: ready_stems.lock().unwrap().clone(),
+                                done: true,
+                                error: Some(format!("{err}")),
+                            },
+                        );
+                    }
+                }
+            })
+            .ok();
     }
 
     pub fn list_jobs(&self) -> Vec<IngestJobDto> {
@@ -1335,6 +1634,18 @@ pub fn seed_demo_tracks(store: &LibraryStore, stems_cache_dir: &Path) -> Result<
             track_bpm: Some(bpm),
             track_camelot: Some(camelot.into()),
             track_musical_key: Some(musical_key.into()),
+            bpm: Some(bpm),
+            camelot_key: Some(camelot.into()),
+            musical_key: Some(musical_key.into()),
+            bpm_override: None,
+            camelot_override: None,
+            key_sync: true,
+            play_mode: "loop".into(),
+            quantize_oneshot: false,
+            warp_enabled: true,
+            start_sec: None,
+            end_sec: None,
+            color: None,
             stem_type: stem.into(),
             active_stems: vec![stem.into()],
             slot_order: slot,

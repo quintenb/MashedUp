@@ -3,6 +3,7 @@ export type DeckCount = 2 | 4;
 export type DeckLayoutVariant = "two-deck" | "four-compact" | "four-grid";
 export type StemType = "drums" | "bass" | "melody" | "vocals";
 export type WarpMode = "beat_lock" | "bar_lock";
+export type SamplePlayMode = "loop" | "one_shot";
 export type QuantizeMode = "off" | "beat1" | "bar1" | "bar4" | "phrase";
 export type CrossfaderAssign = "left" | "thru" | "right";
 export type RecorderFormat = "wav" | "flac";
@@ -383,6 +384,48 @@ export interface LibraryRowDto {
   artwork_key: string | null;
 }
 
+export interface SlotPickerTarget {
+  deck: DeckId;
+  col: number;
+  slot: number;
+}
+
+export interface PrepareTrackResultDto {
+  track_id: string;
+  stems_ready: boolean;
+  has_beatgrid: boolean;
+  separation_started: boolean;
+}
+
+export interface PrepareProgressEvent {
+  track_id: string;
+  file_path: string;
+  stage: "starting" | "meta" | "separating" | "ready" | "error" | "cancelled" | string;
+  message: string;
+  ready_stems: StemType[];
+  done: boolean;
+  error: string | null;
+}
+
+export function resolveSampleAccentColor(
+  stemType: StemType | null | undefined,
+  customColor?: string | null
+): { color: string; bg: string; border: string } {
+  if (customColor) {
+    const preset = TRACK_COLOR_PALETTE.find((c) => c.id === customColor || c.hex === customColor);
+    const hex = preset?.hex ?? (customColor.startsWith("#") ? customColor : null);
+    if (hex) {
+      return {
+        color: hex,
+        bg: `${hex}26`,
+        border: `${hex}8c`,
+      };
+    }
+  }
+  const meta = STEM_META[stemType ?? "melody"] ?? STEM_META.melody;
+  return { color: meta.color, bg: meta.bg, border: meta.border };
+}
+
 export interface SlotSnapshot {
   slot_order: number;
   state: SlotState;
@@ -391,6 +434,7 @@ export interface SlotSnapshot {
   track_title: string | null;
   label: string | null;
   lyrics_text: string | null;
+  stem_type?: StemType | null;
   active_stems: StemType[];
   bar_count: number;
   beat_count: number;
@@ -398,16 +442,26 @@ export interface SlotSnapshot {
   energy_score: number;
   seam_score: number;
   warp_mode: WarpMode;
+  bpm?: number | null;
   camelot_key: string | null;
   semitone_override: number;
   auto_semitones: number;
   applied_semitones: number;
   key_distance_warning: boolean;
+  key_sync?: boolean;
+  play_mode?: SamplePlayMode;
+  quantize_oneshot?: boolean;
+  warp_enabled?: boolean;
+  start_sec?: number | null;
+  end_sec?: number | null;
+  color?: string | null;
   waveform_peaks?: number[];
 }
 
 export interface ColumnSnapshot {
   stem_type: StemType;
+  column_index?: number;
+  label?: string | null;
   volume: number;
   filter: number;
   color_fx: ColorFxKind;
@@ -422,6 +476,7 @@ export interface ColumnSnapshot {
 
 export interface DeckSnapshot {
   deck_id: DeckId;
+  name?: string | null;
   volume: number;
   trim: number;
   eq_low: number;
@@ -528,6 +583,18 @@ export interface LoopDto {
   track_bpm: number | null;
   track_camelot: string | null;
   track_musical_key: string | null;
+  bpm?: number | null;
+  camelot_key?: string | null;
+  musical_key?: string | null;
+  bpm_override?: number | null;
+  camelot_override?: string | null;
+  key_sync?: boolean;
+  play_mode?: SamplePlayMode;
+  quantize_oneshot?: boolean;
+  warp_enabled?: boolean;
+  start_sec?: number | null;
+  end_sec?: number | null;
+  color?: string | null;
   stem_type: StemType;
   active_stems: StemType[];
   slot_order: number;
@@ -561,6 +628,8 @@ export interface StemWaveformsDto {
   melody: number[];
   vocals: number[];
   duration_sec: number;
+  ready_stems?: StemType[];
+  mix?: number[];
 }
 
 export interface MashupSceneDto {

@@ -152,7 +152,10 @@ const LALALAI_EXTRACTION_LEVELS: { id: LalalAiExtractionLevel; label: string }[]
 ];
 
 const F1_MAPPING_ITEMS: { control: string; action: string }[] = [
-  { control: "4×4 RGB Pads", action: "Toggle loop play / stop (4 columns × 4 slots)" },
+  {
+    control: "4×4 RGB Pads",
+    action: "Queue next loop (starts when current finishes) / stop playing (Shift + Pad starts directly)",
+  },
   { control: "Browse Encoder", action: "Switch Bank 1 (1–4) / Bank 2 (5–8)" },
   { control: "Browse / Push", action: "Toggle Deck A↔C or B↔D" },
   { control: "4 Faders", action: "Direct stem column volumes" },
@@ -1610,85 +1613,58 @@ export const HardwareSettingsView: React.FC<HardwareSettingsViewProps> = React.m
                       </Card>
                     )}
 
-                    {/* Live Workflow: Drop-and-Play Instant Deck Split */}
+                    {/* Live Workflow: Prepare Mode Quick Stem Split */}
                     <Card className="border border-border">
                       <CardHeader className="border-b border-border/70 pb-3">
                         <CardTitle className="flex items-center gap-2 text-sm font-semibold">
                           <Zap className="size-4 text-emerald-400" />
-                          Drop-and-Play Instant Deck Split
+                          Prepare Mode Quick Stem Split
                         </CardTitle>
                         <CardAction>
                           <Badge
                             variant="outline"
                             className={cn(
                               "font-mono text-[10px]",
-                              stemSettings.instant_deck_split
+                              stemSettings.instant_deck_fast_mlx
                                 ? "border-emerald-500/50 bg-emerald-500/10 text-emerald-300"
                                 : "border-border text-muted-foreground"
                             )}
                           >
-                            {stemSettings.instant_deck_split ? "ENABLED" : "OFF"}
+                            {stemSettings.instant_deck_fast_mlx ? "MLX FAST" : "DEFAULT"}
                           </Badge>
                         </CardAction>
                         <CardDescription className="text-xs">
-                          djay-style live loading: drag any un-analyzed track straight onto Deck A–D
-                          to split and load its 4 stems automatically.
+                          When you click a song in Library to open Prepare Mode, fast local MLX stem
+                          separation runs automatically so you can carve samples immediately.
                         </CardDescription>
                       </CardHeader>
                       <CardContent className="divide-y divide-border/60">
                         <SettingRow
-                          label="Split Un-Analyzed Tracks on Deck Drop"
-                          description="Automatically split raw tracks when dropped onto a Remix Deck and load them the moment stems finish."
+                          label="Use MLX Fast on Prepare Mode Open"
+                          description="Forces demucs-mlx htdemucs (~3–5s) when opening a song in Prepare Mode, even if your Upgrade quality is set to Studio or Cloud."
                         >
                           <div className="flex items-center justify-end gap-2.5">
                             <span className="font-mono text-[11px] text-muted-foreground">
-                              {stemSettings.instant_deck_split ? "Drop & Split" : "Require Prep"}
+                              {stemSettings.instant_deck_fast_mlx
+                                ? "MLX Fast (~4s)"
+                                : "Active Backend"}
                             </span>
                             <RockerSwitch
-                              aria-label="Enable Drop-and-Play Instant Deck Split"
+                              aria-label="Force MLX Fast in Prepare Mode"
                               orientation="horizontal"
                               size="sm"
-                              offLabel="OFF"
-                              onLabel="ON"
-                              checked={stemSettings.instant_deck_split}
+                              offLabel="DEF"
+                              onLabel="MLX"
+                              checked={stemSettings.instant_deck_fast_mlx}
                               onCheckedChange={(checked) =>
                                 void saveStemSettings(
-                                  { ...stemSettings, instant_deck_split: checked },
+                                  { ...stemSettings, instant_deck_fast_mlx: checked },
                                   true
                                 )
                               }
                             />
                           </div>
                         </SettingRow>
-
-                        {stemSettings.instant_deck_split && (
-                          <SettingRow
-                            label="Use MLX Fast + Quick Loops on Deck Drop"
-                            description="Forces demucs-mlx htdemucs (~3–6s total) and skips Whisper lyrics & cloud AI curation when dropping live onto a deck, even if your library default is Studio or Cloud."
-                          >
-                            <div className="flex items-center justify-end gap-2.5">
-                              <span className="font-mono text-[11px] text-muted-foreground">
-                                {stemSettings.instant_deck_fast_mlx
-                                  ? "MLX Fast (~4–6s)"
-                                  : "Active Backend"}
-                              </span>
-                              <RockerSwitch
-                                aria-label="Force MLX Fast on Deck Drop"
-                                orientation="horizontal"
-                                size="sm"
-                                offLabel="DEF"
-                                onLabel="MLX"
-                                checked={stemSettings.instant_deck_fast_mlx}
-                                onCheckedChange={(checked) =>
-                                  void saveStemSettings(
-                                    { ...stemSettings, instant_deck_fast_mlx: checked },
-                                    true
-                                  )
-                                }
-                              />
-                            </div>
-                          </SettingRow>
-                        )}
                       </CardContent>
                     </Card>
                   </>

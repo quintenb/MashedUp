@@ -437,7 +437,12 @@ fn dispatch_f1_event(
     ev: F1Event,
 ) {
     match ev {
-        F1Event::PadPressed { deck, stem, slot } => engine.toggle_slot(deck, stem, slot),
+        F1Event::PadPressed {
+            deck,
+            stem,
+            slot,
+            immediate,
+        } => engine.toggle_slot(deck, stem, slot, immediate),
         F1Event::ColumnMuteToggle { deck, stem } => {
             engine.toggle_column_mute(deck, stem);
         }

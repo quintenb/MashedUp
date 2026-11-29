@@ -180,6 +180,12 @@ def run_worker_loop(
                 def _progress(msg: str) -> None:
                     _emit_json(proto_out, {"type": "progress", "message": msg})
 
+                def _stem_written(stem_name: str) -> None:
+                    _emit_json(proto_out, {"type": "stem_ready", "stem": stem_name})
+
+                def _meta_ready(meta_payload: dict[str, Any]) -> None:
+                    _emit_json(proto_out, {"type": "meta_ready", **meta_payload})
+
                 if cmd == "analyze":
                     audio_path = Path(str(req["audio_path"]))
                     db_path = Path(str(req.get("db_path", "data/library.db")))
@@ -188,6 +194,7 @@ def run_worker_loop(
                     force_stems = bool(req.get("force_stems", False))
                     no_report = bool(req.get("no_report", True))
                     quick_mode = bool(req.get("quick_mode", False))
+                    skip_loops = bool(req.get("skip_loops", True))
                     raw_backend_override = req.get("backend_override")
                     backend_override = (
                         str(raw_backend_override).strip().lower()
@@ -217,7 +224,10 @@ def run_worker_loop(
                             config=cfg,
                             generate_report=not no_report,
                             quick_mode=quick_mode,
+                            skip_loops=skip_loops,
                             progress_cb=_progress,
+                            on_stem_written=_stem_written,
+                            on_meta_ready=_meta_ready,
                         )
                     _emit_json(
                         proto_out,

@@ -91,10 +91,12 @@ impl KontrolF1UnitState {
 #[derive(Debug, Clone, PartialEq)]
 pub enum F1Event {
     /// 4×4 RGB Pad press: `(column 0..3, slot 0..7)` on the unit's active deck.
+    /// When `Shift` is held (`immediate == true`), launches the sample directly without waiting.
     PadPressed {
         deck: DeckId,
         stem: StemType,
         slot: usize,
+        immediate: bool,
     },
     /// 4 Stop/Mute buttons at bottom of the 4 columns.
     ColumnMuteToggle {
@@ -336,6 +338,7 @@ impl F1InputDecoder {
                         deck: unit.active_deck(),
                         stem,
                         slot,
+                        immediate: unit.shift_held,
                     });
                 }
             }
@@ -439,6 +442,27 @@ pub const fn stem_led_rgb(stem: StemType) -> (u8, u8, u8) {
     }
 }
 
+/// Resolve custom palette/hex color to 7-bit Kontrol F1 RGB tuple (0..=127 per channel).
+pub fn custom_color_led_rgb(color: &str) -> Option<(u8, u8, u8)> {
+    match color.trim().to_ascii_lowercase().as_str() {
+        "red" => Some((127, 18, 18)),
+        "orange" => Some((127, 60, 8)),
+        "yellow" => Some((127, 108, 0)),
+        "green" => Some((18, 127, 42)),
+        "teal" => Some((0, 127, 92)),
+        "blue" => Some((0, 56, 127)),
+        "purple" => Some((108, 16, 127)),
+        "pink" => Some((127, 24, 86)),
+        hex if hex.starts_with('#') && hex.len() == 7 => {
+            let r = u8::from_str_radix(&hex[1..3], 16).ok()?;
+            let g = u8::from_str_radix(&hex[3..5], 16).ok()?;
+            let b = u8::from_str_radix(&hex[5..7], 16).ok()?;
+            Some((r >> 1, g >> 1, b >> 1))
+        }
+        _ => None,
+    }
+}
+
 /// Build the 81-byte Kontrol F1 HID Output Report (`0x80`) driving:
 /// - 7-segment display (`A.`/`C.`/`b.`/`d.` + Bank `1`/`2`)
 /// - Control button LEDs (Browse, Shift, Capture, Quant, Sync)
@@ -494,7 +518,13 @@ pub fn build_f1_led_report(
             let offset = 25 + pad_idx * 3;
             let col_snap = &deck.columns[col];
             let slot_snap = &col_snap.slots[base_slot + row];
-            let (r, g, b) = stem_led_rgb(col_snap.stem_type);
+            let (r, g, b) = slot_snap
+                .color
+                .as_deref()
+                .and_then(custom_color_led_rgb)
+                .unwrap_or_else(|| {
+                    stem_led_rgb(slot_snap.stem_type.unwrap_or(col_snap.stem_type))
+                });
 
             let scale: f32 = match slot_snap.state {
                 SlotState::Empty => 0.0,
@@ -589,6 +619,8 @@ mod tests {
             slots[2].state = SlotState::Loaded;
             ColumnSnapshot {
                 stem_type: stem,
+                column_index: stem.index(),
+                label: None,
                 volume: 0.9,
                 filter: 0.0,
                 color_fx: ColorFxKind::Filter,
@@ -603,6 +635,7 @@ mod tests {
         });
         DeckSnapshot {
             deck_id: id,
+            name: None,
             volume: 1.0,
             trim: 0.5,
             eq_low: 0.5,
@@ -639,7 +672,8 @@ mod tests {
         assert!(first_events.contains(&F1Event::PadPressed {
             deck: DeckId::A,
             stem: StemType::Drums,
-            slot: 0
+            slot: 0,
+            immediate: false,
         }));
 
         // Release pad 1, then press Pad (row=1, col=2 => grid_7 = report[1] bit 1 = 0x02),
@@ -667,7 +701,8 @@ mod tests {
         assert!(events.contains(&F1Event::PadPressed {
             deck: DeckId::A,
             stem: StemType::Melody,
-            slot: 5
+            slot: 5,
+            immediate: false,
         }));
         assert!(events.contains(&F1Event::ColumnMuteToggle {
             deck: DeckId::A,
@@ -854,5 +889,66 @@ mod tests {
         assert_eq!(r_plain[80], 0x7F);
         assert_eq!(r_plain[75], 0x18);
         assert_eq!(r_plain[76], 0x18);
+    }
+
+    #[test]
+    fn f1_shift_pad_sets_immediate_flag() {
+        let mut unit = KontrolF1UnitState::new("F1-SN001".into(), F1DeckPair::AC);
+        let mut dec = F1InputDecoder::default();
+
+        // Plain pad press (row=0, col=3 -> Vocals slot 0, report[1] bit 4 = 0x10)
+        let mut rep = [0u8; 22];
+        rep[0] = 0x01;
+        rep[1] = 0x10;
+        let ev_plain = dec.decode(&rep, &mut unit);
+        assert!(ev_plain.contains(&F1Event::PadPressed {
+            deck: DeckId::A,
+            stem: StemType::Vocals,
+            slot: 0,
+            immediate: false,
+        }));
+
+        // Release pad, hold Shift, then press pad (row=1, col=3 -> Vocals slot 1, report[1] bit 0 = 0x01)
+        rep[1] = 0x00;
+        rep[3] = 0x80; // Shift
+        let _ = dec.decode(&rep, &mut unit);
+        assert!(unit.shift_held);
+
+        rep[1] = 0x01;
+        let ev_shift = dec.decode(&rep, &mut unit);
+        assert!(ev_shift.contains(&F1Event::PadPressed {
+            deck: DeckId::A,
+            stem: StemType::Vocals,
+            slot: 1,
+            immediate: true,
+        }));
+    }
+
+    #[test]
+    fn f1_pad_leds_color_by_loaded_sample_stem_and_custom_color() {
+        let unit = KontrolF1UnitState::new("F1-SN001".into(), F1DeckPair::AC);
+        let mut deck = dummy_deck(DeckId::A);
+
+        // Load a Vocals sample (purple) into numbered Column 0 (slot 0) and mark it playing
+        deck.columns[0].slots[0].state = SlotState::Playing;
+        deck.columns[0].slots[0].stem_type = Some(StemType::Vocals);
+        deck.columns[0].active_slot = Some(0);
+
+        // Load a sample with custom "green" color into numbered Column 1 (slot 0) and mark it playing
+        deck.columns[1].slots[0].state = SlotState::Playing;
+        deck.columns[1].slots[0].stem_type = Some(StemType::Drums);
+        deck.columns[1].slots[0].color = Some("green".to_string());
+        deck.columns[1].active_slot = Some(0);
+
+        let fx_units: [FxUnitSnapshot; 4] = std::array::from_fn(FxUnitSnapshot::default_unit);
+        let report = build_f1_led_report(&unit, &deck, &fx_units, false, false);
+
+        // Pad (row=0, col=0) is pad_idx=0 -> bytes 25..28 in Kontrol F1 BRG order!
+        let (vr, vg, vb) = stem_led_rgb(StemType::Vocals);
+        assert_eq!([report[25], report[26], report[27]], [vb, vr, vg]);
+
+        // Pad (row=0, col=1) is pad_idx=1 -> bytes 28..31 in Kontrol F1 BRG order!
+        let (gr, gg, gb) = custom_color_led_rgb("green").unwrap();
+        assert_eq!([report[28], report[29], report[30]], [gb, gr, gg]);
     }
 }

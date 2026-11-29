@@ -10,7 +10,7 @@ use crate::camelot::compute_key_sync_mode;
 use crate::decoder::StereoBuffer;
 use crate::dsp::{ColorFxProcessor, GainSmoother, PeakMeter};
 use crate::rt_pool::{mix_add_in_place, mix_add_scaled};
-use crate::types::{BeatGridData, ColorFxKind, StemType, WarpMode};
+use crate::types::{BeatGridData, ColorFxKind, SamplePlayMode, StemType, WarpMode};
 use crate::warp::LoopWarper;
 
 /// Up to 4 `Arc<StereoBuffer>`s and 1 `Arc<BeatGridData>` returned for off-thread drop.
@@ -32,6 +32,17 @@ pub struct LoadedSlotAudio {
     pub camelot_bytes: [u8; 4],
     pub camelot_len: u8,
     pub semitone_override: i32,
+    /// Per-sample Auto-Key-Sync enable (when `false`, only `semitone_override` applies).
+    pub key_sync: bool,
+    /// Loop vs One-Shot playback mode.
+    pub play_mode: SamplePlayMode,
+    /// For one-shots, whether to wait for global Quantize grid (`false` = immediate).
+    pub quantize_oneshot: bool,
+    /// Whether time-stretching/beat-warping is enabled (`false` = native speed).
+    pub warp_enabled: bool,
+    /// Optional explicit free-time start/end timestamps (seconds).
+    pub start_sec: Option<f64>,
+    pub end_sec: Option<f64>,
     /// Linear LUFS auto-gain multiplier for this slot (`1.0` = unity gain).
     pub auto_gain_linear: f32,
 }
@@ -64,6 +75,12 @@ impl LoadedSlotAudio {
             camelot_bytes,
             camelot_len,
             semitone_override,
+            key_sync: true,
+            play_mode: SamplePlayMode::Loop,
+            quantize_oneshot: false,
+            warp_enabled: true,
+            start_sec: None,
+            end_sec: None,
             auto_gain_linear: 1.0,
         }
     }
@@ -87,6 +104,16 @@ impl LoadedSlotAudio {
             (bytes, 0)
         }
     }
+}
+
+/// Pending mid-block slot transition at the exact sample where the active loop finishes.
+#[derive(Clone, Copy)]
+struct PendingSlotHandoff {
+    split_frame: usize,
+    slot: usize,
+    camelot_bytes: [u8; 4],
+    camelot_len: u8,
+    allow_adjacent: bool,
 }
 
 /// Real-time audio voice owning one Stem Column (e.g. Deck A -> Drums) or the Cue Preview voice.
@@ -120,6 +147,8 @@ pub struct StemVoice {
     env_gain: f32,
     env_step: f32,
     stopping: bool,
+    pending_handoff: Option<PendingSlotHandoff>,
+    pending_drop: DroppedVoiceResources,
 }
 
 impl StemVoice {
@@ -155,6 +184,8 @@ impl StemVoice {
             env_gain: 0.0,
             env_step: 1.0 / (0.006 * sr).max(32.0),
             stopping: false,
+            pending_handoff: None,
+            pending_drop: ([None, None, None, None], None),
         }
     }
 
@@ -193,10 +224,73 @@ impl StemVoice {
         if slot_idx >= 8 {
             return ([None, None, None, None], None);
         }
+        if self
+            .pending_handoff
+            .map(|h| h.slot == slot_idx)
+            .unwrap_or(false)
+        {
+            self.pending_handoff = None;
+        }
         if self.active_slot == Some(slot_idx) {
             self.stop();
         }
         match self.slots[slot_idx].take() {
+            Some(old) => (old.stem_buffers, Some(old.beatgrid)),
+            None => ([None, None, None, None], None),
+        }
+    }
+
+    /// Swap two slots within this same column without interrupting playback or pending handoffs.
+    pub fn swap_slots_within(&mut self, slot_a: usize, slot_b: usize) {
+        if slot_a >= 8 || slot_b >= 8 || slot_a == slot_b {
+            return;
+        }
+        self.slots.swap(slot_a, slot_b);
+        if self.active_slot == Some(slot_a) {
+            self.active_slot = Some(slot_b);
+        } else if self.active_slot == Some(slot_b) {
+            self.active_slot = Some(slot_a);
+        }
+        if let Some(h) = &mut self.pending_handoff {
+            if h.slot == slot_a {
+                h.slot = slot_b;
+            } else if h.slot == slot_b {
+                h.slot = slot_a;
+            }
+        }
+    }
+
+    /// Detach a slot for moving/swapping into another lane or deck, fading out playback if it was active.
+    pub fn take_slot_for_move(&mut self, slot_idx: usize) -> Option<LoadedSlotAudio> {
+        if slot_idx >= 8 {
+            return None;
+        }
+        if self
+            .pending_handoff
+            .map(|h| h.slot == slot_idx)
+            .unwrap_or(false)
+        {
+            self.pending_handoff = None;
+        }
+        if self.active_slot == Some(slot_idx) {
+            self.stop();
+        }
+        self.slots[slot_idx].take()
+    }
+
+    /// Install an optional slot coming from another lane or deck, returning any replaced resources for off-thread drop.
+    pub fn put_slot_from_move(
+        &mut self,
+        slot_idx: usize,
+        audio: Option<LoadedSlotAudio>,
+    ) -> DroppedVoiceResources {
+        if slot_idx >= 8 {
+            return match audio {
+                Some(a) => (a.stem_buffers, Some(a.beatgrid)),
+                None => ([None, None, None, None], None),
+            };
+        }
+        match std::mem::replace(&mut self.slots[slot_idx], audio) {
             Some(old) => (old.stem_buffers, Some(old.beatgrid)),
             None => ([None, None, None, None], None),
         }
@@ -264,24 +358,28 @@ impl StemVoice {
 
             if should_run {
                 if let Some(buf) = slot.stem_buffers[si].clone() {
+                    let one_shot = matches!(slot.play_mode, SamplePlayMode::OneShot);
                     let (old_b, old_g) = if native_playback {
-                        self.warpers[si].trigger_loop_native(
+                        self.warpers[si].trigger_loop_native_with_options(
                             buf,
                             Arc::clone(&slot.beatgrid),
                             slot.start_beat,
                             slot.end_beat,
                             slot.pickup_ms,
+                            one_shot,
+                            slot.start_sec,
+                            slot.end_sec,
                         )
                     } else {
                         let decision = compute_key_sync_mode(
                             stem,
                             slot.camelot_str(),
                             master_camelot,
-                            auto_key_sync,
+                            auto_key_sync && slot.key_sync,
                             slot.semitone_override,
                             allow_adjacent_bypass,
                         );
-                        self.warpers[si].trigger_loop(
+                        self.warpers[si].trigger_sample(
                             buf,
                             Arc::clone(&slot.beatgrid),
                             slot.start_beat,
@@ -290,6 +388,10 @@ impl StemVoice {
                             slot.pickup_ms,
                             decision.total_semitones,
                             decision.preserve_formants,
+                            one_shot,
+                            slot.warp_enabled,
+                            slot.start_sec,
+                            slot.end_sec,
                         )
                     };
                     dropped_bufs[si] = old_b;
@@ -359,6 +461,7 @@ impl StemVoice {
     }
 
     pub fn stop(&mut self) {
+        self.pending_handoff = None;
         if self.active_slot.is_some() {
             self.stopping = true;
         }
@@ -395,6 +498,10 @@ impl StemVoice {
 
     pub fn color_fx(&self) -> ColorFxKind {
         self.color_fx.kind()
+    }
+
+    pub fn warper_pitch_semitones(&self, stem: StemType) -> i32 {
+        self.warpers[stem.index()].pitch_semitones()
     }
 
     #[inline]
@@ -439,6 +546,63 @@ impl StemVoice {
         }
     }
 
+    pub fn slot_is_unquantized_oneshot(&self, slot_idx: usize) -> bool {
+        self.slots
+            .get(slot_idx)
+            .and_then(|s| s.as_ref())
+            .map(|s| matches!(s.play_mode, SamplePlayMode::OneShot) && !s.quantize_oneshot)
+            .unwrap_or(false)
+    }
+
+    pub fn set_slot_key_sync(
+        &mut self,
+        slot_idx: usize,
+        key_sync: bool,
+        master_camelot: &str,
+        auto_key_sync: bool,
+        allow_adjacent_bypass: bool,
+    ) {
+        if let Some(slot) = self.slots.get_mut(slot_idx).and_then(|s| s.as_mut()) {
+            slot.key_sync = key_sync;
+            if self.active_slot == Some(slot_idx) {
+                let cam = slot.camelot_str();
+                let ov = slot.semitone_override;
+                for stem in StemType::ALL {
+                    let si = stem.index();
+                    if (self.running_stem_mask & stem.bit()) != 0 {
+                        let d = compute_key_sync_mode(
+                            stem,
+                            cam,
+                            master_camelot,
+                            auto_key_sync && key_sync,
+                            ov,
+                            allow_adjacent_bypass,
+                        );
+                        self.warpers[si].set_pitch(d.total_semitones, d.preserve_formants);
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn set_slot_play_mode(&mut self, slot_idx: usize, play_mode: SamplePlayMode) {
+        if let Some(slot) = self.slots.get_mut(slot_idx).and_then(|s| s.as_mut()) {
+            slot.play_mode = play_mode;
+        }
+    }
+
+    pub fn set_slot_quantize_oneshot(&mut self, slot_idx: usize, quantize_oneshot: bool) {
+        if let Some(slot) = self.slots.get_mut(slot_idx).and_then(|s| s.as_mut()) {
+            slot.quantize_oneshot = quantize_oneshot;
+        }
+    }
+
+    pub fn set_slot_warp_enabled(&mut self, slot_idx: usize, warp_enabled: bool) {
+        if let Some(slot) = self.slots.get_mut(slot_idx).and_then(|s| s.as_mut()) {
+            slot.warp_enabled = warp_enabled;
+        }
+    }
+
     pub fn set_slot_semitone_override(
         &mut self,
         slot_idx: usize,
@@ -452,6 +616,7 @@ impl StemVoice {
             if self.active_slot == Some(slot_idx) {
                 let cam = slot.camelot_str();
                 let ov = slot.semitone_override;
+                let ks = slot.key_sync;
                 for stem in StemType::ALL {
                     let si = stem.index();
                     if (self.running_stem_mask & stem.bit()) != 0 {
@@ -459,7 +624,7 @@ impl StemVoice {
                             stem,
                             cam,
                             master_camelot,
-                            auto_key_sync,
+                            auto_key_sync && ks,
                             ov,
                             allow_adjacent_bypass,
                         );
@@ -480,6 +645,7 @@ impl StemVoice {
             if let Some(slot) = &self.slots[active] {
                 let cam = slot.camelot_str();
                 let ov = slot.semitone_override;
+                let ks = slot.key_sync;
                 for stem in StemType::ALL {
                     let si = stem.index();
                     if (self.running_stem_mask & stem.bit()) != 0 {
@@ -487,7 +653,7 @@ impl StemVoice {
                             stem,
                             cam,
                             master_camelot,
-                            auto_key_sync,
+                            auto_key_sync && ks,
                             ov,
                             allow_adjacent_bypass,
                         );
@@ -520,6 +686,42 @@ impl StemVoice {
         }
     }
 
+    /// Exact number of output frames until the currently playing slot finishes its loop cycle.
+    pub fn frames_until_loop_end(&self, master_bpm: f64) -> Option<usize> {
+        if self.active_slot.is_none() || self.stopping {
+            return None;
+        }
+        self.primary_running_warper()?.frames_until_loop_end(master_bpm)
+    }
+
+    /// Schedule a zero-gap mid-block slot transition at `split_frame` inside the next `render_into`.
+    pub fn schedule_split_handoff(
+        &mut self,
+        split_frame: usize,
+        slot: usize,
+        camelot_bytes: [u8; 4],
+        camelot_len: u8,
+        allow_adjacent: bool,
+    ) {
+        self.pending_handoff = Some(PendingSlotHandoff {
+            split_frame,
+            slot,
+            camelot_bytes,
+            camelot_len,
+            allow_adjacent,
+        });
+    }
+
+    #[inline]
+    pub fn has_pending_handoff(&self) -> bool {
+        self.pending_handoff.is_some()
+    }
+
+    /// Drain any old `Arc` buffers/beatgrids swapped out during a mid-block split handoff for off-thread drop.
+    pub fn take_pending_drop(&mut self) -> DroppedVoiceResources {
+        std::mem::replace(&mut self.pending_drop, ([None, None, None, None], None))
+    }
+
     pub fn position_sec(&self) -> f64 {
         if self.active_slot.is_some() {
             self.primary_running_warper()
@@ -545,6 +747,42 @@ impl StemVoice {
     /// Render this stem column (summing all active stems in lockstep) and accumulate into deck mix buffers
     /// (plus cue buffer if column cue is on).
     pub fn render_into(
+        &mut self,
+        master_bpm: f64,
+        frames: usize,
+        deck_out: &mut [f32],
+        col_cue_out: &mut [f32],
+    ) {
+        if let Some(handoff) = self.pending_handoff.take() {
+            let split = handoff.split_frame.min(frames);
+            if split > 0 {
+                self.render_segment(
+                    master_bpm,
+                    split,
+                    &mut deck_out[..split * 2],
+                    &mut col_cue_out[..split * 2],
+                );
+            }
+            let cam_str =
+                std::str::from_utf8(&handoff.camelot_bytes[..handoff.camelot_len as usize])
+                    .unwrap_or("8A");
+            let old = self.trigger_slot(handoff.slot, cam_str, true, handoff.allow_adjacent);
+            self.pending_drop = old;
+            let rem = frames.saturating_sub(split);
+            if rem > 0 {
+                self.render_segment(
+                    master_bpm,
+                    rem,
+                    &mut deck_out[split * 2..frames * 2],
+                    &mut col_cue_out[split * 2..frames * 2],
+                );
+            }
+            return;
+        }
+        self.render_segment(master_bpm, frames, deck_out, col_cue_out);
+    }
+
+    fn render_segment(
         &mut self,
         master_bpm: f64,
         frames: usize,
@@ -664,7 +902,22 @@ impl StemVoice {
             }
         }
 
-        if self.stopping && self.env_gain <= 1e-5 {
+        let all_warpers_finished = {
+            let mut any_running = false;
+            let mut all_done = true;
+            for stem in StemType::ALL {
+                if (self.running_stem_mask & stem.bit()) != 0 {
+                    any_running = true;
+                    if !self.warpers[stem.index()].is_finished() {
+                        all_done = false;
+                        break;
+                    }
+                }
+            }
+            any_running && all_done
+        };
+
+        if (self.stopping && self.env_gain <= 1e-5) || all_warpers_finished {
             self.active_slot = None;
             self.stopping = false;
             self.env_gain = 0.0;

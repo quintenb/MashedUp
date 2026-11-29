@@ -30,11 +30,14 @@ import type {
   OpenRouterTestResultDto,
   PackManifest,
   PackProgressEvent,
+  PrepareProgressEvent,
+  PrepareTrackResultDto,
   PublishPackResultDto,
   QuantizeMode,
   RecorderFormat,
   ReselectTrackResultDto,
   SamplePackDto,
+  SamplePlayMode,
   SectionDto,
   StemSeparatorBackend,
   StemSeparatorSettingsDto,
@@ -97,16 +100,34 @@ export const api = {
   stopAll: () => invoke<void>("stop_all"),
 
   // Slots & Columns
-  loadLoopToSlot: (deck: DeckId, slot: number, loopId: string) =>
-    invoke<void>("load_loop_to_slot", { deck, slot, loopId }),
+  loadLoopToSlot: (deck: DeckId, slot: number, loopId: string, col?: number) =>
+    invoke<void>("load_loop_to_slot", { deck, slot, loopId, col: col ?? null }),
+  loadSampleToSlot: (deck: DeckId, col: number, slot: number, loopId: string) =>
+    invoke<void>("load_sample_to_slot", { deck, col, slot, loopId }),
   loadTrackToDeck: (deck: DeckId, trackId: string) =>
     invoke<number>("load_track_to_deck", { deck, trackId }),
   clearSlot: (deck: DeckId, stem: StemType, slot: number) =>
     invoke<void>("clear_slot", { deck, stem, slot }),
+  moveOrSwapSlot: (
+    srcDeck: DeckId,
+    srcCol: number,
+    srcSlot: number,
+    dstDeck: DeckId,
+    dstCol: number,
+    dstSlot: number
+  ) =>
+    invoke<boolean>("move_or_swap_slot", {
+      srcDeck,
+      srcCol,
+      srcSlot,
+      dstDeck,
+      dstCol,
+      dstSlot,
+    }),
   triggerSlot: (deck: DeckId, stem: StemType, slot: number) =>
     invoke<void>("trigger_slot", { deck, stem, slot }),
-  toggleSlot: (deck: DeckId, stem: StemType, slot: number) =>
-    invoke<void>("toggle_slot", { deck, stem, slot }),
+  toggleSlot: (deck: DeckId, stem: StemType, slot: number, immediate = false) =>
+    invoke<void>("toggle_slot", { deck, stem, slot, immediate }),
   stopColumn: (deck: DeckId, stem: StemType) =>
     invoke<void>("stop_column", { deck, stem }),
   stopDeck: (deck: DeckId) => invoke<void>("stop_deck", { deck }),
@@ -124,6 +145,18 @@ export const api = {
     invoke<void>("set_slot_warp_mode", { deck, stem, slot, mode }),
   setSlotSemitoneOverride: (deck: DeckId, stem: StemType, slot: number, semitones: number) =>
     invoke<void>("set_slot_semitone_override", { deck, stem, slot, semitones }),
+  setSlotKeySync: (deck: DeckId, stem: StemType, slot: number, keySync: boolean) =>
+    invoke<void>("set_slot_key_sync", { deck, stem, slot, keySync }),
+  setSlotPlayMode: (deck: DeckId, stem: StemType, slot: number, playMode: SamplePlayMode) =>
+    invoke<void>("set_slot_play_mode", { deck, stem, slot, playMode }),
+  setSlotQuantizeOneshot: (deck: DeckId, stem: StemType, slot: number, quantizeOneshot: boolean) =>
+    invoke<void>("set_slot_quantize_oneshot", { deck, stem, slot, quantizeOneshot }),
+  setSlotWarpEnabled: (deck: DeckId, stem: StemType, slot: number, warpEnabled: boolean) =>
+    invoke<void>("set_slot_warp_enabled", { deck, stem, slot, warpEnabled }),
+  setDeckName: (deck: DeckId, name: string | null) =>
+    invoke<void>("set_deck_name", { deck, name }),
+  setColumnLabel: (deck: DeckId, col: number, label: string | null) =>
+    invoke<void>("set_column_label", { deck, col, label }),
 
   // Deck Mixer
   setDeckVolume: (deck: DeckId, volume: number) =>
@@ -276,7 +309,17 @@ export const api = {
       model: options?.model ?? null,
     }),
 
-  // Prep & Loop Editor
+  // Prep & Sample Editor
+  openTrackForPrepare: (
+    filePath: string,
+    options?: { forceStems?: boolean; backendOverride?: StemSeparatorBackend | null }
+  ) =>
+    invoke<PrepareTrackResultDto>("open_track_for_prepare", {
+      filePath,
+      forceStems: options?.forceStems ?? false,
+      backendOverride: options?.backendOverride ?? null,
+    }),
+  cancelPrepare: () => invoke<void>("cancel_prepare"),
   getTrackWaveforms: (trackId: string, bins = 600) =>
     invoke<StemWaveformsDto>("get_track_waveforms", { trackId, bins }),
   prefetchTrackStems: (trackId: string) =>
@@ -309,6 +352,19 @@ export const api = {
     is_hidden?: boolean;
     lyrics_text?: string;
     active_stems?: StemType[];
+    bpm_override?: number;
+    clear_bpm_override?: boolean;
+    camelot_override?: string;
+    clear_camelot_override?: boolean;
+    key_sync?: boolean;
+    play_mode?: SamplePlayMode;
+    quantize_oneshot?: boolean;
+    warp_enabled?: boolean;
+    start_sec?: number;
+    end_sec?: number;
+    clear_free_bounds?: boolean;
+    color?: string;
+    clear_color?: boolean;
   }) => invoke<void>("update_loop", { input }),
   createCustomLoop: (input: {
     track_id: string;
@@ -320,6 +376,15 @@ export const api = {
     pickup_ms: number;
     lyrics_text?: string | null;
     active_stems?: StemType[];
+    bpm_override?: number | null;
+    camelot_override?: string | null;
+    key_sync?: boolean;
+    play_mode?: SamplePlayMode;
+    quantize_oneshot?: boolean;
+    warp_enabled?: boolean;
+    start_sec?: number | null;
+    end_sec?: number | null;
+    color?: string | null;
   }) => invoke<string>("create_custom_loop", { input }),
   duplicateLoop: (loopId: string) => invoke<string>("duplicate_loop", { loopId }),
   deleteLoop: (loopId: string) => invoke<void>("delete_loop", { loopId }),
@@ -435,4 +500,6 @@ export const api = {
     listen<boolean>("mashedup://hardware-updated", () => cb()),
   onPackProgress: (cb: (p: PackProgressEvent) => void): Promise<UnlistenFn> =>
     listen<PackProgressEvent>("mashedup://pack-progress", (e) => cb(e.payload)),
+  onPrepareProgress: (cb: (p: PrepareProgressEvent) => void): Promise<UnlistenFn> =>
+    listen<PrepareProgressEvent>("mashedup://prepare-progress", (e) => cb(e.payload)),
 };

@@ -17,6 +17,7 @@ interface SlotWaveformProps {
   prepPlayheadMode?: "loop" | "track" | null;
   prepStartSec?: number;
   prepEndSec?: number;
+  prepOneShot?: boolean;
   className?: string;
 }
 
@@ -66,6 +67,7 @@ export const SlotWaveform: React.FC<SlotWaveformProps> = React.memo(
     prepPlayheadMode = null,
     prepStartSec = 0,
     prepEndSec = 0,
+    prepOneShot = false,
     className,
   }) => {
     const wrapRef = useRef<HTMLDivElement | null>(null);
@@ -254,7 +256,7 @@ export const SlotWaveform: React.FC<SlotWaveformProps> = React.memo(
           const dt = Math.min(0.12, Math.max(0, (now - anchorAtMs) / 1000));
           let pred = anchorSec + dt;
           if (isLoopMode && pred > prepEndSec) {
-            pred = prepStartSec + ((pred - prepStartSec) % span);
+            pred = prepOneShot ? prepEndSec : prepStartSec + ((pred - prepStartSec) % span);
           }
           applySec(pred);
         });
@@ -305,6 +307,7 @@ export const SlotWaveform: React.FC<SlotWaveformProps> = React.memo(
       prepPlayheadMode,
       prepStartSec,
       prepEndSec,
+      prepOneShot,
       deckIdx,
       colIdx,
       totalBeats,

@@ -15,15 +15,15 @@ use mashedup_audio_engine::engine::AudioEngine;
 use mashedup_audio_engine::midi::{MidiBinding, MidiTarget};
 use mashedup_audio_engine::types::{
     AudioDeviceInfo, AudioRoutingConfig, BeatDivision, BeatFxKind, ColorFxKind, CrossfaderAssign,
-    DeckId, EngineTelemetry, QuantizeMode, RecorderFormat, StemType, WarpMode,
+    DeckId, EngineTelemetry, QuantizeMode, RecorderFormat, SamplePlayMode, StemType, WarpMode,
 };
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, State};
 
 use crate::db::{
     resolve_stem_file, CreateSamplePackInput, LoopDto, LoopFilterQuery, LoopUpdateInput,
-    MashupSceneDto, MashupSetDto, NewLoopInput, SamplePackDto, SectionDto, SectionStemStats,
-    TrackDetailDto, TrackDto, UpdateSamplePackInput,
+    MashupSceneDto, MashupSetDto, NewLoopInput, SamplePackDto, SectionDto, TrackDetailDto,
+    TrackDto, UpdateSamplePackInput,
 };
 use crate::hardware::HardwareStatusDto;
 use crate::ingest::{
@@ -103,12 +103,35 @@ pub async fn load_loop_to_slot(
     deck: DeckId,
     slot: usize,
     loop_id: String,
+    col: Option<usize>,
 ) -> Result<(), String> {
     let store = Arc::clone(&state.store);
     let engine = Arc::clone(&state.engine);
     blocking(move || {
         let meta = store.get_loop_slot_meta(&loop_id).map_err(err_str)?;
-        engine.load_loop_into_slot(deck, slot, meta).map_err(err_str)
+        let target_col = col.unwrap_or_else(|| meta.stem_type.index());
+        engine
+            .load_sample_into_slot(deck, target_col, slot, meta)
+            .map_err(err_str)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn load_sample_to_slot(
+    state: State<'_, AppState>,
+    deck: DeckId,
+    col: usize,
+    slot: usize,
+    loop_id: String,
+) -> Result<(), String> {
+    let store = Arc::clone(&state.store);
+    let engine = Arc::clone(&state.engine);
+    blocking(move || {
+        let meta = store.get_loop_slot_meta(&loop_id).map_err(err_str)?;
+        engine
+            .load_sample_into_slot(deck, col, slot, meta)
+            .map_err(err_str)
     })
     .await
 }
@@ -136,13 +159,37 @@ pub fn clear_slot(state: State<'_, AppState>, deck: DeckId, stem: StemType, slot
 }
 
 #[tauri::command]
+pub fn move_or_swap_slot(
+    state: State<'_, AppState>,
+    src_deck: DeckId,
+    src_col: usize,
+    src_slot: usize,
+    dst_deck: DeckId,
+    dst_col: usize,
+    dst_slot: usize,
+) -> Result<bool, String> {
+    state
+        .engine
+        .move_or_swap_slot(src_deck, src_col, src_slot, dst_deck, dst_col, dst_slot)
+        .map_err(err_str)
+}
+
+#[tauri::command]
 pub fn trigger_slot(state: State<'_, AppState>, deck: DeckId, stem: StemType, slot: usize) {
     state.engine.trigger_slot(deck, stem, slot);
 }
 
 #[tauri::command]
-pub fn toggle_slot(state: State<'_, AppState>, deck: DeckId, stem: StemType, slot: usize) {
-    state.engine.toggle_slot(deck, stem, slot);
+pub fn toggle_slot(
+    state: State<'_, AppState>,
+    deck: DeckId,
+    stem: StemType,
+    slot: usize,
+    immediate: Option<bool>,
+) {
+    state
+        .engine
+        .toggle_slot(deck, stem, slot, immediate.unwrap_or(false));
 }
 
 #[tauri::command]
@@ -207,6 +254,69 @@ pub fn set_slot_semitone_override(
     state
         .engine
         .set_slot_semitone_override(deck, stem, slot, semitones);
+}
+
+#[tauri::command]
+pub fn set_slot_key_sync(
+    state: State<'_, AppState>,
+    deck: DeckId,
+    stem: StemType,
+    slot: usize,
+    key_sync: bool,
+) {
+    state.engine.set_slot_key_sync(deck, stem, slot, key_sync);
+}
+
+#[tauri::command]
+pub fn set_slot_play_mode(
+    state: State<'_, AppState>,
+    deck: DeckId,
+    stem: StemType,
+    slot: usize,
+    play_mode: SamplePlayMode,
+) {
+    state.engine.set_slot_play_mode(deck, stem, slot, play_mode);
+}
+
+#[tauri::command]
+pub fn set_slot_quantize_oneshot(
+    state: State<'_, AppState>,
+    deck: DeckId,
+    stem: StemType,
+    slot: usize,
+    quantize_oneshot: bool,
+) {
+    state
+        .engine
+        .set_slot_quantize_oneshot(deck, stem, slot, quantize_oneshot);
+}
+
+#[tauri::command]
+pub fn set_slot_warp_enabled(
+    state: State<'_, AppState>,
+    deck: DeckId,
+    stem: StemType,
+    slot: usize,
+    warp_enabled: bool,
+) {
+    state
+        .engine
+        .set_slot_warp_enabled(deck, stem, slot, warp_enabled);
+}
+
+#[tauri::command]
+pub fn set_deck_name(state: State<'_, AppState>, deck: DeckId, name: Option<String>) {
+    state.engine.set_deck_name(deck, name);
+}
+
+#[tauri::command]
+pub fn set_column_label(
+    state: State<'_, AppState>,
+    deck: DeckId,
+    col: usize,
+    label: Option<String>,
+) {
+    state.engine.set_column_label(deck, col, label);
 }
 
 #[tauri::command]
@@ -747,23 +857,27 @@ pub async fn load_mashup_set(
             serde_json::from_value::<Vec<Vec<Vec<Option<String>>>>>(set.decks_state.clone())
         {
             for (di, deck) in DeckId::ALL.into_iter().enumerate() {
-                let mut deck_metas = Vec::new();
-                for si in 0..4 {
+                // Clear existing slots on this deck first
+                for stem in StemType::ALL {
+                    for slot in 0..8 {
+                        engine.clear_slot(deck, stem, slot);
+                    }
+                }
+                // Load each sample directly into its exact numbered column (0..3) & slot (0..7)
+                for col in 0..4 {
                     for slot in 0..8 {
                         if let Some(lid) = decks_loops
                             .get(di)
-                            .and_then(|d| d.get(si))
+                            .and_then(|d| d.get(col))
                             .and_then(|c| c.get(slot))
                             .and_then(|x| x.as_ref())
                         {
-                            if let Ok(mut meta) = store.get_loop_slot_meta(lid) {
-                                meta.slot_order = slot;
-                                deck_metas.push(meta);
+                            if let Ok(meta) = store.get_loop_slot_meta(lid) {
+                                let _ = engine.load_sample_into_slot(deck, col, slot, meta);
                             }
                         }
                     }
                 }
-                let _ = engine.load_loops_batch(deck, true, deck_metas);
             }
         }
 
@@ -1197,12 +1311,72 @@ pub async fn reselect_track_loops(
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct PrepareTrackResultDto {
+    pub track_id: String,
+    pub stems_ready: bool,
+    pub has_beatgrid: bool,
+    pub separation_started: bool,
+}
+
+/// Immediately open any audio file in Prepare Mode:
+/// - Ensures a `tracks` row exists (reusing cached metadata + djay Pro BPM/Key/Beatgrid if present).
+/// - If stems aren't ready (or `force_stems` is true), cancels any previous in-flight prepare job
+///   and starts fast MLX 4-stem separation with live per-stem progress events (`mashedup://prepare-progress`).
+#[tauri::command]
+pub async fn open_track_for_prepare(
+    state: State<'_, AppState>,
+    app: AppHandle,
+    file_path: String,
+    force_stems: Option<bool>,
+    backend_override: Option<String>,
+) -> Result<PrepareTrackResultDto, String> {
+    let store = Arc::clone(&state.store);
+    let ingest = Arc::clone(&state.ingest);
+    let stems_cache_dir = state.stems_cache_dir.clone();
+    let force = force_stems.unwrap_or(false);
+
+    blocking(move || {
+        let (track_id, stems_ready, has_beatgrid) = store
+            .ensure_track_for_prepare(&file_path, &stems_cache_dir)
+            .map_err(err_str)?;
+        let needs_separation = force || !stems_ready || !has_beatgrid;
+        if needs_separation {
+            ingest.start_prepare(
+                track_id.clone(),
+                file_path,
+                force,
+                backend_override,
+                app.clone(),
+            );
+        } else {
+            // Cancel any leftover prepare separation from a previous song
+            ingest.cancel_prepare();
+        }
+        let _ = app.emit("mashedup://library-updated", true);
+        Ok(PrepareTrackResultDto {
+            track_id,
+            stems_ready: stems_ready && !force,
+            has_beatgrid,
+            separation_started: needs_separation,
+        })
+    })
+    .await
+}
+
+#[tauri::command]
+pub fn cancel_prepare(state: State<'_, AppState>) {
+    state.ingest.cancel_prepare();
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct StemWaveformsDto {
     pub drums: Vec<f32>,
     pub bass: Vec<f32>,
     pub melody: Vec<f32>,
     pub vocals: Vec<f32>,
     pub duration_sec: f64,
+    pub ready_stems: Vec<StemType>,
+    pub mix: Vec<f32>,
 }
 
 /// Fast metadata fingerprint for a track's 4 stem files so SQLite waveform cache auto-invalidates on re-analysis.
@@ -1239,39 +1413,48 @@ pub async fn get_track_waveforms(
 ) -> Result<StemWaveformsDto, String> {
     let store = Arc::clone(&state.store);
     let engine = Arc::clone(&state.engine);
+    let state_stems_dir = state.stems_cache_dir.clone();
     let n_bins = bins.unwrap_or(600).clamp(64, 16000);
 
     blocking(move || {
         let (stems_dir_opt, db_duration) =
             store.get_track_stems_info(&track_id).map_err(err_str)?;
-        let stems_dir = stems_dir_opt.ok_or_else(|| "Track has no stems directory".to_string())?;
-        let dir_path = Path::new(&stems_dir);
-        let (stem_paths, fingerprint) = stem_paths_and_fingerprint(dir_path);
+        let dir_path = stems_dir_opt
+            .map(PathBuf::from)
+            .unwrap_or_else(|| state_stems_dir.join(&track_id));
+        let (stem_paths, fingerprint) = stem_paths_and_fingerprint(&dir_path);
+        let ready_stems: Vec<StemType> = StemType::ALL
+            .into_iter()
+            .filter(|st| stem_paths[st.index()].is_some())
+            .collect();
+        let all_four_ready = ready_stems.len() == 4;
 
-        // 1. Instant SQLite waveform cache hit (< 1ms!)
-        if let Some((drums, bass, melody, vocals, duration_sec)) =
-            store.get_cached_waveforms(&track_id, n_bins, &fingerprint)
-        {
-            // Quietly pre-warm the 4 stems into RAM AudioBufferCache on a background thread
-            // so clicking ANY sample in Prep auditions in < 1ms!
-            let cache = engine.buffer_cache();
-            let to_warm: Vec<PathBuf> = stem_paths.into_iter().flatten().collect();
-            if !to_warm.is_empty() {
-                std::thread::Builder::new()
-                    .name("mashedup-stem-prefetch".into())
-                    .spawn(move || cache.prefetch_parallel(&to_warm))
-                    .ok();
+        // 1. Instant SQLite waveform cache hit (< 1ms!) when all 4 stems exist
+        if all_four_ready {
+            if let Some((drums, bass, melody, vocals, duration_sec)) =
+                store.get_cached_waveforms(&track_id, n_bins, &fingerprint)
+            {
+                let cache = engine.buffer_cache();
+                let to_warm: Vec<PathBuf> = stem_paths.into_iter().flatten().collect();
+                if !to_warm.is_empty() {
+                    std::thread::Builder::new()
+                        .name("mashedup-stem-prefetch".into())
+                        .spawn(move || cache.prefetch_parallel(&to_warm))
+                        .ok();
+                }
+                return Ok(StemWaveformsDto {
+                    drums,
+                    bass,
+                    melody,
+                    vocals,
+                    duration_sec,
+                    ready_stems,
+                    mix: Vec::new(),
+                });
             }
-            return Ok(StemWaveformsDto {
-                drums,
-                bass,
-                melody,
-                vocals,
-                duration_sec,
-            });
         }
 
-        // 2. Cache miss: decode all 4 stems in PARALLEL via AudioBufferCache + compute peaks!
+        // 2. Decode any currently available stems in PARALLEL via AudioBufferCache!
         let cache = engine.buffer_cache();
         let results: [(Vec<f32>, f64); 4] = std::thread::scope(|s| {
             let handles: Vec<_> = stem_paths
@@ -1303,6 +1486,27 @@ pub async fn get_track_waveforms(
         });
 
         let [drums_r, bass_r, melody_r, vocals_r] = results;
+
+        // If stems are still loading, decode the original audio file for an instant full-mix waveform
+        let (mix_peaks, mix_dur) = if !all_four_ready {
+            if let Ok(file_path) = store.get_track_file_path(&track_id) {
+                let p = Path::new(&file_path);
+                if p.is_file() {
+                    if let Ok(buf) = cache.get_or_decode(p) {
+                        (buf.waveform_peaks(n_bins), buf.duration_sec())
+                    } else {
+                        (Vec::new(), 0.0)
+                    }
+                } else {
+                    (Vec::new(), 0.0)
+                }
+            } else {
+                (Vec::new(), 0.0)
+            }
+        } else {
+            (Vec::new(), 0.0)
+        };
+
         let duration_sec = if db_duration > 0.0 {
             db_duration
         } else {
@@ -1311,19 +1515,22 @@ pub async fn get_track_waveforms(
                 .max(bass_r.1)
                 .max(melody_r.1)
                 .max(vocals_r.1)
+                .max(mix_dur)
         };
 
-        // Persist computed peaks in SQLite so future opens & restarts are < 1ms!
-        let _ = store.put_cached_waveforms(
-            &track_id,
-            n_bins,
-            &fingerprint,
-            duration_sec,
-            &drums_r.0,
-            &bass_r.0,
-            &melody_r.0,
-            &vocals_r.0,
-        );
+        // Only persist into SQLite waveform cache once all 4 stems exist
+        if all_four_ready {
+            let _ = store.put_cached_waveforms(
+                &track_id,
+                n_bins,
+                &fingerprint,
+                duration_sec,
+                &drums_r.0,
+                &bass_r.0,
+                &melody_r.0,
+                &vocals_r.0,
+            );
+        }
 
         Ok(StemWaveformsDto {
             drums: drums_r.0,
@@ -1331,6 +1538,8 @@ pub async fn get_track_waveforms(
             melody: melody_r.0,
             vocals: vocals_r.0,
             duration_sec,
+            ready_stems,
+            mix: mix_peaks,
         })
     })
     .await
@@ -1398,242 +1607,18 @@ pub async fn update_beatgrid(
     Ok(detail)
 }
 
-fn median_beat_duration(beat_times: &[f64], avg_bpm: Option<f64>) -> f64 {
-    if beat_times.len() >= 2 {
-        let mut diffs: Vec<f64> = beat_times
-            .windows(2)
-            .map(|w| w[1] - w[0])
-            .filter(|&d| d.is_finite() && d > 0.05)
-            .collect();
-        if !diffs.is_empty() {
-            diffs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-            return diffs[diffs.len() / 2];
-        }
-    }
-    60.0 / avg_bpm.unwrap_or(120.0).max(20.0)
-}
-
-fn percentile_sorted(sorted: &[f64], pct: f64) -> f64 {
-    if sorted.is_empty() {
-        return -120.0;
-    }
-    if sorted.len() == 1 {
-        return sorted[0];
-    }
-    let pos = (pct / 100.0) * (sorted.len() - 1) as f64;
-    let lo = pos.floor() as usize;
-    let hi = pos.ceil() as usize;
-    let frac = pos - lo as f64;
-    sorted[lo] + (sorted[hi] - sorted[lo]) * frac
-}
-
-/// Evaluate per-section acoustic activity for all 4 stems using the RAM `AudioBufferCache`.
-fn compute_sections_stem_activity(
-    stems_dir: &Path,
-    beat_times: &[f64],
-    duration_sec: f64,
-    avg_bpm: Option<f64>,
-    sections: &[SectionDto],
-    cache: &mashedup_audio_engine::decoder::AudioBufferCache,
-) -> Option<Vec<std::collections::HashMap<String, SectionStemStats>>> {
-    if sections.is_empty() {
-        return Some(Vec::new());
-    }
-
-    let mut stem_buffers: [Option<Arc<mashedup_audio_engine::decoder::StereoBuffer>>; 4] =
-        [None, None, None, None];
-    let mut any_loaded = false;
-    for st in StemType::ALL {
-        if let Ok(path) = resolve_stem_file(stems_dir, st) {
-            if let Ok(buf) = cache.get_or_decode(&path) {
-                stem_buffers[st.index()] = Some(buf);
-                any_loaded = true;
-            }
-        }
-    }
-    if !any_loaded {
-        return None;
-    }
-
-    let beat_dur = median_beat_duration(beat_times, avg_bpm);
-    let mut per_section: Vec<std::collections::HashMap<String, SectionStemStats>> =
-        vec![std::collections::HashMap::new(); sections.len()];
-
-    for st in StemType::ALL {
-        let Some(buf) = stem_buffers[st.index()].as_ref() else {
-            continue;
-        };
-        let is_vocals = st == StemType::Vocals;
-        let silence_thresh = if is_vocals { -38.0_f64 } else { -40.0_f64 };
-        if buf.whole_rms_dbfs() < silence_thresh - 8.0 {
-            continue;
-        }
-        let buf_dur = buf.duration_sec().max(duration_sec);
-
-        struct RawSec {
-            idx: usize,
-            rms_db: f64,
-            rms_lin: f64,
-            act_ratio: f64,
-            max_beat_db: f64,
-            seam: f32,
-        }
-
-        let mut raw: Vec<RawSec> = Vec::with_capacity(sections.len());
-        for (idx, sec) in sections.iter().enumerate() {
-            if sec.end_beat <= sec.start_beat {
-                continue;
-            }
-            let s_sec = if sec.start_sec.is_finite() && (sec.start_sec > 0.0 || sec.start_beat == 0)
-            {
-                sec.start_sec
-            } else {
-                beat_times.get(sec.start_beat).copied().unwrap_or(0.0)
-            }
-            .clamp(0.0, buf_dur);
-            let e_sec = if sec.end_sec.is_finite() && sec.end_sec > s_sec {
-                sec.end_sec
-            } else {
-                beat_times.get(sec.end_beat).copied().unwrap_or(buf_dur)
-            }
-            .clamp(s_sec, buf_dur);
-            if e_sec <= s_sec + 0.25 {
-                continue;
-            }
-            let (rms_db, rms_lin, act_ratio, max_beat_db, seam) =
-                buf.segment_activity(s_sec, e_sec, beat_dur, silence_thresh - 4.0);
-            raw.push(RawSec {
-                idx,
-                rms_db,
-                rms_lin,
-                act_ratio,
-                max_beat_db,
-                seam,
-            });
-        }
-        if raw.is_empty() {
-            continue;
-        }
-
-        let mut above_floor: Vec<f64> = raw
-            .iter()
-            .filter(|r| r.rms_db >= silence_thresh)
-            .map(|r| r.rms_db)
-            .collect();
-        let p85 = if !above_floor.is_empty() {
-            above_floor.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-            percentile_sorted(&above_floor, 85.0)
-        } else if is_vocals {
-            let mut peaks: Vec<f64> = raw
-                .iter()
-                .filter(|r| r.max_beat_db >= silence_thresh + 3.0)
-                .map(|r| r.max_beat_db)
-                .collect();
-            if peaks.is_empty() {
-                continue;
-            }
-            peaks.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-            percentile_sorted(&peaks, 85.0)
-        } else {
-            continue;
-        };
-
-        let adaptive_floor = silence_thresh.max(p85 - if is_vocals { 13.0 } else { 15.0 });
-        let mut active_indices: Vec<usize> = Vec::new();
-        for (i, r) in raw.iter().enumerate() {
-            let is_active = if is_vocals {
-                (r.rms_db >= adaptive_floor && r.act_ratio >= 0.12)
-                    || (r.max_beat_db >= adaptive_floor + 3.0 && r.rms_db >= silence_thresh - 4.0)
-            } else {
-                r.rms_db >= adaptive_floor && r.act_ratio >= 0.20
-            };
-            if is_active {
-                active_indices.push(i);
-            }
-        }
-        if active_indices.is_empty() {
-            continue;
-        }
-
-        let r_lo = active_indices
-            .iter()
-            .map(|&i| raw[i].rms_lin)
-            .fold(f64::INFINITY, f64::min);
-        let r_hi = active_indices
-            .iter()
-            .map(|&i| raw[i].rms_lin)
-            .fold(0.0_f64, f64::max);
-
-        for &i in &active_indices {
-            let r = &raw[i];
-            let energy = if active_indices.len() > 1 && (r_hi - r_lo) > 1e-8 {
-                (0.15 + 0.85 * ((r.rms_lin - r_lo) / (r_hi - r_lo))).clamp(0.0, 1.0) as f32
-            } else {
-                ((r.rms_db + 38.0) / 34.0).clamp(0.20, 1.0) as f32
-            };
-            per_section[r.idx].insert(
-                st.as_str().to_string(),
-                SectionStemStats {
-                    active: true,
-                    energy_score: energy,
-                    seam_score: r.seam,
-                },
-            );
-        }
-    }
-
-    Some(per_section)
-}
-
 #[tauri::command]
 pub async fn update_sections(
     state: State<'_, AppState>,
-    app: AppHandle,
     track_id: String,
     sections: Vec<SectionDto>,
 ) -> Result<TrackDetailDto, String> {
     let store = Arc::clone(&state.store);
-    let engine = Arc::clone(&state.engine);
-    let (detail, loop_count_changed) = blocking(move || {
-        let before_detail = store.get_track_detail(&track_id).map_err(err_str)?;
-        let before_count = before_detail.loops.len();
-
-        let stem_activity = before_detail.track.stems_dir.as_deref().and_then(|dir| {
-            let dir_path = Path::new(dir);
-            if !dir_path.is_dir() {
-                return None;
-            }
-            let cache = engine.buffer_cache();
-            compute_sections_stem_activity(
-                dir_path,
-                &before_detail.beat_times,
-                before_detail.track.duration_sec,
-                before_detail.track.avg_bpm,
-                &sections,
-                &cache,
-            )
-        });
-
-        store
-            .update_sections_and_sync_loops(&track_id, &sections, stem_activity.as_deref())
-            .map_err(err_str)?;
-
-        if let Ok(metas) = store.get_track_loop_metas(&track_id) {
-            for meta in metas {
-                let _ = engine.refresh_loop_if_loaded(meta);
-            }
-        }
-
-        let after_detail = store.get_track_detail(&track_id).map_err(err_str)?;
-        let changed = after_detail.loops.len() != before_count;
-        Ok((after_detail, changed))
+    blocking(move || {
+        store.update_sections(&track_id, &sections).map_err(err_str)?;
+        store.get_track_detail(&track_id).map_err(err_str)
     })
-    .await?;
-
-    if loop_count_changed {
-        let _ = app.emit("mashedup://library-updated", true);
-    }
-    Ok(detail)
+    .await
 }
 
 #[tauri::command]

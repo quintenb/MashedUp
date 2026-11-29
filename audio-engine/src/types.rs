@@ -147,6 +147,31 @@ pub enum WarpMode {
     BarLock,
 }
 
+/// Playback mode of a sample: repeating beat-synced loop or single-pass one-shot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SamplePlayMode {
+    #[default]
+    Loop,
+    OneShot,
+}
+
+impl SamplePlayMode {
+    pub fn from_str_name(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "one_shot" | "oneshot" | "one-shot" => SamplePlayMode::OneShot,
+            _ => SamplePlayMode::Loop,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            SamplePlayMode::Loop => "loop",
+            SamplePlayMode::OneShot => "one_shot",
+        }
+    }
+}
+
 impl WarpMode {
     pub fn from_str_name(s: &str) -> Self {
         match s.trim().to_ascii_lowercase().as_str() {
@@ -668,14 +693,18 @@ pub fn lufs_to_auto_gain_linear(integrated_lufs: Option<f32>) -> f32 {
     10.0_f32.powf(delta_db / 20.0)
 }
 
-/// Metadata + non-destructive beat pointers for one loop loaded into a Remix Deck slot.
+fn default_true_bool() -> bool {
+    true
+}
+
+/// Metadata + non-destructive beat pointers for one sample loaded into a Remix Deck slot.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LoopSlotMeta {
     pub loop_id: String,
     pub track_id: String,
     pub track_title: String,
     pub stem_type: StemType,
-    /// Active stems played together by this loop (1..=4 stems, canonical order).
+    /// Active stems played together by this sample (1..=4 stems, canonical order).
     pub active_stems: Vec<StemType>,
     pub slot_order: usize,
     pub label: String,
@@ -687,9 +716,33 @@ pub struct LoopSlotMeta {
     pub energy_score: f32,
     pub seam_score: f32,
     pub warp_mode: WarpMode,
+    /// Sample's own native BPM (inherits track avg_bpm by default; can be overridden per sample).
+    #[serde(default)]
+    pub bpm: Option<f64>,
     pub camelot_key: Option<String>,
     pub musical_key: Option<String>,
     pub semitone_override: i32,
+    /// Per-sample Auto-Key-Sync toggle (default true; false disables automatic pitch shift).
+    #[serde(default = "default_true_bool")]
+    pub key_sync: bool,
+    /// Playback mode: repeating beat-synced loop or single-pass one-shot.
+    #[serde(default)]
+    pub play_mode: SamplePlayMode,
+    /// When `play_mode == OneShot`, whether to wait for the global Quantize grid (default false = immediate).
+    #[serde(default)]
+    pub quantize_oneshot: bool,
+    /// Whether time-stretching/beat-warping is enabled (default true; one-shots may opt out).
+    #[serde(default = "default_true_bool")]
+    pub warp_enabled: bool,
+    /// Optional explicit start timestamp (seconds) for free-time samples / one-shots.
+    #[serde(default)]
+    pub start_sec: Option<f64>,
+    /// Optional explicit end timestamp (seconds) for free-time samples / one-shots.
+    #[serde(default)]
+    pub end_sec: Option<f64>,
+    /// Optional custom color override (hex or palette id) for UI card & Kontrol F1 pad LED.
+    #[serde(default)]
+    pub color: Option<String>,
     /// Track integrated loudness (LUFS) for automatic DJ volume matching (`None` = unity gain).
     #[serde(default)]
     pub integrated_lufs: Option<f32>,
@@ -709,7 +762,7 @@ pub enum SlotState {
     Playing,
 }
 
-/// Snapshot of a single loop slot for UI rendering & Kontrol F1 pad LEDs.
+/// Snapshot of a single sample slot for UI rendering & Kontrol F1 pad LEDs.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SlotSnapshot {
     pub slot_order: usize,
@@ -719,6 +772,9 @@ pub struct SlotSnapshot {
     pub track_title: Option<String>,
     pub label: Option<String>,
     pub lyrics_text: Option<String>,
+    /// Primary stem classification of the loaded sample (drives card accent & F1 pad LED color).
+    #[serde(default)]
+    pub stem_type: Option<StemType>,
     pub active_stems: Vec<StemType>,
     pub bar_count: usize,
     pub beat_count: usize,
@@ -726,11 +782,32 @@ pub struct SlotSnapshot {
     pub energy_score: f32,
     pub seam_score: f32,
     pub warp_mode: WarpMode,
+    /// Sample's own native BPM (inherited from song or overridden per sample).
+    #[serde(default)]
+    pub bpm: Option<f64>,
     pub camelot_key: Option<String>,
     pub semitone_override: i32,
     pub auto_semitones: i32,
     pub applied_semitones: i32,
     pub key_distance_warning: bool,
+    /// Per-sample Key-Sync toggle.
+    #[serde(default = "default_true_bool")]
+    pub key_sync: bool,
+    /// Loop vs One-Shot playback mode.
+    #[serde(default)]
+    pub play_mode: SamplePlayMode,
+    /// Whether one-shot triggers wait for Quantize grid.
+    #[serde(default)]
+    pub quantize_oneshot: bool,
+    /// Whether tempo warping is enabled.
+    #[serde(default = "default_true_bool")]
+    pub warp_enabled: bool,
+    #[serde(default)]
+    pub start_sec: Option<f64>,
+    #[serde(default)]
+    pub end_sec: Option<f64>,
+    #[serde(default)]
+    pub color: Option<String>,
     /// Downsampled beat-aligned waveform peak envelope (`0..=255`) across the loop span for card display.
     /// Omitted from incremental knob/FX telemetry frames when unchanged so IPC payloads stay tiny.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -747,6 +824,7 @@ impl SlotSnapshot {
             track_title: None,
             label: None,
             lyrics_text: None,
+            stem_type: None,
             active_stems: Vec::new(),
             bar_count: 0,
             beat_count: 0,
@@ -754,20 +832,35 @@ impl SlotSnapshot {
             energy_score: 0.0,
             seam_score: 0.0,
             warp_mode: WarpMode::BeatLock,
+            bpm: None,
             camelot_key: None,
             semitone_override: 0,
             auto_semitones: 0,
             applied_semitones: 0,
             key_distance_warning: false,
+            key_sync: true,
+            play_mode: SamplePlayMode::Loop,
+            quantize_oneshot: false,
+            warp_enabled: true,
+            start_sec: None,
+            end_sec: None,
+            color: None,
             waveform_peaks: None,
         }
     }
 }
 
-/// Snapshot of one Stem Column (Drums / Bass / Melody / Vocals) in a deck.
+/// Snapshot of one Numbered Column (`1..4`, index `0..3`) in a deck.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ColumnSnapshot {
+    /// Legacy stem enum slot index (kept aligned with `column_index` `0..3` for wire compatibility).
     pub stem_type: StemType,
+    /// 0-based numbered column index (`0..3`, displayed as `1..4`).
+    #[serde(default)]
+    pub column_index: usize,
+    /// Optional user-assigned column label (e.g. `"Vox"`, `"Perc"`).
+    #[serde(default)]
+    pub label: Option<String>,
     pub volume: f32,
     pub filter: f32, // -1.0 .. 0.0 (bypass) .. +1.0 (active Color FX bipolar amount)
     #[serde(default)]
@@ -786,6 +879,9 @@ pub struct ColumnSnapshot {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DeckSnapshot {
     pub deck_id: DeckId,
+    /// Optional custom deck name (defaults to `"Deck A"`..`"Deck D"` in UI when `None`).
+    #[serde(default)]
+    pub name: Option<String>,
     pub volume: f32,
     pub trim: f32,
     pub eq_low: f32,
