@@ -2,8 +2,6 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::types::{DeckId, StemType};
-
 /// Kind of MIDI message bound to a control.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -28,29 +26,21 @@ pub enum MidiBindingMode {
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum MidiTarget {
-    DeckVolume { deck: DeckId },
-    DeckTrim { deck: DeckId },
-    DeckEqLow { deck: DeckId },
-    DeckEqMid { deck: DeckId },
-    DeckEqHigh { deck: DeckId },
-    DeckFilter { deck: DeckId },
-    DeckColorFxNext { deck: DeckId },
-    DeckCue { deck: DeckId },
-    DeckMaster { deck: DeckId },
-    DeckTempo { deck: DeckId },
-    DeckSync { deck: DeckId },
-    DeckKeySync { deck: DeckId },
-    ColumnVolume { deck: DeckId, stem: StemType },
-    ColumnFilter { deck: DeckId, stem: StemType },
-    ColumnMute { deck: DeckId, stem: StemType },
+    LaneVolume { lane: usize },
+    LaneFilter { lane: usize },
+    LaneColorFxNext { lane: usize },
+    LaneMute { lane: usize },
+    LaneCue { lane: usize },
+    LaneStop { lane: usize },
     FxUnitToggle { unit: usize },
     FxUnitWet { unit: usize },
     FxUnitParam { unit: usize },
     FxUnitKindNext { unit: usize },
     FxUnitBeatDivNext { unit: usize },
     MasterTempo,
-    Crossfader,
     CueMix,
+    PlayPause,
+    StopAll,
     TriggerScene { scene_index: usize },
     RecordToggle,
 }
@@ -113,92 +103,46 @@ pub fn parse_midi_bytes(bytes: &[u8]) -> Option<ParsedMidi> {
     }
 }
 
-/// Bundled **Pioneer DDJ-FLX10** MIDI preset:
-/// - Channels 1–4 Faders (Ch 0..3 -> Decks A..D), 3-Band EQ, Trim, Color FX Filter
-/// - Headphone Cue Buttons (Ch 1–4)
-/// - Master Tempo, Crossfader, Headphone Cue/Master Mix
+/// Bundled **Pioneer DDJ-FLX10** MIDI preset for the Unified Sample Bank:
+/// - Channels 1–4 Faders (Ch 0..3 -> Lanes 1–4), Color FX Filter, Headphone Cue
+/// - Master Tempo, Headphone Cue/Master Mix
 /// - Performance Pads 1–8 (Ch 7, Notes 0x00..0x07) -> Global Mashup Scenes 1–8
 pub fn ddj_flx10_default_preset() -> Vec<MidiBinding> {
     let mut bindings = Vec::new();
 
-    for (idx, deck) in DeckId::ALL.into_iter().enumerate() {
-        let ch = idx as u8; // DDJ-FLX10 Mixer channels 1..4 -> MIDI ch 0..3
-        let d = deck.label();
+    for lane in 0..4usize {
+        let ch = lane as u8;
+        let lane_num = lane + 1;
         bindings.push(MidiBinding {
-            id: format!("flx10_vol_{d}"),
-            label: format!("FLX10 Ch {} Volume (Deck {d})", idx + 1),
+            id: format!("flx10_vol_l{lane_num}"),
+            label: format!("FLX10 Ch {lane_num} Volume (Lane {lane_num})"),
             channel: ch,
             kind: MidiMessageKind::ControlChange,
             number: 0x13, // Pioneer channel fader MSB
             mode: MidiBindingMode::Absolute,
-            target: MidiTarget::DeckVolume { deck },
+            target: MidiTarget::LaneVolume { lane },
         });
         bindings.push(MidiBinding {
-            id: format!("flx10_trim_{d}"),
-            label: format!("FLX10 Ch {} Trim (Deck {d})", idx + 1),
-            channel: ch,
-            kind: MidiMessageKind::ControlChange,
-            number: 0x04,
-            mode: MidiBindingMode::Absolute,
-            target: MidiTarget::DeckTrim { deck },
-        });
-        bindings.push(MidiBinding {
-            id: format!("flx10_eq_hi_{d}"),
-            label: format!("FLX10 Ch {} EQ High (Deck {d})", idx + 1),
-            channel: ch,
-            kind: MidiMessageKind::ControlChange,
-            number: 0x07,
-            mode: MidiBindingMode::Absolute,
-            target: MidiTarget::DeckEqHigh { deck },
-        });
-        bindings.push(MidiBinding {
-            id: format!("flx10_eq_mid_{d}"),
-            label: format!("FLX10 Ch {} EQ Mid (Deck {d})", idx + 1),
-            channel: ch,
-            kind: MidiMessageKind::ControlChange,
-            number: 0x0B,
-            mode: MidiBindingMode::Absolute,
-            target: MidiTarget::DeckEqMid { deck },
-        });
-        bindings.push(MidiBinding {
-            id: format!("flx10_eq_lo_{d}"),
-            label: format!("FLX10 Ch {} EQ Low (Deck {d})", idx + 1),
-            channel: ch,
-            kind: MidiMessageKind::ControlChange,
-            number: 0x0F,
-            mode: MidiBindingMode::Absolute,
-            target: MidiTarget::DeckEqLow { deck },
-        });
-        bindings.push(MidiBinding {
-            id: format!("flx10_filter_{d}"),
-            label: format!("FLX10 Ch {} Color FX / Filter (Deck {d})", idx + 1),
+            id: format!("flx10_filter_l{lane_num}"),
+            label: format!("FLX10 Ch {lane_num} Color FX / Filter (Lane {lane_num})"),
             channel: 0x06,
             kind: MidiMessageKind::ControlChange,
-            number: 0x17 + idx as u8,
+            number: 0x17 + lane as u8,
             mode: MidiBindingMode::Absolute,
-            target: MidiTarget::DeckFilter { deck },
+            target: MidiTarget::LaneFilter { lane },
         });
         bindings.push(MidiBinding {
-            id: format!("flx10_cue_{d}"),
-            label: format!("FLX10 Ch {} Headphone Cue (Deck {d})", idx + 1),
+            id: format!("flx10_cue_l{lane_num}"),
+            label: format!("FLX10 Ch {lane_num} Headphone Cue (Lane {lane_num})"),
             channel: ch,
             kind: MidiMessageKind::NoteOn,
             number: 0x54,
             mode: MidiBindingMode::Toggle,
-            target: MidiTarget::DeckCue { deck },
+            target: MidiTarget::LaneCue { lane },
         });
     }
 
-    // Master section (Ch 6 on Pioneer mixers)
-    bindings.push(MidiBinding {
-        id: "flx10_crossfader".into(),
-        label: "FLX10 Crossfader".into(),
-        channel: 0x06,
-        kind: MidiMessageKind::ControlChange,
-        number: 0x1F,
-        mode: MidiBindingMode::Absolute,
-        target: MidiTarget::Crossfader,
-    });
+    // Master section
     bindings.push(MidiBinding {
         id: "flx10_tempo".into(),
         label: "FLX10 Master Tempo".into(),
@@ -222,7 +166,11 @@ pub fn ddj_flx10_default_preset() -> Vec<MidiBinding> {
     for scene_idx in 0..8usize {
         bindings.push(MidiBinding {
             id: format!("flx10_scene_{}", scene_idx + 1),
-            label: format!("FLX10 Pad {} -> Global Scene {}", scene_idx + 1, scene_idx + 1),
+            label: format!(
+                "FLX10 Pad {} -> Global Scene {}",
+                scene_idx + 1,
+                scene_idx + 1
+            ),
             channel: 0x07,
             kind: MidiMessageKind::NoteOn,
             number: scene_idx as u8,
@@ -275,7 +223,9 @@ impl MidiLearnMapper {
             let mode = match msg.kind {
                 MidiMessageKind::ControlChange => MidiBindingMode::Absolute,
                 MidiMessageKind::NoteOn => match target {
-                    MidiTarget::TriggerScene { .. } => MidiBindingMode::Trigger,
+                    MidiTarget::TriggerScene { .. }
+                    | MidiTarget::LaneStop { .. }
+                    | MidiTarget::StopAll => MidiBindingMode::Trigger,
                     _ => MidiBindingMode::Toggle,
                 },
             };
@@ -340,14 +290,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn ddj_flx10_preset_maps_faders_eq_and_scenes() {
+    fn ddj_flx10_preset_maps_lanes_and_scenes() {
         let mut mapper = MidiLearnMapper::default();
-        // Ch 2 Volume Fader (MIDI ch 1, CC 0x13, val 100) -> Deck B Volume
+        // Ch 2 Volume Fader (MIDI ch 1, CC 0x13, val 100) -> Lane 2 (index 1) Volume
         let res = mapper.handle_bytes(&[0xB1, 0x13, 100]);
         assert!(matches!(
             res,
             MidiDispatch::Control {
-                target: MidiTarget::DeckVolume { deck: DeckId::B },
+                target: MidiTarget::LaneVolume { lane: 1 },
                 value
             } if (value - 100.0 / 127.0).abs() < 1e-4
         ));
@@ -367,11 +317,8 @@ mod tests {
     fn midi_learn_captures_and_dispatches_custom_control() {
         let mut mapper = MidiLearnMapper::default();
         mapper.arm_learn(
-            MidiTarget::ColumnFilter {
-                deck: DeckId::C,
-                stem: StemType::Vocals,
-            },
-            "Custom Knob -> Deck C Vocals Filter".into(),
+            MidiTarget::LaneFilter { lane: 7 },
+            "Custom Knob -> Lane 8 Filter".into(),
         );
 
         let learned = mapper.handle_bytes(&[0xB4, 0x4A, 64]);
@@ -382,10 +329,7 @@ mod tests {
         assert_eq!(
             dispatched,
             MidiDispatch::Control {
-                target: MidiTarget::ColumnFilter {
-                    deck: DeckId::C,
-                    stem: StemType::Vocals
-                },
+                target: MidiTarget::LaneFilter { lane: 7 },
                 value: 1.0
             }
         );

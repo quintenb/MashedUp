@@ -4,8 +4,7 @@ import { cn } from "@/lib/utils";
 
 interface SlotWaveformProps {
   peaks?: number[];
-  deckIdx?: number;
-  colIdx?: number;
+  laneIdx?: number;
   totalBeats: number;
   effectiveBpm?: number;
   playing: boolean;
@@ -55,8 +54,7 @@ function getGridTicks(totalBeats: number): { pos: number; major: boolean }[] {
 export const SlotWaveform: React.FC<SlotWaveformProps> = React.memo(
   ({
     peaks,
-    deckIdx,
-    colIdx,
+    laneIdx,
     totalBeats,
     effectiveBpm = 0,
     playing,
@@ -267,11 +265,11 @@ export const SlotWaveform: React.FC<SlotWaveformProps> = React.memo(
         };
       }
 
-      // Mode B: Remix Deck live column progress
-      if (deckIdx === undefined || colIdx === undefined) return;
+      // Mode B: Sample Bank live lane progress
+      if (laneIdx === undefined) return;
       setOverlayVisible(true);
 
-      const sample = liveMeters.getColProgressSample(deckIdx, colIdx);
+      const sample = liveMeters.getLaneProgressSample(laneIdx);
       let latestProg = sample.progress;
       let latestAtMs = sample.atMs || performance.now();
 
@@ -280,7 +278,7 @@ export const SlotWaveform: React.FC<SlotWaveformProps> = React.memo(
 
       applyProgress(latestProg);
 
-      const unsub = liveMeters.subscribeColProgress(deckIdx, colIdx, (prog, atMs) => {
+      const unsub = liveMeters.subscribeLaneProgress(laneIdx, (prog, atMs) => {
         latestProg = prog;
         latestAtMs = atMs;
         applyProgress(prog);
@@ -308,8 +306,7 @@ export const SlotWaveform: React.FC<SlotWaveformProps> = React.memo(
       prepStartSec,
       prepEndSec,
       prepOneShot,
-      deckIdx,
-      colIdx,
+      laneIdx,
       totalBeats,
       effectiveBpm,
       size.w,

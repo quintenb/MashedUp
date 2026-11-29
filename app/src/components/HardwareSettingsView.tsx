@@ -85,14 +85,30 @@ interface HardwareSettingsViewProps {
 }
 
 const LEARNABLE_TARGETS: { label: string; target: Record<string, unknown> }[] = [
-  { label: "Deck A Volume", target: { type: "deck_volume", deck: "A" } },
-  { label: "Deck B Volume", target: { type: "deck_volume", deck: "B" } },
-  { label: "Deck C Volume", target: { type: "deck_volume", deck: "C" } },
-  { label: "Deck D Volume", target: { type: "deck_volume", deck: "D" } },
-  { label: "Deck A Filter / Color FX", target: { type: "deck_filter", deck: "A" } },
-  { label: "Deck B Filter / Color FX", target: { type: "deck_filter", deck: "B" } },
-  { label: "Deck A Cycle Color FX Mode", target: { type: "deck_color_fx_next", deck: "A" } },
-  { label: "Deck B Cycle Color FX Mode", target: { type: "deck_color_fx_next", deck: "B" } },
+  ...Array.from({ length: 8 }, (_, i) => ({
+    label: `Lane ${i + 1} Volume`,
+    target: { type: "lane_volume", lane: i },
+  })),
+  ...Array.from({ length: 8 }, (_, i) => ({
+    label: `Lane ${i + 1} Filter / Color FX`,
+    target: { type: "lane_filter", lane: i },
+  })),
+  ...Array.from({ length: 8 }, (_, i) => ({
+    label: `Lane ${i + 1} Cycle Color FX Mode`,
+    target: { type: "lane_color_fx_next", lane: i },
+  })),
+  ...Array.from({ length: 8 }, (_, i) => ({
+    label: `Lane ${i + 1} Mute`,
+    target: { type: "lane_mute", lane: i },
+  })),
+  ...Array.from({ length: 8 }, (_, i) => ({
+    label: `Lane ${i + 1} Headphone Cue`,
+    target: { type: "lane_cue", lane: i },
+  })),
+  ...Array.from({ length: 8 }, (_, i) => ({
+    label: `Lane ${i + 1} Stop`,
+    target: { type: "lane_stop", lane: i },
+  })),
   { label: "FX 1 On / Off Toggle", target: { type: "fx_unit_toggle", unit: 0 } },
   { label: "FX 1 Dry / Wet", target: { type: "fx_unit_wet", unit: 0 } },
   { label: "FX 1 Parameter (Fbk/Decay/Gate)", target: { type: "fx_unit_param", unit: 0 } },
@@ -106,24 +122,15 @@ const LEARNABLE_TARGETS: { label: string; target: Record<string, unknown> }[] = 
   { label: "FX 3 On / Off Toggle", target: { type: "fx_unit_toggle", unit: 2 } },
   { label: "FX 3 Dry / Wet", target: { type: "fx_unit_wet", unit: 2 } },
   { label: "FX 3 Parameter (Fbk/Decay/Gate)", target: { type: "fx_unit_param", unit: 2 } },
-  { label: "FX 4 On / Off Toggle", target: { type: "fx_unit_toggle", unit: 3 } },
-  { label: "FX 4 Dry / Wet", target: { type: "fx_unit_wet", unit: 3 } },
-  { label: "FX 4 Parameter (Fbk/Decay/Gate)", target: { type: "fx_unit_param", unit: 3 } },
-  { label: "Deck A Headphone Cue", target: { type: "deck_cue", deck: "A" } },
-  { label: "Deck B Headphone Cue", target: { type: "deck_cue", deck: "B" } },
-  { label: "Deck A Master", target: { type: "deck_master", deck: "A" } },
-  { label: "Deck B Master", target: { type: "deck_master", deck: "B" } },
-  { label: "Deck A Tempo", target: { type: "deck_tempo", deck: "A" } },
-  { label: "Deck B Tempo", target: { type: "deck_tempo", deck: "B" } },
-  { label: "Deck A BPM Sync", target: { type: "deck_sync", deck: "A" } },
-  { label: "Deck B BPM Sync", target: { type: "deck_sync", deck: "B" } },
-  { label: "Deck A Key Sync", target: { type: "deck_key_sync", deck: "A" } },
-  { label: "Deck B Key Sync", target: { type: "deck_key_sync", deck: "B" } },
-  { label: "Master Tempo (Active Master Deck)", target: { type: "master_tempo" } },
-  { label: "Crossfader", target: { type: "crossfader" } },
+  { label: "Master Clock Tempo", target: { type: "master_tempo" } },
+  { label: "Master Clock Play / Pause", target: { type: "play_pause" } },
+  { label: "Stop All Lanes", target: { type: "stop_all" } },
   { label: "Headphone Cue/Master Mix", target: { type: "cue_mix" } },
-  { label: "Global Scene 1 Trigger", target: { type: "trigger_scene", scene_index: 0 } },
-  { label: "Global Scene 2 Trigger", target: { type: "trigger_scene", scene_index: 1 } },
+  { label: "Recorder Start / Stop", target: { type: "record_toggle" } },
+  ...Array.from({ length: 8 }, (_, i) => ({
+    label: `Global Scene ${i + 1} Trigger`,
+    target: { type: "trigger_scene", scene_index: i },
+  })),
 ];
 
 const DEFAULT_DEVICE_VALUE = "__default__";
@@ -154,18 +161,18 @@ const LALALAI_EXTRACTION_LEVELS: { id: LalalAiExtractionLevel; label: string }[]
 const F1_MAPPING_ITEMS: { control: string; action: string }[] = [
   {
     control: "4×4 RGB Pads",
-    action: "Queue next loop (starts when current finishes) / stop playing (Shift + Pad starts directly)",
+    action: "Queue next loop / stop playing across focused 4 lanes (Shift + Pad starts directly)",
   },
-  { control: "Browse Encoder", action: "Switch Bank 1 (1–4) / Bank 2 (5–8)" },
-  { control: "Browse / Push", action: "Toggle Deck A↔C or B↔D" },
-  { control: "4 Faders", action: "Direct stem column volumes" },
+  { control: "Browse Encoder", action: "Switch Page 1 (Slots 1–4) / Page 2 (Slots 5–8)" },
+  { control: "Browse Push", action: "Switch 4-lane block (Lanes 1–4 ↔ 9–12 or 5–8 ↔ 13–16)" },
+  { control: "4 Faders", action: "Direct lane volumes for the focused 4-lane block" },
   { control: "4 Knobs", action: "Direct bipolar Color FX (Filter / Space / Dub / Crush / Jet)" },
-  { control: "4 Stop Buttons", action: "Toggle column mute (Shift + Stop cycles that lane's Color FX)" },
-  { control: "Type / Shift + Type", action: "Cycle Deck Color FX / Cycle all Stem Color FX" },
+  { control: "4 Stop Buttons", action: "Toggle lane mute (Shift + Stop cycles that lane's Color FX)" },
+  { control: "Type", action: "Cycle Color FX across the focused 4-lane block" },
   { control: "Size / Shift + Size", action: "Cycle FX 1 / FX 2 Beat Division" },
-  { control: "Reverse", action: "Toggle FX 1 On / Off (Shift + Reverse toggles Deck)" },
-  { control: "Quant / Sync / Capture", action: "Cycle quantize, deck sync & scene capture" },
-  { control: "Shift + Sync", action: "Set active deck as Master" },
+  { control: "Reverse / Shift + Reverse", action: "Toggle FX 1 / FX 2 On / Off" },
+  { control: "Quant / Capture", action: "Cycle global Quantize & capture active lanes into Scene" },
+  { control: "Sync / Shift + Sync", action: "Toggle Master Play / Stop focused 4-lane block" },
 ];
 
 const STEM_PROVIDERS: {
@@ -1974,8 +1981,8 @@ export const HardwareSettingsView: React.FC<HardwareSettingsViewProps> = React.m
                       </Badge>
                     </CardTitle>
                     <CardDescription className="text-xs">
-                      Native USB HID support for up to 2 units (F1 #1 → Deck A/C, F1 #2 → Deck
-                      B/D).
+                      Native USB HID support for up to 2 units (F1 #1 → Lanes 1–4 / 9–12, F1 #2 →
+                      Lanes 5–8 / 13–16).
                     </CardDescription>
                     {f1Count > 0 && (
                       <CardAction>
@@ -1983,12 +1990,12 @@ export const HardwareSettingsView: React.FC<HardwareSettingsViewProps> = React.m
                           size="sm"
                           variant="secondary"
                           onClick={async () => {
-                            const st = await api.swapF1DeckPairs();
+                            const st = await api.swapF1LanePairs();
                             onHardwareChanged(st);
-                            onNotify("Swapped Kontrol F1 Deck A/C ↔ B/D assignment");
+                            onNotify("Swapped Kontrol F1 Lane 1–4 ↔ 5–8 assignment");
                           }}
                         >
-                          Swap A/C ↔ B/D
+                          Swap L1–4 ↔ L5–8
                         </Button>
                       </CardAction>
                     )}
@@ -2004,14 +2011,9 @@ export const HardwareSettingsView: React.FC<HardwareSettingsViewProps> = React.m
                     ) : (
                       <div className="flex flex-col gap-2">
                         {hardware?.f1_units.map((u, idx) => {
-                          const activeDeck =
-                            u.pair === "AC"
-                              ? u.secondary_active
-                                ? "C"
-                                : "A"
-                              : u.secondary_active
-                                ? "D"
-                                : "B";
+                          const startLane =
+                            (u.pair === "L1_4" ? 0 : 4) + (u.secondary_active ? 8 : 0);
+                          const blockNum = Math.floor(startLane / 4) + 1;
                           return (
                             <div
                               key={u.serial}
@@ -2033,11 +2035,12 @@ export const HardwareSettingsView: React.FC<HardwareSettingsViewProps> = React.m
                                   </span>
                                 </div>
                                 <div className="text-[11px] text-muted-foreground">
-                                  Deck Pair{" "}
+                                  Focused:{" "}
                                   <strong className="text-foreground">
-                                    {u.pair === "AC" ? "A / C" : "B / D"}
+                                    Lanes {startLane + 1}–{startLane + 4}
                                   </strong>{" "}
-                                  · Slots {u.bank === 0 ? "1–4" : "5–8"}
+                                  ({u.pair === "L1_4" ? "1–4 / 9–12" : "5–8 / 13–16"}) · Slots{" "}
+                                  {u.bank === 0 ? "1–4" : "5–8"}
                                 </div>
                               </div>
 
@@ -2046,7 +2049,7 @@ export const HardwareSettingsView: React.FC<HardwareSettingsViewProps> = React.m
                                 label="7-SEG"
                                 className="audio-screen border border-border/70 bg-transparent text-primary"
                               >
-                                {activeDeck}.{u.bank + 1}
+                                {blockNum}.{u.bank + 1}
                               </Lcd>
                             </div>
                           );

@@ -11,17 +11,14 @@ import { Toaster } from "./components/ui/sonner";
 import { TooltipProvider } from "./components/ui/tooltip";
 import { pushLiveMeterFrame, syncMetersFromTelemetry } from "./lib/liveMeters";
 import {
-  DECK_IDS,
-  FX_ALL_STEMS_MASK,
-  FX_DECK_BITS,
-  FX_MASTER_BIT,
-  STEM_TYPES,
-  type DeckCount,
-  type DeckSnapshot,
+  FX_FIRST_8_LANES_MASK,
+  NUM_LANES,
+  SLOTS_PER_LANE,
   type EngineTelemetry,
   type FxUnitSnapshot,
   type HardwareStatusDto,
   type IngestJobDto,
+  type LaneSnapshot,
   type MashupSceneDto,
   type MashupSetDto,
   type PrepareProgressEvent,
@@ -29,24 +26,24 @@ import {
   type SlotPickerTarget,
   type StemSeparatorBackend,
   type TrackDto,
+  type VisibleLaneCount,
 } from "./types";
 
-const DECK_COUNT_STORAGE_KEY = "mashedup.deckCount";
+const VISIBLE_LANES_STORAGE_KEY = "mashedup.visibleLaneCount";
 
-function readInitialDeckCount(): DeckCount {
+function readInitialVisibleLaneCount(): VisibleLaneCount {
   try {
-    const raw = window.localStorage.getItem(DECK_COUNT_STORAGE_KEY);
-    if (raw === "2") return 2;
-    if (raw === "4") return 4;
+    const raw = window.localStorage.getItem(VISIBLE_LANES_STORAGE_KEY);
+    if (raw === "8") return 8;
+    if (raw === "16") return 16;
   } catch {
     // Ignore storage errors in restricted contexts
   }
-  return 4;
+  return 8;
 }
 
 function createInitialTelemetry(): EngineTelemetry {
   return {
-    master_deck: "A",
     master_bpm: 124.0,
     master_camelot: "8A",
     quantize: "bar1",
@@ -55,7 +52,6 @@ function createInitialTelemetry(): EngineTelemetry {
     bar_phase: 0,
     beat_in_bar: 0,
     bar_count: 0,
-    crossfader: 0,
     master_peak_l: 0,
     master_peak_r: 0,
     cue_peak_l: 0,
@@ -73,59 +69,39 @@ function createInitialTelemetry(): EngineTelemetry {
     track_preview_duration_sec: 0,
     audio_running: false,
     active_device: null,
-    decks: DECK_IDS.map((deck_id) => ({
-      deck_id,
+    lanes: Array.from({ length: NUM_LANES }, (_, lane) => ({
+      lane,
+      label: null,
       volume: 0.9,
-      trim: 0.5,
-      eq_low: 0.5,
-      eq_mid: 0.5,
-      eq_high: 0.5,
       filter: 0,
       color_fx: "filter",
+      muted: false,
       cue: false,
-      is_master: deck_id === "A",
-      bpm: 124.0,
-      effective_bpm: 124.0,
-      sync: deck_id !== "A",
-      camelot_key: "8A",
-      effective_camelot: "8A",
-      key_sync: deck_id !== "A",
-      crossfader_assign: "thru",
-      peak_l: 0,
-      peak_r: 0,
-      columns: STEM_TYPES.map((stem_type) => ({
-        stem_type,
-        volume: 0.9,
-        filter: 0,
-        color_fx: "filter",
-        muted: false,
-        cue: false,
-        active_slot: null,
-        queued_slot: null,
-        progress: 0,
-        peak_level: 0,
-        slots: Array.from({ length: 8 }, (_, slot_order) => ({
-          slot_order,
-          state: "empty",
-          loop_id: null,
-          track_id: null,
-          track_title: null,
-          label: null,
-          lyrics_text: null,
-          active_stems: [],
-          bar_count: 0,
-          beat_count: 0,
-          pickup_ms: 0,
-          energy_score: 0,
-          seam_score: 0,
-          warp_mode: "beat_lock",
-          camelot_key: null,
-          semitone_override: 0,
-          auto_semitones: 0,
-          applied_semitones: 0,
-          key_distance_warning: false,
-          waveform_peaks: [],
-        })),
+      active_slot: null,
+      queued_slot: null,
+      progress: 0,
+      peak_level: 0,
+      slots: Array.from({ length: SLOTS_PER_LANE }, (_, slot_order) => ({
+        slot_order,
+        state: "empty",
+        loop_id: null,
+        track_id: null,
+        track_title: null,
+        label: null,
+        lyrics_text: null,
+        active_stems: [],
+        bar_count: 0,
+        beat_count: 0,
+        pickup_ms: 0,
+        energy_score: 0,
+        seam_score: 0,
+        warp_mode: "beat_lock",
+        camelot_key: null,
+        semitone_override: 0,
+        auto_semitones: 0,
+        applied_semitones: 0,
+        key_distance_warning: false,
+        waveform_peaks: [],
       })),
     })),
     fx_units: [
@@ -136,8 +112,8 @@ function createInitialTelemetry(): EngineTelemetry {
         wet: 0.55,
         param: 0.58,
         beat_div: "beat3_4",
-        deck_mask: FX_DECK_BITS.A | FX_DECK_BITS.B,
-        stem_mask: FX_ALL_STEMS_MASK,
+        lane_mask: FX_FIRST_8_LANES_MASK,
+        master: false,
       },
       {
         unit: 1,
@@ -146,8 +122,8 @@ function createInitialTelemetry(): EngineTelemetry {
         wet: 1.0,
         param: 0.75,
         beat_div: "beat1_4",
-        deck_mask: FX_DECK_BITS.A | FX_DECK_BITS.B,
-        stem_mask: FX_ALL_STEMS_MASK,
+        lane_mask: FX_FIRST_8_LANES_MASK,
+        master: false,
       },
       {
         unit: 2,
@@ -156,8 +132,8 @@ function createInitialTelemetry(): EngineTelemetry {
         wet: 0.55,
         param: 0.62,
         beat_div: "beat1_2",
-        deck_mask: FX_MASTER_BIT,
-        stem_mask: FX_ALL_STEMS_MASK,
+        lane_mask: FX_FIRST_8_LANES_MASK,
+        master: true,
       },
       {
         unit: 3,
@@ -166,8 +142,8 @@ function createInitialTelemetry(): EngineTelemetry {
         wet: 0.85,
         param: 0.5,
         beat_div: "beat1_8",
-        deck_mask: FX_DECK_BITS.A | FX_DECK_BITS.B,
-        stem_mask: FX_ALL_STEMS_MASK,
+        lane_mask: FX_FIRST_8_LANES_MASK,
+        master: false,
       },
     ],
   };
@@ -180,8 +156,8 @@ function fxUnitEqual(x: FxUnitSnapshot, y: FxUnitSnapshot): boolean {
     x.wet === y.wet &&
     x.param === y.param &&
     x.beat_div === y.beat_div &&
-    x.deck_mask === y.deck_mask &&
-    x.stem_mask === y.stem_mask
+    x.lane_mask === y.lane_mask &&
+    x.master === y.master
   );
 }
 
@@ -206,121 +182,93 @@ function mergeFxUnitsStable(
 }
 
 /** Carry forward cached `waveform_peaks` when incremental Rust telemetry omits unchanged waveforms. */
-function carryForwardDeckWaveforms(prevDeck: DeckSnapshot | undefined, nextDeck: DeckSnapshot): DeckSnapshot {
-  if (!prevDeck) return nextDeck;
-  for (let ci = 0; ci < 4; ci++) {
-    const prevCol = prevDeck.columns[ci];
-    const nextCol = nextDeck.columns[ci];
-    if (!prevCol || !nextCol) continue;
-    for (let si = 0; si < 8; si++) {
-      const prevSlot = prevCol.slots[si];
-      const nextSlot = nextCol.slots[si];
-      if (!prevSlot || !nextSlot) continue;
-      if (nextSlot.waveform_peaks === undefined) {
-        if (nextSlot.state !== "empty" && nextSlot.loop_id === prevSlot.loop_id) {
-          nextSlot.waveform_peaks = prevSlot.waveform_peaks;
-        }
+function carryForwardLaneWaveforms(
+  prevLane: LaneSnapshot | undefined,
+  nextLane: LaneSnapshot
+): LaneSnapshot {
+  if (!prevLane) return nextLane;
+  for (let si = 0; si < SLOTS_PER_LANE; si++) {
+    const prevSlot = prevLane.slots[si];
+    const nextSlot = nextLane.slots[si];
+    if (!prevSlot || !nextSlot) continue;
+    if (nextSlot.waveform_peaks === undefined) {
+      if (nextSlot.state !== "empty" && nextSlot.loop_id === prevSlot.loop_id) {
+        nextSlot.waveform_peaks = prevSlot.waveform_peaks;
       }
     }
   }
-  return nextDeck;
+  return nextLane;
 }
 
-/** Structural comparison of one DeckSnapshot (ignoring high-frequency peak/progress fields driven by liveMeters). */
-function deckStructurallyEqual(a: DeckSnapshot, b: DeckSnapshot): boolean {
+/** Structural comparison of one LaneSnapshot (ignoring high-frequency peak/progress fields driven by liveMeters). */
+function laneStructurallyEqual(a: LaneSnapshot, b: LaneSnapshot): boolean {
   if (
-    a.name !== b.name ||
+    a.label !== b.label ||
     a.volume !== b.volume ||
-    a.trim !== b.trim ||
-    a.eq_low !== b.eq_low ||
-    a.eq_mid !== b.eq_mid ||
-    a.eq_high !== b.eq_high ||
     a.filter !== b.filter ||
     a.color_fx !== b.color_fx ||
+    a.muted !== b.muted ||
     a.cue !== b.cue ||
-    a.is_master !== b.is_master ||
-    a.bpm !== b.bpm ||
-    a.effective_bpm !== b.effective_bpm ||
-    a.sync !== b.sync ||
-    a.camelot_key !== b.camelot_key ||
-    a.effective_camelot !== b.effective_camelot ||
-    a.key_sync !== b.key_sync ||
-    a.crossfader_assign !== b.crossfader_assign
+    a.active_slot !== b.active_slot ||
+    a.queued_slot !== b.queued_slot
   ) {
     return false;
   }
-  for (let ci = 0; ci < 4; ci++) {
-    const ca = a.columns[ci];
-    const cb = b.columns[ci];
+  for (let si = 0; si < SLOTS_PER_LANE; si++) {
+    const sa = a.slots[si];
+    const sb = b.slots[si];
     if (
-      ca.label !== cb.label ||
-      ca.volume !== cb.volume ||
-      ca.filter !== cb.filter ||
-      ca.color_fx !== cb.color_fx ||
-      ca.muted !== cb.muted ||
-      ca.cue !== cb.cue ||
-      ca.active_slot !== cb.active_slot ||
-      ca.queued_slot !== cb.queued_slot
+      sa.state !== sb.state ||
+      sa.loop_id !== sb.loop_id ||
+      sa.track_id !== sb.track_id ||
+      sa.track_title !== sb.track_title ||
+      sa.label !== sb.label ||
+      sa.stem_type !== sb.stem_type ||
+      sa.bpm !== sb.bpm ||
+      sa.warp_mode !== sb.warp_mode ||
+      sa.camelot_key !== sb.camelot_key ||
+      sa.semitone_override !== sb.semitone_override ||
+      sa.auto_semitones !== sb.auto_semitones ||
+      sa.applied_semitones !== sb.applied_semitones ||
+      sa.key_distance_warning !== sb.key_distance_warning ||
+      sa.key_sync !== sb.key_sync ||
+      sa.play_mode !== sb.play_mode ||
+      sa.quantize_oneshot !== sb.quantize_oneshot ||
+      sa.warp_enabled !== sb.warp_enabled ||
+      sa.color !== sb.color ||
+      sa.bar_count !== sb.bar_count ||
+      sa.beat_count !== sb.beat_count ||
+      sa.pickup_ms !== sb.pickup_ms ||
+      (sa.active_stems?.join(",") ?? "") !== (sb.active_stems?.join(",") ?? "")
     ) {
       return false;
     }
-    for (let si = 0; si < 8; si++) {
-      const sa = ca.slots[si];
-      const sb = cb.slots[si];
+    if (sa.waveform_peaks !== sb.waveform_peaks) {
       if (
-        sa.state !== sb.state ||
-        sa.loop_id !== sb.loop_id ||
-        sa.track_id !== sb.track_id ||
-        sa.track_title !== sb.track_title ||
-        sa.label !== sb.label ||
-        sa.stem_type !== sb.stem_type ||
-        sa.bpm !== sb.bpm ||
-        sa.warp_mode !== sb.warp_mode ||
-        sa.camelot_key !== sb.camelot_key ||
-        sa.semitone_override !== sb.semitone_override ||
-        sa.auto_semitones !== sb.auto_semitones ||
-        sa.applied_semitones !== sb.applied_semitones ||
-        sa.key_distance_warning !== sb.key_distance_warning ||
-        sa.key_sync !== sb.key_sync ||
-        sa.play_mode !== sb.play_mode ||
-        sa.quantize_oneshot !== sb.quantize_oneshot ||
-        sa.warp_enabled !== sb.warp_enabled ||
-        sa.color !== sb.color ||
-        sa.bar_count !== sb.bar_count ||
-        sa.beat_count !== sb.beat_count ||
-        sa.pickup_ms !== sb.pickup_ms ||
-        (sa.active_stems?.join(",") ?? "") !== (sb.active_stems?.join(",") ?? "")
+        (sa.waveform_peaks?.length ?? 0) !== (sb.waveform_peaks?.length ?? 0) ||
+        Boolean(
+          sa.waveform_peaks &&
+            sb.waveform_peaks &&
+            sa.waveform_peaks.some((v, idx) => v !== sb.waveform_peaks![idx])
+        )
       ) {
         return false;
-      }
-      // Fast reference check: omitted waveforms share the exact `prevSlot.waveform_peaks` array ref!
-      if (sa.waveform_peaks !== sb.waveform_peaks) {
-        if (
-          (sa.waveform_peaks?.length ?? 0) !== (sb.waveform_peaks?.length ?? 0) ||
-          Boolean(
-            sa.waveform_peaks &&
-              sb.waveform_peaks &&
-              sa.waveform_peaks.some((v, idx) => v !== sb.waveform_peaks![idx])
-          )
-        ) {
-          return false;
-        }
       }
     }
   }
   return true;
 }
 
-/** Keep identical object references for unchanged decks & FX units so React.memo skips untouched components! */
+/** Keep identical object references for unchanged lanes & FX units so React.memo skips untouched components! */
 function mergeTelemetryStable(prev: EngineTelemetry, next: EngineTelemetry): EngineTelemetry {
-  let decksChanged = false;
-  const decks = next.decks.map((d, i) => {
-    const prevDeck = prev.decks[i];
-    const hydrated = carryForwardDeckWaveforms(prevDeck, d);
-    if (prevDeck && deckStructurallyEqual(prevDeck, hydrated)) {
-      return prevDeck;
+  let lanesChanged = false;
+  const lanes = next.lanes.map((lane, i) => {
+    const prevLane = prev.lanes[i];
+    const hydrated = carryForwardLaneWaveforms(prevLane, lane);
+    if (prevLane && laneStructurallyEqual(prevLane, hydrated)) {
+      return prevLane;
     }
-    decksChanged = true;
+    lanesChanged = true;
     return hydrated;
   });
 
@@ -330,14 +278,12 @@ function mergeTelemetryStable(prev: EngineTelemetry, next: EngineTelemetry): Eng
   );
 
   if (
-    !decksChanged &&
+    !lanesChanged &&
     !fxChanged &&
-    prev.master_deck === next.master_deck &&
     prev.master_bpm === next.master_bpm &&
     prev.master_camelot === next.master_camelot &&
     prev.quantize === next.quantize &&
     prev.playing === next.playing &&
-    prev.crossfader === next.crossfader &&
     prev.cue_mix === next.cue_mix &&
     prev.split_cue === next.split_cue &&
     prev.recording === next.recording &&
@@ -354,7 +300,7 @@ function mergeTelemetryStable(prev: EngineTelemetry, next: EngineTelemetry): Eng
 
   return {
     ...next,
-    decks: decksChanged ? decks : prev.decks,
+    lanes: lanesChanged ? lanes : prev.lanes,
     fx_units: mergedFxUnits,
   };
 }
@@ -363,7 +309,9 @@ export default function App() {
   const [view, setView] = useState<AppView>("performance");
   const [libraryMounted, setLibraryMounted] = useState(false);
   const [settingsSection, setSettingsSection] = useState<SettingsSection>("audio");
-  const [deckCount, setDeckCount] = useState<DeckCount>(readInitialDeckCount);
+  const [visibleLaneCount, setVisibleLaneCount] = useState<VisibleLaneCount>(
+    readInitialVisibleLaneCount
+  );
   const [telemetry, setTelemetry] = useState<EngineTelemetry>(createInitialTelemetry);
   const [tracks, setTracks] = useState<TrackDto[]>([]);
   const [samplePacks, setSamplePacks] = useState<SamplePackDto[]>([]);
@@ -375,10 +323,10 @@ export default function App() {
   const [prepareProgress, setPrepareProgress] = useState<PrepareProgressEvent | null>(null);
   const [prepareTargetSlot, setPrepareTargetSlot] = useState<SlotPickerTarget | null>(null);
 
-  const handleChangeDeckCount = useCallback((next: DeckCount) => {
-    setDeckCount(next);
+  const handleChangeVisibleLaneCount = useCallback((next: VisibleLaneCount) => {
+    setVisibleLaneCount(next);
     try {
-      window.localStorage.setItem(DECK_COUNT_STORAGE_KEY, String(next));
+      window.localStorage.setItem(VISIBLE_LANES_STORAGE_KEY, String(next));
     } catch {
       // Ignore storage errors
     }
@@ -509,8 +457,6 @@ export default function App() {
         }
       }),
       api.onIngestUpdate((jobs) => {
-        // Surface failed jobs as toasts: the ingest banner is hidden once nothing is processing,
-        // so an instant failure (e.g. missing Python worker) would otherwise be invisible.
         for (const j of jobs) {
           if (j.status === "error" && !reportedIngestErrors.has(j.id)) {
             reportedIngestErrors.add(j.id);
@@ -547,7 +493,6 @@ export default function App() {
           onChangeView={handleChangeView}
           onOpenHardwareSettings={handleOpenHardwareSettings}
           playing={telemetry.playing}
-          masterDeck={telemetry.master_deck}
           masterBpm={telemetry.master_bpm}
           masterCamelot={telemetry.master_camelot}
           quantize={telemetry.quantize}
@@ -559,15 +504,14 @@ export default function App() {
         />
 
         <main className="flex min-h-0 flex-1 flex-col gap-2.5 overflow-auto p-2.5">
-          {/* Keep PerformanceView mounted when switching tabs so RemixDecks switch back in < 1 frame! */}
+          {/* Keep PerformanceView mounted when switching tabs so Sample Bank switches back in < 1 frame! */}
           <div className={view === "performance" ? "flex min-h-0 flex-1 flex-col" : "hidden"}>
             <PerformanceView
-              decks={telemetry.decks}
+              lanes={telemetry.lanes}
               fxUnits={telemetry.fx_units}
-              deckCount={deckCount}
-              onChangeDeckCount={handleChangeDeckCount}
-              tracks={tracks}
-              masterDeck={telemetry.master_deck}
+              f1Units={hardware?.f1_units ?? []}
+              visibleLaneCount={visibleLaneCount}
+              onChangeVisibleLaneCount={handleChangeVisibleLaneCount}
               masterBpm={telemetry.master_bpm}
               masterCamelot={telemetry.master_camelot}
               cuePreviewLoopId={telemetry.cue_preview_loop_id}
@@ -591,7 +535,7 @@ export default function App() {
                   tracks={tracks}
                   samplePacks={samplePacks}
                   ingestJobs={ingestJobs}
-                  deckCount={deckCount}
+                  visibleLaneCount={visibleLaneCount}
                   masterCamelot={telemetry.master_camelot}
                   cuePreviewLoopId={telemetry.cue_preview_loop_id}
                   trackPreviewTrackId={telemetry.track_preview_track_id}
@@ -641,7 +585,7 @@ export default function App() {
             <SamplePacksView
               tracks={tracks}
               samplePacks={samplePacks}
-              deckCount={deckCount}
+              visibleLaneCount={visibleLaneCount}
               trackPreviewTrackId={telemetry.track_preview_track_id}
               trackPreviewPlaying={telemetry.track_preview_playing}
               onRefreshLibrary={refreshLibrary}

@@ -1,6 +1,6 @@
 //! Phase 4 Hardware Coordinator:
-//! - **2× NI Traktor Kontrol F1** (Native USB HID via `hidapi`, serial-based Deck A/C & B/D pairing,
-//!   live RGB pad feedback, queued blink, 7-segment display sync)
+//! - **2× NI Traktor Kontrol F1** (Native USB HID via `hidapi`, serial-based 4-lane focus blocks
+//!   `Lanes 1–4 / 9–12` & `Lanes 5–8 / 13–16`, live RGB pad feedback, queued blink, 7-segment display sync)
 //! - **Pioneer DDJ-FLX10 + Generic MIDI-Learn** (CoreMIDI via `midir`, bundled FLX10 preset,
 //!   interactive MIDI-Learn capture persisted to SQLite)
 
@@ -12,21 +12,21 @@ use std::time::{Duration, Instant};
 use anyhow::{anyhow, Result};
 use mashedup_audio_engine::engine::AudioEngine;
 use mashedup_audio_engine::kontrol_f1::{
-    build_f1_led_report, discover_kontrol_f1_serials, F1DeckPair, F1Event, F1InputDecoder,
+    build_f1_led_report, discover_kontrol_f1_serials, F1Event, F1InputDecoder, F1LanePair,
     KontrolF1UnitState, KONTROL_F1_PRODUCT_ID, NI_VENDOR_ID,
 };
 use mashedup_audio_engine::midi::{
     ddj_flx10_default_preset, list_midi_input_ports, MidiBinding, MidiDispatch, MidiLearnMapper,
     MidiTarget,
 };
-use mashedup_audio_engine::types::{EngineTelemetry, QuantizeMode};
+use mashedup_audio_engine::types::{EngineTelemetry, QuantizeMode, NUM_LANES};
 use midir::{Ignore, MidiInput, MidiInputConnection};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter};
 
 use crate::db::{LibraryStore, MashupSceneDto};
 
-const SETTINGS_MIDI_KEY: &str = "midi_bindings_v1";
+const SETTINGS_MIDI_KEY: &str = "midi_bindings_v2";
 const SETTINGS_F1_PAIRS_KEY: &str = "f1_serial_pairs_v1";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -54,7 +54,6 @@ impl HardwareManager {
         engine: Arc<AudioEngine>,
         scenes: Arc<Mutex<Vec<MashupSceneDto>>>,
     ) -> Self {
-        // Restore saved MIDI-Learn bindings or default to the bundled Pioneer DDJ-FLX10 preset
         let mut mapper = MidiLearnMapper::default();
         if let Some(raw) = store.get_setting(SETTINGS_MIDI_KEY) {
             if let Ok(saved) = serde_json::from_str::<Vec<MidiBinding>>(&raw) {
@@ -96,10 +95,10 @@ impl HardwareManager {
         }
     }
 
-    /// Scan USB HID for up to 2× NI Traktor Kontrol F1 units and assign Deck A/C vs B/D by serial.
+    /// Scan USB HID for up to 2× NI Traktor Kontrol F1 units and assign Lanes 1–4/9–12 vs 5–8/13–16 by serial.
     pub fn rescan_f1_units(&self) -> Vec<KontrolF1UnitState> {
         let serials = discover_kontrol_f1_serials();
-        let saved_map: std::collections::HashMap<String, F1DeckPair> = self
+        let saved_map: std::collections::HashMap<String, F1LanePair> = self
             .store
             .get_setting(SETTINGS_F1_PAIRS_KEY)
             .and_then(|s| serde_json::from_str(&s).ok())
@@ -107,18 +106,18 @@ impl HardwareManager {
 
         let existing_units = self.f1_units.lock().unwrap().clone();
         let mut units = Vec::new();
-        let mut ac_taken = false;
+        let mut primary_taken = false;
         for (i, serial) in serials.into_iter().take(2).enumerate() {
             let pair = if let Some(&saved) = saved_map.get(&serial) {
-                if saved == F1DeckPair::AC {
-                    ac_taken = true;
+                if saved == F1LanePair::L1_4 {
+                    primary_taken = true;
                 }
                 saved
-            } else if !ac_taken && i == 0 {
-                ac_taken = true;
-                F1DeckPair::AC
+            } else if !primary_taken && i == 0 {
+                primary_taken = true;
+                F1LanePair::L1_4
             } else {
-                F1DeckPair::BD
+                F1LanePair::L5_8
             };
             let mut unit = KontrolF1UnitState::new(serial.clone(), pair);
             if let Some(prev) = existing_units.iter().find(|u| u.serial == serial) {
@@ -132,16 +131,16 @@ impl HardwareManager {
         units
     }
 
-    /// Swap Deck A/C <-> B/D assignment between the two Kontrol F1 units and persist by USB serial.
-    pub fn swap_f1_deck_pairs(&self) -> Vec<KontrolF1UnitState> {
+    /// Swap Lanes 1–4/9–12 <-> Lanes 5–8/13–16 assignment between the two Kontrol F1 units and persist by USB serial.
+    pub fn swap_f1_lane_pairs(&self) -> Vec<KontrolF1UnitState> {
         let mut units = self.f1_units.lock().unwrap();
         for u in units.iter_mut() {
             u.pair = match u.pair {
-                F1DeckPair::AC => F1DeckPair::BD,
-                F1DeckPair::BD => F1DeckPair::AC,
+                F1LanePair::L1_4 => F1LanePair::L5_8,
+                F1LanePair::L5_8 => F1LanePair::L1_4,
             };
         }
-        let map: std::collections::HashMap<String, F1DeckPair> = units
+        let map: std::collections::HashMap<String, F1LanePair> = units
             .iter()
             .map(|u| (u.serial.clone(), u.pair))
             .collect();
@@ -175,11 +174,10 @@ impl HardwareManager {
 
                 loop {
                     tick = tick.wrapping_add(1);
-                    // ~2 Hz queued pad blink (250 Hz loop -> toggle every 62 ticks = ~248 ms)
                     let blink_on = (tick / 62) % 2 == 0;
                     let force_led_keepalive = tick % 250 == 0;
 
-                    let serials: Vec<(String, F1DeckPair)> = {
+                    let serials: Vec<(String, F1LanePair)> = {
                         units_ref
                             .lock()
                             .unwrap()
@@ -197,7 +195,6 @@ impl HardwareManager {
                         continue;
                     }
 
-                    // Drop devices/caches that are no longer in the active serial list
                     open_devices.retain(|s, _| serials.iter().any(|(cur, _)| cur == s));
                     decoders.retain(|s, _| serials.iter().any(|(cur, _)| cur == s));
                     last_led_reports.retain(|s, _| serials.iter().any(|(cur, _)| cur == s));
@@ -209,8 +206,6 @@ impl HardwareManager {
                     if let Some(api) = hid_api.as_ref() {
                         let mut any_input_dispatched = false;
 
-                        // 1. Drain ALL queued HID input reports from every connected F1 immediately
-                        // so faders, knobs, pads, and mute buttons have zero queue backlog!
                         for (serial, _) in &serials {
                             if !open_devices.contains_key(serial) {
                                 if let Ok(dev) =
@@ -257,17 +252,15 @@ impl HardwareManager {
                             }
 
                             if !batch_events.is_empty() {
-                                // Coalesce rapid analog knob/fader updates within this drained batch
-                                // to the latest value per (deck, stem) while preserving all button events!
-                                let mut latest_vol: [[Option<f32>; 4]; 4] = [[None; 4]; 4];
-                                let mut latest_flt: [[Option<f32>; 4]; 4] = [[None; 4]; 4];
+                                let mut latest_vol: [Option<f32>; NUM_LANES] = [None; NUM_LANES];
+                                let mut latest_flt: [Option<f32>; NUM_LANES] = [None; NUM_LANES];
                                 for ev in batch_events {
                                     match ev {
-                                        F1Event::ColumnVolume { deck, stem, value } => {
-                                            latest_vol[deck.index()][stem.index()] = Some(value);
+                                        F1Event::LaneVolume { lane, value } if lane < NUM_LANES => {
+                                            latest_vol[lane] = Some(value);
                                         }
-                                        F1Event::ColumnFilter { deck, stem, value } => {
-                                            latest_flt[deck.index()][stem.index()] = Some(value);
+                                        F1Event::LaneFilter { lane, value } if lane < NUM_LANES => {
+                                            latest_flt[lane] = Some(value);
                                         }
                                         other => {
                                             dispatch_f1_event(&engine, &scenes, &app, other);
@@ -275,34 +268,26 @@ impl HardwareManager {
                                         }
                                     }
                                 }
-                                for (di, deck) in
-                                    mashedup_audio_engine::types::DeckId::ALL.into_iter().enumerate()
-                                {
-                                    for (si, stem) in
-                                        mashedup_audio_engine::types::StemType::ALL
-                                            .into_iter()
-                                            .enumerate()
-                                    {
-                                        if let Some(v) = latest_vol[di][si] {
-                                            engine.set_column_volume(deck, stem, v);
-                                            any_input_dispatched = true;
-                                        }
-                                        if let Some(f) = latest_flt[di][si] {
-                                            engine.set_column_filter(deck, stem, f);
-                                            any_input_dispatched = true;
-                                        }
+                                for lane in 0..NUM_LANES {
+                                    if let Some(v) = latest_vol[lane] {
+                                        engine.set_lane_volume(lane, v);
+                                        any_input_dispatched = true;
+                                    }
+                                    if let Some(f) = latest_flt[lane] {
+                                        engine.set_lane_filter(lane, f);
+                                        any_input_dispatched = true;
                                     }
                                 }
                             }
                         }
 
-                        // 2. Push lightweight telemetry (without 128-slot waveforms) to UI at <=30 Hz
-                        //    during rapid fader/knob sweeps (audio engine already received commands at 250 Hz!),
-                        //    and update F1 LEDs whenever visual state changed!
-                        let should_check_leds = any_input_dispatched || tick % 6 == 0 || force_led_keepalive;
+                        let should_check_leds =
+                            any_input_dispatched || tick % 6 == 0 || force_led_keepalive;
                         if should_check_leds {
                             let telemetry: EngineTelemetry = engine.telemetry_light();
-                            if any_input_dispatched && last_ui_emit.elapsed() >= Duration::from_millis(32) {
+                            if any_input_dispatched
+                                && last_ui_emit.elapsed() >= Duration::from_millis(32)
+                            {
                                 last_ui_emit = Instant::now();
                                 let _ = app.emit("mashedup://telemetry", &telemetry);
                             }
@@ -319,12 +304,12 @@ impl HardwareManager {
                                         .cloned()
                                 };
                                 if let Some(unit) = unit_snap {
-                                    let deck_snap = &telemetry.decks[unit.active_deck().index()];
                                     let quant_on = telemetry.quantize != QuantizeMode::Off;
                                     let report = build_f1_led_report(
                                         &unit,
-                                        deck_snap,
+                                        &telemetry.lanes,
                                         &telemetry.fx_units,
+                                        telemetry.playing,
                                         quant_on,
                                         blink_on,
                                     );
@@ -346,7 +331,7 @@ impl HardwareManager {
                         }
                     }
 
-                    thread::sleep(Duration::from_millis(4)); // 250 Hz low-latency HID loop
+                    thread::sleep(Duration::from_millis(4));
                 }
             })
             .ok();
@@ -414,7 +399,6 @@ impl HardwareManager {
         mapper.bindings.clone()
     }
 
-    /// Inject raw MIDI bytes (useful for testing MIDI-Learn & FLX10 mappings directly from UI/tests).
     pub fn inject_midi_bytes(&self, bytes: &[u8], app: &AppHandle) -> String {
         let dispatch = self.midi_mapper.lock().unwrap().handle_bytes(bytes);
         let label = format!("{:?}", dispatch);
@@ -438,47 +422,38 @@ fn dispatch_f1_event(
 ) {
     match ev {
         F1Event::PadPressed {
-            deck,
-            stem,
+            lane,
             slot,
             immediate,
-        } => engine.toggle_slot(deck, stem, slot, immediate),
-        F1Event::ColumnMuteToggle { deck, stem } => {
-            engine.toggle_column_mute(deck, stem);
+        } => engine.toggle_slot(lane, slot, immediate),
+        F1Event::LaneMuteToggle { lane } => {
+            engine.toggle_lane_mute(lane);
         }
-        F1Event::ColumnCycleColorFx { deck, stem } => {
-            let next = engine.telemetry_light().decks[deck.index()].columns[stem.index()]
-                .color_fx
-                .next();
-            engine.set_column_color_fx(deck, stem, next);
+        F1Event::LaneCycleColorFx { lane } => {
+            if let Some(l) = engine.telemetry_light().lanes.get(lane) {
+                engine.set_lane_color_fx(lane, l.color_fx.next());
+            }
         }
-        F1Event::ColumnVolume { deck, stem, value } => {
-            engine.set_column_volume(deck, stem, value)
-        }
-        F1Event::ColumnFilter { deck, stem, value } => {
-            engine.set_column_filter(deck, stem, value)
-        }
+        F1Event::LaneVolume { lane, value } => engine.set_lane_volume(lane, value),
+        F1Event::LaneFilter { lane, value } => engine.set_lane_filter(lane, value),
         F1Event::QuantToggle => {
             let next = engine.telemetry_light().quantize.next();
             engine.set_quantize(next);
         }
-        F1Event::SyncToggle { deck } => {
-            let cur = engine.telemetry_light().decks[deck.index()].sync;
-            engine.set_deck_sync(deck, !cur);
+        F1Event::TogglePlay => {
+            let playing = engine.telemetry_light().playing;
+            engine.set_playing(!playing);
         }
-        F1Event::SetMasterDeck { deck } => {
-            engine.set_master_deck(deck);
+        F1Event::StopLaneGroup { lane_offset } => {
+            engine.stop_lane_group(lane_offset);
         }
-        F1Event::CycleColorFx { deck, columns } => {
+        F1Event::CycleGroupColorFx { lane_offset } => {
             let tel = engine.telemetry_light();
-            if columns {
-                let next = tel.decks[deck.index()].columns[0].color_fx.next();
-                for stem in mashedup_audio_engine::types::StemType::ALL {
-                    engine.set_column_color_fx(deck, stem, next);
+            if let Some(first) = tel.lanes.get(lane_offset) {
+                let next = first.color_fx.next();
+                for offset in 0..4 {
+                    engine.set_lane_color_fx(lane_offset + offset, next);
                 }
-            } else {
-                let next = tel.decks[deck.index()].color_fx.next();
-                engine.set_deck_color_fx(deck, next);
             }
         }
         F1Event::CycleFxBeatDiv { unit } => {
@@ -496,17 +471,16 @@ fn dispatch_f1_event(
         F1Event::CaptureScene => {
             let active = engine.capture_active_scene();
             let mut guard = scenes.lock().unwrap();
-            // Capture into the first empty scene slot or Scene 1
             let target_idx = guard
                 .iter()
-                .position(|s| s.active_slots.iter().flatten().all(|x| x.is_none()))
+                .position(|s| s.active_slots.iter().all(|x| x.is_none()))
                 .unwrap_or(0);
             if let Some(sc) = guard.get_mut(target_idx) {
                 sc.active_slots = active;
             }
             let _ = app.emit("mashedup://scenes-updated", guard.clone());
         }
-        F1Event::DeckToggled { .. } | F1Event::BankChanged { .. } => {
+        F1Event::BlockToggled { .. } | F1Event::BankChanged { .. } => {
             let _ = app.emit("mashedup://hardware-updated", true);
         }
     }
@@ -528,62 +502,28 @@ fn handle_midi_dispatch(
             let _ = app.emit("mashedup://midi-learned", binding);
         }
         MidiDispatch::Control { target, value } => match target {
-            MidiTarget::DeckVolume { deck } => engine.set_deck_volume(deck, value),
-            MidiTarget::DeckTrim { deck } => engine.set_deck_trim(deck, value),
-            MidiTarget::DeckEqLow { deck } => {
-                let d = &engine.telemetry_light().decks[deck.index()];
-                engine.set_deck_eq(deck, value, d.eq_mid, d.eq_high);
-            }
-            MidiTarget::DeckEqMid { deck } => {
-                let d = &engine.telemetry_light().decks[deck.index()];
-                engine.set_deck_eq(deck, d.eq_low, value, d.eq_high);
-            }
-            MidiTarget::DeckEqHigh { deck } => {
-                let d = &engine.telemetry_light().decks[deck.index()];
-                engine.set_deck_eq(deck, d.eq_low, d.eq_mid, value);
-            }
-            MidiTarget::DeckFilter { deck } => {
-                engine.set_deck_filter(deck, value * 2.0 - 1.0);
-            }
-            MidiTarget::DeckColorFxNext { deck } => {
+            MidiTarget::LaneVolume { lane } => engine.set_lane_volume(lane, value),
+            MidiTarget::LaneFilter { lane } => engine.set_lane_filter(lane, value * 2.0 - 1.0),
+            MidiTarget::LaneColorFxNext { lane } => {
                 if value > 0.0 {
-                    let next = engine.telemetry_light().decks[deck.index()].color_fx.next();
-                    engine.set_deck_color_fx(deck, next);
+                    if let Some(l) = engine.telemetry_light().lanes.get(lane) {
+                        engine.set_lane_color_fx(lane, l.color_fx.next());
+                    }
                 }
             }
-            MidiTarget::DeckCue { deck } => {
+            MidiTarget::LaneMute { lane } => {
                 if value > 0.0 {
-                    engine.toggle_deck_cue(deck);
+                    engine.toggle_lane_mute(lane);
                 }
             }
-            MidiTarget::DeckMaster { deck } => {
+            MidiTarget::LaneCue { lane } => {
                 if value > 0.0 {
-                    engine.set_master_deck(deck);
+                    engine.toggle_lane_cue(lane);
                 }
             }
-            MidiTarget::DeckTempo { deck } => {
-                // Map 0..1 -> 85..165 BPM
-                engine.set_deck_bpm(deck, 85.0 + (value as f64) * 80.0);
-            }
-            MidiTarget::DeckSync { deck } => {
+            MidiTarget::LaneStop { lane } => {
                 if value > 0.0 {
-                    let cur = engine.telemetry_light().decks[deck.index()].sync;
-                    engine.set_deck_sync(deck, !cur);
-                }
-            }
-            MidiTarget::DeckKeySync { deck } => {
-                if value > 0.0 {
-                    let cur = engine.telemetry_light().decks[deck.index()].key_sync;
-                    engine.set_deck_key_sync(deck, !cur);
-                }
-            }
-            MidiTarget::ColumnVolume { deck, stem } => engine.set_column_volume(deck, stem, value),
-            MidiTarget::ColumnFilter { deck, stem } => {
-                engine.set_column_filter(deck, stem, value * 2.0 - 1.0)
-            }
-            MidiTarget::ColumnMute { deck, stem } => {
-                if value > 0.0 {
-                    engine.toggle_column_mute(deck, stem);
+                    engine.stop_lane(lane);
                 }
             }
             MidiTarget::FxUnitToggle { unit } => {
@@ -593,12 +533,8 @@ fn handle_midi_dispatch(
                     }
                 }
             }
-            MidiTarget::FxUnitWet { unit } => {
-                engine.set_fx_unit_wet(unit, value);
-            }
-            MidiTarget::FxUnitParam { unit } => {
-                engine.set_fx_unit_param(unit, value);
-            }
+            MidiTarget::FxUnitWet { unit } => engine.set_fx_unit_wet(unit, value),
+            MidiTarget::FxUnitParam { unit } => engine.set_fx_unit_param(unit, value),
             MidiTarget::FxUnitKindNext { unit } => {
                 if value > 0.0 {
                     if let Some(u) = engine.telemetry_light().fx_units.get(unit) {
@@ -614,14 +550,23 @@ fn handle_midi_dispatch(
                 }
             }
             MidiTarget::MasterTempo => {
-                // Map 0..1 -> 85..165 BPM
                 engine.set_master_bpm(85.0 + (value as f64) * 80.0);
             }
-            MidiTarget::Crossfader => engine.set_crossfader(value * 2.0 - 1.0),
             MidiTarget::CueMix => {
                 let mut r = engine.routing_config();
                 r.cue_mix = value;
                 let _ = engine.set_routing(r);
+            }
+            MidiTarget::PlayPause => {
+                if value > 0.0 {
+                    let p = engine.telemetry_light().playing;
+                    engine.set_playing(!p);
+                }
+            }
+            MidiTarget::StopAll => {
+                if value > 0.0 {
+                    engine.stop_all();
+                }
             }
             MidiTarget::TriggerScene { scene_index } => {
                 if value > 0.0 {

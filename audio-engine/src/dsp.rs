@@ -1176,8 +1176,8 @@ pub struct BeatFxUnit {
     pub wet: f32,
     pub param: f32,
     pub beat_div: BeatDivision,
-    pub deck_mask: u8,
-    pub stem_mask: u8,
+    pub lane_mask: u16,
+    pub master: bool,
 
     enable_smooth: GainSmoother,
     wet_smooth: GainSmoother,
@@ -1226,8 +1226,8 @@ impl BeatFxUnit {
             wet: def.wet,
             param: def.param,
             beat_div: def.beat_div,
-            deck_mask: def.deck_mask,
-            stem_mask: def.stem_mask,
+            lane_mask: def.lane_mask,
+            master: def.master,
             enable_smooth: GainSmoother::new(0.0, sr, 6.0),
             wet_smooth: GainSmoother::new(def.wet, sr, 8.0),
             param_smooth: GainSmoother::new(def.param, sr, 8.0),
@@ -1258,16 +1258,16 @@ impl BeatFxUnit {
         let wet = self.wet;
         let param = self.param;
         let beat_div = self.beat_div;
-        let deck_mask = self.deck_mask;
-        let stem_mask = self.stem_mask;
+        let lane_mask = self.lane_mask;
+        let master = self.master;
         *self = Self::new(sample_rate, 0);
         self.enabled = enabled;
         self.kind = kind;
         self.wet = wet;
         self.param = param;
         self.beat_div = beat_div;
-        self.deck_mask = deck_mask;
-        self.stem_mask = stem_mask;
+        self.lane_mask = lane_mask;
+        self.master = master;
         self.enable_smooth.set_immediate(if enabled { 1.0 } else { 0.0 });
         self.wet_smooth.set_immediate(wet);
         self.param_smooth.set_immediate(param);
@@ -1310,10 +1310,9 @@ impl BeatFxUnit {
         self.beat_div = div;
     }
 
-    pub fn set_routing(&mut self, deck_mask: u8, stem_mask: u8) {
-        self.deck_mask = deck_mask & 0b1_1111;
-        let sm = stem_mask & 0b1111;
-        self.stem_mask = if sm == 0 { 0b1111 } else { sm };
+    pub fn set_routing(&mut self, lane_mask: u16, master: bool) {
+        self.lane_mask = lane_mask;
+        self.master = master;
     }
 
     #[inline]

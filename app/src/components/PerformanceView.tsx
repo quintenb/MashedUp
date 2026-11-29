@@ -3,41 +3,38 @@ import { api } from "@/api";
 import { cn } from "@/lib/utils";
 import {
   CAMELOT_COLORS,
+  NUM_LANES,
+  SLOTS_PER_LANE,
   STEM_META,
   canonicalizeActiveStems,
   resolveSampleAccentColor,
-  type DeckCount,
-  type DeckId,
-  type DeckLayoutVariant,
-  type DeckSnapshot,
   type FxUnitSnapshot,
+  type KontrolF1UnitState,
+  type LaneLayoutVariant,
+  type LaneSnapshot,
   type LoopDto,
   type MashupSceneDto,
   type MashupSetDto,
   type SlotPickerTarget,
   type SlotSnapshot,
   type StemType,
-  type TrackDto,
+  type VisibleLaneCount,
 } from "@/types";
 import { FxRackBar } from "./FxRackBar";
-import { RemixDeck } from "./RemixDeck";
+import { SampleBank } from "./SampleBank";
 import { SamplePickerModal } from "./SamplePickerModal";
 import { ScenesBar } from "./ScenesBar";
 
-const VALID_DECK_IDS = new Set<string>(["A", "B", "C", "D"]);
 const SLOT_DRAG_THRESHOLD_PX = 6;
 
 interface SlotDragSource {
-  deck: DeckId;
-  col: number;
+  lane: number;
   slot: number;
   snapshot: SlotSnapshot;
-  fallbackStem: StemType;
 }
 
 interface SlotDragTarget {
-  deck: DeckId;
-  col: number;
+  lane: number;
   slot: number;
   isSwap: boolean;
 }
@@ -55,42 +52,37 @@ function stripTrailingBarTag(label: string): string {
 function slotDragTargetEqual(a: SlotDragTarget | null, b: SlotDragTarget | null): boolean {
   if (a === b) return true;
   if (!a || !b) return false;
-  return a.deck === b.deck && a.col === b.col && a.slot === b.slot && a.isSwap === b.isSwap;
+  return a.lane === b.lane && a.slot === b.slot && a.isSwap === b.isSwap;
 }
 
 function hitTestSlotDragTarget(
   clientX: number,
   clientY: number,
   source: SlotDragSource,
-  decks: DeckSnapshot[]
+  lanes: LaneSnapshot[]
 ): SlotDragTarget | null {
   const el = document.elementFromPoint(clientX, clientY);
   if (!el) return null;
 
   const slotEl = el.closest<HTMLElement>("[data-drop-slot]");
   if (slotEl) {
-    const rawDeck = slotEl.dataset.dropDeck;
-    const rawCol = Number(slotEl.dataset.dropCol);
+    const rawLane = Number(slotEl.dataset.dropLane);
     const rawSlot = Number(slotEl.dataset.dropSlot);
     if (
-      rawDeck &&
-      VALID_DECK_IDS.has(rawDeck) &&
-      Number.isInteger(rawCol) &&
-      rawCol >= 0 &&
-      rawCol < 4 &&
+      Number.isInteger(rawLane) &&
+      rawLane >= 0 &&
+      rawLane < NUM_LANES &&
       Number.isInteger(rawSlot) &&
       rawSlot >= 0 &&
-      rawSlot < 8
+      rawSlot < SLOTS_PER_LANE
     ) {
-      const deckId = rawDeck as DeckId;
-      if (deckId === source.deck && rawCol === source.col && rawSlot === source.slot) {
+      if (rawLane === source.lane && rawSlot === source.slot) {
         return null;
       }
-      const deckSnap = decks.find((d) => d.deck_id === deckId);
-      const dstSlotSnap = deckSnap?.columns[rawCol]?.slots.find((s) => s.slot_order === rawSlot);
+      const laneSnap = lanes[rawLane];
+      const dstSlotSnap = laneSnap?.slots.find((s) => s.slot_order === rawSlot);
       return {
-        deck: deckId,
-        col: rawCol,
+        lane: rawLane,
         slot: rawSlot,
         isSwap: Boolean(dstSlotSnap && dstSlotSnap.state !== "empty"),
       };
@@ -98,29 +90,17 @@ function hitTestSlotDragTarget(
   }
 
   // Fallback: hovering anywhere inside another lane targets its first empty slot.
-  const colEl = el.closest<HTMLElement>("[data-drop-col]");
-  if (colEl) {
-    const rawDeck = colEl.dataset.dropDeck;
-    const rawCol = Number(colEl.dataset.dropCol);
-    if (
-      rawDeck &&
-      VALID_DECK_IDS.has(rawDeck) &&
-      Number.isInteger(rawCol) &&
-      rawCol >= 0 &&
-      rawCol < 4
-    ) {
-      const deckId = rawDeck as DeckId;
-      if (deckId !== source.deck || rawCol !== source.col) {
-        const deckSnap = decks.find((d) => d.deck_id === deckId);
-        const firstEmpty = deckSnap?.columns[rawCol]?.slots.find((s) => s.state === "empty");
-        if (firstEmpty) {
-          return {
-            deck: deckId,
-            col: rawCol,
-            slot: firstEmpty.slot_order,
-            isSwap: false,
-          };
-        }
+  const laneEl = el.closest<HTMLElement>("[data-drop-lane]");
+  if (laneEl) {
+    const rawLane = Number(laneEl.dataset.dropLane);
+    if (Number.isInteger(rawLane) && rawLane >= 0 && rawLane < NUM_LANES && rawLane !== source.lane) {
+      const firstEmpty = lanes[rawLane]?.slots.find((s) => s.state === "empty");
+      if (firstEmpty) {
+        return {
+          lane: rawLane,
+          slot: firstEmpty.slot_order,
+          isSwap: false,
+        };
       }
     }
   }
@@ -137,7 +117,7 @@ function positionGhostElement(el: HTMLDivElement | null, clientX: number, client
   el.style.transform = `translate3d(${x}px, ${y}px, 0)`;
 }
 
-const FOUR_DECK_COMPACT_STORAGE_KEY = "mashedup.fourDeckCompact";
+const SIXTEEN_STRIP_STORAGE_KEY = "mashedup.sixteenLaneStrip";
 const FX_RACK_OPEN_STORAGE_KEY = "mashedup.fxRackOpen";
 
 function readInitialFxRackOpen(): boolean {
@@ -151,24 +131,23 @@ function readInitialFxRackOpen(): boolean {
   return true;
 }
 
-function readInitialFourDeckCompact(): boolean {
+function readInitialSixteenStrip(): boolean {
   try {
-    const raw = window.localStorage.getItem(FOUR_DECK_COMPACT_STORAGE_KEY);
-    if (raw === "false") return false;
+    const raw = window.localStorage.getItem(SIXTEEN_STRIP_STORAGE_KEY);
     if (raw === "true") return true;
+    if (raw === "false") return false;
   } catch {
     // Ignore storage errors
   }
-  return true;
+  return false; // Default to 2×8 grid when expanded to 16 lanes
 }
 
 interface PerformanceViewProps {
-  decks: DeckSnapshot[];
+  lanes: LaneSnapshot[];
   fxUnits: FxUnitSnapshot[];
-  deckCount: DeckCount;
-  onChangeDeckCount: (count: DeckCount) => void;
-  tracks: TrackDto[];
-  masterDeck: DeckId;
+  f1Units: KontrolF1UnitState[];
+  visibleLaneCount: VisibleLaneCount;
+  onChangeVisibleLaneCount: (count: VisibleLaneCount) => void;
   masterBpm: number;
   masterCamelot: string;
   cuePreviewLoopId: string | null;
@@ -183,12 +162,11 @@ interface PerformanceViewProps {
 
 export const PerformanceView: React.FC<PerformanceViewProps> = React.memo(
   ({
-    decks,
+    lanes,
     fxUnits,
-    deckCount,
-    onChangeDeckCount,
-    tracks,
-    masterDeck,
+    f1Units,
+    visibleLaneCount,
+    onChangeVisibleLaneCount,
     masterBpm,
     masterCamelot,
     cuePreviewLoopId,
@@ -200,13 +178,13 @@ export const PerformanceView: React.FC<PerformanceViewProps> = React.memo(
     onPrepareSongForSlot,
     onNotify,
   }) => {
-    const [compact, setCompact] = useState<boolean>(readInitialFourDeckCompact);
+    const [stripMode, setStripMode] = useState<boolean>(readInitialSixteenStrip);
     const [fxRackOpen, setFxRackOpen] = useState<boolean>(readInitialFxRackOpen);
     const [pickerTarget, setPickerTarget] = useState<SlotPickerTarget | null>(null);
     const [activeDrag, setActiveDrag] = useState<ActiveSlotDrag | null>(null);
 
-    const decksRef = useRef(decks);
-    decksRef.current = decks;
+    const lanesRef = useRef(lanes);
+    lanesRef.current = lanes;
     const onNotifyRef = useRef(onNotify);
     onNotifyRef.current = onNotify;
     const pendingDragRef = useRef<{
@@ -250,22 +228,14 @@ export const PerformanceView: React.FC<PerformanceViewProps> = React.memo(
     }, [stopSlotDrag]);
 
     const handleSlotPointerDown = useCallback(
-      (
-        deck: DeckId,
-        col: number,
-        slot: SlotSnapshot,
-        fallbackStem: StemType,
-        e: React.PointerEvent
-      ) => {
+      (lane: number, slot: SlotSnapshot, e: React.PointerEvent) => {
         if (e.button !== 0 || slot.state === "empty") return;
 
         stopSlotDrag(false);
         const source: SlotDragSource = {
-          deck,
-          col,
+          lane,
           slot: slot.slot_order,
           snapshot: slot,
-          fallbackStem,
         };
         pendingDragRef.current = {
           source,
@@ -290,7 +260,7 @@ export const PerformanceView: React.FC<PerformanceViewProps> = React.memo(
               ev.clientX,
               ev.clientY,
               pending.source,
-              decksRef.current
+              lanesRef.current
             );
             const nextDrag: ActiveSlotDrag = {
               source: pending.source,
@@ -321,7 +291,7 @@ export const PerformanceView: React.FC<PerformanceViewProps> = React.memo(
             ev.clientX,
             ev.clientY,
             pending.source,
-            decksRef.current
+            lanesRef.current
           );
           if (!slotDragTargetEqual(activeDragRef.current.target, nextTarget)) {
             const updated: ActiveSlotDrag = {
@@ -344,7 +314,7 @@ export const PerformanceView: React.FC<PerformanceViewProps> = React.memo(
           }
 
           const finalTarget =
-            hitTestSlotDragTarget(ev.clientX, ev.clientY, active.source, decksRef.current) ??
+            hitTestSlotDragTarget(ev.clientX, ev.clientY, active.source, lanesRef.current) ??
             active.target;
           const src = active.source;
           stopSlotDrag(true);
@@ -354,20 +324,10 @@ export const PerformanceView: React.FC<PerformanceViewProps> = React.memo(
           const sampleLabel = src.snapshot.label
             ? stripTrailingBarTag(src.snapshot.label)
             : "Sample";
-          const locLabel =
-            finalTarget.deck === src.deck
-              ? `Lane ${finalTarget.col + 1} · #${finalTarget.slot + 1}`
-              : `Deck ${finalTarget.deck} · Lane ${finalTarget.col + 1} · #${finalTarget.slot + 1}`;
+          const locLabel = `Lane ${finalTarget.lane + 1} · #${finalTarget.slot + 1}`;
 
           api
-            .moveOrSwapSlot(
-              src.deck,
-              src.col,
-              src.slot,
-              finalTarget.deck,
-              finalTarget.col,
-              finalTarget.slot
-            )
+            .moveOrSwapSlot(src.lane, src.slot, finalTarget.lane, finalTarget.slot)
             .then((swapped) => {
               onNotifyRef.current(
                 swapped
@@ -407,36 +367,29 @@ export const PerformanceView: React.FC<PerformanceViewProps> = React.memo(
       [stopSlotDrag]
     );
 
-    const dragSourceByDeck = useMemo(() => {
+    const dragSourceSlot = useMemo(() => {
       if (!activeDrag) return null;
-      return {
-        deck: activeDrag.source.deck,
-        value: { col: activeDrag.source.col, slot: activeDrag.source.slot },
-      };
-    }, [activeDrag?.source.deck, activeDrag?.source.col, activeDrag?.source.slot]);
+      return { lane: activeDrag.source.lane, slot: activeDrag.source.slot };
+    }, [activeDrag?.source.lane, activeDrag?.source.slot]);
 
-    const dragTargetByDeck = useMemo(() => {
+    const dragTargetSlot = useMemo(() => {
       if (!activeDrag?.target) return null;
       return {
-        deck: activeDrag.target.deck,
-        value: {
-          col: activeDrag.target.col,
-          slot: activeDrag.target.slot,
-          isSwap: activeDrag.target.isSwap,
-        },
+        lane: activeDrag.target.lane,
+        slot: activeDrag.target.slot,
+        isSwap: activeDrag.target.isSwap,
       };
     }, [
-      activeDrag?.target?.deck,
-      activeDrag?.target?.col,
+      activeDrag?.target?.lane,
       activeDrag?.target?.slot,
       activeDrag?.target?.isSwap,
     ]);
 
-    const toggleCompact = useCallback(() => {
-      setCompact((prev) => {
+    const toggleStripMode = useCallback(() => {
+      setStripMode((prev) => {
         const next = !prev;
         try {
-          window.localStorage.setItem(FOUR_DECK_COMPACT_STORAGE_KEY, String(next));
+          window.localStorage.setItem(SIXTEEN_STRIP_STORAGE_KEY, String(next));
         } catch {
           // Ignore storage errors
         }
@@ -459,9 +412,9 @@ export const PerformanceView: React.FC<PerformanceViewProps> = React.memo(
     const handlePickSample = useCallback(
       async (target: SlotPickerTarget, sample: LoopDto) => {
         try {
-          await api.loadSampleToSlot(target.deck, target.col, target.slot, sample.id);
+          await api.loadSampleToSlot(target.lane, target.slot, sample.id);
           onNotify(
-            `Loaded “${sample.label}” into Deck ${target.deck} · Col ${target.col + 1} · Slot ${target.slot + 1}`
+            `Loaded “${sample.label}” into Lane ${target.lane + 1} · Slot ${target.slot + 1}`
           );
         } catch (err) {
           onNotify(`Failed to load sample: ${String(err)}`);
@@ -476,29 +429,19 @@ export const PerformanceView: React.FC<PerformanceViewProps> = React.memo(
       [fxUnits]
     );
 
-    const layout: DeckLayoutVariant =
-      deckCount === 2 ? "two-deck" : compact ? "four-compact" : "four-grid";
-
-    const visibleDecks = useMemo(
-      () => (deckCount === 2 ? decks.slice(0, 2) : decks),
-      [decks, deckCount]
-    );
+    const layout: LaneLayoutVariant =
+      visibleLaneCount === 8 ? "eight-lanes" : stripMode ? "sixteen-row" : "sixteen-grid";
 
     const hiddenActiveCount = useMemo(() => {
-      if (deckCount !== 2) return 0;
-      return decks
-        .slice(2)
-        .reduce(
-          (acc, d) =>
-            acc +
-            d.columns.filter((c) => c.active_slot !== null || c.queued_slot !== null).length,
-          0
-        );
-    }, [decks, deckCount]);
+      if (visibleLaneCount !== 8) return 0;
+      return lanes
+        .slice(8)
+        .filter((l) => l.active_slot !== null || l.queued_slot !== null).length;
+    }, [lanes, visibleLaneCount]);
 
-    const pickerDeck = useMemo(
-      () => (pickerTarget ? decks.find((d) => d.deck_id === pickerTarget.deck) ?? null : null),
-      [decks, pickerTarget]
+    const pickerLane = useMemo(
+      () => (pickerTarget ? lanes[pickerTarget.lane] ?? null : null),
+      [lanes, pickerTarget]
     );
 
     return (
@@ -506,11 +449,11 @@ export const PerformanceView: React.FC<PerformanceViewProps> = React.memo(
         <ScenesBar
           scenes={scenes}
           sets={sets}
-          deckCount={deckCount}
-          onChangeDeckCount={onChangeDeckCount}
+          visibleLaneCount={visibleLaneCount}
+          onChangeVisibleLaneCount={onChangeVisibleLaneCount}
           hiddenActiveCount={hiddenActiveCount}
-          compactMode={compact}
-          onToggleCompact={toggleCompact}
+          compactMode={stripMode}
+          onToggleCompact={toggleStripMode}
           fxRackOpen={fxRackOpen}
           onToggleFxRack={toggleFxRack}
           fxActiveCount={fxActiveCount}
@@ -519,44 +462,26 @@ export const PerformanceView: React.FC<PerformanceViewProps> = React.memo(
           onNotify={onNotify}
         />
 
-        {fxRackOpen && <FxRackBar fxUnits={fxUnits} deckCount={deckCount} />}
+        {fxRackOpen && <FxRackBar fxUnits={fxUnits} visibleLaneCount={visibleLaneCount} />}
 
-        <div
-          className={cn(
-            "grid min-h-0 flex-1 gap-2",
-            layout === "two-deck" && "grid-cols-1 md:grid-cols-2 md:grid-rows-1",
-            layout === "four-compact" &&
-              "grid-cols-1 md:grid-cols-2 xl:grid-cols-4 xl:grid-rows-1",
-            layout === "four-grid" && "grid-cols-1 lg:min-h-[480px] lg:grid-cols-2 lg:grid-rows-2"
-          )}
-        >
-          {visibleDecks.map((deck, deckIdx) => (
-            <RemixDeck
-              key={deck.deck_id}
-              deck={deck}
-              deckIdx={deckIdx}
-              tracks={tracks}
-              layout={layout}
-              masterDeck={masterDeck}
-              masterBpm={masterBpm}
-              masterCamelot={masterCamelot}
-              onOpenSamplePicker={setPickerTarget}
-              onOpenPrep={onOpenPrep}
-              onNotify={onNotify}
-              dragSourceSlot={
-                dragSourceByDeck?.deck === deck.deck_id ? dragSourceByDeck.value : null
-              }
-              dragTargetSlot={
-                dragTargetByDeck?.deck === deck.deck_id ? dragTargetByDeck.value : null
-              }
-              onSlotPointerDown={handleSlotPointerDown}
-            />
-          ))}
-        </div>
+        <SampleBank
+          lanes={lanes}
+          visibleLaneCount={visibleLaneCount}
+          layout={layout}
+          masterBpm={masterBpm}
+          masterCamelot={masterCamelot}
+          f1Units={f1Units}
+          onOpenSamplePicker={setPickerTarget}
+          onOpenPrep={onOpenPrep}
+          onNotify={onNotify}
+          dragSourceSlot={dragSourceSlot}
+          dragTargetSlot={dragTargetSlot}
+          onSlotPointerDown={handleSlotPointerDown}
+        />
 
         {activeDrag && (() => {
           const { source, target } = activeDrag;
-          const primaryStem = source.snapshot.stem_type ?? source.fallbackStem;
+          const primaryStem: StemType = source.snapshot.stem_type ?? "drums";
           const accent = resolveSampleAccentColor(primaryStem, source.snapshot.color);
           const stems = canonicalizeActiveStems(primaryStem, source.snapshot.active_stems);
           const stemTag =
@@ -573,9 +498,7 @@ export const PerformanceView: React.FC<PerformanceViewProps> = React.memo(
           const initX = Math.min(ghostPosRef.current.x + 14, Math.max(8, vw - 220));
           const initY = Math.min(ghostPosRef.current.y + 14, Math.max(8, vh - 84));
           const targetText = target
-            ? `${target.isSwap ? "Swap ↔" : "Move →"} ${
-                target.deck === source.deck ? "" : `Deck ${target.deck} · `
-              }Lane ${target.col + 1} · #${target.slot + 1}`
+            ? `${target.isSwap ? "Swap ↔" : "Move →"} Lane ${target.lane + 1} · #${target.slot + 1}`
             : "Drop on any lane or slot";
 
           return (
@@ -615,7 +538,7 @@ export const PerformanceView: React.FC<PerformanceViewProps> = React.memo(
                   </span>
                 )}
                 <span className="ml-auto text-[9px] text-muted-foreground">
-                  L{source.col + 1}·#{source.slot + 1}
+                  L{source.lane + 1}·#{source.slot + 1}
                 </span>
               </div>
               <div className="mt-0.5 truncate text-xs font-semibold text-foreground">{label}</div>
@@ -637,7 +560,9 @@ export const PerformanceView: React.FC<PerformanceViewProps> = React.memo(
 
         <SamplePickerModal
           target={pickerTarget}
-          deck={pickerDeck}
+          lane={pickerLane}
+          masterBpm={masterBpm}
+          masterCamelot={masterCamelot}
           cuePreviewLoopId={cuePreviewLoopId}
           onClose={() => setPickerTarget(null)}
           onPickSample={handlePickSample}

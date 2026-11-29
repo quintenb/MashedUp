@@ -14,6 +14,7 @@ import { MashedUpLogo } from "@/components/MashedUpLogo";
 import { Lcd } from "@/components/audio-ui/lcd";
 import { Led } from "@/components/audio-ui/led";
 import { Meter } from "@/components/audio-ui/meter";
+import { ParameterField } from "@/components/audio-ui/parameter-field";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -30,7 +31,6 @@ import { cn } from "@/lib/utils";
 import {
   CAMELOT_COLORS,
   CAMELOT_KEYS,
-  type DeckId,
   type HardwareStatusDto,
   type QuantizeMode,
   type RecorderFormat,
@@ -43,7 +43,6 @@ interface MasterHeaderProps {
   onChangeView: (v: AppView) => void;
   onOpenHardwareSettings?: () => void;
   playing: boolean;
-  masterDeck: DeckId;
   masterBpm: number;
   masterCamelot: string;
   quantize: QuantizeMode;
@@ -53,13 +52,6 @@ interface MasterHeaderProps {
   samplePackCount: number;
   onNotify: (msg: string) => void;
 }
-
-const DECK_BADGE_COLORS: Record<DeckId, string> = {
-  A: "bg-blue-600 text-white",
-  B: "bg-teal-600 text-white",
-  C: "bg-amber-600 text-white",
-  D: "bg-purple-600 text-white",
-};
 
 const QUANTIZE_LABELS: Record<QuantizeMode, string> = {
   off: "Off",
@@ -143,7 +135,6 @@ export const MasterHeader: React.FC<MasterHeaderProps> = React.memo(
     onChangeView,
     onOpenHardwareSettings,
     playing,
-    masterDeck,
     masterBpm,
     masterCamelot,
     quantize,
@@ -211,7 +202,7 @@ export const MasterHeader: React.FC<MasterHeaderProps> = React.memo(
           <TabsList className="h-8 bg-background/70 ring-1 ring-border">
             <TabsTrigger value="performance" className="gap-1.5 px-2 text-xs">
               <Disc3 className="size-3.5" />
-              Performance
+              Sample Bank
             </TabsTrigger>
             <TabsTrigger value="library" className="gap-1.5 px-2 text-xs">
               <Library className="size-3.5" />
@@ -238,7 +229,7 @@ export const MasterHeader: React.FC<MasterHeaderProps> = React.memo(
           </TabsList>
         </Tabs>
 
-        {/* Master Transport, Active Master Deck Readout, Bar.Beat LCD & Beat LEDs */}
+        {/* Master Clock: Transport, BPM, Tap Tempo, Master Key, Bar.Beat LCD & Beat LEDs */}
         <div className="audio-body flex items-center gap-1.5 rounded-lg border border-border px-1.5 py-1">
           <Tooltip>
             <TooltipTrigger
@@ -263,40 +254,29 @@ export const MasterHeader: React.FC<MasterHeaderProps> = React.memo(
                   size="icon-xs"
                   variant="destructive"
                   onClick={() => api.stopAll()}
-                  aria-label="Stop All Stems"
+                  aria-label="Stop All Lanes"
                 />
               }
             >
               <Square className="size-2.5 fill-current" />
             </TooltipTrigger>
-            <TooltipContent>Stop All Stems</TooltipContent>
+            <TooltipContent>Stop All Lanes</TooltipContent>
           </Tooltip>
 
-          <Tooltip>
-            <TooltipTrigger
-              render={
-                <div className="audio-screen flex h-6.5 items-center gap-1.5 rounded-md border border-amber-500/40 px-2 font-mono text-[11px] font-semibold" />
-              }
-            >
-              <span className="text-[10px] tracking-wider text-amber-400">MST</span>
-              <span
-                className={cn(
-                  "inline-flex size-4 items-center justify-center rounded text-[10px] font-extrabold",
-                  DECK_BADGE_COLORS[masterDeck]
-                )}
-              >
-                {masterDeck}
-              </span>
-              <span className="tabular-nums text-foreground">{masterBpm.toFixed(1)}</span>
-              <span className="text-muted-foreground">·</span>
-              <span style={camelotColor ? { color: camelotColor } : undefined}>{masterCamelot}</span>
-            </TooltipTrigger>
-            <TooltipContent>
-              Master Deck {masterDeck}: {masterBpm.toFixed(1)} BPM ·{" "}
-              {activeCamelot ? `${activeCamelot.code} (${activeCamelot.name})` : masterCamelot}.
-              Adjust BPM &amp; Key on Deck {masterDeck} or press MASTER on another deck.
-            </TooltipContent>
-          </Tooltip>
+          <ParameterField
+            label="Master BPM"
+            shortLabel="BPM"
+            size="sm"
+            min={50}
+            max={220}
+            step={0.5}
+            smallStep={0.1}
+            largeStep={5}
+            precision={1}
+            value={masterBpm}
+            onValueChange={(bpm) => api.setMasterBpm(bpm)}
+            className="w-[106px] bg-background/70"
+          />
 
           <Tooltip>
             <TooltipTrigger
@@ -305,14 +285,54 @@ export const MasterHeader: React.FC<MasterHeaderProps> = React.memo(
                   size="xs"
                   variant="secondary"
                   onClick={handleTapTempo}
-                  className="font-mono text-[11px] font-semibold"
+                  className="h-7 font-mono text-[11px] font-semibold"
                 />
               }
             >
               TAP
             </TooltipTrigger>
-            <TooltipContent>Tap Tempo for Master Deck {masterDeck}</TooltipContent>
+            <TooltipContent>Tap Tempo for Master Clock</TooltipContent>
           </Tooltip>
+
+          <Select
+            value={masterCamelot}
+            onValueChange={(val) => {
+              if (val) api.setMasterCamelot(val);
+            }}
+          >
+            <SelectTrigger
+              size="sm"
+              className="h-7 min-w-[66px] bg-background/70 font-mono text-xs font-bold"
+              aria-label="Master Key"
+              title={
+                activeCamelot
+                  ? `Master Key: ${activeCamelot.code} (${activeCamelot.name}) — all Key-Sync samples transpose to this key`
+                  : `Master Key: ${masterCamelot}`
+              }
+            >
+              <SelectValue>
+                <span className="flex items-center gap-1">
+                  <span className="text-[10px] font-semibold text-muted-foreground">KEY</span>
+                  <span style={camelotColor ? { color: camelotColor } : undefined}>
+                    {masterCamelot}
+                  </span>
+                </span>
+              </SelectValue>
+            </SelectTrigger>
+            <SelectContent align="start">
+              {CAMELOT_KEYS.map((k) => (
+                <SelectItem key={k.code} value={k.code} className="text-xs">
+                  <span
+                    className="font-mono font-bold"
+                    style={{ color: CAMELOT_COLORS[k.code] }}
+                  >
+                    {k.code}
+                  </span>
+                  <span className="ml-1.5 text-muted-foreground">{k.name}</span>
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
 
           <TransportClock playing={playing} />
         </div>

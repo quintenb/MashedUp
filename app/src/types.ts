@@ -1,11 +1,11 @@
-export type DeckId = "A" | "B" | "C" | "D";
-export type DeckCount = 2 | 4;
-export type DeckLayoutVariant = "two-deck" | "four-compact" | "four-grid";
+export const NUM_LANES = 16;
+export const SLOTS_PER_LANE = 8;
+export type VisibleLaneCount = 8 | 16;
+export type LaneLayoutVariant = "eight-lanes" | "sixteen-row" | "sixteen-grid";
 export type StemType = "drums" | "bass" | "melody" | "vocals";
 export type WarpMode = "beat_lock" | "bar_lock";
 export type SamplePlayMode = "loop" | "one_shot";
 export type QuantizeMode = "off" | "beat1" | "bar1" | "bar4" | "phrase";
-export type CrossfaderAssign = "left" | "thru" | "right";
 export type RecorderFormat = "wav" | "flac";
 export type SlotState = "empty" | "loaded" | "queued" | "playing";
 export type ColorFxKind = "filter" | "space" | "dub_echo" | "crush" | "jet";
@@ -20,20 +20,8 @@ export type BeatDivision =
   | "beat2"
   | "beat4";
 
-export const FX_DECK_BITS: Record<DeckId, number> = {
-  A: 1 << 0,
-  B: 1 << 1,
-  C: 1 << 2,
-  D: 1 << 3,
-};
-export const FX_STEM_BITS: Record<StemType, number> = {
-  drums: 1 << 0,
-  bass: 1 << 1,
-  melody: 1 << 2,
-  vocals: 1 << 3,
-};
-export const FX_MASTER_BIT = 1 << 4;
-export const FX_ALL_STEMS_MASK = 0b1111;
+export const FX_ALL_LANES_MASK = 0xffff;
+export const FX_FIRST_8_LANES_MASK = 0x00ff;
 
 export const COLOR_FX_LIST: ColorFxKind[] = ["filter", "space", "dub_echo", "crush", "jet"];
 
@@ -163,11 +151,11 @@ export interface FxUnitSnapshot {
   wet: number;
   param: number;
   beat_div: BeatDivision;
-  deck_mask: number;
-  stem_mask: number;
+  lane_mask: number;
+  master: boolean;
 }
 
-export const DECK_IDS: DeckId[] = ["A", "B", "C", "D"];
+export const LANE_INDICES = Array.from({ length: NUM_LANES }, (_, i) => i);
 export const STEM_TYPES: StemType[] = ["drums", "bass", "melody", "vocals"];
 
 export function canonicalizeActiveStems(
@@ -385,8 +373,7 @@ export interface LibraryRowDto {
 }
 
 export interface SlotPickerTarget {
-  deck: DeckId;
-  col: number;
+  lane: number;
   slot: number;
 }
 
@@ -458,9 +445,8 @@ export interface SlotSnapshot {
   waveform_peaks?: number[];
 }
 
-export interface ColumnSnapshot {
-  stem_type: StemType;
-  column_index?: number;
+export interface LaneSnapshot {
+  lane: number;
   label?: string | null;
   volume: number;
   filter: number;
@@ -474,32 +460,7 @@ export interface ColumnSnapshot {
   slots: SlotSnapshot[];
 }
 
-export interface DeckSnapshot {
-  deck_id: DeckId;
-  name?: string | null;
-  volume: number;
-  trim: number;
-  eq_low: number;
-  eq_mid: number;
-  eq_high: number;
-  filter: number;
-  color_fx: ColorFxKind;
-  cue: boolean;
-  is_master: boolean;
-  bpm: number;
-  effective_bpm: number;
-  sync: boolean;
-  camelot_key: string;
-  effective_camelot: string;
-  key_sync: boolean;
-  crossfader_assign: CrossfaderAssign;
-  peak_l: number;
-  peak_r: number;
-  columns: ColumnSnapshot[];
-}
-
 export interface EngineTelemetry {
-  master_deck: DeckId;
   master_bpm: number;
   master_camelot: string;
   quantize: QuantizeMode;
@@ -508,7 +469,6 @@ export interface EngineTelemetry {
   bar_phase: number;
   beat_in_bar: number;
   bar_count: number;
-  crossfader: number;
   master_peak_l: number;
   master_peak_r: number;
   cue_peak_l: number;
@@ -526,7 +486,7 @@ export interface EngineTelemetry {
   track_preview_duration_sec: number;
   audio_running: boolean;
   active_device: string | null;
-  decks: DeckSnapshot[];
+  lanes: LaneSnapshot[];
   fx_units: FxUnitSnapshot[];
 }
 
@@ -540,10 +500,8 @@ export interface LiveMeterFrame {
   master_peak_r: number;
   cue_peak_l: number;
   cue_peak_r: number;
-  deck_peak_l: [number, number, number, number];
-  deck_peak_r: [number, number, number, number];
-  col_progress: number[][];
-  col_peak: number[][];
+  lane_progress: number[];
+  lane_peak: number[];
   cue_preview_position_sec: number;
   track_preview_playing: boolean;
   track_preview_position_sec: number;
@@ -635,7 +593,7 @@ export interface StemWaveformsDto {
 export interface MashupSceneDto {
   index: number;
   name: string;
-  active_slots: (number | null)[][];
+  active_slots: (number | null)[];
 }
 
 export interface MashupSetDto {
@@ -643,7 +601,7 @@ export interface MashupSetDto {
   name: string;
   master_bpm: number;
   master_camelot: string;
-  decks_state: unknown;
+  lanes_state: unknown;
   scenes: MashupSceneDto[];
   updated_at: string;
 }
@@ -795,7 +753,7 @@ export interface ReselectTrackResultDto {
 
 export interface KontrolF1UnitState {
   serial: string;
-  pair: "AC" | "BD";
+  pair: "L1_4" | "L5_8";
   secondary_active: boolean;
   bank: number;
   shift_held: boolean;

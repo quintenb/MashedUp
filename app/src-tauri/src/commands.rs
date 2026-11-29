@@ -14,8 +14,8 @@ use mashedup_audio_engine::decoder::StereoBuffer;
 use mashedup_audio_engine::engine::AudioEngine;
 use mashedup_audio_engine::midi::{MidiBinding, MidiTarget};
 use mashedup_audio_engine::types::{
-    AudioDeviceInfo, AudioRoutingConfig, BeatDivision, BeatFxKind, ColorFxKind, CrossfaderAssign,
-    DeckId, EngineTelemetry, QuantizeMode, RecorderFormat, SamplePlayMode, StemType, WarpMode,
+    AudioDeviceInfo, AudioRoutingConfig, BeatDivision, BeatFxKind, ColorFxKind, EngineTelemetry,
+    QuantizeMode, RecorderFormat, SamplePlayMode, StemType, WarpMode, NUM_LANES, SLOTS_PER_LANE,
 };
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, State};
@@ -53,7 +53,7 @@ async fn blocking<T: Send + 'static>(
 }
 
 // ============================================================================
-// Real-Time Engine, Transport & Deck Controls (lock-free / O(1) push)
+// Real-Time Engine, Transport & Sample Bank Lane Controls (lock-free / O(1) push)
 // ============================================================================
 
 #[tauri::command]
@@ -65,11 +65,6 @@ pub async fn get_telemetry(state: State<'_, AppState>) -> Result<EngineTelemetry
 #[tauri::command]
 pub fn set_playing(state: State<'_, AppState>, playing: bool) {
     state.engine.set_playing(playing);
-}
-
-#[tauri::command]
-pub fn set_master_deck(state: State<'_, AppState>, deck: DeckId) {
-    state.engine.set_master_deck(deck);
 }
 
 #[tauri::command]
@@ -88,40 +83,14 @@ pub fn set_quantize(state: State<'_, AppState>, mode: QuantizeMode) {
 }
 
 #[tauri::command]
-pub fn set_crossfader(state: State<'_, AppState>, pos: f32) {
-    state.engine.set_crossfader(pos);
-}
-
-#[tauri::command]
 pub fn stop_all(state: State<'_, AppState>) {
     state.engine.stop_all();
 }
 
 #[tauri::command]
-pub async fn load_loop_to_slot(
-    state: State<'_, AppState>,
-    deck: DeckId,
-    slot: usize,
-    loop_id: String,
-    col: Option<usize>,
-) -> Result<(), String> {
-    let store = Arc::clone(&state.store);
-    let engine = Arc::clone(&state.engine);
-    blocking(move || {
-        let meta = store.get_loop_slot_meta(&loop_id).map_err(err_str)?;
-        let target_col = col.unwrap_or_else(|| meta.stem_type.index());
-        engine
-            .load_sample_into_slot(deck, target_col, slot, meta)
-            .map_err(err_str)
-    })
-    .await
-}
-
-#[tauri::command]
 pub async fn load_sample_to_slot(
     state: State<'_, AppState>,
-    deck: DeckId,
-    col: usize,
+    lane: usize,
     slot: usize,
     loop_id: String,
 ) -> Result<(), String> {
@@ -130,218 +99,154 @@ pub async fn load_sample_to_slot(
     blocking(move || {
         let meta = store.get_loop_slot_meta(&loop_id).map_err(err_str)?;
         engine
-            .load_sample_into_slot(deck, col, slot, meta)
+            .load_sample_into_slot(lane, slot, meta)
             .map_err(err_str)
     })
     .await
 }
 
-/// Load all 4 stem columns (up to 8 energy-ordered loops each) of a track onto a Remix Deck!
-/// Uses single-query metadata lookup + parallel cached decoding (4 stems max, not 19 serial decodes).
+/// Load a track's 4 stem columns (up to 8 slots each) into 4 contiguous lanes starting at `start_lane`
+/// (e.g. `0` -> Lanes 1–4, `4` -> Lanes 5–8, `8` -> Lanes 9–12, `12` -> Lanes 13–16).
 #[tauri::command]
-pub async fn load_track_to_deck(
+pub async fn load_track_to_lanes(
     state: State<'_, AppState>,
-    deck: DeckId,
+    start_lane: usize,
     track_id: String,
 ) -> Result<usize, String> {
     let store = Arc::clone(&state.store);
     let engine = Arc::clone(&state.engine);
     blocking(move || {
         let metas = store.get_track_loop_metas(&track_id).map_err(err_str)?;
-        engine.load_loops_batch(deck, true, metas).map_err(err_str)
+        engine
+            .load_loops_to_lanes(start_lane, true, metas)
+            .map_err(err_str)
     })
     .await
 }
 
 #[tauri::command]
-pub fn clear_slot(state: State<'_, AppState>, deck: DeckId, stem: StemType, slot: usize) {
-    state.engine.clear_slot(deck, stem, slot);
+pub fn clear_slot(state: State<'_, AppState>, lane: usize, slot: usize) {
+    state.engine.clear_slot(lane, slot);
 }
 
 #[tauri::command]
 pub fn move_or_swap_slot(
     state: State<'_, AppState>,
-    src_deck: DeckId,
-    src_col: usize,
+    src_lane: usize,
     src_slot: usize,
-    dst_deck: DeckId,
-    dst_col: usize,
+    dst_lane: usize,
     dst_slot: usize,
 ) -> Result<bool, String> {
     state
         .engine
-        .move_or_swap_slot(src_deck, src_col, src_slot, dst_deck, dst_col, dst_slot)
+        .move_or_swap_slot(src_lane, src_slot, dst_lane, dst_slot)
         .map_err(err_str)
 }
 
 #[tauri::command]
-pub fn trigger_slot(state: State<'_, AppState>, deck: DeckId, stem: StemType, slot: usize) {
-    state.engine.trigger_slot(deck, stem, slot);
+pub fn trigger_slot(state: State<'_, AppState>, lane: usize, slot: usize) {
+    state.engine.trigger_slot(lane, slot);
 }
 
 #[tauri::command]
 pub fn toggle_slot(
     state: State<'_, AppState>,
-    deck: DeckId,
-    stem: StemType,
+    lane: usize,
     slot: usize,
     immediate: Option<bool>,
 ) {
     state
         .engine
-        .toggle_slot(deck, stem, slot, immediate.unwrap_or(false));
+        .toggle_slot(lane, slot, immediate.unwrap_or(false));
 }
 
 #[tauri::command]
-pub fn stop_column(state: State<'_, AppState>, deck: DeckId, stem: StemType) {
-    state.engine.stop_column(deck, stem);
+pub fn stop_lane(state: State<'_, AppState>, lane: usize) {
+    state.engine.stop_lane(lane);
 }
 
 #[tauri::command]
-pub fn stop_deck(state: State<'_, AppState>, deck: DeckId) {
-    state.engine.stop_deck(deck);
+pub fn set_lane_volume(state: State<'_, AppState>, lane: usize, volume: f32) {
+    state.engine.set_lane_volume(lane, volume);
 }
 
 #[tauri::command]
-pub fn set_column_volume(state: State<'_, AppState>, deck: DeckId, stem: StemType, volume: f32) {
-    state.engine.set_column_volume(deck, stem, volume);
+pub fn set_lane_filter(state: State<'_, AppState>, lane: usize, filter: f32) {
+    state.engine.set_lane_filter(lane, filter);
 }
 
 #[tauri::command]
-pub fn set_column_filter(state: State<'_, AppState>, deck: DeckId, stem: StemType, filter: f32) {
-    state.engine.set_column_filter(deck, stem, filter);
+pub fn set_lane_color_fx(state: State<'_, AppState>, lane: usize, kind: ColorFxKind) {
+    state.engine.set_lane_color_fx(lane, kind);
 }
 
 #[tauri::command]
-pub fn set_column_color_fx(
-    state: State<'_, AppState>,
-    deck: DeckId,
-    stem: StemType,
-    kind: ColorFxKind,
-) {
-    state.engine.set_column_color_fx(deck, stem, kind);
+pub fn set_lane_mute(state: State<'_, AppState>, lane: usize, muted: bool) {
+    state.engine.set_lane_mute(lane, muted);
 }
 
 #[tauri::command]
-pub fn set_column_mute(state: State<'_, AppState>, deck: DeckId, stem: StemType, muted: bool) {
-    state.engine.set_column_mute(deck, stem, muted);
+pub fn set_lane_cue(state: State<'_, AppState>, lane: usize, cue: bool) {
+    state.engine.set_lane_cue(lane, cue);
 }
 
 #[tauri::command]
-pub fn set_column_cue(state: State<'_, AppState>, deck: DeckId, stem: StemType, cue: bool) {
-    state.engine.set_column_cue(deck, stem, cue);
+pub fn set_lane_label(state: State<'_, AppState>, lane: usize, label: Option<String>) {
+    state.engine.set_lane_label(lane, label);
 }
 
 #[tauri::command]
-pub fn set_slot_warp_mode(
-    state: State<'_, AppState>,
-    deck: DeckId,
-    stem: StemType,
-    slot: usize,
-    mode: WarpMode,
-) {
-    state.engine.set_slot_warp_mode(deck, stem, slot, mode);
+pub fn set_slot_warp_mode(state: State<'_, AppState>, lane: usize, slot: usize, mode: WarpMode) {
+    state.engine.set_slot_warp_mode(lane, slot, mode);
 }
 
 #[tauri::command]
 pub fn set_slot_semitone_override(
     state: State<'_, AppState>,
-    deck: DeckId,
-    stem: StemType,
+    lane: usize,
     slot: usize,
     semitones: i32,
 ) {
     state
         .engine
-        .set_slot_semitone_override(deck, stem, slot, semitones);
+        .set_slot_semitone_override(lane, slot, semitones);
 }
 
 #[tauri::command]
-pub fn set_slot_key_sync(
-    state: State<'_, AppState>,
-    deck: DeckId,
-    stem: StemType,
-    slot: usize,
-    key_sync: bool,
-) {
-    state.engine.set_slot_key_sync(deck, stem, slot, key_sync);
+pub fn set_slot_key_sync(state: State<'_, AppState>, lane: usize, slot: usize, key_sync: bool) {
+    state.engine.set_slot_key_sync(lane, slot, key_sync);
 }
 
 #[tauri::command]
 pub fn set_slot_play_mode(
     state: State<'_, AppState>,
-    deck: DeckId,
-    stem: StemType,
+    lane: usize,
     slot: usize,
     play_mode: SamplePlayMode,
 ) {
-    state.engine.set_slot_play_mode(deck, stem, slot, play_mode);
+    state.engine.set_slot_play_mode(lane, slot, play_mode);
 }
 
 #[tauri::command]
 pub fn set_slot_quantize_oneshot(
     state: State<'_, AppState>,
-    deck: DeckId,
-    stem: StemType,
+    lane: usize,
     slot: usize,
     quantize_oneshot: bool,
 ) {
     state
         .engine
-        .set_slot_quantize_oneshot(deck, stem, slot, quantize_oneshot);
+        .set_slot_quantize_oneshot(lane, slot, quantize_oneshot);
 }
 
 #[tauri::command]
 pub fn set_slot_warp_enabled(
     state: State<'_, AppState>,
-    deck: DeckId,
-    stem: StemType,
+    lane: usize,
     slot: usize,
     warp_enabled: bool,
 ) {
-    state
-        .engine
-        .set_slot_warp_enabled(deck, stem, slot, warp_enabled);
-}
-
-#[tauri::command]
-pub fn set_deck_name(state: State<'_, AppState>, deck: DeckId, name: Option<String>) {
-    state.engine.set_deck_name(deck, name);
-}
-
-#[tauri::command]
-pub fn set_column_label(
-    state: State<'_, AppState>,
-    deck: DeckId,
-    col: usize,
-    label: Option<String>,
-) {
-    state.engine.set_column_label(deck, col, label);
-}
-
-#[tauri::command]
-pub fn set_deck_volume(state: State<'_, AppState>, deck: DeckId, volume: f32) {
-    state.engine.set_deck_volume(deck, volume);
-}
-
-#[tauri::command]
-pub fn set_deck_trim(state: State<'_, AppState>, deck: DeckId, trim: f32) {
-    state.engine.set_deck_trim(deck, trim);
-}
-
-#[tauri::command]
-pub fn set_deck_eq(state: State<'_, AppState>, deck: DeckId, low: f32, mid: f32, high: f32) {
-    state.engine.set_deck_eq(deck, low, mid, high);
-}
-
-#[tauri::command]
-pub fn set_deck_filter(state: State<'_, AppState>, deck: DeckId, filter: f32) {
-    state.engine.set_deck_filter(deck, filter);
-}
-
-#[tauri::command]
-pub fn set_deck_color_fx(state: State<'_, AppState>, deck: DeckId, kind: ColorFxKind) {
-    state.engine.set_deck_color_fx(deck, kind);
+    state.engine.set_slot_warp_enabled(lane, slot, warp_enabled);
 }
 
 #[tauri::command]
@@ -370,47 +275,8 @@ pub fn set_fx_unit_beat_div(state: State<'_, AppState>, unit: usize, beat_div: B
 }
 
 #[tauri::command]
-pub fn set_fx_unit_routing(
-    state: State<'_, AppState>,
-    unit: usize,
-    deck_mask: u8,
-    stem_mask: u8,
-) {
-    state.engine.set_fx_unit_routing(unit, deck_mask, stem_mask);
-}
-
-#[tauri::command]
-pub fn set_deck_cue(state: State<'_, AppState>, deck: DeckId, cue: bool) {
-    state.engine.set_deck_cue(deck, cue);
-}
-
-#[tauri::command]
-pub fn set_deck_bpm(state: State<'_, AppState>, deck: DeckId, bpm: f64) {
-    state.engine.set_deck_bpm(deck, bpm);
-}
-
-#[tauri::command]
-pub fn set_deck_sync(state: State<'_, AppState>, deck: DeckId, sync: bool) {
-    state.engine.set_deck_sync(deck, sync);
-}
-
-#[tauri::command]
-pub fn set_deck_camelot(state: State<'_, AppState>, deck: DeckId, camelot: String) {
-    state.engine.set_deck_camelot(deck, &camelot);
-}
-
-#[tauri::command]
-pub fn set_deck_key_sync(state: State<'_, AppState>, deck: DeckId, key_sync: bool) {
-    state.engine.set_deck_key_sync(deck, key_sync);
-}
-
-#[tauri::command]
-pub fn set_deck_crossfader_assign(
-    state: State<'_, AppState>,
-    deck: DeckId,
-    assign: CrossfaderAssign,
-) {
-    state.engine.set_deck_crossfader_assign(deck, assign);
+pub fn set_fx_unit_routing(state: State<'_, AppState>, unit: usize, lane_mask: u16, master: bool) {
+    state.engine.set_fx_unit_routing(unit, lane_mask, master);
 }
 
 #[tauri::command]
@@ -805,15 +671,10 @@ pub async fn save_mashup_set(
     let scenes = Arc::clone(&state.scenes);
     blocking(move || {
         let tel = engine.telemetry();
-        let decks_state: Vec<Vec<Vec<Option<String>>>> = tel
-            .decks
+        let lanes_state: Vec<Vec<Option<String>>> = tel
+            .lanes
             .iter()
-            .map(|d| {
-                d.columns
-                    .iter()
-                    .map(|c| c.slots.iter().map(|s| s.loop_id.clone()).collect())
-                    .collect()
-            })
+            .map(|l| l.slots.iter().map(|s| s.loop_id.clone()).collect())
             .collect();
 
         let set = MashupSetDto {
@@ -825,7 +686,7 @@ pub async fn save_mashup_set(
             },
             master_bpm: tel.master_bpm,
             master_camelot: tel.master_camelot,
-            decks_state: serde_json::to_value(decks_state).map_err(err_str)?,
+            lanes_state: serde_json::to_value(lanes_state).map_err(err_str)?,
             scenes: scenes.lock().unwrap().clone(),
             updated_at: Utc::now().to_rfc3339(),
         };
@@ -853,28 +714,37 @@ pub async fn load_mashup_set(
 
         engine.stop_all();
 
-        if let Ok(decks_loops) =
-            serde_json::from_value::<Vec<Vec<Vec<Option<String>>>>>(set.decks_state.clone())
-        {
-            for (di, deck) in DeckId::ALL.into_iter().enumerate() {
-                // Clear existing slots on this deck first
-                for stem in StemType::ALL {
-                    for slot in 0..8 {
-                        engine.clear_slot(deck, stem, slot);
+        // Clear all 16 lanes × 8 slots first
+        for lane in 0..NUM_LANES {
+            for slot in 0..SLOTS_PER_LANE {
+                engine.clear_slot(lane, slot);
+            }
+        }
+
+        // Accept both flat 16×8 format and legacy 4×4×8 deck format!
+        let flat_lanes: Option<Vec<Vec<Option<String>>>> =
+            if let Ok(flat) = serde_json::from_value::<Vec<Vec<Option<String>>>>(set.lanes_state.clone()) {
+                Some(flat)
+            } else if let Ok(legacy_decks) =
+                serde_json::from_value::<Vec<Vec<Vec<Option<String>>>>>(set.lanes_state.clone())
+            {
+                let mut flattened = Vec::with_capacity(NUM_LANES);
+                for d in legacy_decks.into_iter().take(4) {
+                    for c in d.into_iter().take(4) {
+                        flattened.push(c);
                     }
                 }
-                // Load each sample directly into its exact numbered column (0..3) & slot (0..7)
-                for col in 0..4 {
-                    for slot in 0..8 {
-                        if let Some(lid) = decks_loops
-                            .get(di)
-                            .and_then(|d| d.get(col))
-                            .and_then(|c| c.get(slot))
-                            .and_then(|x| x.as_ref())
-                        {
-                            if let Ok(meta) = store.get_loop_slot_meta(lid) {
-                                let _ = engine.load_sample_into_slot(deck, col, slot, meta);
-                            }
+                Some(flattened)
+            } else {
+                None
+            };
+
+        if let Some(lanes_loops) = flat_lanes {
+            for (lane, lane_slots) in lanes_loops.iter().take(NUM_LANES).enumerate() {
+                for (slot, lid_opt) in lane_slots.iter().take(SLOTS_PER_LANE).enumerate() {
+                    if let Some(lid) = lid_opt.as_ref() {
+                        if let Ok(meta) = store.get_loop_slot_meta(lid) {
+                            let _ = engine.load_sample_into_slot(lane, slot, meta);
                         }
                     }
                 }
@@ -1697,10 +1567,10 @@ pub async fn rescan_hardware(state: State<'_, AppState>) -> Result<HardwareStatu
 }
 
 #[tauri::command]
-pub async fn swap_f1_deck_pairs(state: State<'_, AppState>) -> Result<HardwareStatusDto, String> {
+pub async fn swap_f1_lane_pairs(state: State<'_, AppState>) -> Result<HardwareStatusDto, String> {
     let hardware = Arc::clone(&state.hardware);
     blocking(move || {
-        hardware.swap_f1_deck_pairs();
+        hardware.swap_f1_lane_pairs();
         Ok(hardware.status())
     })
     .await

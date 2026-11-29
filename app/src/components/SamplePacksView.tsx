@@ -46,21 +46,19 @@ import { Textarea } from "@/components/ui/textarea";
 import { cn } from "@/lib/utils";
 import {
   CAMELOT_COLORS,
-  DECK_IDS,
-  type DeckCount,
-  type DeckId,
   type HubPackDetailDto,
   type HubPackSummary,
   type PackManifest,
   type PackProgressEvent,
   type SamplePackDto,
   type TrackDto,
+  type VisibleLaneCount,
 } from "@/types";
 
 interface SamplePacksViewProps {
   tracks: TrackDto[];
   samplePacks: SamplePackDto[];
-  deckCount: DeckCount;
+  visibleLaneCount: VisibleLaneCount;
   trackPreviewTrackId: string | null;
   trackPreviewPlaying: boolean;
   onRefreshLibrary: () => void;
@@ -69,6 +67,13 @@ interface SamplePacksViewProps {
   /** Optional dock resize/close controls when rendered inside the PerformanceView bottom Library drawer. */
   dockControls?: React.ReactNode;
 }
+
+const LANE_BLOCK_TARGETS = [
+  { startLane: 0, label: "1–4" },
+  { startLane: 4, label: "5–8" },
+  { startLane: 8, label: "9–12" },
+  { startLane: 12, label: "13–16" },
+] as const;
 
 const ACCENT_OPTIONS: { id: string; label: string; swatch: string; gradient: string }[] = [
   { id: "blue", label: "Cobalt", swatch: "#3b82f6", gradient: "from-blue-600/35 via-sky-500/15 to-zinc-950" },
@@ -121,7 +126,7 @@ export const SamplePacksView: React.FC<SamplePacksViewProps> = React.memo(
   ({
     tracks,
     samplePacks,
-    deckCount,
+    visibleLaneCount,
     trackPreviewTrackId,
     trackPreviewPlaying,
     onRefreshLibrary,
@@ -163,7 +168,8 @@ export const SamplePacksView: React.FC<SamplePacksViewProps> = React.memo(
     // Delete confirm dialog
     const [deleteTarget, setDeleteTarget] = useState<SamplePackDto | null>(null);
 
-    const visibleDeckIds: DeckId[] = deckCount === 2 ? ["A", "B"] : DECK_IDS;
+    const visibleLaneBlocks =
+      visibleLaneCount === 8 ? LANE_BLOCK_TARGETS.slice(0, 2) : LANE_BLOCK_TARGETS;
 
     const readyTracks = useMemo(
       () => tracks.filter((t) => t.analysis_status === "ready"),
@@ -476,10 +482,15 @@ export const SamplePacksView: React.FC<SamplePacksViewProps> = React.memo(
       }
     };
 
-    const handleLoadTrackToDeck = async (deck: DeckId, trackId: string, title: string) => {
+    const handleLoadTrackToLanes = async (
+      startLane: number,
+      blockLabel: string,
+      trackId: string,
+      title: string
+    ) => {
       try {
-        const count = await api.loadTrackToDeck(deck, trackId);
-        onNotify(`Loaded ${count} stem loops from "${title}" into Deck ${deck}`);
+        const count = await api.loadTrackToLanes(startLane, trackId);
+        onNotify(`Loaded ${count} stem loops from "${title}" into Lanes ${blockLabel}`);
       } catch (e) {
         onNotify(`Load error: ${String(e)}`);
       }
@@ -1060,17 +1071,22 @@ export const SamplePacksView: React.FC<SamplePacksViewProps> = React.memo(
                                 </td>
                                 <td className="px-2 text-right">
                                   <div className="flex items-center justify-end gap-1">
-                                    {visibleDeckIds.map((d) => (
+                                    {visibleLaneBlocks.map((b) => (
                                       <button
-                                        key={d}
+                                        key={b.startLane}
                                         type="button"
                                         onClick={() =>
-                                          void handleLoadTrackToDeck(d, trk.id, trk.title)
+                                          void handleLoadTrackToLanes(
+                                            b.startLane,
+                                            b.label,
+                                            trk.id,
+                                            trk.title
+                                          )
                                         }
                                         className="h-6 rounded border border-white/10 bg-white/[0.05] px-1.5 font-mono text-[10px] font-semibold text-zinc-200 transition-colors hover:border-sky-500/60 hover:bg-sky-600 hover:text-white"
-                                        title={`Load 4 stems into Deck ${d}`}
+                                        title={`Load 4 stems into Lanes ${b.label}`}
                                       >
-                                        {d}
+                                        L{b.label}
                                       </button>
                                     ))}
                                     <button

@@ -32,17 +32,18 @@ import {
   formatActiveStemsShort,
   isCamelotAdjacent,
   resolveSampleAccentColor,
-  type DeckSnapshot,
   type FolderNodeDto,
+  type LaneSnapshot,
   type LibraryRowDto,
   type LoopDto,
   type SlotPickerTarget,
-  type StemType,
 } from "@/types";
 
 interface SamplePickerModalProps {
   target: SlotPickerTarget | null;
-  deck: DeckSnapshot | null;
+  lane: LaneSnapshot | null;
+  masterBpm: number;
+  masterCamelot: string;
   cuePreviewLoopId: string | null;
   onClose: () => void;
   onPickSample: (target: SlotPickerTarget, sample: LoopDto) => Promise<void>;
@@ -81,7 +82,9 @@ const SongThumb: React.FC<{ artworkKey: string | null; title: string }> = React.
 
 export const SamplePickerModal: React.FC<SamplePickerModalProps> = ({
   target,
-  deck,
+  lane,
+  masterBpm,
+  masterCamelot,
   cuePreviewLoopId,
   onClose,
   onPickSample,
@@ -246,16 +249,14 @@ export const SamplePickerModal: React.FC<SamplePickerModalProps> = ({
     }
   };
 
-  const deckLabel = deck?.name?.trim() || (target ? `Deck ${target.deck}` : "Deck");
-  const colLabel =
-    target && deck?.columns[target.col]?.label
-      ? `Col ${target.col + 1} (${deck.columns[target.col].label})`
-      : target
-        ? `Col ${target.col + 1}`
-        : "";
+  const laneLabel = target
+    ? lane?.label?.trim()
+      ? `Lane ${target.lane + 1} (${lane.label.trim()})`
+      : `Lane ${target.lane + 1}`
+    : "";
   const slotLabel = target ? `Slot ${target.slot + 1}` : "";
-  const deckKey = deck?.effective_camelot ?? null;
-  const deckBpm = deck?.effective_bpm ?? null;
+  const targetKey = masterCamelot || null;
+  const targetBpm = masterBpm || null;
 
   return (
     <Dialog
@@ -270,20 +271,20 @@ export const SamplePickerModal: React.FC<SamplePickerModalProps> = ({
           <div className="flex flex-wrap items-center justify-between gap-2 pr-6">
             <div className="flex items-center gap-2">
               <span className="inline-flex h-6 items-center rounded bg-primary/20 px-2 font-mono text-xs font-bold text-primary ring-1 ring-primary/40">
-                {deckLabel} · {colLabel} · {slotLabel}
+                {laneLabel} · {slotLabel}
               </span>
               <DialogTitle className="text-sm font-semibold">Pick Sample from Library</DialogTitle>
             </div>
-            {deckBpm && deckKey && (
+            {targetBpm && targetKey && (
               <div className="flex items-center gap-1.5 rounded-md border border-border/70 bg-background/70 px-2 py-0.5 font-mono text-[11px]">
-                <span className="text-muted-foreground">Deck Sync Target:</span>
-                <span className="font-bold text-foreground">{deckBpm.toFixed(1)} BPM</span>
+                <span className="text-muted-foreground">Master Sync:</span>
+                <span className="font-bold text-foreground">{targetBpm.toFixed(1)} BPM</span>
                 <span className="text-muted-foreground">·</span>
                 <span
                   className="font-bold"
-                  style={{ color: CAMELOT_COLORS[deckKey] ?? undefined }}
+                  style={{ color: CAMELOT_COLORS[targetKey] ?? undefined }}
                 >
-                  {deckKey}
+                  {targetKey}
                 </span>
               </div>
             )}
@@ -483,7 +484,7 @@ export const SamplePickerModal: React.FC<SamplePickerModalProps> = ({
                         <p className="max-w-xs text-[11px] text-muted-foreground">
                           Open it in Prepare Mode to quickly separate the 4 stems, drag a timeframe, and drop it right into{" "}
                           <span className="font-mono font-semibold text-foreground">
-                            {deckLabel} · {colLabel} · {slotLabel}
+                            {laneLabel} · {slotLabel}
                           </span>
                           .
                         </p>
@@ -498,7 +499,7 @@ export const SamplePickerModal: React.FC<SamplePickerModalProps> = ({
                           }}
                         >
                           <Plus className="size-3.5" />
-                          Prepare song &amp; add to {colLabel} · {slotLabel}
+                          Prepare song &amp; add to {laneLabel} · {slotLabel}
                         </Button>
                       )}
                     </div>
@@ -517,10 +518,10 @@ export const SamplePickerModal: React.FC<SamplePickerModalProps> = ({
                         const hasPitched =
                           activeStems.some((s) => s !== "drums") && sample.key_sync !== false;
                         const semiDiff =
-                          hasPitched && sampleKey && deckKey
-                            ? isCamelotAdjacent(sampleKey, deckKey)
+                          hasPitched && sampleKey && targetKey
+                            ? isCamelotAdjacent(sampleKey, targetKey)
                               ? 0
-                              : camelotSemitoneDistance(sampleKey, deckKey)
+                              : camelotSemitoneDistance(sampleKey, targetKey)
                             : 0;
                         const isAssigning = assigningId === sample.id;
 

@@ -1,6 +1,6 @@
 //! Sample-accurate Master Clock and Quantized Clip / Scene Launch Scheduler.
 
-use crate::types::{DeckId, QuantizeMode, StemType};
+use crate::types::QuantizeMode;
 
 /// Master musical transport clock running directly on the audio thread.
 #[derive(Debug, Clone)]
@@ -82,23 +82,16 @@ impl MasterClock {
 /// Action scheduled for a future quantized beat boundary.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum QuantizedAction {
-    TriggerSlot {
-        deck: DeckId,
-        stem: StemType,
-        slot: usize,
-    },
-    StopColumn {
-        deck: DeckId,
-        stem: StemType,
-    },
+    TriggerSlot { lane: usize, slot: usize },
+    StopLane { lane: usize },
 }
 
 /// When a pending quantized action should fire.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum TriggerTiming {
-    /// Fire when the deck/master clock reaches `target_beat`.
+    /// Fire when the Master Clock reaches `target_beat`.
     AtBeat(f64),
-    /// Fire at the exact sample when the currently playing loop in this column finishes its cycle.
+    /// Fire at the exact sample when the currently playing loop in this lane finishes its cycle.
     OnLoopEnd,
 }
 
@@ -122,17 +115,17 @@ impl QuantizerQueue {
     }
 
     fn schedule_with_timing(&mut self, timing: TriggerTiming, action: QuantizedAction) {
-        let (deck, stem) = match action {
-            QuantizedAction::TriggerSlot { deck, stem, .. }
-            | QuantizedAction::StopColumn { deck, stem } => (deck, stem),
+        let lane = match action {
+            QuantizedAction::TriggerSlot { lane, .. } | QuantizedAction::StopLane { lane } => lane,
         };
-        // Replace existing pending event for the same column without allocating
+        // Replace existing pending event for the same lane without allocating
         for ev in &mut self.events {
-            let (d, s) = match ev.action {
-                QuantizedAction::TriggerSlot { deck, stem, .. }
-                | QuantizedAction::StopColumn { deck, stem } => (deck, stem),
+            let ev_lane = match ev.action {
+                QuantizedAction::TriggerSlot { lane, .. } | QuantizedAction::StopLane { lane } => {
+                    lane
+                }
             };
-            if d == deck && s == stem {
+            if ev_lane == lane {
                 ev.timing = timing;
                 ev.action = action;
                 return;
@@ -143,26 +136,21 @@ impl QuantizerQueue {
         }
     }
 
-    /// Schedule an action for `(deck, stem)` at `target_beat`, replacing any previously queued action on that column.
+    /// Schedule an action for `lane` at `target_beat`, replacing any previously queued action on that lane.
     pub fn schedule(&mut self, target_beat: f64, action: QuantizedAction) {
         self.schedule_with_timing(TriggerTiming::AtBeat(target_beat), action);
     }
 
-    /// Schedule an action for `(deck, stem)` to fire immediately when the currently playing loop finishes.
+    /// Schedule an action for `lane` to fire immediately when the currently playing loop finishes.
     pub fn schedule_on_loop_end(&mut self, action: QuantizedAction) {
         self.schedule_with_timing(TriggerTiming::OnLoopEnd, action);
     }
 
-    /// Return the currently queued slot index (if any) for `(deck, stem)` regardless of trigger timing.
-    pub fn queued_slot(&self, deck: DeckId, stem: StemType) -> Option<usize> {
+    /// Return the currently queued slot index (if any) for `lane` regardless of trigger timing.
+    pub fn queued_slot(&self, lane: usize) -> Option<usize> {
         for ev in &self.events {
-            if let QuantizedAction::TriggerSlot {
-                deck: d,
-                stem: s,
-                slot,
-            } = ev.action
-            {
-                if d == deck && s == stem {
+            if let QuantizedAction::TriggerSlot { lane: l, slot } = ev.action {
+                if l == lane {
                     return Some(slot);
                 }
             }
@@ -170,17 +158,12 @@ impl QuantizerQueue {
         None
     }
 
-    /// Return the queued slot index if `(deck, stem)` is waiting for the current loop to finish.
-    pub fn queued_on_loop_end(&self, deck: DeckId, stem: StemType) -> Option<usize> {
+    /// Return the queued slot index if `lane` is waiting for the current loop to finish.
+    pub fn queued_on_loop_end(&self, lane: usize) -> Option<usize> {
         for ev in &self.events {
             if matches!(ev.timing, TriggerTiming::OnLoopEnd) {
-                if let QuantizedAction::TriggerSlot {
-                    deck: d,
-                    stem: s,
-                    slot,
-                } = ev.action
-                {
-                    if d == deck && s == stem {
+                if let QuantizedAction::TriggerSlot { lane: l, slot } = ev.action {
+                    if l == lane {
                         return Some(slot);
                     }
                 }
@@ -189,17 +172,12 @@ impl QuantizerQueue {
         None
     }
 
-    /// Pop and return the queued slot index if `(deck, stem)` is waiting for the current loop to finish.
-    pub fn take_on_loop_end(&mut self, deck: DeckId, stem: StemType) -> Option<usize> {
+    /// Pop and return the queued slot index if `lane` is waiting for the current loop to finish.
+    pub fn take_on_loop_end(&mut self, lane: usize) -> Option<usize> {
         for i in 0..self.events.len() {
             if matches!(self.events[i].timing, TriggerTiming::OnLoopEnd) {
-                if let QuantizedAction::TriggerSlot {
-                    deck: d,
-                    stem: s,
-                    slot,
-                } = self.events[i].action
-                {
-                    if d == deck && s == stem {
+                if let QuantizedAction::TriggerSlot { lane: l, slot } = self.events[i].action {
+                    if l == lane {
                         self.events.swap_remove(i);
                         return Some(slot);
                     }
@@ -209,33 +187,23 @@ impl QuantizerQueue {
         None
     }
 
-    /// Clear any pending trigger for `(deck, stem)`.
-    pub fn clear_column(&mut self, deck: DeckId, stem: StemType) {
+    /// Clear any pending trigger for `lane`.
+    pub fn clear_lane(&mut self, lane: usize) {
         self.events.retain(|ev| {
-            let (d, s) = match ev.action {
-                QuantizedAction::TriggerSlot { deck, stem, .. }
-                | QuantizedAction::StopColumn { deck, stem } => (deck, stem),
+            let l = match ev.action {
+                QuantizedAction::TriggerSlot { lane, .. } | QuantizedAction::StopLane { lane } => {
+                    lane
+                }
             };
-            !(d == deck && s == stem)
+            l != lane
         });
     }
 
-    /// Remap a pending trigger's slot index when two slots within `(deck, stem)` are swapped.
-    pub fn swap_queued_slots(
-        &mut self,
-        deck: DeckId,
-        stem: StemType,
-        slot_a: usize,
-        slot_b: usize,
-    ) {
+    /// Remap a pending trigger's slot index when two slots within `lane` are swapped.
+    pub fn swap_queued_slots(&mut self, lane: usize, slot_a: usize, slot_b: usize) {
         for ev in &mut self.events {
-            if let QuantizedAction::TriggerSlot {
-                deck: d,
-                stem: s,
-                slot,
-            } = &mut ev.action
-            {
-                if *d == deck && *s == stem {
+            if let QuantizedAction::TriggerSlot { lane: l, slot } = &mut ev.action {
+                if *l == lane {
                     if *slot == slot_a {
                         *slot = slot_b;
                     } else if *slot == slot_b {
@@ -311,26 +279,12 @@ mod tests {
     }
 
     #[test]
-    fn queue_replaces_same_column_and_fires_on_boundary() {
+    fn queue_replaces_same_lane_and_fires_on_boundary() {
         let mut q = QuantizerQueue::with_capacity(32);
-        q.schedule(
-            4.0,
-            QuantizedAction::TriggerSlot {
-                deck: DeckId::A,
-                stem: StemType::Drums,
-                slot: 1,
-            },
-        );
-        // Re-clicking another pad in the same column replaces slot 1 with slot 3
-        q.schedule(
-            4.0,
-            QuantizedAction::TriggerSlot {
-                deck: DeckId::A,
-                stem: StemType::Drums,
-                slot: 3,
-            },
-        );
-        assert_eq!(q.queued_slot(DeckId::A, StemType::Drums), Some(3));
+        q.schedule(4.0, QuantizedAction::TriggerSlot { lane: 0, slot: 1 });
+        // Re-clicking another pad in the same lane replaces slot 1 with slot 3
+        q.schedule(4.0, QuantizedAction::TriggerSlot { lane: 0, slot: 3 });
+        assert_eq!(q.queued_slot(0), Some(3));
 
         let mut fired = Vec::with_capacity(16);
         q.drain_due(3.9, &mut fired);
@@ -338,45 +292,30 @@ mod tests {
 
         q.drain_due(4.0, &mut fired);
         assert_eq!(fired.len(), 1);
-        assert_eq!(
-            fired[0],
-            QuantizedAction::TriggerSlot {
-                deck: DeckId::A,
-                stem: StemType::Drums,
-                slot: 3
-            }
-        );
-        assert_eq!(q.queued_slot(DeckId::A, StemType::Drums), None);
+        assert_eq!(fired[0], QuantizedAction::TriggerSlot { lane: 0, slot: 3 });
+        assert_eq!(q.queued_slot(0), None);
     }
 
     #[test]
     fn on_loop_end_queue_waits_past_beat_drains_and_pops_cleanly() {
         let mut q = QuantizerQueue::with_capacity(32);
-        q.schedule_on_loop_end(QuantizedAction::TriggerSlot {
-            deck: DeckId::A,
-            stem: StemType::Vocals,
-            slot: 2,
-        });
-        assert_eq!(q.queued_slot(DeckId::A, StemType::Vocals), Some(2));
-        assert_eq!(q.queued_on_loop_end(DeckId::A, StemType::Vocals), Some(2));
+        q.schedule_on_loop_end(QuantizedAction::TriggerSlot { lane: 3, slot: 2 });
+        assert_eq!(q.queued_slot(3), Some(2));
+        assert_eq!(q.queued_on_loop_end(3), Some(2));
 
         // Beat-quantized drains must NOT fire an OnLoopEnd event
         let mut fired = Vec::with_capacity(16);
         q.drain_due(1000.0, &mut fired);
         assert!(fired.is_empty());
-        assert_eq!(q.queued_on_loop_end(DeckId::A, StemType::Vocals), Some(2));
+        assert_eq!(q.queued_on_loop_end(3), Some(2));
 
         // Selecting another slot replaces the OnLoopEnd target in-place
-        q.schedule_on_loop_end(QuantizedAction::TriggerSlot {
-            deck: DeckId::A,
-            stem: StemType::Vocals,
-            slot: 4,
-        });
-        assert_eq!(q.queued_slot(DeckId::A, StemType::Vocals), Some(4));
+        q.schedule_on_loop_end(QuantizedAction::TriggerSlot { lane: 3, slot: 4 });
+        assert_eq!(q.queued_slot(3), Some(4));
 
         // Taking it pops it cleanly
-        assert_eq!(q.take_on_loop_end(DeckId::A, StemType::Vocals), Some(4));
-        assert_eq!(q.queued_slot(DeckId::A, StemType::Vocals), None);
-        assert_eq!(q.queued_on_loop_end(DeckId::A, StemType::Vocals), None);
+        assert_eq!(q.take_on_loop_end(3), Some(4));
+        assert_eq!(q.queued_slot(3), None);
+        assert_eq!(q.queued_on_loop_end(3), None);
     }
 }

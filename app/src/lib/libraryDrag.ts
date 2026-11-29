@@ -1,4 +1,4 @@
-import type { DeckId, LibraryRowDto, LoopDto, StemType } from "@/types";
+import { NUM_LANES, SLOTS_PER_LANE, type LibraryRowDto, type LoopDto } from "@/types";
 
 export type LibraryDragPayload =
   | {
@@ -13,8 +13,7 @@ export type LibraryDragPayload =
     };
 
 export interface DropSlotTarget {
-  deck: DeckId;
-  stem: StemType;
+  lane: number;
   slot: number;
 }
 
@@ -22,56 +21,40 @@ export interface ActiveLibraryDrag {
   payload: LibraryDragPayload;
   pointerX: number;
   pointerY: number;
-  hoverDeck: DeckId | null;
+  hoverLane: number | null;
   hoverSlot: DropSlotTarget | null;
 }
 
-const VALID_DECKS = new Set<string>(["A", "B", "C", "D"]);
-const VALID_STEMS = new Set<string>(["drums", "bass", "melody", "vocals"]);
-
 /**
- * Hit-test the pointer coordinates against rendered RemixDecks and loop pads.
+ * Hit-test the pointer coordinates against rendered Sample Bank lanes and loop pads.
  * Works reliably in Tauri v2 macOS WKWebView without relying on HTML5 DnD events.
  */
-export function hitTestDeckDropTarget(
+export function hitTestLaneDropTarget(
   clientX: number,
   clientY: number,
   payload: LibraryDragPayload
-): { hoverDeck: DeckId | null; hoverSlot: DropSlotTarget | null } {
+): { hoverLane: number | null; hoverSlot: DropSlotTarget | null } {
   const el = document.elementFromPoint(clientX, clientY);
-  if (!el) return { hoverDeck: null, hoverSlot: null };
+  if (!el) return { hoverLane: null, hoverSlot: null };
 
-  const deckEl = el.closest<HTMLElement>("[data-drop-deck]");
-  const rawDeck = deckEl?.dataset.dropDeck;
-  if (!rawDeck || !VALID_DECKS.has(rawDeck)) {
-    return { hoverDeck: null, hoverSlot: null };
+  const laneEl = el.closest<HTMLElement>("[data-drop-lane]");
+  const rawLane = laneEl ? Number(laneEl.dataset.dropLane) : Number.NaN;
+  if (!Number.isInteger(rawLane) || rawLane < 0 || rawLane >= NUM_LANES) {
+    return { hoverLane: null, hoverSlot: null };
   }
-  const hoverDeck = rawDeck as DeckId;
 
   if (payload.kind === "loop") {
     const slotEl = el.closest<HTMLElement>("[data-drop-slot]");
     if (slotEl) {
-      const rawStem = slotEl.dataset.dropStem;
       const rawSlot = Number(slotEl.dataset.dropSlot);
-      if (
-        rawStem &&
-        VALID_STEMS.has(rawStem) &&
-        rawStem === payload.loop.stem_type &&
-        Number.isInteger(rawSlot) &&
-        rawSlot >= 0 &&
-        rawSlot < 8
-      ) {
+      if (Number.isInteger(rawSlot) && rawSlot >= 0 && rawSlot < SLOTS_PER_LANE) {
         return {
-          hoverDeck,
-          hoverSlot: {
-            deck: hoverDeck,
-            stem: rawStem as StemType,
-            slot: rawSlot,
-          },
+          hoverLane: rawLane,
+          hoverSlot: { lane: rawLane, slot: rawSlot },
         };
       }
     }
   }
 
-  return { hoverDeck, hoverSlot: null };
+  return { hoverLane: rawLane, hoverSlot: null };
 }

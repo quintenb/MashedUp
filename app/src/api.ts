@@ -10,8 +10,6 @@ import type {
   BeatFxKind,
   ColorFxKind,
   CreateSamplePackInput,
-  CrossfaderAssign,
-  DeckId,
   DjayImportSummaryDto,
   EngineTelemetry,
   FolderNodeDto,
@@ -92,83 +90,52 @@ export const api = {
   // Telemetry & Transport
   getTelemetry: () => invoke<EngineTelemetry>("get_telemetry"),
   setPlaying: (playing: boolean) => invoke<void>("set_playing", { playing }),
-  setMasterDeck: (deck: DeckId) => invoke<void>("set_master_deck", { deck }),
   setMasterBpm: (bpm: number) => invokeCoalesced("master:bpm", "set_master_bpm", { bpm }),
   setMasterCamelot: (camelot: string) => invoke<void>("set_master_camelot", { camelot }),
   setQuantize: (mode: QuantizeMode) => invoke<void>("set_quantize", { mode }),
-  setCrossfader: (pos: number) => invokeCoalesced("master:xf", "set_crossfader", { pos }),
   stopAll: () => invoke<void>("stop_all"),
 
-  // Slots & Columns
-  loadLoopToSlot: (deck: DeckId, slot: number, loopId: string, col?: number) =>
-    invoke<void>("load_loop_to_slot", { deck, slot, loopId, col: col ?? null }),
-  loadSampleToSlot: (deck: DeckId, col: number, slot: number, loopId: string) =>
-    invoke<void>("load_sample_to_slot", { deck, col, slot, loopId }),
-  loadTrackToDeck: (deck: DeckId, trackId: string) =>
-    invoke<number>("load_track_to_deck", { deck, trackId }),
-  clearSlot: (deck: DeckId, stem: StemType, slot: number) =>
-    invoke<void>("clear_slot", { deck, stem, slot }),
-  moveOrSwapSlot: (
-    srcDeck: DeckId,
-    srcCol: number,
-    srcSlot: number,
-    dstDeck: DeckId,
-    dstCol: number,
-    dstSlot: number
-  ) =>
+  // Sample Bank Lanes & Slots
+  loadSampleToSlot: (lane: number, slot: number, loopId: string) =>
+    invoke<void>("load_sample_to_slot", { lane, slot, loopId }),
+  loadTrackToLanes: (startLane: number, trackId: string) =>
+    invoke<number>("load_track_to_lanes", { startLane, trackId }),
+  clearSlot: (lane: number, slot: number) => invoke<void>("clear_slot", { lane, slot }),
+  moveOrSwapSlot: (srcLane: number, srcSlot: number, dstLane: number, dstSlot: number) =>
     invoke<boolean>("move_or_swap_slot", {
-      srcDeck,
-      srcCol,
+      srcLane,
       srcSlot,
-      dstDeck,
-      dstCol,
+      dstLane,
       dstSlot,
     }),
-  triggerSlot: (deck: DeckId, stem: StemType, slot: number) =>
-    invoke<void>("trigger_slot", { deck, stem, slot }),
-  toggleSlot: (deck: DeckId, stem: StemType, slot: number, immediate = false) =>
-    invoke<void>("toggle_slot", { deck, stem, slot, immediate }),
-  stopColumn: (deck: DeckId, stem: StemType) =>
-    invoke<void>("stop_column", { deck, stem }),
-  stopDeck: (deck: DeckId) => invoke<void>("stop_deck", { deck }),
-  setColumnVolume: (deck: DeckId, stem: StemType, volume: number) =>
-    invokeCoalesced(`col:vol:${deck}:${stem}`, "set_column_volume", { deck, stem, volume }),
-  setColumnFilter: (deck: DeckId, stem: StemType, filter: number) =>
-    invokeCoalesced(`col:flt:${deck}:${stem}`, "set_column_filter", { deck, stem, filter }),
-  setColumnColorFx: (deck: DeckId, stem: StemType, kind: ColorFxKind) =>
-    invoke<void>("set_column_color_fx", { deck, stem, kind }),
-  setColumnMute: (deck: DeckId, stem: StemType, muted: boolean) =>
-    invoke<void>("set_column_mute", { deck, stem, muted }),
-  setColumnCue: (deck: DeckId, stem: StemType, cue: boolean) =>
-    invoke<void>("set_column_cue", { deck, stem, cue }),
-  setSlotWarpMode: (deck: DeckId, stem: StemType, slot: number, mode: WarpMode) =>
-    invoke<void>("set_slot_warp_mode", { deck, stem, slot, mode }),
-  setSlotSemitoneOverride: (deck: DeckId, stem: StemType, slot: number, semitones: number) =>
-    invoke<void>("set_slot_semitone_override", { deck, stem, slot, semitones }),
-  setSlotKeySync: (deck: DeckId, stem: StemType, slot: number, keySync: boolean) =>
-    invoke<void>("set_slot_key_sync", { deck, stem, slot, keySync }),
-  setSlotPlayMode: (deck: DeckId, stem: StemType, slot: number, playMode: SamplePlayMode) =>
-    invoke<void>("set_slot_play_mode", { deck, stem, slot, playMode }),
-  setSlotQuantizeOneshot: (deck: DeckId, stem: StemType, slot: number, quantizeOneshot: boolean) =>
-    invoke<void>("set_slot_quantize_oneshot", { deck, stem, slot, quantizeOneshot }),
-  setSlotWarpEnabled: (deck: DeckId, stem: StemType, slot: number, warpEnabled: boolean) =>
-    invoke<void>("set_slot_warp_enabled", { deck, stem, slot, warpEnabled }),
-  setDeckName: (deck: DeckId, name: string | null) =>
-    invoke<void>("set_deck_name", { deck, name }),
-  setColumnLabel: (deck: DeckId, col: number, label: string | null) =>
-    invoke<void>("set_column_label", { deck, col, label }),
+  triggerSlot: (lane: number, slot: number) => invoke<void>("trigger_slot", { lane, slot }),
+  toggleSlot: (lane: number, slot: number, immediate = false) =>
+    invoke<void>("toggle_slot", { lane, slot, immediate }),
+  stopLane: (lane: number) => invoke<void>("stop_lane", { lane }),
+  setLaneVolume: (lane: number, volume: number) =>
+    invokeCoalesced(`lane:vol:${lane}`, "set_lane_volume", { lane, volume }),
+  setLaneFilter: (lane: number, filter: number) =>
+    invokeCoalesced(`lane:flt:${lane}`, "set_lane_filter", { lane, filter }),
+  setLaneColorFx: (lane: number, kind: ColorFxKind) =>
+    invoke<void>("set_lane_color_fx", { lane, kind }),
+  setLaneMute: (lane: number, muted: boolean) => invoke<void>("set_lane_mute", { lane, muted }),
+  setLaneCue: (lane: number, cue: boolean) => invoke<void>("set_lane_cue", { lane, cue }),
+  setLaneLabel: (lane: number, label: string | null) =>
+    invoke<void>("set_lane_label", { lane, label }),
+  setSlotWarpMode: (lane: number, slot: number, mode: WarpMode) =>
+    invoke<void>("set_slot_warp_mode", { lane, slot, mode }),
+  setSlotSemitoneOverride: (lane: number, slot: number, semitones: number) =>
+    invoke<void>("set_slot_semitone_override", { lane, slot, semitones }),
+  setSlotKeySync: (lane: number, slot: number, keySync: boolean) =>
+    invoke<void>("set_slot_key_sync", { lane, slot, keySync }),
+  setSlotPlayMode: (lane: number, slot: number, playMode: SamplePlayMode) =>
+    invoke<void>("set_slot_play_mode", { lane, slot, playMode }),
+  setSlotQuantizeOneshot: (lane: number, slot: number, quantizeOneshot: boolean) =>
+    invoke<void>("set_slot_quantize_oneshot", { lane, slot, quantizeOneshot }),
+  setSlotWarpEnabled: (lane: number, slot: number, warpEnabled: boolean) =>
+    invoke<void>("set_slot_warp_enabled", { lane, slot, warpEnabled }),
 
-  // Deck Mixer
-  setDeckVolume: (deck: DeckId, volume: number) =>
-    invokeCoalesced(`deck:vol:${deck}`, "set_deck_volume", { deck, volume }),
-  setDeckTrim: (deck: DeckId, trim: number) =>
-    invokeCoalesced(`deck:trim:${deck}`, "set_deck_trim", { deck, trim }),
-  setDeckEq: (deck: DeckId, low: number, mid: number, high: number) =>
-    invokeCoalesced(`deck:eq:${deck}`, "set_deck_eq", { deck, low, mid, high }),
-  setDeckFilter: (deck: DeckId, filter: number) =>
-    invokeCoalesced(`deck:flt:${deck}`, "set_deck_filter", { deck, filter }),
-  setDeckColorFx: (deck: DeckId, kind: ColorFxKind) =>
-    invoke<void>("set_deck_color_fx", { deck, kind }),
+  // Global Beat FX Rack
   setFxUnitEnabled: (unit: number, enabled: boolean) =>
     invoke<void>("set_fx_unit_enabled", { unit, enabled }),
   setFxUnitKind: (unit: number, kind: BeatFxKind) =>
@@ -179,18 +146,8 @@ export const api = {
     invokeCoalesced(`fx:param:${unit}`, "set_fx_unit_param", { unit, param }),
   setFxUnitBeatDiv: (unit: number, beatDiv: BeatDivision) =>
     invoke<void>("set_fx_unit_beat_div", { unit, beatDiv }),
-  setFxUnitRouting: (unit: number, deckMask: number, stemMask: number) =>
-    invoke<void>("set_fx_unit_routing", { unit, deckMask, stemMask }),
-  setDeckCue: (deck: DeckId, cue: boolean) => invoke<void>("set_deck_cue", { deck, cue }),
-  setDeckBpm: (deck: DeckId, bpm: number) =>
-    invokeCoalesced(`deck:bpm:${deck}`, "set_deck_bpm", { deck, bpm }),
-  setDeckSync: (deck: DeckId, sync: boolean) => invoke<void>("set_deck_sync", { deck, sync }),
-  setDeckCamelot: (deck: DeckId, camelot: string) =>
-    invoke<void>("set_deck_camelot", { deck, camelot }),
-  setDeckKeySync: (deck: DeckId, keySync: boolean) =>
-    invoke<void>("set_deck_key_sync", { deck, keySync }),
-  setDeckCrossfaderAssign: (deck: DeckId, assign: CrossfaderAssign) =>
-    invoke<void>("set_deck_crossfader_assign", { deck, assign }),
+  setFxUnitRouting: (unit: number, laneMask: number, master: boolean) =>
+    invoke<void>("set_fx_unit_routing", { unit, laneMask, master }),
 
   // Headphone Cue Preview & Prep Whole-Track Preview
   startCuePreview: (loopId: string, preloadAllStems = false, syncToMaster = true) =>
@@ -394,7 +351,7 @@ export const api = {
   // Hardware (2x Kontrol F1 HID + Pioneer DDJ-FLX10 MIDI-Learn)
   getHardwareStatus: () => invoke<HardwareStatusDto>("get_hardware_status"),
   rescanHardware: () => invoke<HardwareStatusDto>("rescan_hardware"),
-  swapF1DeckPairs: () => invoke<HardwareStatusDto>("swap_f1_deck_pairs"),
+  swapF1LanePairs: () => invoke<HardwareStatusDto>("swap_f1_lane_pairs"),
   connectMidiPort: (portName: string) => invoke<HardwareStatusDto>("connect_midi_port", { portName }),
   disconnectMidi: () => invoke<HardwareStatusDto>("disconnect_midi"),
   armMidiLearn: (target: Record<string, unknown>, label: string) =>

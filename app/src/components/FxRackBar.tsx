@@ -17,28 +17,23 @@ import {
   BEAT_DIVISIONS,
   BEAT_FX_LIST,
   BEAT_FX_META,
-  DECK_IDS,
-  FX_ALL_STEMS_MASK,
-  FX_DECK_BITS,
-  FX_MASTER_BIT,
-  FX_STEM_BITS,
-  STEM_META,
-  STEM_TYPES,
+  FX_ALL_LANES_MASK,
+  FX_FIRST_8_LANES_MASK,
   type BeatDivision,
   type BeatFxKind,
-  type DeckCount,
-  type DeckId,
   type FxUnitSnapshot,
-  type StemType,
+  type VisibleLaneCount,
 } from "@/types";
 
 interface FxRackBarProps {
   fxUnits: FxUnitSnapshot[];
-  deckCount: DeckCount;
+  visibleLaneCount: VisibleLaneCount;
 }
 
 const VISIBLE_SLOTS_STORAGE_KEY = "mashedup.fxVisibleSlots.v2";
 const SLOT_INDICES = [0, 1, 2] as const;
+const FIRST_8_LANES = [0, 1, 2, 3, 4, 5, 6, 7] as const;
+const SECOND_8_LANES = [8, 9, 10, 11, 12, 13, 14, 15] as const;
 
 function readInitialVisibleSlots(): number[] {
   try {
@@ -57,12 +52,19 @@ function readInitialVisibleSlots(): number[] {
   return [0, 1];
 }
 
-const DECK_ACTIVE_PILL: Record<DeckId, string> = {
-  A: "border-blue-500/80 bg-blue-600 text-white shadow-[0_0_8px_-2px_rgba(59,130,246,0.7)]",
-  B: "border-teal-500/80 bg-teal-600 text-white shadow-[0_0_8px_-2px_rgba(20,184,166,0.7)]",
-  C: "border-amber-500/80 bg-amber-600 text-white shadow-[0_0_8px_-2px_rgba(245,158,11,0.7)]",
-  D: "border-purple-500/80 bg-purple-600 text-white shadow-[0_0_8px_-2px_rgba(168,85,247,0.7)]",
-};
+function laneBlockPillClass(laneIdx: number): string {
+  const block = Math.floor(laneIdx / 4);
+  switch (block) {
+    case 0:
+      return "border-sky-500/80 bg-sky-600 text-white shadow-[0_0_8px_-2px_rgba(56,189,248,0.65)]";
+    case 1:
+      return "border-teal-500/80 bg-teal-600 text-white shadow-[0_0_8px_-2px_rgba(20,184,166,0.65)]";
+    case 2:
+      return "border-amber-500/80 bg-amber-600 text-white shadow-[0_0_8px_-2px_rgba(245,158,11,0.65)]";
+    default:
+      return "border-purple-500/80 bg-purple-600 text-white shadow-[0_0_8px_-2px_rgba(168,85,247,0.65)]";
+  }
+}
 
 const UNIT_STYLES = [
   {
@@ -126,9 +128,9 @@ const EmptyFxSlotCard: React.FC<{
 
 const FxModuleCard: React.FC<{
   unit: FxUnitSnapshot;
-  deckCount: DeckCount;
+  visibleLaneCount: VisibleLaneCount;
   onRemove: (unitIdx: number) => void;
-}> = React.memo(({ unit, deckCount, onRemove }) => {
+}> = React.memo(({ unit, visibleLaneCount, onRemove }) => {
   const holdActiveRef = useRef(false);
   const style = UNIT_STYLES[unit.unit] ?? UNIT_STYLES[0];
   const meta = BEAT_FX_META[unit.kind] ?? BEAT_FX_META.dub_delay;
@@ -137,40 +139,34 @@ const FxModuleCard: React.FC<{
     BEAT_DIVISIONS.findIndex((d) => d.id === unit.beat_div)
   );
   const divLabel = BEAT_DIVISIONS[divIdx]?.label ?? "3/4";
-  const isMaster = (unit.deck_mask & FX_MASTER_BIT) !== 0;
-  const allStemsActive = (unit.stem_mask & FX_ALL_STEMS_MASK) === FX_ALL_STEMS_MASK;
+  const isMaster = unit.master;
+  const showUpperLanes = visibleLaneCount === 16 || (unit.lane_mask & 0xff00) !== 0;
+  const targetAllMask = visibleLaneCount === 16 ? FX_ALL_LANES_MASK : FX_FIRST_8_LANES_MASK;
+  const isAllLanes = !isMaster && (unit.lane_mask & targetAllMask) === targetAllMask;
 
   const stepDivision = (delta: number) => {
     const nextIdx = (divIdx + delta + BEAT_DIVISIONS.length) % BEAT_DIVISIONS.length;
     api.setFxUnitBeatDiv(unit.unit, BEAT_DIVISIONS[nextIdx].id);
   };
 
-  const toggleDeck = (deck: DeckId) => {
-    const bit = FX_DECK_BITS[deck];
-    const baseMask = isMaster ? 0 : unit.deck_mask & ~FX_MASTER_BIT;
+  const toggleLane = (laneIdx: number) => {
+    const bit = 1 << laneIdx;
+    const baseMask = isMaster ? 0 : unit.lane_mask;
     const nextMask = baseMask ^ bit;
-    api.setFxUnitRouting(unit.unit, nextMask, unit.stem_mask);
+    api.setFxUnitRouting(unit.unit, nextMask, false);
   };
 
   const toggleMaster = () => {
-    const nextMask = isMaster ? FX_DECK_BITS.A | FX_DECK_BITS.B : FX_MASTER_BIT;
-    api.setFxUnitRouting(unit.unit, nextMask, unit.stem_mask);
-  };
-
-  const toggleStem = (stem: StemType) => {
-    const bit = FX_STEM_BITS[stem];
-    let nextStems: number;
-    if (allStemsActive) {
-      nextStems = bit;
+    if (isMaster) {
+      const restored = unit.lane_mask !== 0 ? unit.lane_mask : FX_FIRST_8_LANES_MASK;
+      api.setFxUnitRouting(unit.unit, restored, false);
     } else {
-      const toggled = (unit.stem_mask & FX_ALL_STEMS_MASK) ^ bit;
-      nextStems = toggled === 0 ? FX_ALL_STEMS_MASK : toggled;
+      api.setFxUnitRouting(unit.unit, unit.lane_mask, true);
     }
-    api.setFxUnitRouting(unit.unit, unit.deck_mask, nextStems);
   };
 
-  const selectAllStems = () => {
-    api.setFxUnitRouting(unit.unit, unit.deck_mask, FX_ALL_STEMS_MASK);
+  const selectAllLanes = () => {
+    api.setFxUnitRouting(unit.unit, targetAllMask, false);
   };
 
   const handleHoldStart = (e: React.PointerEvent<HTMLButtonElement>) => {
@@ -352,7 +348,7 @@ const FxModuleCard: React.FC<{
         </div>
       </div>
 
-      {/* Bottom Row: Knobs | Target Decks (A B C D MSTR) & Stem Filter (ALL DRM BAS MEL VOX) */}
+      {/* Bottom Row: Knobs | Lane Routing Matrix (MSTR / ALL / Lanes 1–8 / 9–16) */}
       <div className="flex items-center gap-2 border-t border-border/50 pt-1.5">
         <div className="flex shrink-0 items-center gap-2">
           <div className="flex flex-col items-center gap-0.5">
@@ -392,36 +388,14 @@ const FxModuleCard: React.FC<{
 
         <span className="h-8 w-px shrink-0 bg-border/75" aria-hidden="true" />
 
-        {/* Multi-Deck & Master Target Matrix (A / B / C / D / MSTR) + Per-Stem Isolate */}
+        {/* Per-Lane & Master Routing Matrix */}
         <div className="flex min-w-0 flex-1 flex-col gap-1">
           <div className="flex flex-wrap items-center gap-0.5">
-            {DECK_IDS.map((d) => {
-              const active = !isMaster && (unit.deck_mask & FX_DECK_BITS[d]) !== 0;
-              const isHiddenInTwoDeck = deckCount === 2 && (d === "C" || d === "D");
-              return (
-                <button
-                  key={d}
-                  type="button"
-                  onClick={() => toggleDeck(d)}
-                  aria-pressed={active}
-                  title={`Apply ${style.label} to Deck ${d}`}
-                  className={cn(
-                    "inline-flex h-5 w-5 items-center justify-center rounded border font-mono text-[10px] font-bold transition-colors",
-                    active
-                      ? DECK_ACTIVE_PILL[d]
-                      : "border-border/60 bg-background/70 text-muted-foreground hover:bg-white/5 hover:text-foreground",
-                    isHiddenInTwoDeck && !active && "opacity-55"
-                  )}
-                >
-                  {d}
-                </button>
-              );
-            })}
             <button
               type="button"
               onClick={toggleMaster}
               aria-pressed={isMaster}
-              title={`Apply ${style.label} to Master Bus (all decks)`}
+              title={`Apply ${style.label} to Master Bus (all lanes)`}
               className={cn(
                 "inline-flex h-5 items-center justify-center rounded border px-1.5 font-mono text-[9.5px] font-bold tracking-wide transition-colors",
                 isMaster
@@ -431,67 +405,76 @@ const FxModuleCard: React.FC<{
             >
               MSTR
             </button>
-          </div>
-
-          <div
-            className={cn(
-              "flex flex-wrap items-center gap-0.5 transition-opacity",
-              isMaster && "pointer-events-none opacity-35"
-            )}
-            title={
-              isMaster
-                ? "Column isolation applies when routing individual decks (A–D)"
-                : "Isolate this effect to specific deck columns (1–4)"
-            }
-          >
             <button
               type="button"
-              onClick={selectAllStems}
-              aria-pressed={allStemsActive}
+              onClick={selectAllLanes}
+              aria-pressed={isAllLanes}
+              title={`Route ${style.label} to Lanes 1–${visibleLaneCount}`}
               className={cn(
-                "inline-flex h-4.5 items-center justify-center rounded px-1 font-mono text-[9px] font-bold transition-colors",
-                allStemsActive
-                  ? "bg-white/15 text-foreground"
-                  : "text-muted-foreground hover:text-foreground"
+                "inline-flex h-5 items-center justify-center rounded border px-1 font-mono text-[9px] font-bold transition-colors",
+                isAllLanes
+                  ? "border-white/25 bg-white/15 text-foreground"
+                  : "border-border/50 bg-background/60 text-muted-foreground hover:bg-white/5 hover:text-foreground"
               )}
             >
               ALL
             </button>
-            {STEM_TYPES.map((st, colIdx) => {
-              const colNum = colIdx + 1;
-              const on = !allStemsActive && (unit.stem_mask & FX_STEM_BITS[st]) !== 0;
+            {FIRST_8_LANES.map((laneIdx) => {
+              const active = !isMaster && (unit.lane_mask & (1 << laneIdx)) !== 0;
               return (
                 <button
-                  key={st}
+                  key={laneIdx}
                   type="button"
-                  onClick={() => toggleStem(st)}
-                  aria-pressed={on}
-                  title={
-                    allStemsActive
-                      ? `Isolate ${style.label} to Column ${colNum} only`
-                      : on
-                        ? `Remove Column ${colNum} from ${style.label}`
-                        : `Add Column ${colNum} to ${style.label}`
-                  }
+                  onClick={() => toggleLane(laneIdx)}
+                  aria-pressed={active}
+                  title={`Apply ${style.label} to Lane ${laneIdx + 1}`}
                   className={cn(
-                    "inline-flex h-4.5 min-w-[22px] items-center justify-center rounded border px-1 font-mono text-[9px] font-bold transition-colors",
-                    on
-                      ? "border-sky-400/70 bg-sky-500/25 text-sky-200"
-                      : "border-transparent text-muted-foreground/80 hover:bg-white/5 hover:text-foreground"
+                    "inline-flex h-5 min-w-[20px] items-center justify-center rounded border px-1 font-mono text-[10px] font-bold transition-colors",
+                    active
+                      ? laneBlockPillClass(laneIdx)
+                      : "border-border/60 bg-background/70 text-muted-foreground hover:bg-white/5 hover:text-foreground"
                   )}
                 >
-                  C{colNum}
+                  {laneIdx + 1}
                 </button>
               );
             })}
           </div>
+
+          {showUpperLanes && (
+            <div className="flex flex-wrap items-center gap-0.5">
+              <span className="mr-0.5 font-mono text-[8.5px] font-semibold text-muted-foreground/70">
+                9–16
+              </span>
+              {SECOND_8_LANES.map((laneIdx) => {
+                const active = !isMaster && (unit.lane_mask & (1 << laneIdx)) !== 0;
+                return (
+                  <button
+                    key={laneIdx}
+                    type="button"
+                    onClick={() => toggleLane(laneIdx)}
+                    aria-pressed={active}
+                    title={`Apply ${style.label} to Lane ${laneIdx + 1}`}
+                    className={cn(
+                      "inline-flex h-4.5 min-w-[20px] items-center justify-center rounded border px-0.5 font-mono text-[9.5px] font-bold transition-colors",
+                      active
+                        ? laneBlockPillClass(laneIdx)
+                        : "border-border/60 bg-background/70 text-muted-foreground hover:bg-white/5 hover:text-foreground"
+                    )}
+                  >
+                    {laneIdx + 1}
+                  </button>
+                );
+              })}
+            </div>
+          )}
         </div>
       </div>
     </div>
   );
 });
 
-export const FxRackBar: React.FC<FxRackBarProps> = React.memo(({ fxUnits, deckCount }) => {
+export const FxRackBar: React.FC<FxRackBarProps> = React.memo(({ fxUnits, visibleLaneCount }) => {
   const [visibleSlots, setVisibleSlots] = useState<number[]>(readInitialVisibleSlots);
 
   // If hardware enables a hidden slot (0..2), reveal it automatically
@@ -510,15 +493,6 @@ export const FxRackBar: React.FC<FxRackBarProps> = React.memo(({ fxUnits, deckCo
       return next;
     });
   }, [fxUnits]);
-
-  const persistSlots = useCallback((next: number[]) => {
-    setVisibleSlots(next);
-    try {
-      window.localStorage.setItem(VISIBLE_SLOTS_STORAGE_KEY, JSON.stringify(next));
-    } catch {
-      // Ignore storage errors
-    }
-  }, []);
 
   const handleAddFx = useCallback(
     (slotIdx: number, kind?: BeatFxKind) => {
@@ -554,7 +528,6 @@ export const FxRackBar: React.FC<FxRackBarProps> = React.memo(({ fxUnits, deckCo
     },
     []
   );
-  void persistSlots;
 
   return (
     <section
@@ -577,7 +550,7 @@ export const FxRackBar: React.FC<FxRackBarProps> = React.memo(({ fxUnits, deckCo
           <FxModuleCard
             key={unit.unit}
             unit={unit}
-            deckCount={deckCount}
+            visibleLaneCount={visibleLaneCount}
             onRemove={handleRemoveFx}
           />
         );

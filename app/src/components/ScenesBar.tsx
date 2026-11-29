@@ -15,13 +15,13 @@ import { ScrollArea } from "@/components/ui/scroll-area";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { cn } from "@/lib/utils";
-import type { DeckCount, MashupSceneDto, MashupSetDto } from "@/types";
+import type { MashupSceneDto, MashupSetDto, VisibleLaneCount } from "@/types";
 
 interface ScenesBarProps {
   scenes: MashupSceneDto[];
   sets: MashupSetDto[];
-  deckCount: DeckCount;
-  onChangeDeckCount: (count: DeckCount) => void;
+  visibleLaneCount: VisibleLaneCount;
+  onChangeVisibleLaneCount: (count: VisibleLaneCount) => void;
   hiddenActiveCount: number;
   compactMode: boolean;
   onToggleCompact: () => void;
@@ -36,8 +36,8 @@ interface ScenesBarProps {
 export const ScenesBar: React.FC<ScenesBarProps> = React.memo(({
   scenes,
   sets,
-  deckCount,
-  onChangeDeckCount,
+  visibleLaneCount,
+  onChangeVisibleLaneCount,
   hiddenActiveCount,
   compactMode,
   onToggleCompact,
@@ -55,7 +55,7 @@ export const ScenesBar: React.FC<ScenesBarProps> = React.memo(({
     try {
       const updated = await api.captureScene(idx);
       onScenesChanged(updated);
-      onNotify(`Captured active stems into ${updated[idx]?.name ?? `Scene ${idx + 1}`}`);
+      onNotify(`Captured active lanes into ${updated[idx]?.name ?? `Scene ${idx + 1}`}`);
     } catch (e) {
       onNotify(`Capture failed: ${String(e)}`);
     }
@@ -101,7 +101,7 @@ export const ScenesBar: React.FC<ScenesBarProps> = React.memo(({
 
         <div className="flex flex-1 items-center gap-1.5 overflow-x-auto py-0.5">
           {scenes.map((sc) => {
-            const count = sc.active_slots.flat().filter((v) => v !== null).length;
+            const count = sc.active_slots.filter((v) => v !== null).length;
             return (
               <div
                 key={sc.index}
@@ -115,7 +115,7 @@ export const ScenesBar: React.FC<ScenesBarProps> = React.memo(({
                 <button
                   type="button"
                   onClick={() => handleTrigger(sc.index)}
-                  title={`Trigger ${sc.name} across all 4 decks (${count} active stems)`}
+                  title={`Trigger ${sc.name} across all 16 lanes (${count} active samples)`}
                   className="flex flex-1 items-center gap-1 truncate rounded px-1 py-0.5 text-left text-xs font-semibold text-foreground transition-colors hover:text-purple-300"
                 >
                   <Zap className="size-3 shrink-0 text-purple-400" />
@@ -137,13 +137,13 @@ export const ScenesBar: React.FC<ScenesBarProps> = React.memo(({
                         variant="ghost"
                         onClick={() => handleCapture(sc.index)}
                         className="size-5 text-muted-foreground hover:text-foreground"
-                        aria-label={`Capture current 4-deck slots into ${sc.name}`}
+                        aria-label={`Capture active 16-lane slots into ${sc.name}`}
                       />
                     }
                   >
                     <Camera className="size-3" />
                   </TooltipTrigger>
-                  <TooltipContent>Capture active 4-deck slots into {sc.name}</TooltipContent>
+                  <TooltipContent>Capture active 16-lane slots into {sc.name}</TooltipContent>
                 </Tooltip>
               </div>
             );
@@ -182,44 +182,44 @@ export const ScenesBar: React.FC<ScenesBarProps> = React.memo(({
             spacing={0}
             variant="outline"
             size="sm"
-            value={[String(deckCount)]}
+            value={[String(visibleLaneCount)]}
             onValueChange={(vals) => {
               const next = vals[0];
-              if (next === "2" || next === "4") {
-                onChangeDeckCount(Number(next) as DeckCount);
+              if (next === "8" || next === "16") {
+                onChangeVisibleLaneCount(Number(next) as VisibleLaneCount);
               }
             }}
-            aria-label="Deck layout"
+            aria-label="Visible sample bank lanes"
           >
             <ToggleGroupItem
-              value="2"
+              value="8"
               className="h-6 gap-1 px-2 font-mono text-[11px] font-medium data-pressed:bg-primary data-pressed:text-primary-foreground"
-              title="2-Deck Layout (Decks A & B)"
+              title="8-Lane Bank View (Lanes 1–8)"
             >
               <Columns2 className="size-3" />
-              2 Decks
+              8 Lanes
             </ToggleGroupItem>
             <ToggleGroupItem
-              value="4"
+              value="16"
               className="h-6 gap-1 px-2 font-mono text-[11px] font-medium data-pressed:bg-primary data-pressed:text-primary-foreground"
               title={
                 hiddenActiveCount > 0
-                  ? `4-Deck Layout (${hiddenActiveCount} active stem${hiddenActiveCount === 1 ? "" : "s"} on Decks C/D)`
-                  : "4-Deck Layout (Decks A–D)"
+                  ? `16-Lane Bank View (${hiddenActiveCount} active on Lanes 9–16)`
+                  : "16-Lane Bank View (Lanes 1–16)"
               }
             >
               <LayoutGrid className="size-3" />
-              4 Decks
+              16 Lanes
               {hiddenActiveCount > 0 && (
                 <span
                   className="ml-0.5 inline-flex size-1.5 rounded-full bg-emerald-400"
-                  aria-label={`${hiddenActiveCount} active stem${hiddenActiveCount === 1 ? "" : "s"} on Decks C/D`}
+                  aria-label={`${hiddenActiveCount} active lane${hiddenActiveCount === 1 ? "" : "s"} on Lanes 9–16`}
                 />
               )}
             </ToggleGroupItem>
           </ToggleGroup>
 
-          {deckCount === 4 && (
+          {visibleLaneCount === 16 && (
             <Tooltip>
               <TooltipTrigger
                 render={
@@ -228,14 +228,20 @@ export const ScenesBar: React.FC<ScenesBarProps> = React.memo(({
                     variant="outline"
                     onClick={onToggleCompact}
                     className="h-6 gap-1 px-2 font-mono text-[11px] font-medium"
-                    aria-label={compactMode ? "Switch 4-deck layout to 2×2 grid" : "Switch 4-deck layout to 4×1 row"}
+                    aria-label={
+                      compactMode
+                        ? "Switch 16-lane view to 2×8 grid"
+                        : "Switch 16-lane view to 16×1 strip"
+                    }
                   />
                 }
               >
-                {compactMode ? "2×2" : "4×1"}
+                {compactMode ? "2×8" : "16×1"}
               </TooltipTrigger>
               <TooltipContent>
-                {compactMode ? "Expand 4 decks to 2×2 grid" : "Compact 4 decks to 4×1 row"}
+                {compactMode
+                  ? "Show 16 lanes in two 8-lane rows (2×8)"
+                  : "Show all 16 lanes side-by-side (16×1 scrollable strip)"}
               </TooltipContent>
             </Tooltip>
           )}
@@ -252,7 +258,7 @@ export const ScenesBar: React.FC<ScenesBarProps> = React.memo(({
           <DialogHeader>
             <DialogTitle>Mashup Sets</DialogTitle>
             <DialogDescription>
-              Save and recall all 4 Remix Decks, 8 Global Scenes, Master BPM &amp; Camelot Key.
+              Save and recall all 16 Sample Bank lanes, 8 Global Scenes, Master BPM &amp; Camelot Key.
             </DialogDescription>
           </DialogHeader>
 
@@ -273,7 +279,7 @@ export const ScenesBar: React.FC<ScenesBarProps> = React.memo(({
             <div className="flex flex-col gap-2">
               {sets.length === 0 ? (
                 <div className="rounded-lg border border-dashed border-border p-4 text-center text-xs text-muted-foreground">
-                  No saved Mashup Sets yet. Load stems into Decks A–D, capture Scenes, and save!
+                  No saved Mashup Sets yet. Load samples into the bank, capture Scenes, and save!
                 </div>
               ) : (
                 sets.map((s) => (

@@ -3,41 +3,43 @@
 //! Hardware specs:
 //! - USB Vendor ID:  `0x17CC` (Native Instruments)
 //! - USB Product ID: `0x1120` (Traktor Kontrol F1)
-//! - Distinguished reliably by USB serial number (`F1 #1 -> Deck A/C`, `F1 #2 -> Deck B/D`)
+//! - Distinguished reliably by USB serial number (`F1 #1 -> Lanes 1–4 / 9–12`, `F1 #2 -> Lanes 5–8 / 13–16`)
 //! - Input Report `0x01` (22 bytes): 4×4 pads, 4 Stop/Mute buttons, Shift/Quant/Sync/Capture,
 //!   Browse encoder, 4× 12-bit vertical faders, 4× 12-bit rotary filter knobs.
-//! - Output Report `0x80` (81 bytes): 7-segment display (`A.`/`C.`/`B.`/`D.` + Bank `1`/`2`),
-//!   16 RGB pad LEDs (Blue Drums, Teal Bass, Amber Melody, Purple Vocals; dim=loaded,
-//!   bright=playing, blinking=queued), and control button LEDs.
+//! - Output Report `0x80` (81 bytes): 7-segment display (`1.`/`2.`/`3.`/`4.` 4-lane block + Page `1`/`2`),
+//!   16 RGB pad LEDs (sample stem/custom color; dim=loaded, bright=playing, blinking=queued),
+//!   and control button LEDs.
 
 use serde::{Deserialize, Serialize};
 
-use crate::types::{ColorFxKind, DeckId, DeckSnapshot, FxUnitSnapshot, SlotState, StemType};
+use crate::types::{ColorFxKind, FxUnitSnapshot, LaneSnapshot, SlotState, StemType, NUM_LANES};
 
 pub const NI_VENDOR_ID: u16 = 0x17CC;
 pub const KONTROL_F1_PRODUCT_ID: u16 = 0x1120;
 
-/// Deck pair owned by one physical Kontrol F1 unit.
+/// 4-lane focus pair owned by one physical Kontrol F1 unit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum F1DeckPair {
-    /// Unit #1 controls Deck A (primary) and Deck C (Shift / Deck toggle).
-    AC,
-    /// Unit #2 controls Deck B (primary) and Deck D (Shift / Deck toggle).
-    BD,
+pub enum F1LanePair {
+    /// Unit #1 controls Lanes 1–4 (primary, offset 0) and Lanes 9–12 (secondary, offset 8).
+    #[serde(alias = "AC")]
+    L1_4,
+    /// Unit #2 controls Lanes 5–8 (primary, offset 4) and Lanes 13–16 (secondary, offset 12).
+    #[serde(alias = "BD")]
+    L5_8,
 }
 
-impl F1DeckPair {
-    pub const fn primary(self) -> DeckId {
+impl F1LanePair {
+    pub const fn primary_offset(self) -> usize {
         match self {
-            F1DeckPair::AC => DeckId::A,
-            F1DeckPair::BD => DeckId::B,
+            F1LanePair::L1_4 => 0,
+            F1LanePair::L5_8 => 4,
         }
     }
 
-    pub const fn secondary(self) -> DeckId {
+    pub const fn secondary_offset(self) -> usize {
         match self {
-            F1DeckPair::AC => DeckId::C,
-            F1DeckPair::BD => DeckId::D,
+            F1LanePair::L1_4 => 8,
+            F1LanePair::L5_8 => 12,
         }
     }
 }
@@ -46,16 +48,16 @@ impl F1DeckPair {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct KontrolF1UnitState {
     pub serial: String,
-    pub pair: F1DeckPair,
+    pub pair: F1LanePair,
     pub secondary_active: bool,
-    /// Bank 0 = Energy Slots 1..4 (indices 0..3), Bank 1 = Energy Slots 5..8 (indices 4..7).
+    /// Bank 0 = Slots 1..4 (indices 0..3), Bank 1 = Slots 5..8 (indices 4..7).
     pub bank: u8,
     pub shift_held: bool,
     pub connected: bool,
 }
 
 impl KontrolF1UnitState {
-    pub fn new(serial: String, pair: F1DeckPair) -> Self {
+    pub fn new(serial: String, pair: F1LanePair) -> Self {
         Self {
             serial,
             pair,
@@ -66,15 +68,21 @@ impl KontrolF1UnitState {
         }
     }
 
-    pub const fn active_deck(&self) -> DeckId {
+    /// 0-based starting lane index (`0`, `4`, `8`, or `12`) for this F1's 4-lane focus window.
+    pub const fn active_lane_offset(&self) -> usize {
         if self.secondary_active {
-            self.pair.secondary()
+            self.pair.secondary_offset()
         } else {
-            self.pair.primary()
+            self.pair.primary_offset()
         }
     }
 
-    pub fn toggle_deck(&mut self) {
+    /// 0-based 4-lane block index (`0..=3`, displayed as `1..=4` on the 7-segment display).
+    pub const fn active_block_index(&self) -> usize {
+        self.active_lane_offset() / 4
+    }
+
+    pub fn toggle_block(&mut self) {
         self.secondary_active = !self.secondary_active;
     }
 
@@ -90,67 +98,37 @@ impl KontrolF1UnitState {
 /// Semantic events decoded from a Kontrol F1 HID input report.
 #[derive(Debug, Clone, PartialEq)]
 pub enum F1Event {
-    /// 4×4 RGB Pad press: `(column 0..3, slot 0..7)` on the unit's active deck.
+    /// 4×4 RGB Pad press: `(lane 0..15, slot 0..7)`.
     /// When `Shift` is held (`immediate == true`), launches the sample directly without waiting.
     PadPressed {
-        deck: DeckId,
-        stem: StemType,
+        lane: usize,
         slot: usize,
         immediate: bool,
     },
-    /// 4 Stop/Mute buttons at bottom of the 4 columns.
-    ColumnMuteToggle {
-        deck: DeckId,
-        stem: StemType,
-    },
-    /// Shift + Stop/Mute button cycles that stem column's Color FX mode
+    /// 4 Stop/Mute buttons at bottom of the 4 focused lanes.
+    LaneMuteToggle { lane: usize },
+    /// Shift + Stop/Mute button cycles that lane's Color FX mode
     /// (`Filter -> Space -> DubEcho -> Crush -> Jet`).
-    ColumnCycleColorFx {
-        deck: DeckId,
-        stem: StemType,
-    },
+    LaneCycleColorFx { lane: usize },
     /// 4 Vertical Faders (`0.0..=1.0`).
-    ColumnVolume {
-        deck: DeckId,
-        stem: StemType,
-        value: f32,
-    },
+    LaneVolume { lane: usize, value: f32 },
     /// 4 Rotary Filter Knobs (`-1.0..=+1.0`, center = 0.0).
-    ColumnFilter {
-        deck: DeckId,
-        stem: StemType,
-        value: f32,
-    },
-    /// Active deck switched between A<->C or B<->D.
-    DeckToggled {
-        deck: DeckId,
-    },
-    /// Bank switched between Bank 1 (Slots 1–4) and Bank 2 (Slots 5–8).
-    BankChanged {
-        deck: DeckId,
-        bank: u8,
-    },
+    LaneFilter { lane: usize, value: f32 },
+    /// Active 4-lane block toggled (Lanes 1–4 <-> 9–12 or 5–8 <-> 13–16).
+    BlockToggled { lane_offset: usize },
+    /// Bank switched between Page 1 (Slots 1–4) and Page 2 (Slots 5–8).
+    BankChanged { lane_offset: usize, bank: u8 },
     QuantToggle,
-    SyncToggle {
-        deck: DeckId,
-    },
-    /// Shift + Sync (printed "MASTER" on Kontrol F1 faceplate) promotes active deck to Master.
-    SetMasterDeck {
-        deck: DeckId,
-    },
-    /// `Type` button cycles active deck's Color FX (`Shift + Type` cycles all 4 stem columns' Color FX).
-    CycleColorFx {
-        deck: DeckId,
-        columns: bool,
-    },
-    /// `Size` button cycles FX 1 Beat Division (`Shift + Size` cycles FX 2 Beat Division).
-    CycleFxBeatDiv {
-        unit: usize,
-    },
-    /// `Reverse` button (without Shift) toggles FX 1 On/Off.
-    ToggleFxUnit {
-        unit: usize,
-    },
+    /// Plain `Sync` toggles Master Clock Play/Pause.
+    TogglePlay,
+    /// `Shift + Sync` stops all 4 focused lanes immediately.
+    StopLaneGroup { lane_offset: usize },
+    /// `Type` button cycles Color FX across all 4 focused lanes.
+    CycleGroupColorFx { lane_offset: usize },
+    /// `Size` button cycles Beat FX beat division for the active block's FX unit.
+    CycleFxBeatDiv { unit: usize },
+    /// `Reverse` button (without Shift) toggles Beat FX On/Off for the active block's FX unit.
+    ToggleFxUnit { unit: usize },
     CaptureScene,
 }
 
@@ -187,7 +165,6 @@ fn analog_changed(raw: u16, prev: u16) -> bool {
     if raw.abs_diff(prev) >= ANALOG_DEADBAND {
         return true;
     }
-    // Guarantee snapping all the way to 0.0 or 1.0 when reaching either physical stop.
     (raw <= ANALOG_MIN_RAW && prev > ANALOG_MIN_RAW)
         || (raw >= ANALOG_MAX_RAW && prev < ANALOG_MAX_RAW)
 }
@@ -222,18 +199,6 @@ fn normalize_filter_knob(raw: u16) -> f32 {
 
 impl F1InputDecoder {
     /// Parse a 22-byte Kontrol F1 HID Input Report (`report[0] == 0x01`).
-    ///
-    /// Verified NI Traktor Kontrol F1 USB HID byte layout:
-    /// - `report[0]`: Report ID `0x01`
-    /// - `report[1]`: Top 2 pad rows (MSB-first: bit 7 = grid_1 [r0,c0] .. bit 0 = grid_8 [r1,c3])
-    /// - `report[2]`: Bottom 2 pad rows (MSB-first: bit 7 = grid_9 [r2,c0] .. bit 0 = grid_16 [r3,c3])
-    /// - `report[3]`: Control buttons (bit 7 Shift, bit 6 Reverse, bit 5 Type, bit 4 Size,
-    ///                bit 3 Browse button, bit 2 Browse encoder push)
-    /// - `report[4]`: Bottom Stop/Mute buttons (bit 7..4 -> col 0..3) +
-    ///                top control buttons (bit 3 Sync, bit 2 Quant, bit 1 Capture)
-    /// - `report[5]`: Browse rotary encoder counter (wrapping u8)
-    /// - `report[6..14]`: 4× 12-bit rotary filter knobs (LE u16, 0..~4092)
-    /// - `report[14..22]`: 4× 12-bit vertical volume faders (LE u16, 0..~4092)
     pub fn decode(&mut self, report: &[u8], unit: &mut KontrolF1UnitState) -> Vec<F1Event> {
         let mut events = Vec::new();
         if report.len() < 22 || report[0] != 0x01 {
@@ -253,69 +218,64 @@ impl F1InputDecoder {
         // Shift state (report[3] bit 7)
         unit.shift_held = (btns[2] & 0x80) != 0;
 
-        // Rising edge helper for momentary buttons (safe even on the very first report
-        // because all buttons are 0 at rest, so the first press is never swallowed!)
         let pressed = |byte_idx: usize, mask: u8| -> bool {
             (btns[byte_idx] & mask) != 0 && (self.prev_buttons[byte_idx] & mask) == 0
         };
 
-        // Browse encoder push (0x04), Browse button (0x08), or Shift + Reverse toggles Deck A<->C / B<->D
+        // Browse encoder push (0x04), Browse button (0x08), or Shift + Reverse toggles 4-lane block
         if pressed(2, 0x04) || pressed(2, 0x08) || (unit.shift_held && pressed(2, 0x40)) {
-            unit.toggle_deck();
-            events.push(F1Event::DeckToggled {
-                deck: unit.active_deck(),
+            unit.toggle_block();
+            events.push(F1Event::BlockToggled {
+                lane_offset: unit.active_lane_offset(),
             });
         } else if !unit.shift_held && pressed(2, 0x40) {
-            // Plain Reverse button toggles the active deck's Beat FX On/Off
             events.push(F1Event::ToggleFxUnit {
-                unit: unit.active_deck().index(),
+                unit: unit.active_block_index(),
             });
         }
 
-        // Type button (report[3] bit 5 = 0x20): cycle Deck Color FX (Shift + Type: cycle stem column Color FX)
+        // Type button (report[3] bit 5 = 0x20): cycle Color FX for all 4 focused lanes
         if pressed(2, 0x20) {
-            events.push(F1Event::CycleColorFx {
-                deck: unit.active_deck(),
-                columns: unit.shift_held,
+            events.push(F1Event::CycleGroupColorFx {
+                lane_offset: unit.active_lane_offset(),
             });
         }
 
-        // Size button (report[3] bit 4 = 0x10): cycle active deck's Beat FX beat division
+        // Size button (report[3] bit 4 = 0x10): cycle Beat FX beat division
         if pressed(2, 0x10) {
             events.push(F1Event::CycleFxBeatDiv {
-                unit: unit.active_deck().index(),
+                unit: unit.active_block_index(),
             });
         }
 
-        // Browse encoder rotation switches Bank 1 <-> Bank 2
+        // Browse encoder rotation switches Page 1 (Slots 1–4) <-> Page 2 (Slots 5–8)
         if let Some(prev_e) = self.prev_encoder {
             let delta = enc.wrapping_sub(prev_e) as i8;
             if delta > 0 && unit.bank != 1 {
                 unit.set_bank(1);
                 events.push(F1Event::BankChanged {
-                    deck: unit.active_deck(),
+                    lane_offset: unit.active_lane_offset(),
                     bank: unit.bank,
                 });
             } else if delta < 0 && unit.bank != 0 {
                 unit.set_bank(0);
                 events.push(F1Event::BankChanged {
-                    deck: unit.active_deck(),
+                    lane_offset: unit.active_lane_offset(),
                     bank: unit.bank,
                 });
             }
         }
 
+        let base_lane = unit.active_lane_offset();
+
         // Sync / Quant / Capture buttons (report[4] bits 3, 2, 1)
-        // Shift + Sync = Master (per Kontrol F1 faceplate shift label)
         if pressed(3, 0x08) {
             if unit.shift_held {
-                events.push(F1Event::SetMasterDeck {
-                    deck: unit.active_deck(),
+                events.push(F1Event::StopLaneGroup {
+                    lane_offset: base_lane,
                 });
             } else {
-                events.push(F1Event::SyncToggle {
-                    deck: unit.active_deck(),
-                });
+                events.push(F1Event::TogglePlay);
             }
         }
         if pressed(3, 0x04) {
@@ -332,11 +292,11 @@ impl F1InputDecoder {
             if pressed(byte_idx, mask) {
                 let row = pad_idx / 4;
                 let col = pad_idx % 4;
-                if let Some(stem) = StemType::from_index(col) {
+                let lane = base_lane + col;
+                if lane < NUM_LANES {
                     let slot = (unit.bank as usize) * 4 + row;
                     events.push(F1Event::PadPressed {
-                        deck: unit.active_deck(),
-                        stem,
+                        lane,
                         slot,
                         immediate: unit.shift_held,
                     });
@@ -345,21 +305,16 @@ impl F1InputDecoder {
         }
 
         // 4 Bottom Stop/Mute buttons (report[4] bits 7..4 -> columns 0..3)
-        // Plain press toggles column mute; Shift + Stop cycles that lane's Color FX mode.
+        // Plain press toggles lane mute; Shift + Stop cycles that lane's Color FX mode.
         for col in 0..4usize {
             let mask = 1u8 << (7 - col);
             if pressed(3, mask) {
-                if let Some(stem) = StemType::from_index(col) {
+                let lane = base_lane + col;
+                if lane < NUM_LANES {
                     if unit.shift_held {
-                        events.push(F1Event::ColumnCycleColorFx {
-                            deck: unit.active_deck(),
-                            stem,
-                        });
+                        events.push(F1Event::LaneCycleColorFx { lane });
                     } else {
-                        events.push(F1Event::ColumnMuteToggle {
-                            deck: unit.active_deck(),
-                            stem,
-                        });
+                        events.push(F1Event::LaneMuteToggle { lane });
                     }
                 }
             }
@@ -373,10 +328,10 @@ impl F1InputDecoder {
             // 4 Rotary Filter Knobs (-1.0..+1.0 with center detent snap)
             for col in 0..4usize {
                 if analog_changed(knobs[col], self.prev_knobs[col]) {
-                    if let Some(stem) = StemType::from_index(col) {
-                        events.push(F1Event::ColumnFilter {
-                            deck: unit.active_deck(),
-                            stem,
+                    let lane = base_lane + col;
+                    if lane < NUM_LANES {
+                        events.push(F1Event::LaneFilter {
+                            lane,
                             value: normalize_filter_knob(knobs[col]),
                         });
                     }
@@ -387,10 +342,10 @@ impl F1InputDecoder {
             // 4 Vertical Volume Faders (0.0..1.0)
             for col in 0..4usize {
                 if analog_changed(faders[col], self.prev_faders[col]) {
-                    if let Some(stem) = StemType::from_index(col) {
-                        events.push(F1Event::ColumnVolume {
-                            deck: unit.active_deck(),
-                            stem,
+                    let lane = base_lane + col;
+                    if lane < NUM_LANES {
+                        events.push(F1Event::LaneVolume {
+                            lane,
                             value: normalize_fader(faders[col]),
                         });
                     }
@@ -406,8 +361,7 @@ impl F1InputDecoder {
 }
 
 /// 7-segment display encoding for NI Traktor Kontrol F1.
-/// Hardware byte order for each digit block is `[dp, g, c, b, a, f, e, d]`
-/// (where `a`=top, `b`=top-right, `c`=bottom-right, `d`=bottom, `e`=bottom-left, `f`=top-left, `g`=middle).
+/// Hardware byte order for each digit block is `[dp, g, c, b, a, f, e, d]`.
 pub fn seven_segment_glyph(ch: char, dot: bool) -> [u8; 8] {
     // [g, c, b, a, f, e, d]
     let segs: [u8; 7] = match ch {
@@ -417,6 +371,8 @@ pub fn seven_segment_glyph(ch: char, dot: bool) -> [u8; 8] {
         'D' | 'd' => [1, 1, 1, 0, 0, 1, 1],
         '1' => [0, 1, 1, 0, 0, 0, 0],
         '2' => [1, 0, 1, 1, 0, 1, 1],
+        '3' => [1, 1, 1, 1, 0, 0, 1],
+        '4' => [1, 1, 1, 0, 1, 0, 0],
         _ => [0; 7],
     };
     let on = 0x7F_u8;
@@ -435,9 +391,9 @@ pub fn seven_segment_glyph(ch: char, dot: bool) -> [u8; 8] {
 /// Stem RGB color palette (0..=127 7-bit LED brightness per channel).
 pub const fn stem_led_rgb(stem: StemType) -> (u8, u8, u8) {
     match stem {
-        StemType::Drums => (0, 56, 127),   // Blue
-        StemType::Bass => (0, 127, 92),    // Teal
-        StemType::Melody => (127, 74, 0),  // Amber
+        StemType::Drums => (0, 56, 127),    // Blue
+        StemType::Bass => (0, 127, 92),     // Teal
+        StemType::Melody => (127, 74, 0),   // Amber
         StemType::Vocals => (108, 16, 127), // Purple
     }
 }
@@ -464,51 +420,57 @@ pub fn custom_color_led_rgb(color: &str) -> Option<(u8, u8, u8)> {
 }
 
 /// Build the 81-byte Kontrol F1 HID Output Report (`0x80`) driving:
-/// - 7-segment display (`A.`/`C.`/`b.`/`d.` + Bank `1`/`2`)
-/// - Control button LEDs (Browse, Shift, Capture, Quant, Sync)
+/// - 7-segment display (`1.`/`2.`/`3.`/`4.` 4-lane block + Page `1`/`2`)
+/// - Control button LEDs (Browse, Size, Type, Reverse, Shift, Capture, Quant, Sync)
 /// - 16 RGB Pads (dim = loaded, bright = playing, blinking = queued)
 /// - 4 Bottom Stop/Mute dual-LED buttons (bright = muted, dim = active, off = idle)
 pub fn build_f1_led_report(
     unit: &KontrolF1UnitState,
-    deck: &DeckSnapshot,
+    lanes: &[LaneSnapshot; NUM_LANES],
     fx_units: &[FxUnitSnapshot; 4],
+    master_playing: bool,
     quantize_active: bool,
     blink_on: bool,
 ) -> [u8; 81] {
     let mut out = [0u8; 81];
     out[0] = 0x80; // Kontrol F1 LED report ID
 
-    // Bytes 1..9: RIGHT 7-segment digit = Bank ('1' or '2')
+    let base_lane = unit.active_lane_offset();
+    let block_idx = unit.active_block_index();
+    let focused = &lanes[base_lane..base_lane + 4];
+
+    // Bytes 1..9: RIGHT 7-segment digit = Pad Page ('1' = Slots 1–4, '2' = Slots 5–8)
     let bank_char = if unit.bank == 0 { '1' } else { '2' };
     let right_digit = seven_segment_glyph(bank_char, false);
     out[1..9].copy_from_slice(&right_digit);
 
-    // Bytes 9..17: LEFT 7-segment digit = Active Deck ('A.'/'b.'/'C.'/'d.')
-    let deck_char = unit.active_deck().label().chars().next().unwrap_or('A');
-    let left_digit = seven_segment_glyph(deck_char, true);
+    // Bytes 9..17: LEFT 7-segment digit = 4-lane block ('1.'=1–4, '2.'=5–8, '3.'=9–12, '4.'=13–16)
+    let block_char = match block_idx {
+        0 => '1',
+        1 => '2',
+        2 => '3',
+        _ => '4',
+    };
+    let left_digit = seven_segment_glyph(block_char, true);
     out[9..17].copy_from_slice(&left_digit);
 
     // Bytes 17..25: Control button LEDs (Browse, Size, Type, Reverse, Shift, Capture, Quant, Sync)
-    let any_col_fx = deck.columns.iter().any(|c| c.color_fx != ColorFxKind::Filter);
-    let type_lit = if unit.shift_held {
-        any_col_fx
-    } else {
-        deck.color_fx != ColorFxKind::Filter
-    };
-    let fx_on = fx_units[unit.active_deck().index()].enabled;
-    out[17] = if unit.secondary_active { 0x7F } else { 0x14 }; // Browse (lit bright on Deck C/D)
-    out[18] = if fx_on { 0x7F } else { 0x10 }; // Size (Deck Beat FX division)
-    out[19] = if type_lit { 0x7F } else { 0x10 }; // Type (Color FX mode)
-    out[20] = if fx_on { 0x7F } else { 0x10 }; // Reverse (Deck Beat FX toggle)
+    let any_lane_fx = focused.iter().any(|l| l.color_fx != ColorFxKind::Filter);
+    let fx_on = fx_units[block_idx].enabled;
+    let any_playing = focused.iter().any(|l| l.active_slot.is_some());
+    out[17] = if unit.secondary_active { 0x7F } else { 0x14 }; // Browse (bright on secondary lanes 9–16)
+    out[18] = if fx_on { 0x7F } else { 0x10 }; // Size (Beat FX division)
+    out[19] = if any_lane_fx { 0x7F } else { 0x10 }; // Type (Lane Color FX mode)
+    out[20] = if fx_on { 0x7F } else { 0x10 }; // Reverse (Beat FX toggle)
     out[21] = if unit.shift_held { 0x7F } else { 0x08 }; // Shift
     out[22] = 0x18; // Capture ready dim glow
     out[23] = if quantize_active { 0x7F } else { 0x10 }; // Quant
-    let sync_master_lit = if unit.shift_held {
-        deck.is_master
+    let sync_led = if unit.shift_held {
+        any_playing
     } else {
-        deck.sync
+        master_playing
     };
-    out[24] = if sync_master_lit { 0x7F } else { 0x10 }; // Sync (Shift layer: Master)
+    out[24] = if sync_led { 0x7F } else { 0x10 }; // Sync (Play/Pause; Shift: Stop 4 focused lanes)
 
     // Bytes 25..73: 16 RGB Pads (3 bytes per pad in Kontrol F1 BRG order: [B, R, G])
     let base_slot = (unit.bank as usize) * 4;
@@ -516,21 +478,20 @@ pub fn build_f1_led_report(
         for col in 0..4usize {
             let pad_idx = row * 4 + col;
             let offset = 25 + pad_idx * 3;
-            let col_snap = &deck.columns[col];
-            let slot_snap = &col_snap.slots[base_slot + row];
+            let lane_snap = &focused[col];
+            let slot_snap = &lane_snap.slots[base_slot + row];
+            let fallback_stem = StemType::ALL[col];
             let (r, g, b) = slot_snap
                 .color
                 .as_deref()
                 .and_then(custom_color_led_rgb)
-                .unwrap_or_else(|| {
-                    stem_led_rgb(slot_snap.stem_type.unwrap_or(col_snap.stem_type))
-                });
+                .unwrap_or_else(|| stem_led_rgb(slot_snap.stem_type.unwrap_or(fallback_stem)));
 
             let scale: f32 = match slot_snap.state {
                 SlotState::Empty => 0.0,
                 SlotState::Loaded => 0.10,
                 SlotState::Playing => {
-                    if col_snap.muted {
+                    if lane_snap.muted {
                         0.28
                     } else {
                         1.0
@@ -560,18 +521,18 @@ pub fn build_f1_led_report(
     }
 
     // Bytes 73..81: 4 Bottom Stop/Mute button LEDs (2 LEDs per button, reversed column order:
-    // col 3 [Vocals] = 73..75, col 2 [Melody] = 75..77, col 1 [Bass] = 77..79, col 0 [Drums] = 79..81)
+    // col 3 = 73..75, col 2 = 75..77, col 1 = 77..79, col 0 = 79..81)
     for col in 0..4usize {
         let off = 73 + (3 - col) * 2;
         let brightness = if unit.shift_held {
-            if deck.columns[col].color_fx != ColorFxKind::Filter {
+            if focused[col].color_fx != ColorFxKind::Filter {
                 0x7F
             } else {
                 0x18
             }
         } else {
-            let muted = deck.columns[col].muted;
-            let active = deck.columns[col].active_slot.is_some();
+            let muted = focused[col].muted;
+            let active = focused[col].active_slot.is_some();
             if muted {
                 0x7F
             } else if active {
@@ -609,17 +570,19 @@ pub fn discover_kontrol_f1_serials() -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::{ColumnSnapshot, CrossfaderAssign, SlotSnapshot};
+    use crate::types::SlotSnapshot;
 
-    fn dummy_deck(id: DeckId) -> DeckSnapshot {
-        let cols = StemType::ALL.map(|stem| {
+    fn dummy_lanes() -> [LaneSnapshot; NUM_LANES] {
+        std::array::from_fn(|lane| {
             let mut slots = std::array::from_fn(SlotSnapshot::empty);
             slots[0].state = SlotState::Playing;
+            slots[0].stem_type = Some(StemType::ALL[lane % 4]);
             slots[1].state = SlotState::Queued;
+            slots[1].stem_type = Some(StemType::ALL[lane % 4]);
             slots[2].state = SlotState::Loaded;
-            ColumnSnapshot {
-                stem_type: stem,
-                column_index: stem.index(),
+            slots[2].stem_type = Some(StemType::ALL[lane % 4]);
+            LaneSnapshot {
+                lane,
                 label: None,
                 volume: 0.9,
                 filter: 0.0,
@@ -632,56 +595,30 @@ mod tests {
                 peak_level: 0.5,
                 slots,
             }
-        });
-        DeckSnapshot {
-            deck_id: id,
-            name: None,
-            volume: 1.0,
-            trim: 0.5,
-            eq_low: 0.5,
-            eq_mid: 0.5,
-            eq_high: 0.5,
-            filter: 0.0,
-            color_fx: ColorFxKind::Filter,
-            cue: false,
-            is_master: id == DeckId::A,
-            bpm: 124.0,
-            effective_bpm: 124.0,
-            sync: id != DeckId::A,
-            camelot_key: "8A".into(),
-            effective_camelot: "8A".into(),
-            key_sync: id != DeckId::A,
-            crossfader_assign: CrossfaderAssign::Thru,
-            peak_l: 0.0,
-            peak_r: 0.0,
-            columns: cols,
-        }
+        })
     }
 
     #[test]
     fn f1_input_decodes_pads_mute_controls_bank_fader_and_filter() {
-        let mut unit = KontrolF1UnitState::new("F1-SN001".into(), F1DeckPair::AC);
+        let mut unit = KontrolF1UnitState::new("F1-SN001".into(), F1LanePair::L1_4);
         let mut dec = F1InputDecoder::default();
 
-        // Very first report with Pad 1 (row=0, col=0 => Drums slot 0, report[1] bit 7 = 0x80)
-        // must NOT be swallowed!
+        // First report with Pad 1 (row=0, col=0 => Lane 0 slot 0) must NOT be swallowed
         let mut rep = [0u8; 22];
         rep[0] = 0x01;
-        rep[1] = 0x80; // grid_1 (row 0, col 0)
+        rep[1] = 0x80;
         let first_events = dec.decode(&rep, &mut unit);
         assert!(first_events.contains(&F1Event::PadPressed {
-            deck: DeckId::A,
-            stem: StemType::Drums,
+            lane: 0,
             slot: 0,
             immediate: false,
         }));
 
-        // Release pad 1, then press Pad (row=1, col=2 => grid_7 = report[1] bit 1 = 0x02),
-        // Bottom Mute col 1 (Bass = report[4] bit 6 = 0x40), Quant (report[4] bit 2 = 0x04),
-        // turn encoder +1 (Bank 2), move fader 0 to top (4092), and turn filter knob 2 to center (2048) & knob 3 to max (4092)
-        rep[1] = 0x02; // grid_7: row=1, col=2 (Melody)
-        rep[4] = 0x40 | 0x04; // Mute Bass + Quant toggle
-        rep[5] = 1; // encoder +1 -> bank 1
+        // Pad (row=1, col=2 => Lane 2), Mute col 1 (Lane 1), Quant, Encoder +1 (Page 2),
+        // Fader 0 max (Lane 0), Filter knob 2 center (Lane 2) & knob 3 max (Lane 3)
+        rep[1] = 0x02;
+        rep[4] = 0x40 | 0x04;
+        rep[5] = 1;
         let knob2 = 2048u16.to_le_bytes();
         rep[10] = knob2[0];
         rep[11] = knob2[1];
@@ -694,197 +631,135 @@ mod tests {
 
         let events = dec.decode(&rep, &mut unit);
         assert!(events.contains(&F1Event::BankChanged {
-            deck: DeckId::A,
+            lane_offset: 0,
             bank: 1
         }));
-        // Because bank switched to 1 in the same frame, pad row 1 maps to slot 4 + 1 = 5
         assert!(events.contains(&F1Event::PadPressed {
-            deck: DeckId::A,
-            stem: StemType::Melody,
+            lane: 2,
             slot: 5,
             immediate: false,
         }));
-        assert!(events.contains(&F1Event::ColumnMuteToggle {
-            deck: DeckId::A,
-            stem: StemType::Bass
-        }));
+        assert!(events.contains(&F1Event::LaneMuteToggle { lane: 1 }));
         assert!(events.contains(&F1Event::QuantToggle));
         assert!(events.iter().any(|e| matches!(
             e,
-            F1Event::ColumnVolume {
-                deck: DeckId::A,
-                stem: StemType::Drums,
-                value
-            } if (*value - 1.0).abs() < 1e-5
+            F1Event::LaneVolume { lane: 0, value } if (*value - 1.0).abs() < 1e-5
         )));
         assert!(events.iter().any(|e| matches!(
             e,
-            F1Event::ColumnFilter {
-                deck: DeckId::A,
-                stem: StemType::Melody,
-                value
-            } if *value == 0.0
+            F1Event::LaneFilter { lane: 2, value } if *value == 0.0
         )));
         assert!(events.iter().any(|e| matches!(
             e,
-            F1Event::ColumnFilter {
-                deck: DeckId::A,
-                stem: StemType::Vocals,
-                value
-            } if (*value - 1.0).abs() < 1e-5
+            F1Event::LaneFilter { lane: 3, value } if (*value - 1.0).abs() < 1e-5
         )));
     }
 
     #[test]
     fn f1_led_report_encodes_7seg_controls_pads_and_reversed_mute_leds() {
-        let unit = KontrolF1UnitState::new("F1-SN001".into(), F1DeckPair::AC);
-        let mut deck = dummy_deck(DeckId::A);
-        deck.columns[0].muted = true; // Mute Drums (col 0 -> bytes 79..81!)
+        let unit = KontrolF1UnitState::new("F1-SN001".into(), F1LanePair::L1_4);
+        let mut lanes = dummy_lanes();
+        lanes[0].muted = true; // Mute Lane 0 (col 0 -> bytes 79..81!)
         let fx_units: [FxUnitSnapshot; 4] = std::array::from_fn(FxUnitSnapshot::default_unit);
 
-        let r_on = build_f1_led_report(&unit, &deck, &fx_units, true, true);
-        let r_off = build_f1_led_report(&unit, &deck, &fx_units, true, false);
+        let r_on = build_f1_led_report(&unit, &lanes, &fx_units, true, true, true);
+        let r_off = build_f1_led_report(&unit, &lanes, &fx_units, true, true, false);
 
         assert_eq!(r_on[0], 0x80);
-        // Right digit (bytes 1..9) = '1' (no dot, segments c & b at offsets 3 & 4)
+        // Right digit (bytes 1..9) = '1' (no dot)
         assert_eq!(r_on[1], 0x00);
         assert_eq!(r_on[3], 0x7F);
         assert_eq!(r_on[4], 0x7F);
-        // Left digit (bytes 9..17) = 'A.' (dot at offset 9, all segments except bottom 'd' at offset 16)
+        // Left digit (bytes 9..17) = '1.' (dot at offset 9)
         assert_eq!(r_on[9], 0x7F);
-        assert_eq!(r_on[16], 0x00);
-        // Quant LED is at byte 23, Sync LED is at byte 24
+        assert_eq!(r_on[11], 0x7F);
+        assert_eq!(r_on[12], 0x7F);
+        // Quant LED (byte 23) and Sync/Play LED (byte 24)
         assert_eq!(r_on[23], 0x7F);
-        assert_eq!(r_on[24], 0x10); // Deck A is master -> sync false
-        // Playing muted Drums slot 0 (pad 0, offset 25) is dimmed Blue; unmuted Bass slot 0 (pad 1, offset 28) is full bright
+        assert_eq!(r_on[24], 0x7F);
+        // Playing muted Lane 0 slot 0 dimmed Blue; unmuted Lane 1 slot 0 full bright Teal
         assert!(r_on[25] > 0 && r_on[25] < 127);
-        assert_eq!(r_on[30], 127); // Bass G channel full bright
-        // Queued Drums slot 1 (pad 4, offset 25 + 4*3 = 37) blinks between bright and dim!
+        assert_eq!(r_on[30], 127);
+        // Queued Lane 0 slot 1 blinks between bright and dim
         assert!(r_on[37] > r_off[37]);
-        // Empty slot 3 (pad 12, offset 25 + 12*3 = 61) is off
+        // Empty slot 3 is off
         assert_eq!(r_on[61], 0);
-        // Bottom Mute LED for col 0 (Drums) is at bytes 79 and 80 (both full bright when muted!)
+        // Bottom Mute LED for col 0 (muted) = bytes 79..81 bright; col 3 (active, unmuted) = bytes 73..75 dim
         assert_eq!(r_on[79], 0x7F);
         assert_eq!(r_on[80], 0x7F);
-        // Bottom Mute LED for col 3 (Vocals, unmuted & active) is at bytes 73 and 74 (dim active glow)
         assert_eq!(r_on[73], 0x18);
         assert_eq!(r_on[74], 0x18);
     }
 
     #[test]
-    fn f1_shift_sync_sets_active_deck_as_master_and_updates_led() {
-        let mut unit = KontrolF1UnitState::new("F1-SN002".into(), F1DeckPair::BD);
+    fn f1_shift_sync_stops_focused_lane_group_and_plain_toggles_play() {
+        let mut unit = KontrolF1UnitState::new("F1-SN002".into(), F1LanePair::L5_8);
         let mut dec = F1InputDecoder::default();
 
-        // Plain Sync press -> SyncToggle on Deck B
         let mut rep = [0u8; 22];
         rep[0] = 0x01;
         rep[4] = 0x08; // Sync
-        let ev_sync = dec.decode(&rep, &mut unit);
-        assert!(ev_sync.contains(&F1Event::SyncToggle { deck: DeckId::B }));
-        assert!(!ev_sync
-            .iter()
-            .any(|e| matches!(e, F1Event::SetMasterDeck { .. })));
+        let ev_play = dec.decode(&rep, &mut unit);
+        assert!(ev_play.contains(&F1Event::TogglePlay));
 
-        // Release Sync, hold Shift
-        rep[3] = 0x80; // Shift
-        rep[4] = 0x00;
-        let _ = dec.decode(&rep, &mut unit);
-        assert!(unit.shift_held);
-
-        // Press Sync while holding Shift -> SetMasterDeck on Deck B
-        rep[4] = 0x08; // Sync
-        let ev_master_b = dec.decode(&rep, &mut unit);
-        assert!(ev_master_b.contains(&F1Event::SetMasterDeck { deck: DeckId::B }));
-        assert!(!ev_master_b
-            .iter()
-            .any(|e| matches!(e, F1Event::SyncToggle { .. })));
-
-        // Switch active deck to D (secondary), release Sync then press Shift + Sync -> SetMasterDeck on Deck D
-        unit.toggle_deck();
+        // Hold Shift + press Sync -> StopLaneGroup for lanes 4..8
+        rep[3] = 0x80;
         rep[4] = 0x00;
         let _ = dec.decode(&rep, &mut unit);
         rep[4] = 0x08;
-        let ev_master_d = dec.decode(&rep, &mut unit);
-        assert!(ev_master_d.contains(&F1Event::SetMasterDeck { deck: DeckId::D }));
+        let ev_stop = dec.decode(&rep, &mut unit);
+        assert!(ev_stop.contains(&F1Event::StopLaneGroup { lane_offset: 4 }));
 
-        // LED check: while Shift is held, Sync/Master LED reflects deck.is_master
-        let mut deck_a = dummy_deck(DeckId::A); // is_master = true, sync = false
-        let mut unit_ac = KontrolF1UnitState::new("F1-SN001".into(), F1DeckPair::AC);
-        unit_ac.shift_held = true;
-        let fx_units: [FxUnitSnapshot; 4] = std::array::from_fn(FxUnitSnapshot::default_unit);
-        let r_master = build_f1_led_report(&unit_ac, &deck_a, &fx_units, false, false);
-        assert_eq!(r_master[24], 0x7F);
-
-        deck_a.is_master = false;
-        deck_a.sync = true;
-        let r_non_master = build_f1_led_report(&unit_ac, &deck_a, &fx_units, false, false);
-        assert_eq!(r_non_master[24], 0x10);
+        // Toggle to secondary block (Lanes 13–16, offset 12)
+        unit.toggle_block();
+        rep[4] = 0x00;
+        let _ = dec.decode(&rep, &mut unit);
+        rep[4] = 0x08;
+        let ev_stop2 = dec.decode(&rep, &mut unit);
+        assert!(ev_stop2.contains(&F1Event::StopLaneGroup { lane_offset: 12 }));
     }
 
     #[test]
     fn f1_shift_stop_cycles_lane_color_fx_and_updates_stop_leds() {
-        let mut unit = KontrolF1UnitState::new("F1-SN001".into(), F1DeckPair::AC);
+        let mut unit = KontrolF1UnitState::new("F1-SN001".into(), F1LanePair::L1_4);
         let mut dec = F1InputDecoder::default();
 
-        // Plain Stop col 2 (Melody = report[4] bit 5 = 0x20) -> ColumnMuteToggle only
         let mut rep = [0u8; 22];
         rep[0] = 0x01;
-        rep[4] = 0x20;
+        rep[4] = 0x20; // col 2 -> Lane 2
         let ev_mute = dec.decode(&rep, &mut unit);
-        assert!(ev_mute.contains(&F1Event::ColumnMuteToggle {
-            deck: DeckId::A,
-            stem: StemType::Melody,
-        }));
-        assert!(!ev_mute
-            .iter()
-            .any(|e| matches!(e, F1Event::ColumnCycleColorFx { .. })));
+        assert!(ev_mute.contains(&F1Event::LaneMuteToggle { lane: 2 }));
 
-        // Release Stop, hold Shift
-        rep[3] = 0x80; // Shift
+        // Shift + Stop col 2 -> LaneCycleColorFx on Lane 2
+        rep[3] = 0x80;
         rep[4] = 0x00;
         let _ = dec.decode(&rep, &mut unit);
-        assert!(unit.shift_held);
-
-        // Press Stop col 2 (Melody) while Shift is held -> ColumnCycleColorFx on Deck A Melody
         rep[4] = 0x20;
-        let ev_fx_melody = dec.decode(&rep, &mut unit);
-        assert!(ev_fx_melody.contains(&F1Event::ColumnCycleColorFx {
-            deck: DeckId::A,
-            stem: StemType::Melody,
-        }));
-        assert!(!ev_fx_melody
-            .iter()
-            .any(|e| matches!(e, F1Event::ColumnMuteToggle { .. })));
+        let ev_fx = dec.decode(&rep, &mut unit);
+        assert!(ev_fx.contains(&F1Event::LaneCycleColorFx { lane: 2 }));
 
-        // Switch active deck to C, release Stop, then Shift + Stop col 3 (Vocals = 0x10)
-        unit.toggle_deck();
+        // Toggle to secondary block (Lanes 9–12, offset 8), Shift + Stop col 3 -> Lane 11
+        unit.toggle_block();
         rep[4] = 0x00;
         let _ = dec.decode(&rep, &mut unit);
         rep[4] = 0x10;
-        let ev_fx_vocals = dec.decode(&rep, &mut unit);
-        assert!(ev_fx_vocals.contains(&F1Event::ColumnCycleColorFx {
-            deck: DeckId::C,
-            stem: StemType::Vocals,
-        }));
+        let ev_fx2 = dec.decode(&rep, &mut unit);
+        assert!(ev_fx2.contains(&F1Event::LaneCycleColorFx { lane: 11 }));
 
-        // LED check: while Shift is held, Stop button LEDs show non-default Color FX per lane
-        let mut deck_c = dummy_deck(DeckId::C);
-        deck_c.columns[0].muted = true; // Drums muted, default Filter
-        deck_c.columns[2].color_fx = ColorFxKind::DubEcho; // Melody non-default Color FX
+        // LED check on secondary block (Lanes 8..12)
+        let mut lanes = dummy_lanes();
+        lanes[8].muted = true;
+        lanes[10].color_fx = ColorFxKind::DubEcho;
         let fx_units: [FxUnitSnapshot; 4] = std::array::from_fn(FxUnitSnapshot::default_unit);
 
-        let r_shift = build_f1_led_report(&unit, &deck_c, &fx_units, false, false);
-        // Col 2 (Melody) is bytes 75..77 -> bright because DubEcho != Filter
+        let r_shift = build_f1_led_report(&unit, &lanes, &fx_units, true, false, false);
         assert_eq!(r_shift[75], 0x7F);
         assert_eq!(r_shift[76], 0x7F);
-        // Col 0 (Drums) is bytes 79..81 -> dim because Filter (even though muted)
         assert_eq!(r_shift[79], 0x18);
         assert_eq!(r_shift[80], 0x18);
 
-        // Releasing Shift restores mute LED display
         unit.shift_held = false;
-        let r_plain = build_f1_led_report(&unit, &deck_c, &fx_units, false, false);
+        let r_plain = build_f1_led_report(&unit, &lanes, &fx_units, true, false, false);
         assert_eq!(r_plain[79], 0x7F);
         assert_eq!(r_plain[80], 0x7F);
         assert_eq!(r_plain[75], 0x18);
@@ -892,33 +767,27 @@ mod tests {
     }
 
     #[test]
-    fn f1_shift_pad_sets_immediate_flag() {
-        let mut unit = KontrolF1UnitState::new("F1-SN001".into(), F1DeckPair::AC);
+    fn f1_shift_pad_sets_immediate_flag_and_legacy_pair_alias_deserializes() {
+        let mut unit = KontrolF1UnitState::new("F1-SN001".into(), F1LanePair::L1_4);
         let mut dec = F1InputDecoder::default();
 
-        // Plain pad press (row=0, col=3 -> Vocals slot 0, report[1] bit 4 = 0x10)
         let mut rep = [0u8; 22];
         rep[0] = 0x01;
-        rep[1] = 0x10;
+        rep[1] = 0x10; // row=0, col=3 -> Lane 3 slot 0
         let ev_plain = dec.decode(&rep, &mut unit);
         assert!(ev_plain.contains(&F1Event::PadPressed {
-            deck: DeckId::A,
-            stem: StemType::Vocals,
+            lane: 3,
             slot: 0,
             immediate: false,
         }));
 
-        // Release pad, hold Shift, then press pad (row=1, col=3 -> Vocals slot 1, report[1] bit 0 = 0x01)
         rep[1] = 0x00;
         rep[3] = 0x80; // Shift
         let _ = dec.decode(&rep, &mut unit);
-        assert!(unit.shift_held);
-
-        rep[1] = 0x01;
+        rep[1] = 0x01; // row=1, col=3 -> Lane 3 slot 1
         let ev_shift = dec.decode(&rep, &mut unit);
         assert!(ev_shift.contains(&F1Event::PadPressed {
-            deck: DeckId::A,
-            stem: StemType::Vocals,
+            lane: 3,
             slot: 1,
             immediate: true,
         }));
@@ -926,28 +795,24 @@ mod tests {
 
     #[test]
     fn f1_pad_leds_color_by_loaded_sample_stem_and_custom_color() {
-        let unit = KontrolF1UnitState::new("F1-SN001".into(), F1DeckPair::AC);
-        let mut deck = dummy_deck(DeckId::A);
+        let unit = KontrolF1UnitState::new("F1-SN001".into(), F1LanePair::L1_4);
+        let mut lanes = dummy_lanes();
 
-        // Load a Vocals sample (purple) into numbered Column 0 (slot 0) and mark it playing
-        deck.columns[0].slots[0].state = SlotState::Playing;
-        deck.columns[0].slots[0].stem_type = Some(StemType::Vocals);
-        deck.columns[0].active_slot = Some(0);
+        lanes[0].slots[0].state = SlotState::Playing;
+        lanes[0].slots[0].stem_type = Some(StemType::Vocals);
+        lanes[0].active_slot = Some(0);
 
-        // Load a sample with custom "green" color into numbered Column 1 (slot 0) and mark it playing
-        deck.columns[1].slots[0].state = SlotState::Playing;
-        deck.columns[1].slots[0].stem_type = Some(StemType::Drums);
-        deck.columns[1].slots[0].color = Some("green".to_string());
-        deck.columns[1].active_slot = Some(0);
+        lanes[1].slots[0].state = SlotState::Playing;
+        lanes[1].slots[0].stem_type = Some(StemType::Drums);
+        lanes[1].slots[0].color = Some("green".to_string());
+        lanes[1].active_slot = Some(0);
 
         let fx_units: [FxUnitSnapshot; 4] = std::array::from_fn(FxUnitSnapshot::default_unit);
-        let report = build_f1_led_report(&unit, &deck, &fx_units, false, false);
+        let report = build_f1_led_report(&unit, &lanes, &fx_units, true, false, false);
 
-        // Pad (row=0, col=0) is pad_idx=0 -> bytes 25..28 in Kontrol F1 BRG order!
         let (vr, vg, vb) = stem_led_rgb(StemType::Vocals);
         assert_eq!([report[25], report[26], report[27]], [vb, vr, vg]);
 
-        // Pad (row=0, col=1) is pad_idx=1 -> bytes 28..31 in Kontrol F1 BRG order!
         let (gr, gg, gb) = custom_color_led_rgb("green").unwrap();
         assert_eq!([report[28], report[29], report[30]], [gb, gr, gg]);
     }

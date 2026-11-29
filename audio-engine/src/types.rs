@@ -2,44 +2,12 @@
 
 use serde::{Deserialize, Serialize};
 
-/// Four Remix Decks (A, B, C, D).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "UPPERCASE")]
-pub enum DeckId {
-    A = 0,
-    B = 1,
-    C = 2,
-    D = 3,
-}
+/// Total sample lanes in the unified Sample Bank (`16` lanes × `8` slots = 128 pads).
+pub const NUM_LANES: usize = 16;
+/// Sample pad slots per lane (Page 1 = slots 0..4, Page 2 = slots 4..8).
+pub const SLOTS_PER_LANE: usize = 8;
 
-impl DeckId {
-    pub const ALL: [DeckId; 4] = [DeckId::A, DeckId::B, DeckId::C, DeckId::D];
-
-    pub const fn index(self) -> usize {
-        self as usize
-    }
-
-    pub const fn from_index(idx: usize) -> Option<Self> {
-        match idx {
-            0 => Some(DeckId::A),
-            1 => Some(DeckId::B),
-            2 => Some(DeckId::C),
-            3 => Some(DeckId::D),
-            _ => None,
-        }
-    }
-
-    pub const fn label(self) -> &'static str {
-        match self {
-            DeckId::A => "A",
-            DeckId::B => "B",
-            DeckId::C => "C",
-            DeckId::D => "D",
-        }
-    }
-}
-
-/// Four stem columns per Remix Deck.
+/// Four musical stem categories (used for sample metadata, pitch-sync rules, and default pad colors).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum StemType {
@@ -231,17 +199,7 @@ impl QuantizeMode {
     }
 }
 
-/// Crossfader bus assignment per deck.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
-#[serde(rename_all = "lowercase")]
-pub enum CrossfaderAssign {
-    Left,
-    #[default]
-    Thru,
-    Right,
-}
-
-/// 5 switchable 1-knob bipolar Color FX modes available on every Remix Deck and Stem Column.
+/// 5 switchable 1-knob bipolar Color FX modes available on every Sample Lane.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum ColorFxKind {
@@ -398,15 +356,11 @@ impl BeatDivision {
     }
 }
 
-/// Routing bitmask constants for Beat FX units.
-pub const FX_DECK_A_BIT: u8 = 1 << 0;
-pub const FX_DECK_B_BIT: u8 = 1 << 1;
-pub const FX_DECK_C_BIT: u8 = 1 << 2;
-pub const FX_DECK_D_BIT: u8 = 1 << 3;
-pub const FX_MASTER_BIT: u8 = 1 << 4;
-pub const FX_ALL_STEMS_MASK: u8 = 0b1111;
+/// Routing bitmask constants for Beat FX units (`16` lanes: bit `i` = Lane `i + 1`).
+pub const FX_ALL_LANES_MASK: u16 = 0xFFFF;
+pub const FX_FIRST_8_LANES_MASK: u16 = 0x00FF;
 
-/// Snapshot of one assignable Beat-Synced FX Unit (`FX 1` or `FX 2`).
+/// Snapshot of one assignable Beat-Synced FX Unit (`FX 1`..`FX 4`).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct FxUnitSnapshot {
     pub unit: usize,
@@ -417,10 +371,10 @@ pub struct FxUnitSnapshot {
     /// Secondary intensity parameter (`0.0..=1.0`: feedback / decay / gate / brake curve).
     pub param: f32,
     pub beat_div: BeatDivision,
-    /// Assigned sources: bits 0..3 = Decks A..D, bit 4 = Master bus.
-    pub deck_mask: u8,
-    /// Stem filter bitmask (`0b1111` = all stems; bits 0..3 = Drums, Bass, Melody, Vocals).
-    pub stem_mask: u8,
+    /// Assigned lane bitmask (`bit i` = Lane `i + 1`, `0..16`). Ignored when `master` is true.
+    pub lane_mask: u16,
+    /// When true, applies directly to the Master bus (all lanes combined).
+    pub master: bool,
 }
 
 impl FxUnitSnapshot {
@@ -433,8 +387,8 @@ impl FxUnitSnapshot {
                 wet: 0.55,
                 param: 0.58,
                 beat_div: BeatDivision::Beat3_4,
-                deck_mask: FX_DECK_A_BIT | FX_DECK_B_BIT,
-                stem_mask: FX_ALL_STEMS_MASK,
+                lane_mask: FX_FIRST_8_LANES_MASK,
+                master: false,
             },
             1 => Self {
                 unit: 1,
@@ -443,8 +397,8 @@ impl FxUnitSnapshot {
                 wet: 1.0,
                 param: 0.75,
                 beat_div: BeatDivision::Beat1_4,
-                deck_mask: FX_DECK_A_BIT | FX_DECK_B_BIT,
-                stem_mask: FX_ALL_STEMS_MASK,
+                lane_mask: FX_FIRST_8_LANES_MASK,
+                master: false,
             },
             2 => Self {
                 unit: 2,
@@ -453,8 +407,8 @@ impl FxUnitSnapshot {
                 wet: 0.55,
                 param: 0.62,
                 beat_div: BeatDivision::Beat1_2,
-                deck_mask: FX_MASTER_BIT,
-                stem_mask: FX_ALL_STEMS_MASK,
+                lane_mask: FX_ALL_LANES_MASK,
+                master: true,
             },
             _ => Self {
                 unit: 3,
@@ -463,8 +417,8 @@ impl FxUnitSnapshot {
                 wet: 0.85,
                 param: 0.5,
                 beat_div: BeatDivision::Beat1_8,
-                deck_mask: FX_DECK_A_BIT | FX_DECK_B_BIT,
-                stem_mask: FX_ALL_STEMS_MASK,
+                lane_mask: FX_FIRST_8_LANES_MASK,
+                master: false,
             },
         }
     }
@@ -850,15 +804,12 @@ impl SlotSnapshot {
     }
 }
 
-/// Snapshot of one Numbered Column (`1..4`, index `0..3`) in a deck.
+/// Snapshot of one Sample Lane (`0..15`, displayed as Lanes `1..16`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ColumnSnapshot {
-    /// Legacy stem enum slot index (kept aligned with `column_index` `0..3` for wire compatibility).
-    pub stem_type: StemType,
-    /// 0-based numbered column index (`0..3`, displayed as `1..4`).
-    #[serde(default)]
-    pub column_index: usize,
-    /// Optional user-assigned column label (e.g. `"Vox"`, `"Perc"`).
+pub struct LaneSnapshot {
+    /// 0-based lane index (`0..15`, displayed as `1..16`).
+    pub lane: usize,
+    /// Optional user-assigned lane label (e.g. `"Drums"`, `"Vox"`, `"Perc"`).
     #[serde(default)]
     pub label: Option<String>,
     pub volume: f32,
@@ -869,52 +820,15 @@ pub struct ColumnSnapshot {
     pub cue: bool,
     pub active_slot: Option<usize>,
     pub queued_slot: Option<usize>,
-    /// Loop playback progress `0.0..1.0` for live Canvas progress ring.
+    /// Loop playback progress `0.0..1.0` for live Canvas progress playhead.
     pub progress: f32,
     pub peak_level: f32,
-    pub slots: [SlotSnapshot; 8],
-}
-
-/// Snapshot of one Remix Deck (A / B / C / D).
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct DeckSnapshot {
-    pub deck_id: DeckId,
-    /// Optional custom deck name (defaults to `"Deck A"`..`"Deck D"` in UI when `None`).
-    #[serde(default)]
-    pub name: Option<String>,
-    pub volume: f32,
-    pub trim: f32,
-    pub eq_low: f32,
-    pub eq_mid: f32,
-    pub eq_high: f32,
-    pub filter: f32,
-    #[serde(default)]
-    pub color_fx: ColorFxKind,
-    pub cue: bool,
-    /// True when this deck is the active Master Deck driving synced BPM & Key.
-    pub is_master: bool,
-    /// This deck's own independent BPM (adopted from loaded track or set manually).
-    pub bpm: f64,
-    /// Live playback BPM (equals Master Deck's BPM when `sync` is enabled, otherwise `bpm`).
-    pub effective_bpm: f64,
-    /// BPM Sync to the Master Deck (ignored when `is_master` is true).
-    pub sync: bool,
-    /// This deck's own Camelot key (adopted from loaded track or set manually).
-    pub camelot_key: String,
-    /// Live target Camelot key (equals Master Deck's key when `key_sync` is enabled, otherwise `camelot_key`).
-    pub effective_camelot: String,
-    /// Key Sync to the Master Deck (ignored when `is_master` is true).
-    pub key_sync: bool,
-    pub crossfader_assign: CrossfaderAssign,
-    pub peak_l: f32,
-    pub peak_r: f32,
-    pub columns: [ColumnSnapshot; 4],
+    pub slots: [SlotSnapshot; SLOTS_PER_LANE],
 }
 
 /// Complete structural snapshot emitted to UI & hardware controllers on state changes.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EngineTelemetry {
-    pub master_deck: DeckId,
     pub master_bpm: f64,
     pub master_camelot: String,
     pub quantize: QuantizeMode,
@@ -923,7 +837,6 @@ pub struct EngineTelemetry {
     pub bar_phase: f32,
     pub beat_in_bar: u8,
     pub bar_count: u64,
-    pub crossfader: f32,
     pub master_peak_l: f32,
     pub master_peak_r: f32,
     pub cue_peak_l: f32,
@@ -941,12 +854,12 @@ pub struct EngineTelemetry {
     pub track_preview_duration_sec: f64,
     pub audio_running: bool,
     pub active_device: Option<String>,
-    pub decks: [DeckSnapshot; 4],
+    pub lanes: [LaneSnapshot; NUM_LANES],
     pub fx_units: [FxUnitSnapshot; 4],
 }
 
-/// Lightweight (~240-byte) high-frequency meter, clock, playhead & loop-progress frame emitted at ~30 Hz
-/// so the UI can paint meters/LEDs/playheads/progress rings directly without React re-renders or 30KB IPC payloads.
+/// Lightweight high-frequency meter, clock, playhead & loop-progress frame emitted at ~30 Hz
+/// so the UI can paint meters/LEDs/playheads/progress directly without React re-renders.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct LiveMeterFrame {
     pub playing: bool,
@@ -958,10 +871,8 @@ pub struct LiveMeterFrame {
     pub master_peak_r: f32,
     pub cue_peak_l: f32,
     pub cue_peak_r: f32,
-    pub deck_peak_l: [f32; 4],
-    pub deck_peak_r: [f32; 4],
-    pub col_progress: [[f32; 4]; 4],
-    pub col_peak: [[f32; 4]; 4],
+    pub lane_progress: [f32; NUM_LANES],
+    pub lane_peak: [f32; NUM_LANES],
     pub cue_preview_position_sec: f64,
     pub track_preview_playing: bool,
     pub track_preview_position_sec: f64,

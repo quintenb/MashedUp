@@ -410,12 +410,48 @@ pub struct NewLoopInput {
     pub color: Option<String>,
 }
 
+fn deserialize_scene_active_slots<'de, D>(
+    deserializer: D,
+) -> std::result::Result<[Option<usize>; 16], D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum SceneSlotsWire {
+        Flat([Option<usize>; 16]),
+        LegacyGrid([[Option<usize>; 4]; 4]),
+        VecFlat(Vec<Option<usize>>),
+    }
+
+    match SceneSlotsWire::deserialize(deserializer)? {
+        SceneSlotsWire::Flat(arr) => Ok(arr),
+        SceneSlotsWire::LegacyGrid(grid) => {
+            let mut out = [None; 16];
+            for d in 0..4 {
+                for c in 0..4 {
+                    out[d * 4 + c] = grid[d][c];
+                }
+            }
+            Ok(out)
+        }
+        SceneSlotsWire::VecFlat(v) => {
+            let mut out = [None; 16];
+            for (i, val) in v.into_iter().take(16).enumerate() {
+                out[i] = val;
+            }
+            Ok(out)
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MashupSceneDto {
     pub index: usize,
     pub name: String,
-    /// 4 decks × 4 columns active slot index (`Option<usize>`).
-    pub active_slots: [[Option<usize>; 4]; 4],
+    /// 16 sample lanes active slot index (`Option<usize>`). Deserializes both flat 16 and legacy 4×4 grids.
+    #[serde(deserialize_with = "deserialize_scene_active_slots")]
+    pub active_slots: [Option<usize>; 16],
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -424,7 +460,8 @@ pub struct MashupSetDto {
     pub name: String,
     pub master_bpm: f64,
     pub master_camelot: String,
-    pub decks_state: serde_json::Value,
+    #[serde(alias = "decks_state")]
+    pub lanes_state: serde_json::Value,
     pub scenes: Vec<MashupSceneDto>,
     pub updated_at: String,
 }
@@ -1887,7 +1924,7 @@ impl LibraryStore {
                 name: r.get(1)?,
                 master_bpm: r.get::<_, Option<f64>>(2)?.unwrap_or(124.0),
                 master_camelot: r.get::<_, Option<String>>(3)?.unwrap_or_else(|| "8A".into()),
-                decks_state: serde_json::from_str(&decks_str).unwrap_or(serde_json::Value::Null),
+                lanes_state: serde_json::from_str(&decks_str).unwrap_or(serde_json::Value::Null),
                 scenes: serde_json::from_str(&scenes_str).unwrap_or_default(),
                 updated_at: r.get::<_, Option<String>>(6)?.unwrap_or_default(),
             })
@@ -1913,7 +1950,7 @@ impl LibraryStore {
                 set.name,
                 set.master_bpm,
                 set.master_camelot,
-                serde_json::to_string(&set.decks_state)?,
+                serde_json::to_string(&set.lanes_state)?,
                 serde_json::to_string(&set.scenes)?,
                 now,
             ],

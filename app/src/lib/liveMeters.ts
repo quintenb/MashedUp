@@ -1,7 +1,7 @@
 import type { MeterFrame, MeterSource } from "@/components/audio-ui/meter/core";
 import { createSource, type WritableSource } from "@/components/audio-ui/primitive";
 import { linearToDb } from "@/lib/audio";
-import type { EngineTelemetry, LiveMeterFrame } from "@/types";
+import { NUM_LANES, type EngineTelemetry, type LiveMeterFrame } from "@/types";
 
 export interface ClockSnapshot {
   playing: boolean;
@@ -22,12 +22,8 @@ const masterSource: WritableSource<MeterFrame> = createSource<MeterFrame>({
   levels: [-60, -60],
 });
 
-const deckSources: WritableSource<MeterFrame>[] = Array.from({ length: 4 }, () =>
-  createSource<MeterFrame>({ levels: [-60, -60] })
-);
-
-const colSources: WritableSource<MeterFrame>[][] = Array.from({ length: 4 }, () =>
-  Array.from({ length: 4 }, () => createSource<MeterFrame>({ levels: [-60] }))
+const laneSources: WritableSource<MeterFrame>[] = Array.from({ length: NUM_LANES }, () =>
+  createSource<MeterFrame>({ levels: [-60] })
 );
 
 let latestClock: ClockSnapshot = {
@@ -45,20 +41,19 @@ let latestPlayhead: PlayheadSnapshot = {
   atMs: 0,
 };
 
-const latestColProgress: number[][] = Array.from({ length: 4 }, () => [0, 0, 0, 0]);
-const latestColProgressAtMs: number[][] = Array.from({ length: 4 }, () => [0, 0, 0, 0]);
+const latestLaneProgress: number[] = Array.from({ length: NUM_LANES }, () => 0);
+const latestLaneProgressAtMs: number[] = Array.from({ length: NUM_LANES }, () => 0);
 
 const clockListeners = new Set<(snap: ClockSnapshot) => void>();
 const playheadListeners = new Set<(snap: PlayheadSnapshot) => void>();
-const colProgressListeners: Set<(progress: number, atMs: number) => void>[][] = Array.from(
-  { length: 4 },
-  () => Array.from({ length: 4 }, () => new Set())
+const laneProgressListeners: Set<(progress: number, atMs: number) => void>[] = Array.from(
+  { length: NUM_LANES },
+  () => new Set()
 );
 
 // Track last pushed dB per source so idle meters do zero DOM writes
 const lastMasterDb: [number, number] = [-60, -60];
-const lastDeckDb: [number, number][] = Array.from({ length: 4 }, () => [-60, -60]);
-const lastColDb: number[][] = Array.from({ length: 4 }, () => [-60, -60, -60, -60]);
+const lastLaneDb: number[] = Array.from({ length: NUM_LANES }, () => -60);
 
 let pendingFrame: LiveMeterFrame | null = null;
 let rafId = 0;
@@ -93,32 +88,20 @@ function flushFrame(frame: LiveMeterFrame) {
     masterSource.set({ levels: [ml, mr] });
   }
 
-  // 2. Deck stereo meters + Column mono meters + Column progress rings (zero React renders!)
-  for (let di = 0; di < 4; di++) {
-    const dl = linearToDb(frame.deck_peak_l[di] ?? 0);
-    const dr = linearToDb(frame.deck_peak_r[di] ?? 0);
-    if (levelChanged(dl, lastDeckDb[di][0]) || levelChanged(dr, lastDeckDb[di][1])) {
-      lastDeckDb[di][0] = dl;
-      lastDeckDb[di][1] = dr;
-      deckSources[di].set({ levels: [dl, dr] });
+  // 2. Per-lane mono meters + progress playheads (zero React renders!)
+  for (let i = 0; i < NUM_LANES; i++) {
+    const laneDb = linearToDb(frame.lane_peak[i] ?? 0);
+    if (levelChanged(laneDb, lastLaneDb[i])) {
+      lastLaneDb[i] = laneDb;
+      laneSources[i].set({ levels: [laneDb] });
     }
-
-    const colPeaks = frame.col_peak[di];
-    const colProgs = frame.col_progress[di];
-    for (let si = 0; si < 4; si++) {
-      const cDb = linearToDb(colPeaks?.[si] ?? 0);
-      if (levelChanged(cDb, lastColDb[di][si])) {
-        lastColDb[di][si] = cDb;
-        colSources[di][si].set({ levels: [cDb] });
-      }
-      const prog = colProgs?.[si] ?? 0;
-      if (Math.abs(prog - latestColProgress[di][si]) > 0.0001) {
-        latestColProgress[di][si] = prog;
-        latestColProgressAtMs[di][si] = now;
-        const subs = colProgressListeners[di][si];
-        if (subs.size > 0) {
-          for (const cb of subs) cb(prog, now);
-        }
+    const prog = frame.lane_progress[i] ?? 0;
+    if (Math.abs(prog - latestLaneProgress[i]) > 0.0001) {
+      latestLaneProgress[i] = prog;
+      latestLaneProgressAtMs[i] = now;
+      const subs = laneProgressListeners[i];
+      if (subs.size > 0) {
+        for (const cb of subs) cb(prog, now);
       }
     }
   }
@@ -182,20 +165,8 @@ export function syncMetersFromTelemetry(tel: EngineTelemetry) {
     master_peak_r: tel.master_peak_r,
     cue_peak_l: tel.cue_peak_l,
     cue_peak_r: tel.cue_peak_r,
-    deck_peak_l: [
-      tel.decks[0]?.peak_l ?? 0,
-      tel.decks[1]?.peak_l ?? 0,
-      tel.decks[2]?.peak_l ?? 0,
-      tel.decks[3]?.peak_l ?? 0,
-    ],
-    deck_peak_r: [
-      tel.decks[0]?.peak_r ?? 0,
-      tel.decks[1]?.peak_r ?? 0,
-      tel.decks[2]?.peak_r ?? 0,
-      tel.decks[3]?.peak_r ?? 0,
-    ],
-    col_progress: tel.decks.map((d) => d.columns.map((c) => c.progress)),
-    col_peak: tel.decks.map((d) => d.columns.map((c) => c.peak_level)),
+    lane_progress: Array.from({ length: NUM_LANES }, (_, i) => tel.lanes[i]?.progress ?? 0),
+    lane_peak: Array.from({ length: NUM_LANES }, (_, i) => tel.lanes[i]?.peak_level ?? 0),
     cue_preview_position_sec: tel.cue_preview_position_sec,
     track_preview_playing: tel.track_preview_playing,
     track_preview_position_sec: tel.track_preview_position_sec,
@@ -204,8 +175,7 @@ export function syncMetersFromTelemetry(tel: EngineTelemetry) {
 
 export const liveMeters = {
   master: masterSource as MeterSource,
-  decks: deckSources as readonly MeterSource[],
-  cols: colSources as readonly (readonly MeterSource[])[],
+  lanes: laneSources as readonly MeterSource[],
 
   getClockSnapshot: (): ClockSnapshot => latestClock,
   subscribeClock(cb: (snap: ClockSnapshot) => void): () => void {
@@ -233,18 +203,16 @@ export const liveMeters = {
     return () => playheadListeners.delete(cb);
   },
 
-  getColProgress: (deckIdx: number, colIdx: number): number =>
-    latestColProgress[deckIdx]?.[colIdx] ?? 0,
-  getColProgressSample: (deckIdx: number, colIdx: number): { progress: number; atMs: number } => ({
-    progress: latestColProgress[deckIdx]?.[colIdx] ?? 0,
-    atMs: latestColProgressAtMs[deckIdx]?.[colIdx] ?? 0,
+  getLaneProgress: (laneIdx: number): number => latestLaneProgress[laneIdx] ?? 0,
+  getLaneProgressSample: (laneIdx: number): { progress: number; atMs: number } => ({
+    progress: latestLaneProgress[laneIdx] ?? 0,
+    atMs: latestLaneProgressAtMs[laneIdx] ?? 0,
   }),
-  subscribeColProgress(
-    deckIdx: number,
-    colIdx: number,
+  subscribeLaneProgress(
+    laneIdx: number,
     cb: (progress: number, atMs: number) => void
   ): () => void {
-    const set = colProgressListeners[deckIdx]?.[colIdx];
+    const set = laneProgressListeners[laneIdx];
     if (!set) return () => {};
     set.add(cb);
     return () => set.delete(cb);

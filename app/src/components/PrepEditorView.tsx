@@ -4141,9 +4141,9 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
         onRefreshLibrary();
 
         if (loadToTarget && targetSlot) {
-          await api.loadSampleToSlot(targetSlot.deck, targetSlot.col, targetSlot.slot, id);
+          await api.loadSampleToSlot(targetSlot.lane, targetSlot.slot, id);
           onNotify(
-            `Saved "${label}" → Deck ${targetSlot.deck} · Col ${targetSlot.col + 1} · Slot ${targetSlot.slot + 1}`
+            `Saved "${label}" → Lane ${targetSlot.lane + 1} · Slot ${targetSlot.slot + 1}`
           );
           onSampleLoadedToTargetSlot?.();
         } else {
@@ -4159,9 +4159,9 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
     const handleLoadSelectedToTargetSlot = async () => {
       if (!selectedLoop || !targetSlot) return;
       try {
-        await api.loadSampleToSlot(targetSlot.deck, targetSlot.col, targetSlot.slot, selectedLoop.id);
+        await api.loadSampleToSlot(targetSlot.lane, targetSlot.slot, selectedLoop.id);
         onNotify(
-          `Loaded "${selectedLoop.label}" → Deck ${targetSlot.deck} · Col ${targetSlot.col + 1} · Slot ${targetSlot.slot + 1}`
+          `Loaded "${selectedLoop.label}" → Lane ${targetSlot.lane + 1} · Slot ${targetSlot.slot + 1}`
         );
         onSampleLoadedToTargetSlot?.();
       } catch (e) {
@@ -4547,7 +4547,7 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
               <span>
                 Creating sample for{" "}
                 <span className="font-mono font-bold text-white">
-                  Deck {targetSlot.deck} · Col {targetSlot.col + 1} · Slot {targetSlot.slot + 1}
+                  Lane {targetSlot.lane + 1} · Slot {targetSlot.slot + 1}
                 </span>
               </span>
               <span className="text-[11px] text-sky-300/80">
@@ -6363,7 +6363,7 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
                     ) : (
                       <Plus className="size-3.5" />
                     )}
-                    Save &amp; Load → Deck {targetSlot.deck} · C{targetSlot.col + 1} · S
+                    Save &amp; Load → Lane {targetSlot.lane + 1} · S
                     {targetSlot.slot + 1}
                   </Button>
                 </>
@@ -6693,7 +6693,7 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
                   onClick={() => void handleLoadSelectedToTargetSlot()}
                   className="h-7 gap-1.5 bg-sky-500 px-2.5 text-xs font-bold text-slate-950 hover:bg-sky-400"
                 >
-                  Load → Deck {targetSlot.deck} · C{targetSlot.col + 1} · S{targetSlot.slot + 1}
+                  Load → Lane {targetSlot.lane + 1} · S{targetSlot.slot + 1}
                 </Button>
               )}
               <Button

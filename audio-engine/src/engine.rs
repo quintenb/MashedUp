@@ -1,9 +1,11 @@
-//! 16-Voice (4 Decks × 4 Stems) + Headphone Cue Preview CoreAudio (`cpal`) Real-Time Engine.
+//! 16-Lane Unified Sample Bank + Headphone Cue Preview CoreAudio (`cpal`) Real-Time Engine.
 //!
 //! Architecture invariants:
 //! - Audio callback performs ZERO heap allocations and takes ZERO mutex locks.
 //! - All controller commands cross into the audio thread via a lock-free `rtrb` SPSC ring buffer.
 //! - Old `Arc<StereoBuffer>` handles are returned on a garbage `rtrb` ring buffer for off-thread drop.
+//! - Single Master Clock (BPM & Camelot Key) drives all 16 Sample Lanes; per-slot `warp_enabled`,
+//!   `key_sync`, `semitone_override`, and `play_mode` allow individual overrides.
 //! - Multi-channel CoreAudio routing maps Master Bus -> `master_channels` (e.g. Ch 1–2) and
 //!   Headphone Cue Bus -> `cue_channels` (e.g. Ch 3–4), with Cue/Master mix & Split Cue support!
 
@@ -17,21 +19,18 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{Device, SampleFormat, Stream, StreamConfig, SupportedBufferSize};
 use rtrb::{Consumer, Producer, RingBuffer};
 
-use crate::camelot::{compute_key_sync_mode, is_camelot_adjacent};
+use crate::camelot::compute_key_sync_mode;
 use crate::decoder::{AudioBufferCache, StereoBuffer};
-use crate::dsp::{
-    equal_power_crossfade, fast_tanh, BeatFxUnit, ColorFxProcessor, GainSmoother, PeakMeter,
-    ThreeBandEq,
-};
+use crate::dsp::{fast_tanh, BeatFxUnit, GainSmoother, PeakMeter};
 use crate::quantizer::{MasterClock, QuantizedAction, QuantizerQueue};
 use crate::recorder::{LiveSetRecorder, RecorderTap};
 use crate::rt_pool::{mix_add_in_place, RtDeckPool};
 use crate::types::{
     canonicalize_active_stems, has_pitched_stem, lufs_to_auto_gain_linear, stems_to_mask,
     AudioDeviceInfo, AudioRoutingConfig, BeatDivision, BeatFxKind, BeatGridData, ColorFxKind,
-    ColumnSnapshot, CrossfaderAssign, DeckId, DeckSnapshot, EngineTelemetry, FxUnitSnapshot,
-    LiveMeterFrame, LoopSlotMeta, QuantizeMode, RecorderFormat, SamplePlayMode, SlotSnapshot,
-    SlotState, StemType, WarpMode, FX_ALL_STEMS_MASK, FX_MASTER_BIT,
+    EngineTelemetry, FxUnitSnapshot, LaneSnapshot, LiveMeterFrame, LoopSlotMeta, QuantizeMode,
+    RecorderFormat, SamplePlayMode, SlotSnapshot, SlotState, StemType, WarpMode, NUM_LANES,
+    SLOTS_PER_LANE,
 };
 use crate::voice::{DroppedVoiceResources, LoadedSlotAudio, StemVoice};
 
@@ -46,125 +45,82 @@ pub enum DeferredDrop {
 /// Commands sent from the UI / Hardware Controller to the CoreAudio callback via lock-free `rtrb`.
 pub enum AudioCommand {
     LoadSlot {
-        deck: DeckId,
-        stem: StemType,
+        lane: usize,
         slot: usize,
         audio: LoadedSlotAudio,
     },
     ClearSlot {
-        deck: DeckId,
-        stem: StemType,
+        lane: usize,
         slot: usize,
     },
     MoveOrSwapSlot {
-        src_deck: DeckId,
-        src_col: usize,
+        src_lane: usize,
         src_slot: usize,
-        dst_deck: DeckId,
-        dst_col: usize,
+        dst_lane: usize,
         dst_slot: usize,
     },
     TriggerSlot {
-        deck: DeckId,
-        stem: StemType,
+        lane: usize,
         slot: usize,
     },
     ToggleSlot {
-        deck: DeckId,
-        stem: StemType,
+        lane: usize,
         slot: usize,
         immediate: bool,
     },
-    StopColumn {
-        deck: DeckId,
-        stem: StemType,
-    },
-    StopDeck {
-        deck: DeckId,
+    StopLane {
+        lane: usize,
     },
     StopAll,
-    SetColumnVolume {
-        deck: DeckId,
-        stem: StemType,
+    SetLaneVolume {
+        lane: usize,
         volume: f32,
     },
-    SetColumnFilter {
-        deck: DeckId,
-        stem: StemType,
+    SetLaneFilter {
+        lane: usize,
         filter: f32,
     },
-    SetColumnColorFx {
-        deck: DeckId,
-        stem: StemType,
+    SetLaneColorFx {
+        lane: usize,
         kind: ColorFxKind,
     },
-    SetColumnMute {
-        deck: DeckId,
-        stem: StemType,
+    SetLaneMute {
+        lane: usize,
         muted: bool,
     },
-    SetColumnCue {
-        deck: DeckId,
-        stem: StemType,
+    SetLaneCue {
+        lane: usize,
         cue: bool,
     },
     SetSlotWarpMode {
-        deck: DeckId,
-        stem: StemType,
+        lane: usize,
         slot: usize,
         mode: WarpMode,
     },
     SetSlotSemitoneOverride {
-        deck: DeckId,
-        stem: StemType,
+        lane: usize,
         slot: usize,
         semitones: i32,
     },
     SetSlotKeySync {
-        deck: DeckId,
-        stem: StemType,
+        lane: usize,
         slot: usize,
         key_sync: bool,
     },
     SetSlotPlayMode {
-        deck: DeckId,
-        stem: StemType,
+        lane: usize,
         slot: usize,
         play_mode: SamplePlayMode,
     },
     SetSlotQuantizeOneshot {
-        deck: DeckId,
-        stem: StemType,
+        lane: usize,
         slot: usize,
         quantize_oneshot: bool,
     },
     SetSlotWarpEnabled {
-        deck: DeckId,
-        stem: StemType,
+        lane: usize,
         slot: usize,
         warp_enabled: bool,
-    },
-    SetDeckVolume {
-        deck: DeckId,
-        volume: f32,
-    },
-    SetDeckTrim {
-        deck: DeckId,
-        trim: f32,
-    },
-    SetDeckEq {
-        deck: DeckId,
-        low: f32,
-        mid: f32,
-        high: f32,
-    },
-    SetDeckFilter {
-        deck: DeckId,
-        filter: f32,
-    },
-    SetDeckColorFx {
-        deck: DeckId,
-        kind: ColorFxKind,
     },
     SetFxUnitEnabled {
         unit: usize,
@@ -188,41 +144,17 @@ pub enum AudioCommand {
     },
     SetFxUnitRouting {
         unit: usize,
-        deck_mask: u8,
-        stem_mask: u8,
+        lane_mask: u16,
+        master: bool,
     },
-    SetDeckCue {
-        deck: DeckId,
-        cue: bool,
-    },
-    SetMasterDeck(DeckId),
-    SetDeckBpm {
-        deck: DeckId,
-        bpm: f64,
-        unlock_sync: bool,
-    },
-    SetDeckSync {
-        deck: DeckId,
-        sync: bool,
-    },
-    SetDeckKey {
-        deck: DeckId,
+    SetMasterBpm(f64),
+    SetMasterKey {
         camelot_bytes: [u8; 4],
         camelot_len: u8,
-        unlock_key_sync: bool,
-        is_native: bool,
-    },
-    SetDeckKeySync {
-        deck: DeckId,
-        key_sync: bool,
-    },
-    SetDeckCrossfaderAssign {
-        deck: DeckId,
-        assign: CrossfaderAssign,
+        allow_adjacent: bool,
     },
     SetQuantize(QuantizeMode),
     SetPlaying(bool),
-    SetCrossfader(f32),
     SetCueRouting {
         master_channels: [usize; 2],
         cue_channels: [usize; 2],
@@ -285,12 +217,10 @@ pub struct AudioStateFrame {
     pub master_peak_r: f32,
     pub cue_peak_l: f32,
     pub cue_peak_r: f32,
-    pub deck_peak_l: [f32; 4],
-    pub deck_peak_r: [f32; 4],
-    pub active_slots: [[Option<usize>; 4]; 4],
-    pub queued_slots: [[Option<usize>; 4]; 4],
-    pub col_progress: [[f32; 4]; 4],
-    pub col_peak: [[f32; 4]; 4],
+    pub active_slots: [Option<usize>; NUM_LANES],
+    pub queued_slots: [Option<usize>; NUM_LANES],
+    pub lane_progress: [f32; NUM_LANES],
+    pub lane_peak: [f32; NUM_LANES],
     pub cue_preview_active: bool,
     pub cue_preview_position_sec: f64,
     pub cue_preview_seq: u32,
@@ -312,12 +242,10 @@ impl Default for AudioStateFrame {
             master_peak_r: 0.0,
             cue_peak_l: 0.0,
             cue_peak_r: 0.0,
-            deck_peak_l: [0.0; 4],
-            deck_peak_r: [0.0; 4],
-            active_slots: [[None; 4]; 4],
-            queued_slots: [[None; 4]; 4],
-            col_progress: [[0.0; 4]; 4],
-            col_peak: [[0.0; 4]; 4],
+            active_slots: [None; NUM_LANES],
+            queued_slots: [None; NUM_LANES],
+            lane_progress: [0.0; NUM_LANES],
+            lane_peak: [0.0; NUM_LANES],
             cue_preview_active: false,
             cue_preview_position_sec: 0.0,
             cue_preview_seq: 0,
@@ -328,40 +256,17 @@ impl Default for AudioStateFrame {
     }
 }
 
-/// Real-time state for one Remix Deck (lives exclusively on the CoreAudio callback thread).
-struct RtDeck {
+/// Real-time 4-lane render group (4 groups × 4 lanes = 16 lanes, enabling 4-core parallel rendering).
+struct RtLaneGroup {
     voices: [StemVoice; 4],
-    volume: f32,
-    trim: f32,
-    vol_smoother: GainSmoother,
-    eq: ThreeBandEq,
-    color_fx: ColorFxProcessor,
-    cue: bool,
-    bpm: f64,
-    sync: bool,
-    camelot_bytes: [u8; 4],
-    camelot_len: u8,
-    native_camelot_bytes: [u8; 4],
-    native_camelot_len: u8,
-    manual_key: bool,
-    key_sync: bool,
-    clock: MasterClock,
-    quantizer: QuantizerQueue,
-    crossfader_assign: CrossfaderAssign,
-    peak_l: PeakMeter,
-    peak_r: PeakMeter,
-    mix_buf: Vec<f32>,
-    stem_bufs: [Vec<f32>; 4],
+    lane_bufs: [Vec<f32>; 4],
+    lane_has_audio: [bool; 4],
     post_out: Vec<f32>,
     cue_out: Vec<f32>,
-    gain_scratch: Vec<f32>,
 }
 
-impl RtDeck {
-    fn new(sample_rate: u32, default_synced: bool) -> Self {
-        let sr = sample_rate as f32;
-        let mut cam = [0u8; 4];
-        cam[..2].copy_from_slice(b"8A");
+impl RtLaneGroup {
+    fn new(sample_rate: u32) -> Self {
         Self {
             voices: [
                 StemVoice::new(StemType::Drums, sample_rate),
@@ -369,41 +274,11 @@ impl RtDeck {
                 StemVoice::new(StemType::Melody, sample_rate),
                 StemVoice::new(StemType::Vocals, sample_rate),
             ],
-            volume: 0.9,
-            trim: 0.5,
-            vol_smoother: GainSmoother::new(0.9, sr, 6.0),
-            eq: ThreeBandEq::new(sr),
-            color_fx: ColorFxProcessor::new(sr),
-            cue: false,
-            bpm: 124.0,
-            sync: default_synced,
-            camelot_bytes: cam,
-            camelot_len: 2,
-            native_camelot_bytes: [0u8; 4],
-            native_camelot_len: 0,
-            manual_key: false,
-            key_sync: default_synced,
-            clock: MasterClock::new(124.0, sample_rate as f64),
-            quantizer: QuantizerQueue::with_capacity(16),
-            crossfader_assign: CrossfaderAssign::Thru,
-            peak_l: PeakMeter::new(sr),
-            peak_r: PeakMeter::new(sr),
-            mix_buf: vec![0.0; MAX_CALLBACK_FRAMES * 2],
-            stem_bufs: std::array::from_fn(|_| vec![0.0; MAX_CALLBACK_FRAMES * 2]),
+            lane_bufs: std::array::from_fn(|_| vec![0.0; MAX_CALLBACK_FRAMES * 2]),
+            lane_has_audio: [false; 4],
             post_out: vec![0.0; MAX_CALLBACK_FRAMES * 2],
             cue_out: vec![0.0; MAX_CALLBACK_FRAMES * 2],
-            gain_scratch: vec![0.0; MAX_CALLBACK_FRAMES],
         }
-    }
-
-    fn effective_gain(&self) -> f32 {
-        // Trim knob `0.5` = 0 dB (1.0x), `0.0` = 0.25x, `1.0` = 2.0x
-        let trim_mul = 0.25 + self.trim * 1.5;
-        (self.volume * trim_mul).clamp(0.0, 2.0)
-    }
-
-    fn update_gain(&mut self) {
-        self.vol_smoother.set_target(self.effective_gain());
     }
 }
 
@@ -411,18 +286,19 @@ impl RtDeck {
 pub struct AudioKernel {
     sample_rate: u32,
     clock: MasterClock,
-    master_deck: DeckId,
+    master_camelot_bytes: [u8; 4],
+    master_camelot_len: u8,
+    allow_adjacent_key: bool,
     quantize: QuantizeMode,
+    quantizer: QuantizerQueue,
     due_actions: Vec<(f64, QuantizedAction)>,
-
-    crossfader: f32,
 
     master_channels: [usize; 2],
     cue_channels: [usize; 2],
     cue_mix: f32,
     split_cue: bool,
 
-    decks: [RtDeck; 4],
+    groups: [RtLaneGroup; 4],
     cue_preview: StemVoice,
     cue_preview_sync_to_master: bool,
     cue_preview_seq: u32,
@@ -464,23 +340,22 @@ impl AudioKernel {
         garbage_tx: Producer<DeferredDrop>,
     ) -> Self {
         let sr = sample_rate.max(8000);
+        let mut cam = [0u8; 4];
+        cam[..2].copy_from_slice(b"8A");
         Self {
             sample_rate: sr,
             clock: MasterClock::new(124.0, sr as f64),
-            master_deck: DeckId::A,
+            master_camelot_bytes: cam,
+            master_camelot_len: 2,
+            allow_adjacent_key: true,
             quantize: QuantizeMode::Bar1,
+            quantizer: QuantizerQueue::with_capacity(32),
             due_actions: Vec::with_capacity(32),
-            crossfader: 0.0,
             master_channels: routing.master_channels,
             cue_channels: routing.cue_channels,
             cue_mix: routing.cue_mix,
             split_cue: routing.split_cue,
-            decks: [
-                RtDeck::new(sr, false),
-                RtDeck::new(sr, true),
-                RtDeck::new(sr, true),
-                RtDeck::new(sr, true),
-            ],
+            groups: std::array::from_fn(|_| RtLaneGroup::new(sr)),
             cue_preview: StemVoice::new_cue_preview(StemType::Melody, sr),
             cue_preview_sync_to_master: true,
             cue_preview_seq: 0,
@@ -488,7 +363,9 @@ impl AudioKernel {
             track_preview_buf: None,
             track_preview_stems: [None, None, None, None],
             track_preview_stem_mask: 0b1111,
-            track_preview_stem_gains: std::array::from_fn(|_| GainSmoother::new(1.0, sr as f32, 6.0)),
+            track_preview_stem_gains: std::array::from_fn(|_| {
+                GainSmoother::new(1.0, sr as f32, 6.0)
+            }),
             track_preview_pos_frames: 0.0,
             track_preview_playing: false,
             track_preview_env: 0.0,
@@ -512,7 +389,17 @@ impl AudioKernel {
         }
     }
 
-    /// Enable (or reconfigure) the real-time multi-core parallel deck pool, joining CoreAudio's
+    #[inline]
+    fn voice(&self, lane: usize) -> &StemVoice {
+        &self.groups[lane / 4].voices[lane % 4]
+    }
+
+    #[inline]
+    fn voice_mut(&mut self, lane: usize) -> &mut StemVoice {
+        &mut self.groups[lane / 4].voices[lane % 4]
+    }
+
+    /// Enable (or reconfigure) the real-time multi-core parallel render pool, joining CoreAudio's
     /// Audio Workgroup (`os_workgroup_t`) for `device_name` on macOS Apple Silicon!
     pub fn enable_parallel_pool(
         &mut self,
@@ -527,11 +414,9 @@ impl AudioKernel {
         }
     }
 
-    /// Reconfigure this live kernel for a newly opened CoreAudio stream (e.g. switching from
-    /// MacBook Pro Speakers to External Headphones or changing buffer size / sample rate) while
-    /// preserving ALL loaded slots, active playing loops, mixer state, previews, and recorder tap!
+    /// Reconfigure this live kernel for a newly opened CoreAudio stream while preserving ALL
+    /// loaded slots, active playing loops, lane controls, previews, and recorder tap!
     pub fn reconfigure(&mut self, sample_rate: u32, routing: &AudioRoutingConfig) {
-        // Apply any commands already queued before the device switch so routing/SR overrides them cleanly.
         self.drain_commands();
 
         self.master_channels = routing.master_channels;
@@ -543,14 +428,8 @@ impl AudioKernel {
         if sr != self.sample_rate {
             self.sample_rate = sr;
             self.clock.set_sample_rate(sr as f64);
-            for deck in &mut self.decks {
-                deck.clock.set_sample_rate(sr as f64);
-                deck.vol_smoother = GainSmoother::new(deck.effective_gain(), sr as f32, 6.0);
-                deck.eq.set_sample_rate(sr as f32);
-                deck.color_fx.set_sample_rate(sr as f32);
-                deck.peak_l = PeakMeter::new(sr as f32);
-                deck.peak_r = PeakMeter::new(sr as f32);
-                for voice in &mut deck.voices {
+            for group in &mut self.groups {
+                for voice in &mut group.voices {
                     voice.set_sample_rate(sr);
                 }
             }
@@ -573,48 +452,14 @@ impl AudioKernel {
             }
         }
 
-        // Smooth 6ms ramp-in on the new device if whole-track preview is playing
         if self.track_preview_playing {
             self.track_preview_env = 0.0;
         }
     }
 
     #[inline]
-    fn master_bpm(&self) -> f64 {
-        self.decks[self.master_deck.index()].bpm
-    }
-
-    #[inline]
     fn master_camelot(&self) -> ([u8; 4], u8) {
-        let m = &self.decks[self.master_deck.index()];
-        (m.camelot_bytes, m.camelot_len)
-    }
-
-    #[inline]
-    fn deck_effective_bpm(&self, di: usize) -> f64 {
-        if di == self.master_deck.index() || self.decks[di].sync {
-            self.master_bpm()
-        } else {
-            self.decks[di].bpm
-        }
-    }
-
-    #[inline]
-    fn deck_effective_camelot(&self, di: usize) -> ([u8; 4], u8) {
-        let d = &self.decks[di];
-        if di != self.master_deck.index() && d.key_sync {
-            let (m_cam, m_len) = self.master_camelot();
-            let m_str = std::str::from_utf8(&m_cam[..m_len as usize]).unwrap_or("8A");
-            let d_str =
-                std::str::from_utf8(&d.camelot_bytes[..d.camelot_len as usize]).unwrap_or("8A");
-            if is_camelot_adjacent(d_str, m_str) {
-                (d.camelot_bytes, d.camelot_len)
-            } else {
-                (m_cam, m_len)
-            }
-        } else {
-            (d.camelot_bytes, d.camelot_len)
-        }
+        (self.master_camelot_bytes, self.master_camelot_len)
     }
 
     fn defer_drop(&mut self, res: DroppedVoiceResources) {
@@ -632,7 +477,6 @@ impl AudioKernel {
         }
     }
 
-    /// Returns `(sample_rate, max_frame_idx)` if either a single-file or multi-stem track preview is loaded.
     fn track_preview_geometry(&self) -> Option<(f64, f64)> {
         if let Some(buf) = &self.track_preview_buf {
             return Some((
@@ -655,302 +499,253 @@ impl AudioKernel {
         }
     }
 
-    fn any_deck_active(&self) -> bool {
-        self.decks.iter().any(|d| {
-            d.voices
+    fn any_lane_active(&self) -> bool {
+        self.groups.iter().any(|g| {
+            g.voices
                 .iter()
                 .any(|v| v.active_slot.is_some() && !v.is_stopping())
         })
     }
 
-    fn launch_slot_now_rt(&mut self, deck: DeckId, stem: StemType, slot: usize) {
-        let di = deck.index();
-        if !self.any_deck_active() {
-            // Align master & deck downbeat to beat 0 so the first loop starts with zero delay
+    fn launch_slot_now_rt(&mut self, lane: usize, slot: usize) {
+        if lane >= NUM_LANES {
+            return;
+        }
+        if !self.any_lane_active() {
+            // Align master clock downbeat to beat 0 so the first loop starts with zero delay
             // and all subsequent quantized loops lock cleanly to it.
             self.clock.beat_pos = 0.0;
-            for d in &mut self.decks {
-                d.clock.beat_pos = 0.0;
-            }
         }
-        self.decks[di].quantizer.clear_column(deck, stem);
-        let (cam, len) = self.deck_effective_camelot(di);
+        self.quantizer.clear_lane(lane);
+        let (cam, len) = self.master_camelot();
         let cam_str = std::str::from_utf8(&cam[..len as usize]).unwrap_or("8A");
-        let allow_adjacent = !self.decks[di].manual_key;
-        let old = self.decks[di].voices[stem.index()].trigger_slot(
-            slot,
-            cam_str,
-            true,
-            allow_adjacent,
-        );
+        let allow_adjacent = self.allow_adjacent_key;
+        let old = self
+            .voice_mut(lane)
+            .trigger_slot(slot, cam_str, true, allow_adjacent);
         self.defer_drop(old);
     }
 
-    fn trigger_slot_rt(&mut self, deck: DeckId, stem: StemType, slot: usize) {
-        let di = deck.index();
-        let si = stem.index();
-        let is_unquantized_oneshot = self.decks[di].voices[si].slot_is_unquantized_oneshot(slot);
+    fn trigger_slot_rt(&mut self, lane: usize, slot: usize) {
+        if lane >= NUM_LANES {
+            return;
+        }
+        let is_unquantized_oneshot = self.voice(lane).slot_is_unquantized_oneshot(slot);
         let immediate = is_unquantized_oneshot
             || self.quantize == QuantizeMode::Off
             || !self.clock.playing
-            || !self.any_deck_active();
+            || !self.any_lane_active();
         if immediate {
-            self.launch_slot_now_rt(deck, stem, slot);
+            self.launch_slot_now_rt(lane, slot);
         } else {
-            let synced = di == self.master_deck.index() || self.decks[di].sync;
-            let target = if synced {
-                self.clock.next_quantized_beat(self.quantize)
-            } else {
-                self.decks[di].clock.next_quantized_beat(self.quantize)
-            };
-            self.decks[di].quantizer.schedule(
-                target,
-                QuantizedAction::TriggerSlot { deck, stem, slot },
-            );
+            let target = self.clock.next_quantized_beat(self.quantize);
+            self.quantizer
+                .schedule(target, QuantizedAction::TriggerSlot { lane, slot });
         }
     }
 
     fn drain_commands(&mut self) {
         while let Ok(cmd) = self.cmd_rx.pop() {
             match cmd {
-                AudioCommand::LoadSlot {
-                    deck,
-                    stem,
-                    slot,
-                    audio,
-                } => {
-                    let old = self.decks[deck.index()].voices[stem.index()].load_slot(slot, audio);
+                AudioCommand::LoadSlot { lane, slot, audio } => {
+                    if lane >= NUM_LANES {
+                        continue;
+                    }
+                    let old = self.voice_mut(lane).load_slot(slot, audio);
                     self.defer_drop(old);
                 }
-                AudioCommand::ClearSlot { deck, stem, slot } => {
-                    let di = deck.index();
-                    if self.decks[di].quantizer.queued_slot(deck, stem) == Some(slot) {
-                        self.decks[di].quantizer.clear_column(deck, stem);
+                AudioCommand::ClearSlot { lane, slot } => {
+                    if lane >= NUM_LANES {
+                        continue;
                     }
-                    let old = self.decks[di].voices[stem.index()].clear_slot(slot);
+                    if self.quantizer.queued_slot(lane) == Some(slot) {
+                        self.quantizer.clear_lane(lane);
+                    }
+                    let old = self.voice_mut(lane).clear_slot(slot);
                     self.defer_drop(old);
                 }
                 AudioCommand::MoveOrSwapSlot {
-                    src_deck,
-                    src_col,
+                    src_lane,
                     src_slot,
-                    dst_deck,
-                    dst_col,
+                    dst_lane,
                     dst_slot,
                 } => {
-                    if src_col >= 4 || dst_col >= 4 || src_slot >= 8 || dst_slot >= 8 {
+                    if src_lane >= NUM_LANES
+                        || dst_lane >= NUM_LANES
+                        || src_slot >= SLOTS_PER_LANE
+                        || dst_slot >= SLOTS_PER_LANE
+                    {
                         continue;
                     }
-                    if src_deck == dst_deck && src_col == dst_col && src_slot == dst_slot {
+                    if src_lane == dst_lane && src_slot == dst_slot {
                         continue;
                     }
-                    let sdi = src_deck.index();
-                    let ddi = dst_deck.index();
-                    let src_stem = StemType::ALL[src_col];
-                    let dst_stem = StemType::ALL[dst_col];
 
-                    if src_deck == dst_deck && src_col == dst_col {
-                        self.decks[sdi].voices[src_col].swap_slots_within(src_slot, dst_slot);
-                        self.decks[sdi].quantizer.swap_queued_slots(
-                            src_deck,
-                            src_stem,
-                            src_slot,
-                            dst_slot,
-                        );
+                    if src_lane == dst_lane {
+                        self.voice_mut(src_lane)
+                            .swap_slots_within(src_slot, dst_slot);
+                        self.quantizer
+                            .swap_queued_slots(src_lane, src_slot, dst_slot);
                     } else {
-                        if self.decks[sdi].quantizer.queued_slot(src_deck, src_stem)
-                            == Some(src_slot)
-                        {
-                            self.decks[sdi].quantizer.clear_column(src_deck, src_stem);
+                        if self.quantizer.queued_slot(src_lane) == Some(src_slot) {
+                            self.quantizer.clear_lane(src_lane);
                         }
-                        if self.decks[ddi].quantizer.queued_slot(dst_deck, dst_stem)
-                            == Some(dst_slot)
-                        {
-                            self.decks[ddi].quantizer.clear_column(dst_deck, dst_stem);
+                        if self.quantizer.queued_slot(dst_lane) == Some(dst_slot) {
+                            self.quantizer.clear_lane(dst_lane);
                         }
-                        let src_audio =
-                            self.decks[sdi].voices[src_col].take_slot_for_move(src_slot);
-                        let dst_audio =
-                            self.decks[ddi].voices[dst_col].take_slot_for_move(dst_slot);
-                        let old_dst =
-                            self.decks[ddi].voices[dst_col].put_slot_from_move(dst_slot, src_audio);
-                        let old_src =
-                            self.decks[sdi].voices[src_col].put_slot_from_move(src_slot, dst_audio);
+                        let src_audio = self.voice_mut(src_lane).take_slot_for_move(src_slot);
+                        let dst_audio = self.voice_mut(dst_lane).take_slot_for_move(dst_slot);
+                        let old_dst = self
+                            .voice_mut(dst_lane)
+                            .put_slot_from_move(dst_slot, src_audio);
+                        let old_src = self
+                            .voice_mut(src_lane)
+                            .put_slot_from_move(src_slot, dst_audio);
                         self.defer_drop(old_dst);
                         self.defer_drop(old_src);
                     }
                 }
-                AudioCommand::TriggerSlot { deck, stem, slot } => {
-                    self.trigger_slot_rt(deck, stem, slot);
+                AudioCommand::TriggerSlot { lane, slot } => {
+                    self.trigger_slot_rt(lane, slot);
                 }
                 AudioCommand::ToggleSlot {
-                    deck,
-                    stem,
+                    lane,
                     slot,
                     immediate,
                 } => {
-                    let di = deck.index();
-                    let si = stem.index();
+                    if lane >= NUM_LANES {
+                        continue;
+                    }
                     let is_unquantized_oneshot =
-                        self.decks[di].voices[si].slot_is_unquantized_oneshot(slot);
+                        self.voice(lane).slot_is_unquantized_oneshot(slot);
                     if immediate {
-                        // Shift + Click / Shift + F1 Pad: start this sample immediately,
-                        // bypassing both end-of-loop waiting and global quantize!
-                        self.launch_slot_now_rt(deck, stem, slot);
-                    } else if self.decks[di].quantizer.queued_slot(deck, stem) == Some(slot) {
-                        // Pressing a queued pad again cancels the queued launch immediately.
-                        self.decks[di].quantizer.clear_column(deck, stem);
-                    } else if self.decks[di].voices[si].active_slot == Some(slot)
-                        && !self.decks[di].voices[si].is_stopping()
+                        self.launch_slot_now_rt(lane, slot);
+                    } else if self.quantizer.queued_slot(lane) == Some(slot) {
+                        self.quantizer.clear_lane(lane);
+                    } else if self.voice(lane).active_slot == Some(slot)
+                        && !self.voice(lane).is_stopping()
                     {
-                        // Pressing the currently playing pad again stops it immediately!
-                        self.decks[di].quantizer.clear_column(deck, stem);
-                        self.decks[di].voices[si].stop();
+                        self.quantizer.clear_lane(lane);
+                        self.voice_mut(lane).stop();
                     } else if is_unquantized_oneshot {
-                        // One-shots with quantize off fire immediately (choking the column)!
-                        self.launch_slot_now_rt(deck, stem, slot);
-                    } else if self.decks[di].voices[si].active_slot.is_some()
-                        && !self.decks[di].voices[si].is_stopping()
+                        self.launch_slot_now_rt(lane, slot);
+                    } else if self.voice(lane).active_slot.is_some()
+                        && !self.voice(lane).is_stopping()
                     {
-                        // Another sample is currently playing in this column -> queue the new one
-                        // to start directly when the currently playing sample finishes its loop!
-                        self.decks[di]
-                            .quantizer
-                            .schedule_on_loop_end(QuantizedAction::TriggerSlot { deck, stem, slot });
+                        self.quantizer
+                            .schedule_on_loop_end(QuantizedAction::TriggerSlot { lane, slot });
                     } else {
-                        self.trigger_slot_rt(deck, stem, slot);
+                        self.trigger_slot_rt(lane, slot);
                     }
                 }
-                AudioCommand::StopColumn { deck, stem } => {
-                    let di = deck.index();
-                    self.decks[di].quantizer.clear_column(deck, stem);
-                    self.decks[di].voices[stem.index()].stop();
-                }
-                AudioCommand::StopDeck { deck } => {
-                    let di = deck.index();
-                    for stem in StemType::ALL {
-                        self.decks[di].quantizer.clear_column(deck, stem);
-                        self.decks[di].voices[stem.index()].stop();
+                AudioCommand::StopLane { lane } => {
+                    if lane < NUM_LANES {
+                        self.quantizer.clear_lane(lane);
+                        self.voice_mut(lane).stop();
                     }
                 }
                 AudioCommand::StopAll => {
-                    for deck in DeckId::ALL {
-                        let di = deck.index();
-                        for stem in StemType::ALL {
-                            self.decks[di].quantizer.clear_column(deck, stem);
-                            self.decks[di].voices[stem.index()].stop();
-                        }
+                    for lane in 0..NUM_LANES {
+                        self.quantizer.clear_lane(lane);
+                        self.voice_mut(lane).stop();
                     }
                     self.cue_preview.stop();
                     self.track_preview_playing = false;
                 }
-                AudioCommand::SetColumnVolume { deck, stem, volume } => {
-                    self.decks[deck.index()].voices[stem.index()].set_volume(volume);
+                AudioCommand::SetLaneVolume { lane, volume } => {
+                    if lane < NUM_LANES {
+                        self.voice_mut(lane).set_volume(volume);
+                    }
                 }
-                AudioCommand::SetColumnFilter { deck, stem, filter } => {
-                    self.decks[deck.index()].voices[stem.index()].set_filter(filter);
+                AudioCommand::SetLaneFilter { lane, filter } => {
+                    if lane < NUM_LANES {
+                        self.voice_mut(lane).set_filter(filter);
+                    }
                 }
-                AudioCommand::SetColumnColorFx { deck, stem, kind } => {
-                    self.decks[deck.index()].voices[stem.index()].set_color_fx(kind);
+                AudioCommand::SetLaneColorFx { lane, kind } => {
+                    if lane < NUM_LANES {
+                        self.voice_mut(lane).set_color_fx(kind);
+                    }
                 }
-                AudioCommand::SetColumnMute { deck, stem, muted } => {
-                    self.decks[deck.index()].voices[stem.index()].set_muted(muted);
+                AudioCommand::SetLaneMute { lane, muted } => {
+                    if lane < NUM_LANES {
+                        self.voice_mut(lane).set_muted(muted);
+                    }
                 }
-                AudioCommand::SetColumnCue { deck, stem, cue } => {
-                    self.decks[deck.index()].voices[stem.index()].cue = cue;
+                AudioCommand::SetLaneCue { lane, cue } => {
+                    if lane < NUM_LANES {
+                        self.voice_mut(lane).cue = cue;
+                    }
                 }
-                AudioCommand::SetSlotWarpMode {
-                    deck,
-                    stem,
-                    slot,
-                    mode,
-                } => {
-                    self.decks[deck.index()].voices[stem.index()].set_slot_warp_mode(slot, mode);
+                AudioCommand::SetSlotWarpMode { lane, slot, mode } => {
+                    if lane < NUM_LANES {
+                        self.voice_mut(lane).set_slot_warp_mode(slot, mode);
+                    }
                 }
                 AudioCommand::SetSlotSemitoneOverride {
-                    deck,
-                    stem,
+                    lane,
                     slot,
                     semitones,
                 } => {
-                    let di = deck.index();
-                    let (cam, len) = self.deck_effective_camelot(di);
-                    let cam_str = std::str::from_utf8(&cam[..len as usize]).unwrap_or("8A");
-                    let allow_adjacent = !self.decks[di].manual_key;
-                    self.decks[di].voices[stem.index()].set_slot_semitone_override(
-                        slot,
-                        semitones,
-                        cam_str,
-                        true,
-                        allow_adjacent,
-                    );
+                    if lane < NUM_LANES {
+                        let (cam, len) = self.master_camelot();
+                        let cam_str = std::str::from_utf8(&cam[..len as usize]).unwrap_or("8A");
+                        let allow_adjacent = self.allow_adjacent_key;
+                        self.voice_mut(lane).set_slot_semitone_override(
+                            slot,
+                            semitones,
+                            cam_str,
+                            true,
+                            allow_adjacent,
+                        );
+                    }
                 }
                 AudioCommand::SetSlotKeySync {
-                    deck,
-                    stem,
+                    lane,
                     slot,
                     key_sync,
                 } => {
-                    let di = deck.index();
-                    let (cam, len) = self.deck_effective_camelot(di);
-                    let cam_str = std::str::from_utf8(&cam[..len as usize]).unwrap_or("8A");
-                    let allow_adjacent = !self.decks[di].manual_key;
-                    self.decks[di].voices[stem.index()].set_slot_key_sync(
-                        slot,
-                        key_sync,
-                        cam_str,
-                        true,
-                        allow_adjacent,
-                    );
+                    if lane < NUM_LANES {
+                        let (cam, len) = self.master_camelot();
+                        let cam_str = std::str::from_utf8(&cam[..len as usize]).unwrap_or("8A");
+                        let allow_adjacent = self.allow_adjacent_key;
+                        self.voice_mut(lane).set_slot_key_sync(
+                            slot,
+                            key_sync,
+                            cam_str,
+                            true,
+                            allow_adjacent,
+                        );
+                    }
                 }
                 AudioCommand::SetSlotPlayMode {
-                    deck,
-                    stem,
+                    lane,
                     slot,
                     play_mode,
                 } => {
-                    self.decks[deck.index()].voices[stem.index()]
-                        .set_slot_play_mode(slot, play_mode);
+                    if lane < NUM_LANES {
+                        self.voice_mut(lane).set_slot_play_mode(slot, play_mode);
+                    }
                 }
                 AudioCommand::SetSlotQuantizeOneshot {
-                    deck,
-                    stem,
+                    lane,
                     slot,
                     quantize_oneshot,
                 } => {
-                    self.decks[deck.index()].voices[stem.index()]
-                        .set_slot_quantize_oneshot(slot, quantize_oneshot);
+                    if lane < NUM_LANES {
+                        self.voice_mut(lane)
+                            .set_slot_quantize_oneshot(slot, quantize_oneshot);
+                    }
                 }
                 AudioCommand::SetSlotWarpEnabled {
-                    deck,
-                    stem,
+                    lane,
                     slot,
                     warp_enabled,
                 } => {
-                    self.decks[deck.index()].voices[stem.index()]
-                        .set_slot_warp_enabled(slot, warp_enabled);
-                }
-                AudioCommand::SetDeckVolume { deck, volume } => {
-                    self.decks[deck.index()].volume = volume.clamp(0.0, 1.0);
-                    self.decks[deck.index()].update_gain();
-                }
-                AudioCommand::SetDeckTrim { deck, trim } => {
-                    self.decks[deck.index()].trim = trim.clamp(0.0, 1.0);
-                    self.decks[deck.index()].update_gain();
-                }
-                AudioCommand::SetDeckEq {
-                    deck,
-                    low,
-                    mid,
-                    high,
-                } => {
-                    self.decks[deck.index()].eq.set_bands(low, mid, high);
-                }
-                AudioCommand::SetDeckFilter { deck, filter } => {
-                    self.decks[deck.index()].color_fx.set_param(filter);
-                }
-                AudioCommand::SetDeckColorFx { deck, kind } => {
-                    self.decks[deck.index()].color_fx.set_kind(kind);
+                    if lane < NUM_LANES {
+                        self.voice_mut(lane)
+                            .set_slot_warp_enabled(slot, warp_enabled);
+                    }
                 }
                 AudioCommand::SetFxUnitEnabled { unit, enabled } => {
                     if let Some(u) = self.fx_units.get_mut(unit) {
@@ -979,123 +774,30 @@ impl AudioKernel {
                 }
                 AudioCommand::SetFxUnitRouting {
                     unit,
-                    deck_mask,
-                    stem_mask,
+                    lane_mask,
+                    master,
                 } => {
                     if let Some(u) = self.fx_units.get_mut(unit) {
-                        u.set_routing(deck_mask, stem_mask);
+                        u.set_routing(lane_mask, master);
                     }
                 }
-                AudioCommand::SetDeckCue { deck, cue } => {
-                    self.decks[deck.index()].cue = cue;
+                AudioCommand::SetMasterBpm(bpm) => {
+                    self.clock.set_bpm(bpm.clamp(40.0, 240.0));
                 }
-                AudioCommand::SetMasterDeck(deck) => {
-                    if self.master_deck != deck {
-                        let di = deck.index();
-                        let prev_bpm = self.master_bpm();
-                        let (eff_cam, eff_cam_len) = self.deck_effective_camelot(di);
-                        let is_playing = self.decks[di].voices.iter().any(|v| v.active_slot.is_some());
-                        if is_playing {
-                            if self.decks[di].sync {
-                                self.decks[di].bpm = prev_bpm;
-                                self.decks[di].clock.set_bpm(prev_bpm);
-                            }
-                            if self.decks[di].key_sync {
-                                self.decks[di].camelot_bytes = eff_cam;
-                                self.decks[di].camelot_len = eff_cam_len;
-                            }
-                        }
-                        self.master_deck = deck;
-                        self.decks[di].sync = false;
-                        self.decks[di].key_sync = false;
-                        self.clock.set_bpm(self.decks[di].bpm);
-                        self.refresh_all_key_sync();
-                    }
-                }
-                AudioCommand::SetDeckBpm {
-                    deck,
-                    bpm,
-                    unlock_sync,
-                } => {
-                    let di = deck.index();
-                    let b = bpm.clamp(40.0, 240.0);
-                    self.decks[di].bpm = b;
-                    self.decks[di].clock.set_bpm(b);
-                    if deck == self.master_deck {
-                        self.clock.set_bpm(b);
-                    } else if unlock_sync && self.decks[di].sync {
-                        self.decks[di].sync = false;
-                        self.decks[di].clock.beat_pos = self.clock.beat_pos;
-                    }
-                }
-                AudioCommand::SetDeckSync { deck, sync } => {
-                    if deck != self.master_deck {
-                        let di = deck.index();
-                        if self.decks[di].sync != sync {
-                            self.decks[di].sync = sync;
-                            self.decks[di].clock.beat_pos = self.clock.beat_pos;
-                            self.decks[di].clock.set_bpm(self.decks[di].bpm);
-                            if sync {
-                                let master_beat = self.clock.beat_pos;
-                                let master_bpm = self.clock.bpm;
-                                for voice in &mut self.decks[di].voices {
-                                    voice.sync_phase_to_master_beat(master_beat, master_bpm);
-                                }
-                            }
-                        }
-                    }
-                }
-                AudioCommand::SetDeckKey {
-                    deck,
+                AudioCommand::SetMasterKey {
                     camelot_bytes,
                     camelot_len,
-                    unlock_key_sync,
-                    is_native,
+                    allow_adjacent,
                 } => {
-                    let di = deck.index();
-                    self.decks[di].camelot_bytes = camelot_bytes;
-                    self.decks[di].camelot_len = camelot_len;
-                    if is_native {
-                        self.decks[di].native_camelot_bytes = camelot_bytes;
-                        self.decks[di].native_camelot_len = camelot_len;
-                        self.decks[di].manual_key = false;
-                    } else {
-                        self.decks[di].manual_key = unlock_key_sync;
-                    }
-                    if deck == self.master_deck {
-                        self.refresh_all_key_sync();
-                    } else {
-                        if unlock_key_sync {
-                            self.decks[di].key_sync = false;
-                        }
-                        self.refresh_deck_key_sync(di);
-                    }
-                }
-                AudioCommand::SetDeckKeySync { deck, key_sync } => {
-                    if deck != self.master_deck {
-                        let di = deck.index();
-                        self.decks[di].key_sync = key_sync;
-                        if key_sync {
-                            self.decks[di].manual_key = false;
-                            if self.decks[di].native_camelot_len > 0 {
-                                self.decks[di].camelot_bytes = self.decks[di].native_camelot_bytes;
-                                self.decks[di].camelot_len = self.decks[di].native_camelot_len;
-                            }
-                        }
-                        self.refresh_deck_key_sync(di);
-                    }
-                }
-                AudioCommand::SetDeckCrossfaderAssign { deck, assign } => {
-                    self.decks[deck.index()].crossfader_assign = assign;
+                    self.master_camelot_bytes = camelot_bytes;
+                    self.master_camelot_len = camelot_len;
+                    self.allow_adjacent_key = allow_adjacent;
+                    self.refresh_all_key_sync();
                 }
                 AudioCommand::SetQuantize(q) => self.quantize = q,
                 AudioCommand::SetPlaying(p) => {
                     self.clock.playing = p;
-                    for d in &mut self.decks {
-                        d.clock.playing = p;
-                    }
                 }
-                AudioCommand::SetCrossfader(pos) => self.crossfader = pos.clamp(-1.0, 1.0),
                 AudioCommand::SetCueRouting {
                     master_channels,
                     cue_channels,
@@ -1155,7 +857,8 @@ impl AudioKernel {
                             let _ = self.garbage_tx.push(DeferredDrop::Buffer(b));
                         }
                     }
-                    self.track_preview_pos_frames = (start_sec.max(0.0) * src_sr).clamp(0.0, max_frame);
+                    self.track_preview_pos_frames =
+                        (start_sec.max(0.0) * src_sr).clamp(0.0, max_frame);
                     self.track_preview_env = 0.0;
                     self.track_preview_playing = autoplay;
                     if autoplay {
@@ -1213,7 +916,8 @@ impl AudioKernel {
                     self.track_preview_seq = seq;
                     if playing {
                         if let Some((src_sr, max_frame)) = self.track_preview_geometry() {
-                            if self.track_preview_pos_frames >= (max_frame - src_sr * 0.05).max(0.0) {
+                            if self.track_preview_pos_frames >= (max_frame - src_sr * 0.05).max(0.0)
+                            {
                                 self.track_preview_pos_frames = 0.0;
                             }
                             self.track_preview_playing = true;
@@ -1248,22 +952,16 @@ impl AudioKernel {
         }
     }
 
-    fn refresh_deck_key_sync(&mut self, di: usize) {
-        let (cam, len) = self.deck_effective_camelot(di);
-        let cam_str = std::str::from_utf8(&cam[..len as usize]).unwrap_or("8A");
-        let allow_adjacent = !self.decks[di].manual_key;
-        for voice in &mut self.decks[di].voices {
-            voice.refresh_key_sync(cam_str, true, allow_adjacent);
-        }
-    }
-
     fn refresh_all_key_sync(&mut self) {
-        for di in 0..4 {
-            self.refresh_deck_key_sync(di);
+        let (cam, len) = self.master_camelot();
+        let cam_str = std::str::from_utf8(&cam[..len as usize]).unwrap_or("8A");
+        let allow_adjacent = self.allow_adjacent_key;
+        for group in &mut self.groups {
+            for voice in &mut group.voices {
+                voice.refresh_key_sync(cam_str, true, allow_adjacent);
+            }
         }
         if self.cue_preview_sync_to_master {
-            let (cam, len) = self.master_camelot();
-            let cam_str = std::str::from_utf8(&cam[..len as usize]).unwrap_or("8A");
             self.cue_preview.refresh_key_sync(cam_str, true, true);
         }
     }
@@ -1281,7 +979,8 @@ impl AudioKernel {
         while frame_offset < total_frames {
             let chunk = (total_frames - frame_offset).min(MAX_CALLBACK_FRAMES);
             self.process_chunk(
-                &mut output[frame_offset * output_channels..(frame_offset + chunk) * output_channels],
+                &mut output
+                    [frame_offset * output_channels..(frame_offset + chunk) * output_channels],
                 chunk,
                 output_channels,
             );
@@ -1290,95 +989,75 @@ impl AudioKernel {
     }
 
     fn process_chunk(&mut self, out: &mut [f32], frames: usize, out_ch: usize) {
-        // 1. Advance Master Clock & per-deck independent clocks, executing due quantized triggers
+        // 1. Advance Master Clock and execute due quantized triggers
         let (prev_master_beat, master_beat) = self.clock.advance(frames);
-        let mut prev_deck_beats = [prev_master_beat; 4];
-        let master_idx = self.master_deck.index();
-        for di in 0..4 {
-            let is_synced = di == master_idx || self.decks[di].sync;
-            let deck_beat = if is_synced {
-                prev_deck_beats[di] = prev_master_beat;
-                self.decks[di].clock.beat_pos = master_beat;
-                master_beat
-            } else {
-                self.decks[di].clock.playing = self.clock.playing;
-                let (prev_d, next_d) = self.decks[di].clock.advance(frames);
-                prev_deck_beats[di] = prev_d;
-                next_d
-            };
-            let beat_span = (deck_beat - prev_deck_beats[di]).max(0.0);
-            self.decks[di]
-                .quantizer
-                .drain_due_with_targets(deck_beat, &mut self.due_actions);
-            if !self.due_actions.is_empty() {
-                let (cam, len) = self.deck_effective_camelot(di);
-                let cam_str = std::str::from_utf8(&cam[..len as usize]).unwrap_or("8A");
-                let allow_adjacent = !self.decks[di].manual_key;
-                for i in 0..self.due_actions.len() {
-                    let (target_beat, action) = self.due_actions[i];
-                    match action {
-                        QuantizedAction::TriggerSlot { deck, stem, slot } => {
-                            let old = self.decks[deck.index()].voices[stem.index()]
-                                .trigger_slot(slot, cam_str, true, allow_adjacent);
-                            // Sub-block sample-accurate launch offset so quantized clips lock to the beat
-                            if beat_span > 1e-9 && target_beat > prev_deck_beats[di] {
-                                let frac =
-                                    ((target_beat - prev_deck_beats[di]) / beat_span).clamp(0.0, 1.0);
-                                let delay = ((frac * frames as f64).round() as usize).min(frames);
-                                self.decks[deck.index()].voices[stem.index()]
-                                    .set_start_delay_frames(delay);
-                            }
-                            for b in old.0.into_iter().flatten() {
-                                let _ = self.garbage_tx.push(DeferredDrop::Buffer(b));
-                            }
-                            if let Some(g) = old.1 {
-                                let _ = self.garbage_tx.push(DeferredDrop::BeatGrid(g));
-                            }
+        let beat_span = (master_beat - prev_master_beat).max(0.0);
+        let master_bpm = self.clock.bpm;
+        let (cam, cam_len) = self.master_camelot();
+        let allow_adjacent = self.allow_adjacent_key;
+
+        self.quantizer
+            .drain_due_with_targets(master_beat, &mut self.due_actions);
+        if !self.due_actions.is_empty() {
+            let cam_str = std::str::from_utf8(&cam[..cam_len as usize]).unwrap_or("8A");
+            for i in 0..self.due_actions.len() {
+                let (target_beat, action) = self.due_actions[i];
+                match action {
+                    QuantizedAction::TriggerSlot { lane, slot } => {
+                        if lane >= NUM_LANES {
+                            continue;
                         }
-                        QuantizedAction::StopColumn { deck, stem } => {
-                            self.decks[deck.index()].voices[stem.index()].stop();
+                        let old = self
+                            .voice_mut(lane)
+                            .trigger_slot(slot, cam_str, true, allow_adjacent);
+                        if beat_span > 1e-9 && target_beat > prev_master_beat {
+                            let frac = ((target_beat - prev_master_beat) / beat_span).clamp(0.0, 1.0);
+                            let delay = ((frac * frames as f64).round() as usize).min(frames);
+                            self.voice_mut(lane).set_start_delay_frames(delay);
+                        }
+                        for b in old.0.into_iter().flatten() {
+                            let _ = self.garbage_tx.push(DeferredDrop::Buffer(b));
+                        }
+                        if let Some(g) = old.1 {
+                            let _ = self.garbage_tx.push(DeferredDrop::BeatGrid(g));
+                        }
+                    }
+                    QuantizedAction::StopLane { lane } => {
+                        if lane < NUM_LANES {
+                            self.voice_mut(lane).stop();
                         }
                     }
                 }
             }
+        }
 
-            // End-of-loop handoffs: start queued next sample directly when the playing sample finishes!
-            let deck_id = DeckId::ALL[di];
-            let deck_bpm = self.deck_effective_bpm(di);
-            for si in 0..4 {
-                let stem = StemType::ALL[si];
-                if let Some(queued_slot) = self.decks[di].quantizer.queued_on_loop_end(deck_id, stem) {
-                    let voice = &self.decks[di].voices[si];
-                    let split_opt = if voice.active_slot.is_none() || voice.is_stopping() {
-                        Some(0)
+        // End-of-loop handoffs: start queued next sample directly when the playing sample finishes!
+        for lane in 0..NUM_LANES {
+            if let Some(queued_slot) = self.quantizer.queued_on_loop_end(lane) {
+                let voice = self.voice(lane);
+                let split_opt = if voice.active_slot.is_none() || voice.is_stopping() {
+                    Some(0)
+                } else {
+                    voice
+                        .frames_until_loop_end(master_bpm)
+                        .filter(|&rem| rem <= frames)
+                };
+                if let Some(split_frame) = split_opt {
+                    self.quantizer.take_on_loop_end(lane);
+                    if split_frame == 0 {
+                        let cam_str = std::str::from_utf8(&cam[..cam_len as usize]).unwrap_or("8A");
+                        let old = self
+                            .voice_mut(lane)
+                            .trigger_slot(queued_slot, cam_str, true, allow_adjacent);
+                        self.defer_drop(old);
                     } else {
-                        voice
-                            .frames_until_loop_end(deck_bpm)
-                            .filter(|&rem| rem <= frames)
-                    };
-                    if let Some(split_frame) = split_opt {
-                        self.decks[di].quantizer.take_on_loop_end(deck_id, stem);
-                        let (cam, len) = self.deck_effective_camelot(di);
-                        let allow_adjacent = !self.decks[di].manual_key;
-                        if split_frame == 0 {
-                            let cam_str =
-                                std::str::from_utf8(&cam[..len as usize]).unwrap_or("8A");
-                            let old = self.decks[di].voices[si].trigger_slot(
-                                queued_slot,
-                                cam_str,
-                                true,
-                                allow_adjacent,
-                            );
-                            self.defer_drop(old);
-                        } else {
-                            self.decks[di].voices[si].schedule_split_handoff(
-                                split_frame,
-                                queued_slot,
-                                cam,
-                                len,
-                                allow_adjacent,
-                            );
-                        }
+                        self.voice_mut(lane).schedule_split_handoff(
+                            split_frame,
+                            queued_slot,
+                            cam,
+                            cam_len,
+                            allow_adjacent,
+                        );
                     }
                 }
             }
@@ -1388,69 +1067,56 @@ impl AudioKernel {
         self.master_buf[..frames * 2].fill(0.0);
         self.cue_buf[..frames * 2].fill(0.0);
 
-        let master_bpm = self.clock.bpm;
-        let (xf_left, xf_right) = equal_power_crossfade(self.crossfader);
-
-        // Pre-check whether any Beat FX unit needs per-stem taps for each deck
-        let mut deck_needs_stem_taps = [false; 4];
+        // Pre-check whether any Beat FX unit needs individual per-lane taps inside each 4-lane group
+        let mut group_needs_lane_taps = [false; 4];
         for unit in &self.fx_units {
-            let is_master = (unit.deck_mask & FX_MASTER_BIT) != 0;
             let needs_tap = unit.is_active_or_tail()
                 || matches!(unit.kind, BeatFxKind::BeatRepeat | BeatFxKind::TapeStop);
-            if !is_master && needs_tap && (unit.stem_mask & FX_ALL_STEMS_MASK) != FX_ALL_STEMS_MASK {
-                for di in 0..4 {
-                    if (unit.deck_mask & (1 << di)) != 0 {
-                        deck_needs_stem_taps[di] = true;
+            if !unit.master && needs_tap && unit.lane_mask != 0 {
+                for gi in 0..4 {
+                    let group_bits = (unit.lane_mask >> (gi * 4)) & 0xF;
+                    if group_bits != 0 && group_bits != 0xF {
+                        group_needs_lane_taps[gi] = true;
                     }
                 }
             }
         }
 
-        let mut deck_has_audio = [false; 4];
+        let mut group_has_audio = [false; 4];
 
-        // 3. Render all 4 Remix Decks (16 stereo stem voices) at each deck's effective BPM.
-        //    When 2+ decks are active and the real-time Audio Workgroup pool is enabled, decks
-        //    render in parallel across Apple Silicon Performance cores!
+        // 3. Render all 4 Lane Groups (16 stereo sample voices) at Master BPM.
+        //    When 2+ groups are active and the real-time Audio Workgroup pool is enabled,
+        //    groups render in parallel across Apple Silicon Performance cores!
         let mut active_jobs: [(*mut std::ffi::c_void, f64, usize, f32, bool); 4] =
             [(std::ptr::null_mut(), 124.0, 0, 1.0, false); 4];
         let mut active_job_count = 0usize;
 
-        for di in 0..4 {
-            let deck_bpm = self.deck_effective_bpm(di);
-            let deck = &mut self.decks[di];
-            let any_active = deck
+        for gi in 0..4 {
+            let group = &mut self.groups[gi];
+            let any_active = group
                 .voices
                 .iter()
-                .any(|v| v.active_slot.is_some() || v.has_pending_handoff() || v.has_fx_tail())
-                || deck.color_fx.has_tail();
+                .any(|v| v.active_slot.is_some() || v.has_pending_handoff() || v.has_fx_tail());
             if !any_active {
-                // Fast path for completely idle decks: decay peak meters & advance smoother without
-                // running 3-band EQ + Color FX on buffers of zeros!
-                for voice in &mut deck.voices {
-                    voice.render_into(deck_bpm, frames, &mut deck.mix_buf, &mut deck.cue_out);
-                }
-                deck.peak_l.decay_frames(frames);
-                deck.peak_r.decay_frames(frames);
-                if !deck.vol_smoother.is_settled() {
-                    for _ in 0..frames {
-                        deck.vol_smoother.next();
-                    }
+                for k in 0..4 {
+                    group.voices[k].render_into(
+                        master_bpm,
+                        frames,
+                        &mut group.post_out,
+                        &mut group.cue_out,
+                    );
+                    group.lane_has_audio[k] = false;
                 }
                 continue;
             }
 
-            deck_has_audio[di] = true;
-            let xf_gain = match deck.crossfader_assign {
-                CrossfaderAssign::Left => xf_left,
-                CrossfaderAssign::Right => xf_right,
-                CrossfaderAssign::Thru => 1.0,
-            };
+            group_has_audio[gi] = true;
             active_jobs[active_job_count] = (
-                (deck as *mut RtDeck) as *mut std::ffi::c_void,
-                deck_bpm,
+                (group as *mut RtLaneGroup) as *mut std::ffi::c_void,
+                master_bpm,
                 frames,
-                xf_gain,
-                deck_needs_stem_taps[di],
+                1.0,
+                group_needs_lane_taps[gi],
             );
             active_job_count += 1;
         }
@@ -1458,21 +1124,21 @@ impl AudioKernel {
         if active_job_count >= 2 {
             if let Some(pool) = &self.rt_pool {
                 unsafe {
-                    pool.run_batch(render_single_deck_job, &active_jobs[..active_job_count]);
+                    pool.run_batch(render_lane_group_job, &active_jobs[..active_job_count]);
                 }
             } else {
                 for &(ptr, bpm, f, xf, taps) in &active_jobs[..active_job_count] {
-                    unsafe { render_single_deck_job(ptr, bpm, f, xf, taps) };
+                    unsafe { render_lane_group_job(ptr, bpm, f, xf, taps) };
                 }
             }
         } else if active_job_count == 1 {
             let (ptr, bpm, f, xf, taps) = active_jobs[0];
-            unsafe { render_single_deck_job(ptr, bpm, f, xf, taps) };
+            unsafe { render_lane_group_job(ptr, bpm, f, xf, taps) };
         }
 
         // Drain any voice resources replaced during sample-accurate end-of-loop split handoffs
-        for deck in &mut self.decks {
-            for voice in &mut deck.voices {
+        for group in &mut self.groups {
+            for voice in &mut group.voices {
                 let old = voice.take_pending_drop();
                 for b in old.0.into_iter().flatten() {
                     let _ = self.garbage_tx.push(DeferredDrop::Buffer(b));
@@ -1483,21 +1149,25 @@ impl AudioKernel {
             }
         }
 
-        // Vector-sum all active decks' Master & Headphone Cue outputs via Apple vDSP / NEON
+        // Vector-sum all active lane groups' Master & Headphone Cue outputs via Apple vDSP / NEON
         let n_samples = frames * 2;
-        for di in 0..4 {
-            if deck_has_audio[di] {
-                let deck = &self.decks[di];
-                mix_add_in_place(&mut self.master_buf[..n_samples], &deck.post_out[..n_samples]);
-                mix_add_in_place(&mut self.cue_buf[..n_samples], &deck.cue_out[..n_samples]);
+        for gi in 0..4 {
+            if group_has_audio[gi] {
+                let group = &self.groups[gi];
+                mix_add_in_place(&mut self.master_buf[..n_samples], &group.post_out[..n_samples]);
+                mix_add_in_place(&mut self.cue_buf[..n_samples], &group.cue_out[..n_samples]);
             }
         }
 
-        // 3b. Process 4 Per-Deck Beat-Synced Performance FX Units (Decks A, B, C, D)
+        // 3b. Process 4 Assignable Beat-Synced Performance FX Units (per-lane bitmask or Master)
+        let unit_bps = if self.clock.playing {
+            (master_bpm / 60.0) / (self.sample_rate.max(8000) as f64)
+        } else {
+            0.0
+        };
         for u in 0..4 {
-            let deck_mask = self.fx_units[u].deck_mask;
-            let stem_mask = self.fx_units[u].stem_mask & FX_ALL_STEMS_MASK;
-            let is_master = (deck_mask & FX_MASTER_BIT) != 0;
+            let lane_mask = self.fx_units[u].lane_mask;
+            let is_master = self.fx_units[u].master;
             let active = self.fx_units[u].is_active_or_tail();
             let needs_passthrough = !active
                 && matches!(
@@ -1505,32 +1175,32 @@ impl AudioKernel {
                     BeatFxKind::BeatRepeat | BeatFxKind::TapeStop
                 );
 
-            if (!active && !needs_passthrough) || deck_mask == 0 {
+            if (!active && !needs_passthrough) || (!is_master && lane_mask == 0) {
                 continue;
             }
 
             if is_master {
-                self.fx_in_buf[..frames * 2].copy_from_slice(&self.master_buf[..frames * 2]);
+                self.fx_in_buf[..n_samples].copy_from_slice(&self.master_buf[..n_samples]);
             } else {
-                self.fx_in_buf[..frames * 2].fill(0.0);
-                let all_stems = stem_mask == FX_ALL_STEMS_MASK;
-                for di in 0..4 {
-                    if (deck_mask & (1 << di)) == 0 || !deck_has_audio[di] {
+                self.fx_in_buf[..n_samples].fill(0.0);
+                for gi in 0..4 {
+                    if !group_has_audio[gi] {
                         continue;
                     }
-                    let deck = &self.decks[di];
-                    if all_stems {
-                        mix_add_in_place(&mut self.fx_in_buf[..frames * 2], &deck.post_out[..frames * 2]);
+                    let group_bits = (lane_mask >> (gi * 4)) & 0xF;
+                    if group_bits == 0 {
+                        continue;
+                    }
+                    let group = &self.groups[gi];
+                    if group_bits == 0xF {
+                        mix_add_in_place(&mut self.fx_in_buf[..n_samples], &group.post_out[..n_samples]);
                     } else {
-                        for si in 0..4 {
-                            if (stem_mask & (1 << si)) == 0 {
-                                continue;
-                            }
-                            let sb = &deck.stem_bufs[si];
-                            for i in 0..frames {
-                                let g = deck.gain_scratch[i];
-                                self.fx_in_buf[i * 2] += sb[i * 2] * g;
-                                self.fx_in_buf[i * 2 + 1] += sb[i * 2 + 1] * g;
+                        for k in 0..4 {
+                            if (group_bits & (1 << k)) != 0 && group.lane_has_audio[k] {
+                                mix_add_in_place(
+                                    &mut self.fx_in_buf[..n_samples],
+                                    &group.lane_bufs[k][..n_samples],
+                                );
                             }
                         }
                     }
@@ -1542,42 +1212,21 @@ impl AudioKernel {
                 continue;
             }
 
-            // Lock tempo/phase to a single deck's clock when routed exclusively to that deck,
-            // otherwise lock to Master Clock (multi-deck or Master bus).
-            let deck_bits = deck_mask & 0b1111;
-            let single_deck_idx = if !is_master && deck_bits.count_ones() == 1 {
-                Some(deck_bits.trailing_zeros() as usize)
-            } else {
-                None
-            };
-            let (unit_bpm, unit_start_beat) = match single_deck_idx {
-                Some(di) if di < 4 => (self.deck_effective_bpm(di), prev_deck_beats[di]),
-                _ => (master_bpm, prev_master_beat),
-            };
-            let unit_bps = if self.clock.playing {
-                (unit_bpm / 60.0) / (self.sample_rate.max(8000) as f64)
-            } else {
-                0.0
-            };
-
             self.fx_units[u].process_block(
                 &self.fx_in_buf,
                 &mut self.fx_out_buf,
                 frames,
-                unit_bpm,
-                unit_start_beat,
+                master_bpm,
+                prev_master_beat,
                 unit_bps,
             );
 
             if self.fx_units[u].is_send() {
-                // Send/Return (DubDelay, Reverb): add wet return onto Master bus (post-fader tails!)
-                mix_add_in_place(&mut self.master_buf[..frames * 2], &self.fx_out_buf[..frames * 2]);
+                mix_add_in_place(&mut self.master_buf[..n_samples], &self.fx_out_buf[..n_samples]);
             } else if is_master {
-                // Insert on Master bus: replace directly
-                self.master_buf[..frames * 2].copy_from_slice(&self.fx_out_buf[..frames * 2]);
+                self.master_buf[..n_samples].copy_from_slice(&self.fx_out_buf[..n_samples]);
             } else {
-                // Insert on selected decks/stems: swap tapped dry slice with processed slice
-                for k in 0..frames * 2 {
+                for k in 0..n_samples {
                     self.master_buf[k] += self.fx_out_buf[k] - self.fx_in_buf[k];
                 }
             }
@@ -1585,9 +1234,13 @@ impl AudioKernel {
 
         // 4. Render Library Headphone Cue Pre-Listen Voice (straight to Cue bus!)
         if self.cue_preview.active_slot.is_some() {
-            self.cue_preview_buf[..frames * 2].fill(0.0);
-            self.cue_preview
-                .render_into(master_bpm, frames, &mut self.cue_preview_buf, &mut self.cue_buf);
+            self.cue_preview_buf[..n_samples].fill(0.0);
+            self.cue_preview.render_into(
+                master_bpm,
+                frames,
+                &mut self.cue_preview_buf,
+                &mut self.cue_buf,
+            );
             for i in 0..frames {
                 self.cue_buf[i * 2] += self.cue_preview_buf[i * 2];
                 self.cue_buf[i * 2 + 1] += self.cue_preview_buf[i * 2 + 1];
@@ -1684,9 +1337,8 @@ impl AudioKernel {
             && self.cue_channels[1] < out_ch
             && self.cue_channels != self.master_channels;
 
-        // If saved master_channels are out of bounds for this device (e.g. switching from a 4-ch
-        // interface on Ch 3–4 down to 2-ch Headphones), safely fall back to stereo pair Ch 1–2!
-        let (ml_ch, mr_ch) = if self.master_channels[0] < out_ch && self.master_channels[1] < out_ch {
+        let (ml_ch, mr_ch) = if self.master_channels[0] < out_ch && self.master_channels[1] < out_ch
+        {
             (self.master_channels[0], self.master_channels[1])
         } else {
             (0, 1usize.min(out_ch - 1))
@@ -1711,12 +1363,10 @@ impl AudioKernel {
 
             let base = i * out_ch;
             if has_dedicated_cue_bus {
-                // Separate Master (Ch 1-2) and Headphone Cue (Ch 3-4) buses!
                 out[base + ml_ch] = m_l;
                 out[base + mr_ch] = m_r;
 
                 let (hp_l, hp_r) = if self.split_cue {
-                    // Split Cue: Cue mono in Left ear, Master mono in Right ear
                     ((raw_c_l + raw_c_r) * 0.5, (m_l + m_r) * 0.5)
                 } else {
                     let mix = self.cue_mix;
@@ -1728,15 +1378,15 @@ impl AudioKernel {
                 out[base + cl_ch] = soft_clip(hp_l);
                 out[base + cr_ch] = soft_clip(hp_r);
             } else {
-                // 1- or 2-channel output (e.g. MacBook speakers / Headphones): audition Cue preview directly when active
-                let (out_l, out_r) = if self.cue_preview.active_slot.is_some() || track_preview_audible {
-                    (
-                        soft_clip(m_l * 0.35 + raw_c_l),
-                        soft_clip(m_r * 0.35 + raw_c_r),
-                    )
-                } else {
-                    (m_l, m_r)
-                };
+                let (out_l, out_r) =
+                    if self.cue_preview.active_slot.is_some() || track_preview_audible {
+                        (
+                            soft_clip(m_l * 0.35 + raw_c_l),
+                            soft_clip(m_r * 0.35 + raw_c_r),
+                        )
+                    } else {
+                        (m_l, m_r)
+                    };
                 if out_ch == 1 || ml_ch == mr_ch {
                     out[base + ml_ch] = (out_l + out_r) * 0.5;
                 } else {
@@ -1774,115 +1424,65 @@ impl AudioKernel {
                 track_preview_seq: self.track_preview_seq,
                 ..Default::default()
             };
-            for (di, deck) in self.decks.iter().enumerate() {
-                frame.deck_peak_l[di] = deck.peak_l.level();
-                frame.deck_peak_r[di] = deck.peak_r.level();
-                let deck_id = DeckId::ALL[di];
-                for (si, voice) in deck.voices.iter().enumerate() {
-                    let stem = StemType::ALL[si];
-                    frame.active_slots[di][si] = voice.active_slot;
-                    frame.queued_slots[di][si] = deck.quantizer.queued_slot(deck_id, stem);
-                    frame.col_progress[di][si] = voice.progress();
-                    frame.col_peak[di][si] = voice.peak_level();
-                }
+            for lane in 0..NUM_LANES {
+                let voice = self.voice(lane);
+                frame.active_slots[lane] = voice.active_slot;
+                frame.queued_slots[lane] = self.quantizer.queued_slot(lane);
+                frame.lane_progress[lane] = voice.progress();
+                frame.lane_peak[lane] = voice.peak_level();
             }
             let _ = self.telemetry_tx.push(frame);
         }
     }
 }
 
-/// Render one active `RtDeck` completely independently (safe to run concurrently across
-/// multiple Apple Silicon Performance cores for distinct decks!).
-unsafe fn render_single_deck_job(
-    deck_ptr: *mut std::ffi::c_void,
-    deck_bpm: f64,
+/// Render one active 4-lane `RtLaneGroup` completely independently (safe to run concurrently across
+/// multiple Apple Silicon Performance cores for distinct groups!).
+unsafe fn render_lane_group_job(
+    group_ptr: *mut std::ffi::c_void,
+    master_bpm: f64,
     frames: usize,
-    xf_gain: f32,
-    needs_stem_taps: bool,
+    _xf_gain: f32,
+    needs_lane_taps: bool,
 ) {
-    let deck = &mut *(deck_ptr as *mut RtDeck);
+    let group = &mut *(group_ptr as *mut RtLaneGroup);
     let n_samples = frames * 2;
-    deck.mix_buf[..n_samples].fill(0.0);
-    deck.cue_out[..n_samples].fill(0.0);
+    group.post_out[..n_samples].fill(0.0);
+    group.cue_out[..n_samples].fill(0.0);
 
-    if needs_stem_taps {
-        for si in 0..4 {
-            deck.stem_bufs[si][..n_samples].fill(0.0);
-            deck.voices[si].render_into(
-                deck_bpm,
-                frames,
-                &mut deck.stem_bufs[si],
-                &mut deck.cue_out,
-            );
-            mix_add_in_place(&mut deck.mix_buf[..n_samples], &deck.stem_bufs[si][..n_samples]);
+    if needs_lane_taps {
+        for k in 0..4 {
+            let voice = &mut group.voices[k];
+            let active =
+                voice.active_slot.is_some() || voice.has_pending_handoff() || voice.has_fx_tail();
+            if active {
+                group.lane_bufs[k][..n_samples].fill(0.0);
+                voice.render_into(
+                    master_bpm,
+                    frames,
+                    &mut group.lane_bufs[k],
+                    &mut group.cue_out,
+                );
+                mix_add_in_place(&mut group.post_out[..n_samples], &group.lane_bufs[k][..n_samples]);
+                group.lane_has_audio[k] = true;
+            } else {
+                voice.render_into(
+                    master_bpm,
+                    frames,
+                    &mut group.lane_bufs[k],
+                    &mut group.cue_out,
+                );
+                group.lane_has_audio[k] = false;
+            }
         }
     } else {
-        for voice in &mut deck.voices {
-            voice.render_into(deck_bpm, frames, &mut deck.mix_buf, &mut deck.cue_out);
+        for k in 0..4 {
+            let voice = &mut group.voices[k];
+            let active =
+                voice.active_slot.is_some() || voice.has_pending_handoff() || voice.has_fx_tail();
+            voice.render_into(master_bpm, frames, &mut group.post_out, &mut group.cue_out);
+            group.lane_has_audio[k] = active;
         }
-    }
-
-    // Block-process 3-Band EQ (O(1) bypass when flat)
-    deck.eq.process_block(&mut deck.mix_buf[..n_samples], frames);
-
-    let post_fader_color_fx = matches!(
-        deck.color_fx.kind(),
-        ColorFxKind::Space | ColorFxKind::DubEcho
-    );
-
-    if post_fader_color_fx {
-        // Apply deck gain first so Space/DubEcho tails ring out naturally when deck fader drops
-        if deck.vol_smoother.is_settled() {
-            let g = deck.vol_smoother.current();
-            let g_xf = g * xf_gain;
-            for i in 0..frames {
-                deck.mix_buf[i * 2] *= g;
-                deck.mix_buf[i * 2 + 1] *= g;
-                deck.gain_scratch[i] = g_xf;
-            }
-        } else {
-            for i in 0..frames {
-                let g = deck.vol_smoother.next();
-                deck.mix_buf[i * 2] *= g;
-                deck.mix_buf[i * 2 + 1] *= g;
-                deck.gain_scratch[i] = g * xf_gain;
-            }
-        }
-        deck.color_fx
-            .process_block(&mut deck.mix_buf[..n_samples], frames, deck_bpm);
-    } else {
-        // Pre-fader tonal/nonlinear Color FX: block-process FX, then apply deck fader gain
-        deck.color_fx
-            .process_block(&mut deck.mix_buf[..n_samples], frames, deck_bpm);
-        if deck.vol_smoother.is_settled() {
-            let g = deck.vol_smoother.current();
-            let g_xf = g * xf_gain;
-            for i in 0..frames {
-                deck.mix_buf[i * 2] *= g;
-                deck.mix_buf[i * 2 + 1] *= g;
-                deck.gain_scratch[i] = g_xf;
-            }
-        } else {
-            for i in 0..frames {
-                let g = deck.vol_smoother.next();
-                deck.mix_buf[i * 2] *= g;
-                deck.mix_buf[i * 2 + 1] *= g;
-                deck.gain_scratch[i] = g * xf_gain;
-            }
-        }
-    }
-
-    // Observe peaks, route Deck Cue if enabled, and apply crossfader gain into `post_out`
-    if deck.cue {
-        mix_add_in_place(&mut deck.cue_out[..n_samples], &deck.mix_buf[..n_samples]);
-    }
-    for i in 0..frames {
-        let l = deck.mix_buf[i * 2];
-        let r = deck.mix_buf[i * 2 + 1];
-        deck.peak_l.observe(l);
-        deck.peak_r.observe(r);
-        deck.post_out[i * 2] = l * xf_gain;
-        deck.post_out[i * 2 + 1] = r * xf_gain;
     }
 }
 
@@ -1895,19 +1495,32 @@ fn soft_clip(x: f32) -> f32 {
     }
 }
 
-/// Non-RT mirror of controller state merged with real-time `AudioStateFrame` to build `EngineTelemetry`.
-struct MirrorColumn {
+/// Non-RT mirror of lane state merged with real-time `AudioStateFrame` to build `EngineTelemetry`.
+struct MirrorLane {
     label: Option<String>,
     volume: f32,
     filter: f32,
     color_fx: ColorFxKind,
     muted: bool,
     cue: bool,
-    slots: [Option<LoopSlotMeta>; 8],
-    slot_waveforms: [Vec<u8>; 8],
+    slots: [Option<LoopSlotMeta>; SLOTS_PER_LANE],
+    slot_waveforms: [Vec<u8>; SLOTS_PER_LANE],
 }
 
-impl MirrorColumn {
+impl MirrorLane {
+    fn new() -> Self {
+        Self {
+            label: None,
+            volume: 0.9,
+            filter: 0.0,
+            color_fx: ColorFxKind::Filter,
+            muted: false,
+            cue: false,
+            slots: std::array::from_fn(|_| None),
+            slot_waveforms: std::array::from_fn(|_| Vec::new()),
+        }
+    }
+
     fn set_slot(&mut self, slot: usize, meta: LoopSlotMeta, waveform: Vec<u8>) {
         self.slots[slot] = Some(meta);
         self.slot_waveforms[slot] = waveform;
@@ -1916,59 +1529,6 @@ impl MirrorColumn {
     fn clear_slot(&mut self, slot: usize) {
         self.slots[slot] = None;
         self.slot_waveforms[slot].clear();
-    }
-}
-
-struct MirrorDeck {
-    name: Option<String>,
-    volume: f32,
-    trim: f32,
-    eq_low: f32,
-    eq_mid: f32,
-    eq_high: f32,
-    filter: f32,
-    color_fx: ColorFxKind,
-    cue: bool,
-    bpm: f64,
-    sync: bool,
-    camelot_key: String,
-    native_camelot_key: Option<String>,
-    manual_key: bool,
-    key_sync: bool,
-    crossfader_assign: CrossfaderAssign,
-    columns: [MirrorColumn; 4],
-}
-
-impl MirrorDeck {
-    fn new(default_synced: bool) -> Self {
-        Self {
-            name: None,
-            volume: 0.9,
-            trim: 0.5,
-            eq_low: 0.5,
-            eq_mid: 0.5,
-            eq_high: 0.5,
-            filter: 0.0,
-            color_fx: ColorFxKind::Filter,
-            cue: false,
-            bpm: 124.0,
-            sync: default_synced,
-            camelot_key: "8A".into(),
-            native_camelot_key: None,
-            manual_key: false,
-            key_sync: default_synced,
-            crossfader_assign: CrossfaderAssign::Thru,
-            columns: std::array::from_fn(|_| MirrorColumn {
-                label: None,
-                volume: 0.9,
-                filter: 0.0,
-                color_fx: ColorFxKind::Filter,
-                muted: false,
-                cue: false,
-                slots: std::array::from_fn(|_| None),
-                slot_waveforms: std::array::from_fn(|_| Vec::new()),
-            }),
-        }
     }
 }
 
@@ -2002,11 +1562,12 @@ struct EngineInner {
     telemetry_rx: Consumer<AudioStateFrame>,
     garbage_rx: Consumer<DeferredDrop>,
     last_frame: AudioStateFrame,
-    master_deck: DeckId,
+    master_bpm: f64,
+    master_camelot: String,
+    allow_adjacent_key: bool,
     quantize: QuantizeMode,
     playing: bool,
-    crossfader: f32,
-    decks: [MirrorDeck; 4],
+    lanes: [MirrorLane; NUM_LANES],
     fx_units: [FxUnitSnapshot; 4],
     cue_preview_loop_id: Option<String>,
     cue_preview_loaded_mask: u8,
@@ -2026,8 +1587,8 @@ struct EngineInner {
 pub struct TelemetrySyncState {
     last_structural_key: Option<(
         u64,
-        [[Option<usize>; 4]; 4],
-        [[Option<usize>; 4]; 4],
+        [Option<usize>; NUM_LANES],
+        [Option<usize>; NUM_LANES],
         bool,
         bool,
         bool,
@@ -2077,16 +1638,12 @@ impl AudioEngine {
             telemetry_rx,
             garbage_rx,
             last_frame: AudioStateFrame::default(),
-            master_deck: DeckId::A,
+            master_bpm: 124.0,
+            master_camelot: "8A".into(),
+            allow_adjacent_key: true,
             quantize: QuantizeMode::Bar1,
             playing: true,
-            crossfader: 0.0,
-            decks: [
-                MirrorDeck::new(false),
-                MirrorDeck::new(true),
-                MirrorDeck::new(true),
-                MirrorDeck::new(true),
-            ],
+            lanes: std::array::from_fn(|_| MirrorLane::new()),
             fx_units: std::array::from_fn(FxUnitSnapshot::default_unit),
             cue_preview_loop_id: None,
             cue_preview_loaded_mask: 0,
@@ -2347,21 +1904,21 @@ impl AudioEngine {
     }
 
     /// Decode (or fetch from shared `AudioBufferCache`) all active stem files for a sample into RAM
-    /// (off the audio thread) and load it into ANY numbered column (`col: 0..4`) and slot (`slot: 0..8`).
+    /// (off the audio thread) and load it into ANY lane (`lane: 0..16`) and slot (`slot: 0..8`).
     pub fn load_sample_into_slot(
         &self,
-        deck: DeckId,
-        col: usize,
+        lane: usize,
         slot: usize,
         mut meta: LoopSlotMeta,
     ) -> Result<()> {
-        if col >= 4 {
-            return Err(anyhow!("Invalid column index {col} (expected 0..4)"));
+        if lane >= NUM_LANES {
+            return Err(anyhow!("Invalid lane index {lane} (expected 0..{NUM_LANES})"));
         }
-        if slot >= 8 {
-            return Err(anyhow!("Invalid slot index {slot} (expected 0..8)"));
+        if slot >= SLOTS_PER_LANE {
+            return Err(anyhow!(
+                "Invalid slot index {slot} (expected 0..{SLOTS_PER_LANE})"
+            ));
         }
-        let col_stem = StemType::from_index(col).unwrap();
         meta.slot_order = slot;
         meta.active_stems = canonicalize_active_stems(meta.stem_type, &meta.active_stems);
 
@@ -2390,57 +1947,34 @@ impl AudioEngine {
 
         let mut inner = self.inner.lock().unwrap();
         drain_garbage(&mut inner);
-        let deck_was_empty = inner.decks[deck.index()]
-            .columns
+        let bank_was_empty = inner
+            .lanes
             .iter()
-            .all(|c| c.slots.iter().all(|s| s.is_none()));
-        inner.decks[deck.index()].columns[col].set_slot(slot, meta, waveform);
-        let _ = inner.cmd_tx.push(AudioCommand::LoadSlot {
-            deck,
-            stem: col_stem,
-            slot,
-            audio,
-        });
-        // When dropping the first sample onto an empty deck, adopt its BPM & Key
-        // ONLY on unsynced axes (or if this deck is the Master Deck), ignoring key for unpitched/drums!
-        if deck_was_empty {
-            let is_master = deck == inner.master_deck;
-            let adopt_bpm = if is_master || !inner.decks[deck.index()].sync {
-                Some(sample_bpm)
-            } else {
-                None
-            };
-            let adopt_cam = if is_master || !inner.decks[deck.index()].key_sync {
-                sample_cam.as_deref()
-            } else {
-                None
-            };
-            adopt_deck_native_tempo_key(&mut inner, deck, adopt_bpm, adopt_cam);
+            .all(|l| l.slots.iter().all(|s| s.is_none()));
+        inner.lanes[lane].set_slot(slot, meta, waveform);
+        let _ = inner
+            .cmd_tx
+            .push(AudioCommand::LoadSlot { lane, slot, audio });
+        // When dropping the very first sample into an empty Sample Bank, adopt its BPM & Key onto Master Clock!
+        if bank_was_empty {
+            adopt_master_tempo_key(&mut inner, Some(sample_bpm), sample_cam.as_deref());
         }
         self.bump_waveform_rev();
         self.bump_rev();
         Ok(())
     }
 
-    /// Legacy convenience wrapper loading a loop into its stem column index.
-    pub fn load_loop_into_slot(&self, deck: DeckId, slot: usize, meta: LoopSlotMeta) -> Result<()> {
-        let col = meta.stem_type.index();
-        self.load_sample_into_slot(deck, col, slot, meta)
-    }
-
-    /// Refresh any Remix Deck slot(s) currently holding `meta.loop_id` after edits in Prep Editor or Slot Inspector.
+    /// Refresh any Sample Bank slot(s) currently holding `meta.loop_id` after edits in Prep Editor or Slot Inspector.
     pub fn refresh_loop_if_loaded(&self, mut meta: LoopSlotMeta) -> Result<bool> {
         meta.active_stems = canonicalize_active_stems(meta.stem_type, &meta.active_stems);
-        let targets: Vec<(DeckId, usize, usize, i32)> = {
+        let targets: Vec<(usize, usize, i32)> = {
             let inner = self.inner.lock().unwrap();
             let mut found = Vec::new();
-            for (di, deck) in DeckId::ALL.into_iter().enumerate() {
-                for ci in 0..4 {
-                    for slot in 0..8 {
-                        if let Some(existing) = &inner.decks[di].columns[ci].slots[slot] {
-                            if existing.loop_id == meta.loop_id {
-                                found.push((deck, ci, slot, existing.semitone_override));
-                            }
+            for lane in 0..NUM_LANES {
+                for slot in 0..SLOTS_PER_LANE {
+                    if let Some(existing) = &inner.lanes[lane].slots[slot] {
+                        if existing.loop_id == meta.loop_id {
+                            found.push((lane, slot, existing.semitone_override));
                         }
                     }
                 }
@@ -2468,38 +2002,35 @@ impl AudioEngine {
 
         let mut inner = self.inner.lock().unwrap();
         drain_garbage(&mut inner);
-        for (deck, ci, slot, semitone_override) in targets {
-            let col_stem = StemType::from_index(ci).unwrap();
+        for (lane, slot, semitone_override) in targets {
             let mut slot_meta = meta.clone();
             slot_meta.slot_order = slot;
             slot_meta.semitone_override = semitone_override;
             let audio = build_loaded_slot_audio(stem_buffers.clone(), Arc::clone(&grid), &slot_meta);
-            inner.decks[deck.index()].columns[ci].set_slot(
-                slot,
-                slot_meta,
-                waveform.clone(),
-            );
-            let _ = inner.cmd_tx.push(AudioCommand::LoadSlot {
-                deck,
-                stem: col_stem,
-                slot,
-                audio,
-            });
+            inner.lanes[lane].set_slot(slot, slot_meta, waveform.clone());
+            let _ = inner
+                .cmd_tx
+                .push(AudioCommand::LoadSlot { lane, slot, audio });
         }
         self.bump_waveform_rev();
         self.bump_rev();
         Ok(true)
     }
 
-    /// Load a batch of loops onto one deck (e.g. all 4 stems × up to 8 slots of a track).
-    /// Unique stem files are decoded AT MOST ONCE in parallel across threads via `AudioBufferCache`,
-    /// sharing both `Arc<StereoBuffer>` and `Arc<BeatGridData>` across all slots!
-    pub fn load_loops_batch(
+    /// Load a track's 4 stem columns (up to 8 slots each) into 4 contiguous lanes starting at `start_lane`
+    /// (e.g. `0` -> Lanes 1–4, `4` -> Lanes 5–8, `8` -> Lanes 9–12, `12` -> Lanes 13–16).
+    /// Unique stem files are decoded AT MOST ONCE in parallel across threads via `AudioBufferCache`.
+    pub fn load_loops_to_lanes(
         &self,
-        deck: DeckId,
+        start_lane: usize,
         clear_first: bool,
         mut metas: Vec<LoopSlotMeta>,
     ) -> Result<usize> {
+        if start_lane + 4 > NUM_LANES {
+            return Err(anyhow!(
+                "Invalid start_lane {start_lane} (must allow 4 contiguous lanes within 0..{NUM_LANES})"
+            ));
+        }
         for m in &mut metas {
             m.active_stems = canonicalize_active_stems(m.stem_type, &m.active_stems);
         }
@@ -2550,16 +2081,13 @@ impl AudioEngine {
             .first()
             .map(|m| m.beatgrid.avg_bpm)
             .filter(|b| b.is_finite() && *b >= 40.0 && *b <= 240.0);
-        let track_cam = metas
-            .first()
-            .and_then(|m| m.camelot_key.clone());
+        let track_cam = metas.first().and_then(|m| m.camelot_key.clone());
 
-        // Pre-build LoadedSlotAudio + waveform envelopes off-lock so the engine mutex is held minimally.
-        let mut prepared: Vec<(StemType, usize, LoopSlotMeta, LoadedSlotAudio, Vec<u8>)> =
+        let mut prepared: Vec<(usize, usize, LoopSlotMeta, LoadedSlotAudio, Vec<u8>)> =
             Vec::with_capacity(metas.len());
         for mut meta in metas {
             let slot = meta.slot_order;
-            if slot >= 8 {
+            if slot >= SLOTS_PER_LANE {
                 continue;
             }
             let mut stem_buffers: [Option<Arc<StereoBuffer>>; 4] = [None, None, None, None];
@@ -2582,7 +2110,7 @@ impl AudioEngine {
                 .entry(meta.track_id.clone())
                 .or_insert_with(|| Arc::new(meta.beatgrid.clone()))
                 .clone();
-            let stem = meta.stem_type;
+            let lane = start_lane + meta.stem_type.index();
             meta.slot_order = slot;
             let audio = build_loaded_slot_audio(stem_buffers, grid, &meta);
             let waveform = compute_slot_waveform_peaks(
@@ -2595,127 +2123,90 @@ impl AudioEngine {
                 audio.end_sec,
                 SLOT_WAVEFORM_BINS,
             );
-            prepared.push((stem, slot, meta, audio, waveform));
+            prepared.push((lane, slot, meta, audio, waveform));
         }
 
         let mut inner = self.inner.lock().unwrap();
         drain_garbage(&mut inner);
         drain_telemetry(&mut inner);
+        let bank_was_empty = inner
+            .lanes
+            .iter()
+            .all(|l| l.slots.iter().all(|s| s.is_none()));
         if clear_first {
-            // If replacing the active Master Deck while another deck is playing, smoothly hand off
-            // Master to that playing deck first so live synced audio never jumps tempo or key!
-            if deck == inner.master_deck {
-                if let Some(next_master) = DeckId::ALL.into_iter().find(|&d| {
-                    d != deck
-                        && inner.last_frame.active_slots[d.index()]
-                            .iter()
-                            .any(|s| s.is_some())
-                }) {
-                    promote_master_deck_locked(&mut inner, next_master);
-                }
-            }
-            for stem in StemType::ALL {
-                for slot in 0..8 {
-                    inner.decks[deck.index()].columns[stem.index()].clear_slot(slot);
-                    let _ = inner.cmd_tx.push(AudioCommand::ClearSlot { deck, stem, slot });
+            for offset in 0..4 {
+                let lane = start_lane + offset;
+                for slot in 0..SLOTS_PER_LANE {
+                    inner.lanes[lane].clear_slot(slot);
+                    let _ = inner.cmd_tx.push(AudioCommand::ClearSlot { lane, slot });
                 }
             }
         }
 
         let loaded = prepared.len();
-        for (stem, slot, meta, audio, waveform) in prepared {
-            inner.decks[deck.index()].columns[stem.index()].set_slot(slot, meta, waveform);
-            let _ = inner.cmd_tx.push(AudioCommand::LoadSlot {
-                deck,
-                stem,
-                slot,
-                audio,
-            });
+        for (lane, slot, meta, audio, waveform) in prepared {
+            inner.lanes[lane].set_slot(slot, meta, waveform);
+            let _ = inner
+                .cmd_tx
+                .push(AudioCommand::LoadSlot { lane, slot, audio });
         }
-        if loaded > 0 {
-            adopt_deck_native_tempo_key(&mut inner, deck, track_bpm, track_cam.as_deref());
+        if loaded > 0 && bank_was_empty {
+            adopt_master_tempo_key(&mut inner, track_bpm, track_cam.as_deref());
         }
         self.bump_waveform_rev();
         self.bump_rev();
         Ok(loaded)
     }
 
-    pub fn clear_slot(&self, deck: DeckId, stem: StemType, slot: usize) {
-        if slot >= 8 {
+    pub fn clear_slot(&self, lane: usize, slot: usize) {
+        if lane >= NUM_LANES || slot >= SLOTS_PER_LANE {
             return;
         }
         let mut inner = self.inner.lock().unwrap();
         drain_garbage(&mut inner);
-        inner.decks[deck.index()].columns[stem.index()].clear_slot(slot);
-        let _ = inner.cmd_tx.push(AudioCommand::ClearSlot { deck, stem, slot });
+        inner.lanes[lane].clear_slot(slot);
+        let _ = inner.cmd_tx.push(AudioCommand::ClearSlot { lane, slot });
         self.bump_waveform_rev();
         self.bump_rev();
     }
 
-    /// Move a loaded sample from `(src_deck, src_col, src_slot)` to `(dst_deck, dst_col, dst_slot)`,
+    /// Move a loaded sample from `(src_lane, src_slot)` to `(dst_lane, dst_slot)`,
     /// swapping if the destination slot is already occupied. Returns `Ok(true)` if swapped, `Ok(false)` if moved or no-op.
     pub fn move_or_swap_slot(
         &self,
-        src_deck: DeckId,
-        src_col: usize,
+        src_lane: usize,
         src_slot: usize,
-        dst_deck: DeckId,
-        dst_col: usize,
+        dst_lane: usize,
         dst_slot: usize,
     ) -> Result<bool> {
-        if src_col >= 4 || dst_col >= 4 {
+        if src_lane >= NUM_LANES || dst_lane >= NUM_LANES {
             return Err(anyhow!(
-                "Invalid column index (src={src_col}, dst={dst_col}, expected 0..4)"
+                "Invalid lane index (src={src_lane}, dst={dst_lane}, expected 0..{NUM_LANES})"
             ));
         }
-        if src_slot >= 8 || dst_slot >= 8 {
+        if src_slot >= SLOTS_PER_LANE || dst_slot >= SLOTS_PER_LANE {
             return Err(anyhow!(
-                "Invalid slot index (src={src_slot}, dst={dst_slot}, expected 0..8)"
+                "Invalid slot index (src={src_slot}, dst={dst_slot}, expected 0..{SLOTS_PER_LANE})"
             ));
         }
-        if src_deck == dst_deck && src_col == dst_col && src_slot == dst_slot {
+        if src_lane == dst_lane && src_slot == dst_slot {
             return Ok(false);
         }
 
         let mut inner = self.inner.lock().unwrap();
         drain_garbage(&mut inner);
 
-        if inner.decks[src_deck.index()].columns[src_col].slots[src_slot].is_none() {
+        if inner.lanes[src_lane].slots[src_slot].is_none() {
             return Ok(false);
         }
 
-        let dst_deck_was_empty = src_deck != dst_deck
-            && inner.decks[dst_deck.index()]
-                .columns
-                .iter()
-                .all(|c| c.slots.iter().all(|s| s.is_none()));
+        let mut src_meta = inner.lanes[src_lane].slots[src_slot].take();
+        let src_wf = std::mem::take(&mut inner.lanes[src_lane].slot_waveforms[src_slot]);
 
-        let mut src_meta = inner.decks[src_deck.index()].columns[src_col].slots[src_slot].take();
-        let src_wf = std::mem::take(
-            &mut inner.decks[src_deck.index()].columns[src_col].slot_waveforms[src_slot],
-        );
-
-        let mut dst_meta = inner.decks[dst_deck.index()].columns[dst_col].slots[dst_slot].take();
-        let dst_wf = std::mem::take(
-            &mut inner.decks[dst_deck.index()].columns[dst_col].slot_waveforms[dst_slot],
-        );
+        let mut dst_meta = inner.lanes[dst_lane].slots[dst_slot].take();
+        let dst_wf = std::mem::take(&mut inner.lanes[dst_lane].slot_waveforms[dst_slot]);
 
         let swapped = dst_meta.is_some();
-
-        let (sample_bpm, sample_cam) = if let Some(m) = &src_meta {
-            let bpm = m
-                .bpm
-                .filter(|b| b.is_finite() && *b >= 40.0 && *b <= 240.0)
-                .unwrap_or(m.beatgrid.avg_bpm);
-            let cam = if m.key_sync && has_pitched_stem(&m.active_stems) {
-                m.camelot_key.clone()
-            } else {
-                None
-            };
-            (Some(bpm), cam)
-        } else {
-            (None, None)
-        };
 
         if let Some(m) = &mut src_meta {
             m.slot_order = dst_slot;
@@ -2724,57 +2215,45 @@ impl AudioEngine {
             m.slot_order = src_slot;
         }
 
-        inner.decks[dst_deck.index()].columns[dst_col].slots[dst_slot] = src_meta;
-        inner.decks[dst_deck.index()].columns[dst_col].slot_waveforms[dst_slot] = src_wf;
+        inner.lanes[dst_lane].slots[dst_slot] = src_meta;
+        inner.lanes[dst_lane].slot_waveforms[dst_slot] = src_wf;
 
-        inner.decks[src_deck.index()].columns[src_col].slots[src_slot] = dst_meta;
-        inner.decks[src_deck.index()].columns[src_col].slot_waveforms[src_slot] = dst_wf;
+        inner.lanes[src_lane].slots[src_slot] = dst_meta;
+        inner.lanes[src_lane].slot_waveforms[src_slot] = dst_wf;
 
         let _ = inner.cmd_tx.push(AudioCommand::MoveOrSwapSlot {
-            src_deck,
-            src_col,
+            src_lane,
             src_slot,
-            dst_deck,
-            dst_col,
+            dst_lane,
             dst_slot,
         });
-
-        if dst_deck_was_empty {
-            let is_master = dst_deck == inner.master_deck;
-            let adopt_bpm = if is_master || !inner.decks[dst_deck.index()].sync {
-                sample_bpm
-            } else {
-                None
-            };
-            let adopt_cam = if is_master || !inner.decks[dst_deck.index()].key_sync {
-                sample_cam.as_deref()
-            } else {
-                None
-            };
-            adopt_deck_native_tempo_key(&mut inner, dst_deck, adopt_bpm, adopt_cam);
-        }
 
         self.bump_waveform_rev();
         self.bump_rev();
         Ok(swapped)
     }
 
-    pub fn trigger_slot(&self, deck: DeckId, stem: StemType, slot: usize) {
+    pub fn trigger_slot(&self, lane: usize, slot: usize) {
+        if lane >= NUM_LANES || slot >= SLOTS_PER_LANE {
+            return;
+        }
         let mut inner = self.inner.lock().unwrap();
         drain_garbage(&mut inner);
-        if slot < 8 && inner.decks[deck.index()].columns[stem.index()].slots[slot].is_some() {
-            let _ = inner.cmd_tx.push(AudioCommand::TriggerSlot { deck, stem, slot });
+        if inner.lanes[lane].slots[slot].is_some() {
+            let _ = inner.cmd_tx.push(AudioCommand::TriggerSlot { lane, slot });
             self.bump_rev();
         }
     }
 
-    pub fn toggle_slot(&self, deck: DeckId, stem: StemType, slot: usize, immediate: bool) {
+    pub fn toggle_slot(&self, lane: usize, slot: usize, immediate: bool) {
+        if lane >= NUM_LANES || slot >= SLOTS_PER_LANE {
+            return;
+        }
         let mut inner = self.inner.lock().unwrap();
         drain_garbage(&mut inner);
-        if slot < 8 && inner.decks[deck.index()].columns[stem.index()].slots[slot].is_some() {
+        if inner.lanes[lane].slots[slot].is_some() {
             let _ = inner.cmd_tx.push(AudioCommand::ToggleSlot {
-                deck,
-                stem,
+                lane,
                 slot,
                 immediate,
             });
@@ -2782,15 +2261,24 @@ impl AudioEngine {
         }
     }
 
-    pub fn stop_column(&self, deck: DeckId, stem: StemType) {
+    pub fn stop_lane(&self, lane: usize) {
+        if lane >= NUM_LANES {
+            return;
+        }
         let mut inner = self.inner.lock().unwrap();
-        let _ = inner.cmd_tx.push(AudioCommand::StopColumn { deck, stem });
+        let _ = inner.cmd_tx.push(AudioCommand::StopLane { lane });
         self.bump_rev();
     }
 
-    pub fn stop_deck(&self, deck: DeckId) {
+    /// Stop a 4-lane block (`start_lane..start_lane+4`, e.g. from Kontrol F1 Shift+Sync).
+    pub fn stop_lane_group(&self, start_lane: usize) {
         let mut inner = self.inner.lock().unwrap();
-        let _ = inner.cmd_tx.push(AudioCommand::StopDeck { deck });
+        for offset in 0..4 {
+            let lane = start_lane + offset;
+            if lane < NUM_LANES {
+                let _ = inner.cmd_tx.push(AudioCommand::StopLane { lane });
+            }
+        }
         self.bump_rev();
     }
 
@@ -2808,262 +2296,198 @@ impl AudioEngine {
         self.bump_rev();
     }
 
-    pub fn set_column_volume(&self, deck: DeckId, stem: StemType, volume: f32) {
+    pub fn set_lane_volume(&self, lane: usize, volume: f32) {
+        if lane >= NUM_LANES {
+            return;
+        }
         let mut inner = self.inner.lock().unwrap();
         let v = volume.clamp(0.0, 1.0);
-        inner.decks[deck.index()].columns[stem.index()].volume = v;
+        inner.lanes[lane].volume = v;
         let _ = inner
             .cmd_tx
-            .push(AudioCommand::SetColumnVolume { deck, stem, volume: v });
+            .push(AudioCommand::SetLaneVolume { lane, volume: v });
         self.bump_rev();
     }
 
-    pub fn set_column_filter(&self, deck: DeckId, stem: StemType, filter: f32) {
+    pub fn set_lane_filter(&self, lane: usize, filter: f32) {
+        if lane >= NUM_LANES {
+            return;
+        }
         let mut inner = self.inner.lock().unwrap();
         let f = filter.clamp(-1.0, 1.0);
-        inner.decks[deck.index()].columns[stem.index()].filter = f;
+        inner.lanes[lane].filter = f;
         let _ = inner
             .cmd_tx
-            .push(AudioCommand::SetColumnFilter { deck, stem, filter: f });
+            .push(AudioCommand::SetLaneFilter { lane, filter: f });
         self.bump_rev();
     }
 
-    pub fn set_column_color_fx(&self, deck: DeckId, stem: StemType, kind: ColorFxKind) {
+    pub fn set_lane_color_fx(&self, lane: usize, kind: ColorFxKind) {
+        if lane >= NUM_LANES {
+            return;
+        }
         let mut inner = self.inner.lock().unwrap();
-        inner.decks[deck.index()].columns[stem.index()].color_fx = kind;
+        inner.lanes[lane].color_fx = kind;
         let _ = inner
             .cmd_tx
-            .push(AudioCommand::SetColumnColorFx { deck, stem, kind });
+            .push(AudioCommand::SetLaneColorFx { lane, kind });
         self.bump_rev();
     }
 
-    pub fn set_column_mute(&self, deck: DeckId, stem: StemType, muted: bool) {
+    pub fn set_lane_mute(&self, lane: usize, muted: bool) {
+        if lane >= NUM_LANES {
+            return;
+        }
         let mut inner = self.inner.lock().unwrap();
-        inner.decks[deck.index()].columns[stem.index()].muted = muted;
+        inner.lanes[lane].muted = muted;
         let _ = inner
             .cmd_tx
-            .push(AudioCommand::SetColumnMute { deck, stem, muted });
+            .push(AudioCommand::SetLaneMute { lane, muted });
         self.bump_rev();
     }
 
-    pub fn toggle_column_mute(&self, deck: DeckId, stem: StemType) -> bool {
+    pub fn toggle_lane_mute(&self, lane: usize) -> bool {
+        if lane >= NUM_LANES {
+            return false;
+        }
         let mut inner = self.inner.lock().unwrap();
-        let m = !inner.decks[deck.index()].columns[stem.index()].muted;
-        inner.decks[deck.index()].columns[stem.index()].muted = m;
+        let m = !inner.lanes[lane].muted;
+        inner.lanes[lane].muted = m;
         let _ = inner
             .cmd_tx
-            .push(AudioCommand::SetColumnMute { deck, stem, muted: m });
+            .push(AudioCommand::SetLaneMute { lane, muted: m });
         self.bump_rev();
         m
     }
 
-    pub fn set_column_cue(&self, deck: DeckId, stem: StemType, cue: bool) {
+    pub fn set_lane_cue(&self, lane: usize, cue: bool) {
+        if lane >= NUM_LANES {
+            return;
+        }
         let mut inner = self.inner.lock().unwrap();
-        inner.decks[deck.index()].columns[stem.index()].cue = cue;
+        inner.lanes[lane].cue = cue;
+        let _ = inner.cmd_tx.push(AudioCommand::SetLaneCue { lane, cue });
+        self.bump_rev();
+    }
+
+    pub fn toggle_lane_cue(&self, lane: usize) -> bool {
+        if lane >= NUM_LANES {
+            return false;
+        }
+        let mut inner = self.inner.lock().unwrap();
+        let c = !inner.lanes[lane].cue;
+        inner.lanes[lane].cue = c;
         let _ = inner
             .cmd_tx
-            .push(AudioCommand::SetColumnCue { deck, stem, cue });
+            .push(AudioCommand::SetLaneCue { lane, cue: c });
         self.bump_rev();
+        c
     }
 
-    pub fn set_slot_warp_mode(&self, deck: DeckId, stem: StemType, slot: usize, mode: WarpMode) {
-        let mut inner = self.inner.lock().unwrap();
-        if let Some(meta) = inner.decks[deck.index()].columns[stem.index()]
-            .slots
-            .get_mut(slot)
-            .and_then(|s| s.as_mut())
-        {
-            meta.warp_mode = mode;
-        }
-        let _ = inner.cmd_tx.push(AudioCommand::SetSlotWarpMode {
-            deck,
-            stem,
-            slot,
-            mode,
-        });
-        self.bump_rev();
-    }
-
-    pub fn set_slot_semitone_override(
-        &self,
-        deck: DeckId,
-        stem: StemType,
-        slot: usize,
-        semitones: i32,
-    ) {
-        let mut inner = self.inner.lock().unwrap();
-        let st = semitones.clamp(-24, 24);
-        if let Some(meta) = inner.decks[deck.index()].columns[stem.index()]
-            .slots
-            .get_mut(slot)
-            .and_then(|s| s.as_mut())
-        {
-            meta.semitone_override = st;
-        }
-        let _ = inner.cmd_tx.push(AudioCommand::SetSlotSemitoneOverride {
-            deck,
-            stem,
-            slot,
-            semitones: st,
-        });
-        self.bump_rev();
-    }
-
-    pub fn set_slot_key_sync(&self, deck: DeckId, stem: StemType, slot: usize, key_sync: bool) {
-        let mut inner = self.inner.lock().unwrap();
-        if let Some(meta) = inner.decks[deck.index()].columns[stem.index()]
-            .slots
-            .get_mut(slot)
-            .and_then(|s| s.as_mut())
-        {
-            meta.key_sync = key_sync;
-        }
-        let _ = inner.cmd_tx.push(AudioCommand::SetSlotKeySync {
-            deck,
-            stem,
-            slot,
-            key_sync,
-        });
-        self.bump_rev();
-    }
-
-    pub fn set_slot_play_mode(
-        &self,
-        deck: DeckId,
-        stem: StemType,
-        slot: usize,
-        play_mode: SamplePlayMode,
-    ) {
-        let mut inner = self.inner.lock().unwrap();
-        if let Some(meta) = inner.decks[deck.index()].columns[stem.index()]
-            .slots
-            .get_mut(slot)
-            .and_then(|s| s.as_mut())
-        {
-            meta.play_mode = play_mode;
-        }
-        let _ = inner.cmd_tx.push(AudioCommand::SetSlotPlayMode {
-            deck,
-            stem,
-            slot,
-            play_mode,
-        });
-        self.bump_rev();
-    }
-
-    pub fn set_slot_quantize_oneshot(
-        &self,
-        deck: DeckId,
-        stem: StemType,
-        slot: usize,
-        quantize_oneshot: bool,
-    ) {
-        let mut inner = self.inner.lock().unwrap();
-        if let Some(meta) = inner.decks[deck.index()].columns[stem.index()]
-            .slots
-            .get_mut(slot)
-            .and_then(|s| s.as_mut())
-        {
-            meta.quantize_oneshot = quantize_oneshot;
-        }
-        let _ = inner.cmd_tx.push(AudioCommand::SetSlotQuantizeOneshot {
-            deck,
-            stem,
-            slot,
-            quantize_oneshot,
-        });
-        self.bump_rev();
-    }
-
-    pub fn set_slot_warp_enabled(
-        &self,
-        deck: DeckId,
-        stem: StemType,
-        slot: usize,
-        warp_enabled: bool,
-    ) {
-        let mut inner = self.inner.lock().unwrap();
-        if let Some(meta) = inner.decks[deck.index()].columns[stem.index()]
-            .slots
-            .get_mut(slot)
-            .and_then(|s| s.as_mut())
-        {
-            meta.warp_enabled = warp_enabled;
-        }
-        let _ = inner.cmd_tx.push(AudioCommand::SetSlotWarpEnabled {
-            deck,
-            stem,
-            slot,
-            warp_enabled,
-        });
-        self.bump_rev();
-    }
-
-    pub fn set_deck_name(&self, deck: DeckId, name: Option<String>) {
-        let mut inner = self.inner.lock().unwrap();
-        let cleaned = name
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
-        inner.decks[deck.index()].name = cleaned;
-        self.bump_rev();
-    }
-
-    pub fn set_column_label(&self, deck: DeckId, col: usize, label: Option<String>) {
-        if col >= 4 {
+    pub fn set_lane_label(&self, lane: usize, label: Option<String>) {
+        if lane >= NUM_LANES {
             return;
         }
         let mut inner = self.inner.lock().unwrap();
         let cleaned = label
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
-        inner.decks[deck.index()].columns[col].label = cleaned;
+        inner.lanes[lane].label = cleaned;
         self.bump_rev();
     }
 
-    pub fn set_deck_volume(&self, deck: DeckId, volume: f32) {
+    pub fn set_slot_warp_mode(&self, lane: usize, slot: usize, mode: WarpMode) {
+        if lane >= NUM_LANES || slot >= SLOTS_PER_LANE {
+            return;
+        }
         let mut inner = self.inner.lock().unwrap();
-        let v = volume.clamp(0.0, 1.0);
-        inner.decks[deck.index()].volume = v;
-        let _ = inner.cmd_tx.push(AudioCommand::SetDeckVolume { deck, volume: v });
+        if let Some(meta) = inner.lanes[lane].slots[slot].as_mut() {
+            meta.warp_mode = mode;
+        }
+        let _ = inner
+            .cmd_tx
+            .push(AudioCommand::SetSlotWarpMode { lane, slot, mode });
         self.bump_rev();
     }
 
-    pub fn set_deck_trim(&self, deck: DeckId, trim: f32) {
+    pub fn set_slot_semitone_override(&self, lane: usize, slot: usize, semitones: i32) {
+        if lane >= NUM_LANES || slot >= SLOTS_PER_LANE {
+            return;
+        }
         let mut inner = self.inner.lock().unwrap();
-        let t = trim.clamp(0.0, 1.0);
-        inner.decks[deck.index()].trim = t;
-        let _ = inner.cmd_tx.push(AudioCommand::SetDeckTrim { deck, trim: t });
-        self.bump_rev();
-    }
-
-    pub fn set_deck_eq(&self, deck: DeckId, low: f32, mid: f32, high: f32) {
-        let mut inner = self.inner.lock().unwrap();
-        let d = &mut inner.decks[deck.index()];
-        d.eq_low = low.clamp(0.0, 1.0);
-        d.eq_mid = mid.clamp(0.0, 1.0);
-        d.eq_high = high.clamp(0.0, 1.0);
-        let (l, m, h) = (d.eq_low, d.eq_mid, d.eq_high);
-        let _ = inner.cmd_tx.push(AudioCommand::SetDeckEq {
-            deck,
-            low: l,
-            mid: m,
-            high: h,
+        let st = semitones.clamp(-24, 24);
+        if let Some(meta) = inner.lanes[lane].slots[slot].as_mut() {
+            meta.semitone_override = st;
+        }
+        let _ = inner.cmd_tx.push(AudioCommand::SetSlotSemitoneOverride {
+            lane,
+            slot,
+            semitones: st,
         });
         self.bump_rev();
     }
 
-    pub fn set_deck_filter(&self, deck: DeckId, filter: f32) {
+    pub fn set_slot_key_sync(&self, lane: usize, slot: usize, key_sync: bool) {
+        if lane >= NUM_LANES || slot >= SLOTS_PER_LANE {
+            return;
+        }
         let mut inner = self.inner.lock().unwrap();
-        let f = filter.clamp(-1.0, 1.0);
-        inner.decks[deck.index()].filter = f;
-        let _ = inner.cmd_tx.push(AudioCommand::SetDeckFilter { deck, filter: f });
+        if let Some(meta) = inner.lanes[lane].slots[slot].as_mut() {
+            meta.key_sync = key_sync;
+        }
+        let _ = inner.cmd_tx.push(AudioCommand::SetSlotKeySync {
+            lane,
+            slot,
+            key_sync,
+        });
         self.bump_rev();
     }
 
-    pub fn set_deck_color_fx(&self, deck: DeckId, kind: ColorFxKind) {
+    pub fn set_slot_play_mode(&self, lane: usize, slot: usize, play_mode: SamplePlayMode) {
+        if lane >= NUM_LANES || slot >= SLOTS_PER_LANE {
+            return;
+        }
         let mut inner = self.inner.lock().unwrap();
-        inner.decks[deck.index()].color_fx = kind;
-        let _ = inner.cmd_tx.push(AudioCommand::SetDeckColorFx { deck, kind });
+        if let Some(meta) = inner.lanes[lane].slots[slot].as_mut() {
+            meta.play_mode = play_mode;
+        }
+        let _ = inner.cmd_tx.push(AudioCommand::SetSlotPlayMode {
+            lane,
+            slot,
+            play_mode,
+        });
+        self.bump_rev();
+    }
+
+    pub fn set_slot_quantize_oneshot(&self, lane: usize, slot: usize, quantize_oneshot: bool) {
+        if lane >= NUM_LANES || slot >= SLOTS_PER_LANE {
+            return;
+        }
+        let mut inner = self.inner.lock().unwrap();
+        if let Some(meta) = inner.lanes[lane].slots[slot].as_mut() {
+            meta.quantize_oneshot = quantize_oneshot;
+        }
+        let _ = inner.cmd_tx.push(AudioCommand::SetSlotQuantizeOneshot {
+            lane,
+            slot,
+            quantize_oneshot,
+        });
+        self.bump_rev();
+    }
+
+    pub fn set_slot_warp_enabled(&self, lane: usize, slot: usize, warp_enabled: bool) {
+        if lane >= NUM_LANES || slot >= SLOTS_PER_LANE {
+            return;
+        }
+        let mut inner = self.inner.lock().unwrap();
+        if let Some(meta) = inner.lanes[lane].slots[slot].as_mut() {
+            meta.warp_enabled = warp_enabled;
+        }
+        let _ = inner.cmd_tx.push(AudioCommand::SetSlotWarpEnabled {
+            lane,
+            slot,
+            warp_enabled,
+        });
         self.bump_rev();
     }
 
@@ -3125,155 +2549,44 @@ impl AudioEngine {
         self.bump_rev();
     }
 
-    pub fn set_fx_unit_routing(&self, unit: usize, deck_mask: u8, stem_mask: u8) {
+    pub fn set_fx_unit_routing(&self, unit: usize, lane_mask: u16, master: bool) {
         if unit >= 4 {
             return;
         }
         let mut inner = self.inner.lock().unwrap();
-        let dm = deck_mask & 0b1_1111;
-        let sm_raw = stem_mask & FX_ALL_STEMS_MASK;
-        let sm = if sm_raw == 0 { FX_ALL_STEMS_MASK } else { sm_raw };
-        inner.fx_units[unit].deck_mask = dm;
-        inner.fx_units[unit].stem_mask = sm;
+        inner.fx_units[unit].lane_mask = lane_mask;
+        inner.fx_units[unit].master = master;
         let _ = inner.cmd_tx.push(AudioCommand::SetFxUnitRouting {
             unit,
-            deck_mask: dm,
-            stem_mask: sm,
+            lane_mask,
+            master,
         });
         self.bump_rev();
     }
 
-    pub fn set_deck_cue(&self, deck: DeckId, cue: bool) {
-        let mut inner = self.inner.lock().unwrap();
-        inner.decks[deck.index()].cue = cue;
-        let _ = inner.cmd_tx.push(AudioCommand::SetDeckCue { deck, cue });
-        self.bump_rev();
-    }
-
-    pub fn toggle_deck_cue(&self, deck: DeckId) -> bool {
-        let mut inner = self.inner.lock().unwrap();
-        let c = !inner.decks[deck.index()].cue;
-        inner.decks[deck.index()].cue = c;
-        let _ = inner.cmd_tx.push(AudioCommand::SetDeckCue { deck, cue: c });
-        self.bump_rev();
-        c
-    }
-
-    pub fn set_master_deck(&self, deck: DeckId) {
-        let mut inner = self.inner.lock().unwrap();
-        drain_telemetry(&mut inner);
-        promote_master_deck_locked(&mut inner, deck);
-        self.bump_rev();
-    }
-
-    pub fn set_deck_bpm(&self, deck: DeckId, bpm: f64) {
-        let mut inner = self.inner.lock().unwrap();
-        let b = bpm.clamp(40.0, 240.0);
-        let di = deck.index();
-        inner.decks[di].bpm = b;
-        if deck != inner.master_deck && inner.decks[di].sync {
-            inner.decks[di].sync = false;
-        }
-        let _ = inner.cmd_tx.push(AudioCommand::SetDeckBpm {
-            deck,
-            bpm: b,
-            unlock_sync: true,
-        });
-        self.bump_rev();
-    }
-
-    pub fn set_deck_sync(&self, deck: DeckId, sync: bool) {
-        let mut inner = self.inner.lock().unwrap();
-        if deck == inner.master_deck {
-            return;
-        }
-        inner.decks[deck.index()].sync = sync;
-        let _ = inner.cmd_tx.push(AudioCommand::SetDeckSync { deck, sync });
-        self.bump_rev();
-    }
-
-    pub fn set_deck_camelot(&self, deck: DeckId, camelot: &str) {
-        let mut inner = self.inner.lock().unwrap();
-        let clean = camelot.trim().to_ascii_uppercase();
-        if clean.is_empty() {
-            return;
-        }
-        let (bytes, len) = encode_camelot_bytes(&clean);
-        let di = deck.index();
-        inner.decks[di].camelot_key = clean;
-        inner.decks[di].manual_key = true;
-        if deck != inner.master_deck && inner.decks[di].key_sync {
-            inner.decks[di].key_sync = false;
-        }
-        let _ = inner.cmd_tx.push(AudioCommand::SetDeckKey {
-            deck,
-            camelot_bytes: bytes,
-            camelot_len: len,
-            unlock_key_sync: true,
-            is_native: false,
-        });
-        self.bump_rev();
-    }
-
-    pub fn set_deck_key_sync(&self, deck: DeckId, key_sync: bool) {
-        let mut inner = self.inner.lock().unwrap();
-        if deck == inner.master_deck {
-            return;
-        }
-        let di = deck.index();
-        inner.decks[di].key_sync = key_sync;
-        if key_sync {
-            inner.decks[di].manual_key = false;
-            if let Some(native) = inner.decks[di].native_camelot_key.clone() {
-                inner.decks[di].camelot_key = native;
-            }
-        }
-        let _ = inner
-            .cmd_tx
-            .push(AudioCommand::SetDeckKeySync { deck, key_sync });
-        self.bump_rev();
-    }
-
-    pub fn set_deck_crossfader_assign(&self, deck: DeckId, assign: CrossfaderAssign) {
-        let mut inner = self.inner.lock().unwrap();
-        inner.decks[deck.index()].crossfader_assign = assign;
-        let _ = inner
-            .cmd_tx
-            .push(AudioCommand::SetDeckCrossfaderAssign { deck, assign });
-        self.bump_rev();
-    }
-
-    /// Adjust the active Master Deck's BPM (used by Tap Tempo, MIDI MasterTempo, and Mashup Set recall).
+    /// Set the global Master Clock BPM (all warped lanes lock directly to this tempo).
     pub fn set_master_bpm(&self, bpm: f64) {
         let mut inner = self.inner.lock().unwrap();
-        let deck = inner.master_deck;
         let b = bpm.clamp(40.0, 240.0);
-        inner.decks[deck.index()].bpm = b;
-        let _ = inner.cmd_tx.push(AudioCommand::SetDeckBpm {
-            deck,
-            bpm: b,
-            unlock_sync: false,
-        });
+        inner.master_bpm = b;
+        let _ = inner.cmd_tx.push(AudioCommand::SetMasterBpm(b));
         self.bump_rev();
     }
 
-    /// Adjust the active Master Deck's Camelot key (used by Mashup Set recall).
+    /// Set the global Master Camelot Key (all key-synced pitched samples follow this key).
     pub fn set_master_camelot(&self, camelot: &str) {
         let mut inner = self.inner.lock().unwrap();
-        let deck = inner.master_deck;
         let clean = camelot.trim().to_ascii_uppercase();
         if clean.is_empty() {
             return;
         }
         let (bytes, len) = encode_camelot_bytes(&clean);
-        inner.decks[deck.index()].camelot_key = clean;
-        inner.decks[deck.index()].manual_key = false;
-        let _ = inner.cmd_tx.push(AudioCommand::SetDeckKey {
-            deck,
+        inner.master_camelot = clean;
+        let allow_adjacent = inner.allow_adjacent_key;
+        let _ = inner.cmd_tx.push(AudioCommand::SetMasterKey {
             camelot_bytes: bytes,
             camelot_len: len,
-            unlock_key_sync: false,
-            is_native: false,
+            allow_adjacent,
         });
         self.bump_rev();
     }
@@ -3289,14 +2602,6 @@ impl AudioEngine {
         let mut inner = self.inner.lock().unwrap();
         inner.playing = playing;
         let _ = inner.cmd_tx.push(AudioCommand::SetPlaying(playing));
-        self.bump_rev();
-    }
-
-    pub fn set_crossfader(&self, pos: f32) {
-        let mut inner = self.inner.lock().unwrap();
-        let p = pos.clamp(-1.0, 1.0);
-        inner.crossfader = p;
-        let _ = inner.cmd_tx.push(AudioCommand::SetCrossfader(p));
         self.bump_rev();
     }
 
@@ -3568,25 +2873,23 @@ impl AudioEngine {
         Ok(None)
     }
 
-    /// Capture the active slot indices across all 4 decks × 4 columns (for Global Mashup Scenes).
-    pub fn capture_active_scene(&self) -> [[Option<usize>; 4]; 4] {
+    /// Capture the active slot indices across all 16 lanes (for Global Mashup Scenes).
+    pub fn capture_active_scene(&self) -> [Option<usize>; NUM_LANES] {
         let mut inner = self.inner.lock().unwrap();
         drain_telemetry(&mut inner);
         inner.last_frame.active_slots
     }
 
-    /// Trigger a Global Mashup Scene quantized across all 4 decks simultaneously!
-    pub fn trigger_scene(&self, active_slots: &[[Option<usize>; 4]; 4]) {
+    /// Trigger a Global Mashup Scene quantized across all 16 lanes simultaneously!
+    pub fn trigger_scene(&self, active_slots: &[Option<usize>; NUM_LANES]) {
         let mut inner = self.inner.lock().unwrap();
-        for (di, deck) in DeckId::ALL.into_iter().enumerate() {
-            for (si, stem) in StemType::ALL.into_iter().enumerate() {
-                match active_slots[di][si] {
-                    Some(slot) if slot < 8 && inner.decks[di].columns[si].slots[slot].is_some() => {
-                        let _ = inner.cmd_tx.push(AudioCommand::TriggerSlot { deck, stem, slot });
-                    }
-                    _ => {
-                        let _ = inner.cmd_tx.push(AudioCommand::StopColumn { deck, stem });
-                    }
+        for lane in 0..NUM_LANES {
+            match active_slots[lane] {
+                Some(slot) if slot < SLOTS_PER_LANE && inner.lanes[lane].slots[slot].is_some() => {
+                    let _ = inner.cmd_tx.push(AudioCommand::TriggerSlot { lane, slot });
+                }
+                _ => {
+                    let _ = inner.cmd_tx.push(AudioCommand::StopLane { lane });
                 }
             }
         }
@@ -3669,10 +2972,8 @@ impl AudioEngine {
                 master_peak_r: quantize_meter(f.master_peak_r),
                 cue_peak_l: quantize_meter(f.cue_peak_l),
                 cue_peak_r: quantize_meter(f.cue_peak_r),
-                deck_peak_l: f.deck_peak_l.map(quantize_meter),
-                deck_peak_r: f.deck_peak_r.map(quantize_meter),
-                col_progress: f.col_progress.map(|row| row.map(quantize_progress)),
-                col_peak: f.col_peak.map(|row| row.map(quantize_meter)),
+                lane_progress: f.lane_progress.map(quantize_progress),
+                lane_peak: f.lane_peak.map(quantize_meter),
                 cue_preview_position_sec: cue_pos,
                 track_preview_playing: tp_playing,
                 track_preview_position_sec: tp_pos,
@@ -4005,60 +3306,25 @@ fn build_loaded_slot_audio(
     }
 }
 
-fn promote_master_deck_locked(inner: &mut EngineInner, deck: DeckId) {
-    if inner.master_deck == deck {
-        return;
-    }
-    let prev_mi = inner.master_deck.index();
-    let prev_bpm = inner.decks[prev_mi].bpm;
-    let prev_cam = inner.decks[prev_mi].camelot_key.clone();
-    let di = deck.index();
-    let is_playing = inner.last_frame.active_slots[di]
-        .iter()
-        .any(|s| s.is_some());
-    if is_playing {
-        if inner.decks[di].sync {
-            inner.decks[di].bpm = prev_bpm;
-        }
-        if inner.decks[di].key_sync && !is_camelot_adjacent(&inner.decks[di].camelot_key, &prev_cam) {
-            inner.decks[di].camelot_key = prev_cam;
-        }
-    }
-    inner.master_deck = deck;
-    inner.decks[di].sync = false;
-    inner.decks[di].key_sync = false;
-    let _ = inner.cmd_tx.push(AudioCommand::SetMasterDeck(deck));
-}
-
-fn adopt_deck_native_tempo_key(
+fn adopt_master_tempo_key(
     inner: &mut EngineInner,
-    deck: DeckId,
     bpm: Option<f64>,
     camelot: Option<&str>,
 ) {
-    let di = deck.index();
     if let Some(raw_bpm) = bpm.filter(|b| b.is_finite() && *b >= 40.0 && *b <= 240.0) {
         let b = (raw_bpm * 10.0).round() / 10.0;
-        inner.decks[di].bpm = b;
-        let _ = inner.cmd_tx.push(AudioCommand::SetDeckBpm {
-            deck,
-            bpm: b,
-            unlock_sync: false,
-        });
+        inner.master_bpm = b;
+        let _ = inner.cmd_tx.push(AudioCommand::SetMasterBpm(b));
     }
     if let Some(raw_cam) = camelot {
         let clean = raw_cam.trim().to_ascii_uppercase();
         if !clean.is_empty() {
             let (bytes, len) = encode_camelot_bytes(&clean);
-            inner.decks[di].camelot_key = clean.clone();
-            inner.decks[di].native_camelot_key = Some(clean);
-            inner.decks[di].manual_key = false;
-            let _ = inner.cmd_tx.push(AudioCommand::SetDeckKey {
-                deck,
+            inner.master_camelot = clean;
+            let _ = inner.cmd_tx.push(AudioCommand::SetMasterKey {
                 camelot_bytes: bytes,
                 camelot_len: len,
-                unlock_key_sync: false,
-                is_native: true,
+                allow_adjacent: inner.allow_adjacent_key,
             });
         }
     }
@@ -4066,156 +3332,109 @@ fn adopt_deck_native_tempo_key(
 
 fn build_telemetry_locked(inner: &mut EngineInner, include_waveforms: bool) -> EngineTelemetry {
     let f = inner.last_frame;
-    let master_deck = inner.master_deck;
-    let master_idx = master_deck.index();
-    let master_bpm = inner.decks[master_idx].bpm;
-    let master_cam = inner.decks[master_idx].camelot_key.clone();
+    let master_bpm = inner.master_bpm;
+    let master_cam = inner.master_camelot.clone();
+    let allow_adjacent = inner.allow_adjacent_key;
 
-    let decks = std::array::from_fn(|di| {
-        let deck_id = DeckId::ALL[di];
-        let md = &inner.decks[di];
-        let is_master = deck_id == master_deck;
-        let effective_bpm = if is_master || md.sync {
-            master_bpm
-        } else {
-            md.bpm
-        };
-        let effective_camelot = if !is_master && md.key_sync {
-            if is_camelot_adjacent(&md.camelot_key, &master_cam) {
-                md.camelot_key.clone()
+    let lanes: [LaneSnapshot; NUM_LANES] = std::array::from_fn(|lane| {
+        let ml = &inner.lanes[lane];
+        let active_slot = f.active_slots[lane];
+        let queued_slot = f.queued_slots[lane];
+
+        let slots = std::array::from_fn(|slot_idx| {
+            let Some(meta) = &ml.slots[slot_idx] else {
+                return SlotSnapshot::empty(slot_idx);
+            };
+            let state = if active_slot == Some(slot_idx) {
+                SlotState::Playing
+            } else if queued_slot == Some(slot_idx) {
+                SlotState::Queued
             } else {
-                master_cam.clone()
-            }
-        } else {
-            md.camelot_key.clone()
-        };
-
-        let columns = std::array::from_fn(|si| {
-            let stem_type = StemType::ALL[si];
-            let mc = &md.columns[si];
-            let active_slot = f.active_slots[di][si];
-            let queued_slot = f.queued_slots[di][si];
-
-            let slots = std::array::from_fn(|slot_idx| {
-                let Some(meta) = &mc.slots[slot_idx] else {
-                    return SlotSnapshot::empty(slot_idx);
-                };
-                let state = if active_slot == Some(slot_idx) {
-                    SlotState::Playing
-                } else if queued_slot == Some(slot_idx) {
-                    SlotState::Queued
+                SlotState::Loaded
+            };
+            let active_stems = canonicalize_active_stems(meta.stem_type, &meta.active_stems);
+            let key_sync_stem = active_stems
+                .iter()
+                .copied()
+                .find(|st| st.is_pitched())
+                .unwrap_or(StemType::Drums);
+            let decision = compute_key_sync_mode(
+                key_sync_stem,
+                meta.camelot_key.as_deref(),
+                &master_cam,
+                meta.key_sync,
+                meta.semitone_override,
+                allow_adjacent,
+            );
+            let beat_count = {
+                let span = meta.end_beat.saturating_sub(meta.start_beat);
+                if span > 0 {
+                    span
                 } else {
-                    SlotState::Loaded
-                };
-                let active_stems = canonicalize_active_stems(meta.stem_type, &meta.active_stems);
-                let key_sync_stem = active_stems
-                    .iter()
-                    .copied()
-                    .find(|st| st.is_pitched())
-                    .unwrap_or(StemType::Drums);
-                let decision = compute_key_sync_mode(
-                    key_sync_stem,
-                    meta.camelot_key.as_deref(),
-                    &effective_camelot,
-                    meta.key_sync,
-                    meta.semitone_override,
-                    !md.manual_key,
-                );
-                let beat_count = {
-                    let span = meta.end_beat.saturating_sub(meta.start_beat);
-                    if span > 0 {
-                        span
-                    } else {
-                        meta.bar_count.saturating_mul(4)
-                    }
-                };
-                let sample_bpm = meta
-                    .bpm
-                    .filter(|b| b.is_finite() && *b >= 40.0 && *b <= 240.0)
-                    .or_else(|| {
-                        let b = meta.beatgrid.nominal_loop_bpm(meta.start_beat, meta.end_beat);
-                        if b.is_finite() && b >= 40.0 && b <= 240.0 {
-                            Some(b)
-                        } else {
-                            None
-                        }
-                    });
-                SlotSnapshot {
-                    slot_order: slot_idx,
-                    state,
-                    loop_id: Some(meta.loop_id.clone()),
-                    track_id: Some(meta.track_id.clone()),
-                    track_title: Some(meta.track_title.clone()),
-                    label: Some(meta.label.clone()),
-                    lyrics_text: meta.lyrics_text.clone(),
-                    stem_type: Some(meta.stem_type),
-                    active_stems,
-                    bar_count: meta.bar_count,
-                    beat_count,
-                    pickup_ms: meta.pickup_ms,
-                    energy_score: meta.energy_score,
-                    seam_score: meta.seam_score,
-                    warp_mode: meta.warp_mode,
-                    bpm: sample_bpm,
-                    camelot_key: meta.camelot_key.clone(),
-                    semitone_override: meta.semitone_override,
-                    auto_semitones: decision.auto_semitones,
-                    applied_semitones: decision.total_semitones,
-                    key_distance_warning: decision.amber_warning,
-                    key_sync: meta.key_sync,
-                    play_mode: meta.play_mode,
-                    quantize_oneshot: meta.quantize_oneshot,
-                    warp_enabled: meta.warp_enabled,
-                    start_sec: meta.start_sec,
-                    end_sec: meta.end_sec,
-                    color: meta.color.clone(),
-                    waveform_peaks: if include_waveforms {
-                        Some(mc.slot_waveforms[slot_idx].clone())
+                    meta.bar_count.saturating_mul(4)
+                }
+            };
+            let sample_bpm = meta
+                .bpm
+                .filter(|b| b.is_finite() && *b >= 40.0 && *b <= 240.0)
+                .or_else(|| {
+                    let b = meta.beatgrid.nominal_loop_bpm(meta.start_beat, meta.end_beat);
+                    if b.is_finite() && b >= 40.0 && b <= 240.0 {
+                        Some(b)
                     } else {
                         None
-                    },
-                }
-            });
-
-            ColumnSnapshot {
-                stem_type,
-                column_index: si,
-                label: mc.label.clone(),
-                volume: mc.volume,
-                filter: mc.filter,
-                color_fx: mc.color_fx,
-                muted: mc.muted,
-                cue: mc.cue,
-                active_slot,
-                queued_slot,
-                progress: f.col_progress[di][si],
-                peak_level: f.col_peak[di][si],
-                slots,
+                    }
+                });
+            SlotSnapshot {
+                slot_order: slot_idx,
+                state,
+                loop_id: Some(meta.loop_id.clone()),
+                track_id: Some(meta.track_id.clone()),
+                track_title: Some(meta.track_title.clone()),
+                label: Some(meta.label.clone()),
+                lyrics_text: meta.lyrics_text.clone(),
+                stem_type: Some(meta.stem_type),
+                active_stems,
+                bar_count: meta.bar_count,
+                beat_count,
+                pickup_ms: meta.pickup_ms,
+                energy_score: meta.energy_score,
+                seam_score: meta.seam_score,
+                warp_mode: meta.warp_mode,
+                bpm: sample_bpm,
+                camelot_key: meta.camelot_key.clone(),
+                semitone_override: meta.semitone_override,
+                auto_semitones: decision.auto_semitones,
+                applied_semitones: decision.total_semitones,
+                key_distance_warning: decision.amber_warning,
+                key_sync: meta.key_sync,
+                play_mode: meta.play_mode,
+                quantize_oneshot: meta.quantize_oneshot,
+                warp_enabled: meta.warp_enabled,
+                start_sec: meta.start_sec,
+                end_sec: meta.end_sec,
+                color: meta.color.clone(),
+                waveform_peaks: if include_waveforms {
+                    Some(ml.slot_waveforms[slot_idx].clone())
+                } else {
+                    None
+                },
             }
         });
 
-        DeckSnapshot {
-            deck_id,
-            name: md.name.clone(),
-            volume: md.volume,
-            trim: md.trim,
-            eq_low: md.eq_low,
-            eq_mid: md.eq_mid,
-            eq_high: md.eq_high,
-            filter: md.filter,
-            color_fx: md.color_fx,
-            cue: md.cue,
-            is_master,
-            bpm: md.bpm,
-            effective_bpm,
-            sync: !is_master && md.sync,
-            camelot_key: md.camelot_key.clone(),
-            effective_camelot,
-            key_sync: !is_master && md.key_sync,
-            crossfader_assign: md.crossfader_assign,
-            peak_l: f.deck_peak_l[di],
-            peak_r: f.deck_peak_r[di],
-            columns,
+        LaneSnapshot {
+            lane,
+            label: ml.label.clone(),
+            volume: ml.volume,
+            filter: ml.filter,
+            color_fx: ml.color_fx,
+            muted: ml.muted,
+            cue: ml.cue,
+            active_slot,
+            queued_slot,
+            progress: f.lane_progress[lane],
+            peak_level: f.lane_peak[lane],
+            slots,
         }
     });
 
@@ -4245,7 +3464,6 @@ fn build_telemetry_locked(inner: &mut EngineInner, include_waveforms: bool) -> E
     };
 
     EngineTelemetry {
-        master_deck,
         master_bpm,
         master_camelot: master_cam,
         quantize: inner.quantize,
@@ -4254,7 +3472,6 @@ fn build_telemetry_locked(inner: &mut EngineInner, include_waveforms: bool) -> E
         bar_phase: f.bar_phase,
         beat_in_bar: f.beat_in_bar,
         bar_count: f.bar_count,
-        crossfader: inner.crossfader,
         master_peak_l: f.master_peak_l,
         master_peak_r: f.master_peak_r,
         cue_peak_l: f.cue_peak_l,
@@ -4280,7 +3497,7 @@ fn build_telemetry_locked(inner: &mut EngineInner, include_waveforms: bool) -> E
         track_preview_duration_sec: inner.track_preview_duration_sec,
         audio_running: inner.stream.is_some(),
         active_device: inner.active_device.clone(),
-        decks,
+        lanes,
         fx_units: inner.fx_units,
     }
 }
@@ -4552,12 +3769,11 @@ mod tests {
         let (cam_a, cam_a_len) = LoadedSlotAudio::encode_camelot(Some("8A"));
         let (cam_b, cam_b_len) = LoadedSlotAudio::encode_camelot(Some("10A"));
 
-        // Load into Deck A Drums (Master output) + start a separate Library Cue Preview!
+        // Load into Lane 0 (Master output) + start a separate Library Cue Preview!
         cmd_tx.push(AudioCommand::SetQuantize(QuantizeMode::Off)).unwrap();
         cmd_tx
             .push(AudioCommand::LoadSlot {
-                deck: DeckId::A,
-                stem: StemType::Drums,
+                lane: 0,
                 slot: 0,
                 audio: LoadedSlotAudio::single_stem(
                     StemType::Drums,
@@ -4574,11 +3790,7 @@ mod tests {
             })
             .unwrap();
         cmd_tx
-            .push(AudioCommand::TriggerSlot {
-                deck: DeckId::A,
-                stem: StemType::Drums,
-                slot: 0,
-            })
+            .push(AudioCommand::TriggerSlot { lane: 0, slot: 0 })
             .unwrap();
         cmd_tx
             .push(AudioCommand::StartCuePreview {
@@ -4611,7 +3823,7 @@ mod tests {
 
         // Telemetry frame emitted lock-free!
         let frame = tel_rx.pop().expect("Expected telemetry frame");
-        assert_eq!(frame.active_slots[0][0], Some(0));
+        assert_eq!(frame.active_slots[0], Some(0));
         assert!(frame.cue_preview_active);
         assert!(frame.cue_preview_position_sec > 0.0);
     }
@@ -4703,7 +3915,7 @@ mod tests {
     }
 
     #[test]
-    fn column_deck_and_master_meters_reset_to_zero_when_stopped() {
+    fn lane_and_master_meters_reset_to_zero_when_stopped() {
         let routing = AudioRoutingConfig::default();
         let (mut cmd_tx, cmd_rx) = RingBuffer::<AudioCommand>::new(64);
         let (tel_tx, mut tel_rx) = RingBuffer::<AudioStateFrame>::new(64);
@@ -4729,8 +3941,7 @@ mod tests {
         cmd_tx.push(AudioCommand::SetQuantize(QuantizeMode::Off)).unwrap();
         cmd_tx
             .push(AudioCommand::LoadSlot {
-                deck: DeckId::A,
-                stem: StemType::Drums,
+                lane: 0,
                 slot: 0,
                 audio: LoadedSlotAudio::single_stem(
                     StemType::Drums,
@@ -4747,11 +3958,7 @@ mod tests {
             })
             .unwrap();
         cmd_tx
-            .push(AudioCommand::TriggerSlot {
-                deck: DeckId::A,
-                stem: StemType::Drums,
-                slot: 0,
-            })
+            .push(AudioCommand::TriggerSlot { lane: 0, slot: 0 })
             .unwrap();
 
         let mut out = vec![0.0_f32; 512 * 2];
@@ -4764,8 +3971,7 @@ mod tests {
             playing_frame = Some(f);
         }
         let playing_frame = playing_frame.expect("Expected telemetry while playing");
-        assert!(playing_frame.col_peak[0][0] > 0.2, "Column meter should register level");
-        assert!(playing_frame.deck_peak_l[0] > 0.2, "Deck meter should register level");
+        assert!(playing_frame.lane_peak[0] > 0.2, "Lane meter should register level");
         assert!(playing_frame.master_peak_l > 0.2, "Master meter should register level");
 
         // Stop playback and advance ~1.5 seconds of silence (512-frame callbacks)
@@ -4783,18 +3989,12 @@ mod tests {
             idle_frame = Some(f);
         }
         let idle_frame = idle_frame.expect("Expected telemetry after stop");
-        assert_eq!(idle_frame.active_slots[0][0], None);
+        assert_eq!(idle_frame.active_slots[0], None);
         assert_eq!(
-            quantize_meter(idle_frame.col_peak[0][0]),
+            quantize_meter(idle_frame.lane_peak[0]),
             0.0,
-            "Column peak did not reset: {}",
-            idle_frame.col_peak[0][0]
-        );
-        assert_eq!(
-            quantize_meter(idle_frame.deck_peak_l[0]),
-            0.0,
-            "Deck peak did not reset: {}",
-            idle_frame.deck_peak_l[0]
+            "Lane peak did not reset: {}",
+            idle_frame.lane_peak[0]
         );
         assert_eq!(
             quantize_meter(idle_frame.master_peak_l),
@@ -4805,7 +4005,7 @@ mod tests {
     }
 
     #[test]
-    fn per_deck_master_bpm_and_key_sync_behavior() {
+    fn master_clock_bpm_and_adjacent_camelot_key_sync_behavior() {
         let routing = AudioRoutingConfig::default();
         let (mut cmd_tx, cmd_rx) = RingBuffer::<AudioCommand>::new(64);
         let (tel_tx, mut tel_rx) = RingBuffer::<AudioStateFrame>::new(64);
@@ -4813,7 +4013,6 @@ mod tests {
 
         let mut kernel = AudioKernel::new(44100, &routing, cmd_rx, tel_tx, g_tx);
 
-        // Synthetic 440 Hz stereo tone
         let mut samples = Vec::with_capacity(44100 * 4 * 2);
         for i in 0..44100 * 4 {
             let s = (2.0 * std::f32::consts::PI * 440.0 * i as f32 / 44100.0).sin() * 0.5;
@@ -4826,66 +4025,67 @@ mod tests {
             downbeat_indices: vec![0, 4, 8, 12],
             avg_bpm: 120.0,
         });
-        let (cam_a, len_a) = LoadedSlotAudio::encode_camelot(Some("8A"));
-        let (cam_b, len_b) = LoadedSlotAudio::encode_camelot(Some("5A"));
+        let (cam_1a, len_1a) = LoadedSlotAudio::encode_camelot(Some("1A"));
+        let (cam_2a, len_2a) = LoadedSlotAudio::encode_camelot(Some("2A"));
+        let (cam_5a, len_5a) = LoadedSlotAudio::encode_camelot(Some("5A"));
 
-        // Deck A (Master) = 100 BPM, 8A. Deck B (unsynced) = 150 BPM, 5A.
         cmd_tx.push(AudioCommand::SetQuantize(QuantizeMode::Off)).unwrap();
+        cmd_tx.push(AudioCommand::SetMasterBpm(140.0)).unwrap();
         cmd_tx
-            .push(AudioCommand::SetDeckBpm {
-                deck: DeckId::A,
-                bpm: 100.0,
-                unlock_sync: false,
-            })
-            .unwrap();
-        cmd_tx
-            .push(AudioCommand::SetDeckBpm {
-                deck: DeckId::B,
-                bpm: 150.0,
-                unlock_sync: true, // unsyncs Deck B
-            })
-            .unwrap();
-        cmd_tx
-            .push(AudioCommand::SetDeckKey {
-                deck: DeckId::B,
-                camelot_bytes: cam_b,
-                camelot_len: len_b,
-                unlock_key_sync: false,
-                is_native: true,
+            .push(AudioCommand::SetMasterKey {
+                camelot_bytes: cam_1a,
+                camelot_len: len_1a,
+                allow_adjacent: true,
             })
             .unwrap();
 
-        for (deck, cam, len) in [(DeckId::A, cam_a, len_a), (DeckId::B, cam_b, len_b)] {
-            cmd_tx
-                .push(AudioCommand::LoadSlot {
-                    deck,
-                    stem: StemType::Melody,
-                    slot: 0,
-                    audio: LoadedSlotAudio::single_stem(
-                        StemType::Melody,
-                        buf.clone(),
-                        grid.clone(),
-                        0,
-                        8,
-                        0.0,
-                        WarpMode::BeatLock,
-                        cam,
-                        len,
-                        0,
-                    ),
-                })
-                .unwrap();
-            cmd_tx
-                .push(AudioCommand::TriggerSlot {
-                    deck,
-                    stem: StemType::Melody,
-                    slot: 0,
-                })
-                .unwrap();
-        }
+        // Lane 0: 2A sample (adjacent to Master 1A -> 0st shift!)
+        cmd_tx
+            .push(AudioCommand::LoadSlot {
+                lane: 0,
+                slot: 0,
+                audio: LoadedSlotAudio::single_stem(
+                    StemType::Melody,
+                    buf.clone(),
+                    grid.clone(),
+                    0,
+                    8,
+                    0.0,
+                    WarpMode::BeatLock,
+                    cam_2a,
+                    len_2a,
+                    0,
+                ),
+            })
+            .unwrap();
+        // Lane 5: 5A sample (not adjacent to 1A -> shifts to match Master 1A!)
+        cmd_tx
+            .push(AudioCommand::LoadSlot {
+                lane: 5,
+                slot: 0,
+                audio: LoadedSlotAudio::single_stem(
+                    StemType::Melody,
+                    buf,
+                    grid,
+                    0,
+                    8,
+                    0.0,
+                    WarpMode::BeatLock,
+                    cam_5a,
+                    len_5a,
+                    0,
+                ),
+            })
+            .unwrap();
+        cmd_tx
+            .push(AudioCommand::TriggerSlot { lane: 0, slot: 0 })
+            .unwrap();
+        cmd_tx
+            .push(AudioCommand::TriggerSlot { lane: 5, slot: 0 })
+            .unwrap();
 
         let mut out = vec![0.0_f32; 2048 * 2];
-        for _ in 0..10 {
+        for _ in 0..4 {
             kernel.process_output(&mut out, 2);
         }
         let mut last = None;
@@ -4893,119 +4093,26 @@ mod tests {
             last = Some(f);
         }
         let f = last.expect("Expected telemetry frame");
-        assert!((f.master_bpm - 100.0).abs() < 1e-6);
-        let prog_a = f.col_progress[0][2];
-        let prog_b = f.col_progress[1][2];
-        // Deck B is running at 150 BPM vs Deck A at 100 BPM (~1.5x loop progress!)
+        assert!((f.master_bpm - 140.0).abs() < 1e-6);
         assert!(
-            prog_b > prog_a * 1.35 && prog_b < prog_a * 1.65,
-            "Expected Deck B progress (~1.5x Deck A): prog_a={prog_a}, prog_b={prog_b}"
+            (f.lane_progress[0] - f.lane_progress[5]).abs() < 0.002,
+            "All lanes must stay locked to Master BPM"
         );
+        // 2A vs Master 1A is adjacent -> 0st pitch shift; 5A vs Master 1A -> -4st pitch shift!
+        assert_eq!(kernel.voice(0).warper_pitch_semitones(StemType::Melody), 0);
+        assert_eq!(kernel.voice(5).warper_pitch_semitones(StemType::Melody), -4);
 
-        // Now promote Deck B (playing, unsynced at 150 BPM, key_sync still true -> latched to 8A!) to Master
-        cmd_tx.push(AudioCommand::SetMasterDeck(DeckId::B)).unwrap();
-        kernel.process_output(&mut out, 2);
-        while let Ok(fr) = tel_rx.pop() {
-            last = Some(fr);
-        }
-        let f2 = last.unwrap();
-        assert!((f2.master_bpm - 150.0).abs() < 1e-6);
-        assert_eq!(kernel.master_deck, DeckId::B);
-        assert_eq!(kernel.deck_effective_camelot(1), (cam_a, len_a));
-    }
-
-    #[test]
-    fn adjacent_camelot_key_sync_keeps_native_key_without_shifting() {
-        let routing = AudioRoutingConfig::default();
-        let (mut cmd_tx, cmd_rx) = RingBuffer::<AudioCommand>::new(64);
-        let (tel_tx, _tel_rx) = RingBuffer::<AudioStateFrame>::new(32);
-        let (g_tx, _g_rx) = RingBuffer::<DeferredDrop>::new(16);
-
-        let mut kernel = AudioKernel::new(44100, &routing, cmd_rx, tel_tx, g_tx);
-
-        let (cam_1a, len_1a) = LoadedSlotAudio::encode_camelot(Some("1A"));
-        let (cam_2a, len_2a) = LoadedSlotAudio::encode_camelot(Some("2A"));
-        let (cam_5a, len_5a) = LoadedSlotAudio::encode_camelot(Some("5A"));
-
-        // Master Deck A = 1A, Deck B (key_sync = true by default) = 2A (adjacent on Camelot wheel)
+        // Switching Master Key to 5A shifts Lane 0 (2A -> 5A = -3st) and relaxes Lane 5 (5A -> 5A = 0st)
         cmd_tx
-            .push(AudioCommand::SetDeckKey {
-                deck: DeckId::A,
-                camelot_bytes: cam_1a,
-                camelot_len: len_1a,
-                unlock_key_sync: false,
-                is_native: true,
-            })
-            .unwrap();
-        cmd_tx
-            .push(AudioCommand::SetDeckKey {
-                deck: DeckId::B,
-                camelot_bytes: cam_2a,
-                camelot_len: len_2a,
-                unlock_key_sync: false,
-                is_native: true,
-            })
-            .unwrap();
-
-        let mut out = vec![0.0_f32; 512 * 2];
-        kernel.process_output(&mut out, 2);
-
-        // Even with Key Sync enabled on Deck B, 2A is adjacent to Master 1A so Deck B stays at 2A!
-        assert!(kernel.decks[1].key_sync);
-        assert_eq!(kernel.deck_effective_camelot(1), (cam_2a, len_2a));
-
-        // If Master changes to a non-adjacent key (5A), Deck B automatically follows Master (5A)
-        cmd_tx
-            .push(AudioCommand::SetDeckKey {
-                deck: DeckId::A,
+            .push(AudioCommand::SetMasterKey {
                 camelot_bytes: cam_5a,
                 camelot_len: len_5a,
-                unlock_key_sync: false,
-                is_native: true,
+                allow_adjacent: true,
             })
             .unwrap();
         kernel.process_output(&mut out, 2);
-        assert_eq!(kernel.deck_effective_camelot(1), (cam_5a, len_5a));
-
-        // Master back to 1A -> Deck B relaxes back to 2A (0st shift)
-        cmd_tx
-            .push(AudioCommand::SetDeckKey {
-                deck: DeckId::A,
-                camelot_bytes: cam_1a,
-                camelot_len: len_1a,
-                unlock_key_sync: false,
-                is_native: true,
-            })
-            .unwrap();
-        kernel.process_output(&mut out, 2);
-        assert_eq!(kernel.deck_effective_camelot(1), (cam_2a, len_2a));
-
-        // Manual override on Deck B to 1A unlocks key_sync and sets manual_key = true
-        cmd_tx
-            .push(AudioCommand::SetDeckKey {
-                deck: DeckId::B,
-                camelot_bytes: cam_1a,
-                camelot_len: len_1a,
-                unlock_key_sync: true,
-                is_native: false,
-            })
-            .unwrap();
-        kernel.process_output(&mut out, 2);
-        assert!(!kernel.decks[1].key_sync);
-        assert!(kernel.decks[1].manual_key);
-        assert_eq!(kernel.deck_effective_camelot(1), (cam_1a, len_1a));
-
-        // Re-enabling Key Sync on Deck B restores native 2A and stays at 2A against Master 1A
-        cmd_tx
-            .push(AudioCommand::SetDeckKeySync {
-                deck: DeckId::B,
-                key_sync: true,
-            })
-            .unwrap();
-        kernel.process_output(&mut out, 2);
-        assert!(kernel.decks[1].key_sync);
-        assert!(!kernel.decks[1].manual_key);
-        assert_eq!(kernel.deck_effective_camelot(1), (cam_2a, len_2a));
+        assert_eq!(kernel.voice(0).warper_pitch_semitones(StemType::Melody), -3);
+        assert_eq!(kernel.voice(5).warper_pitch_semitones(StemType::Melody), 0);
     }
 
     #[test]
@@ -5148,8 +4255,7 @@ mod tests {
         for slot in 0..2 {
             cmd_tx
                 .push(AudioCommand::LoadSlot {
-                    deck: DeckId::A,
-                    stem: StemType::Drums,
+                    lane: 0,
                     slot,
                     audio: LoadedSlotAudio::single_stem(
                         StemType::Drums,
@@ -5174,8 +4280,7 @@ mod tests {
         // 1st ToggleSlot on slot 0 from complete silence -> starts IMMEDIATELY!
         cmd_tx
             .push(AudioCommand::ToggleSlot {
-                deck: DeckId::A,
-                stem: StemType::Drums,
+                lane: 0,
                 slot: 0,
                 immediate: false,
             })
@@ -5185,14 +4290,13 @@ mod tests {
         while let Ok(f) = tel_rx.pop() {
             last = Some(f);
         }
-        assert_eq!(last.unwrap().active_slots[0][0], Some(0));
+        assert_eq!(last.unwrap().active_slots[0], Some(0));
 
         // While slot 0 is playing, toggling slot 1 queues it to start when slot 0 finishes;
         // pressing slot 1 again cancels the queued launch!
         cmd_tx
             .push(AudioCommand::ToggleSlot {
-                deck: DeckId::A,
-                stem: StemType::Drums,
+                lane: 0,
                 slot: 1,
                 immediate: false,
             })
@@ -5201,12 +4305,11 @@ mod tests {
         while let Ok(f) = tel_rx.pop() {
             last = Some(f);
         }
-        assert_eq!(last.unwrap().queued_slots[0][0], Some(1));
+        assert_eq!(last.unwrap().queued_slots[0], Some(1));
 
         cmd_tx
             .push(AudioCommand::ToggleSlot {
-                deck: DeckId::A,
-                stem: StemType::Drums,
+                lane: 0,
                 slot: 1,
                 immediate: false,
             })
@@ -5215,13 +4318,12 @@ mod tests {
         while let Ok(f) = tel_rx.pop() {
             last = Some(f);
         }
-        assert_eq!(last.unwrap().queued_slots[0][0], None);
+        assert_eq!(last.unwrap().queued_slots[0], None);
 
         // 2nd ToggleSlot on playing slot 0 -> stops immediately (6ms click-free fade)!
         cmd_tx
             .push(AudioCommand::ToggleSlot {
-                deck: DeckId::A,
-                stem: StemType::Drums,
+                lane: 0,
                 slot: 0,
                 immediate: false,
             })
@@ -5232,7 +4334,7 @@ mod tests {
         while let Ok(f) = tel_rx.pop() {
             last = Some(f);
         }
-        assert_eq!(last.unwrap().active_slots[0][0], None);
+        assert_eq!(last.unwrap().active_slots[0], None);
     }
 
     #[test]
@@ -5245,14 +4347,7 @@ mod tests {
         let mut kernel = AudioKernel::new(44100, &routing, cmd_rx, tel_tx, g_tx);
 
         // 120 BPM = 22,050 frames/beat -> 8-beat (2-bar) loop = 176,400 frames!
-        cmd_tx
-            .push(AudioCommand::SetDeckBpm {
-                deck: DeckId::A,
-                bpm: 120.0,
-                unlock_sync: false,
-            })
-            .unwrap();
-        // Keep default QuantizeMode::Bar1 (4 beats) to prove we wait for the full 8-beat loop end, NOT Bar 1!
+        cmd_tx.push(AudioCommand::SetMasterBpm(120.0)).unwrap();
         let mut samples = Vec::with_capacity(44100 * 6 * 2);
         for i in 0..44100 * 6 {
             let s = (2.0 * std::f32::consts::PI * 220.0 * i as f32 / 44100.0).sin() * 0.6;
@@ -5270,15 +4365,14 @@ mod tests {
         for slot in 0..3 {
             cmd_tx
                 .push(AudioCommand::LoadSlot {
-                    deck: DeckId::A,
-                    stem: StemType::Vocals,
+                    lane: 3,
                     slot,
                     audio: LoadedSlotAudio::single_stem(
                         StemType::Vocals,
                         buf.clone(),
                         grid.clone(),
                         0,
-                        8, // 8-beat / 2-bar loop
+                        8,
                         0.0,
                         WarpMode::BeatLock,
                         cam,
@@ -5292,22 +4386,18 @@ mod tests {
         let block_frames = 512usize;
         let mut out = vec![0.0_f32; block_frames * 2];
 
-        // Start slot 0 from silence (immediate)
         cmd_tx
             .push(AudioCommand::ToggleSlot {
-                deck: DeckId::A,
-                stem: StemType::Vocals,
+                lane: 3,
                 slot: 0,
                 immediate: false,
             })
             .unwrap();
         kernel.process_output(&mut out, 2);
 
-        // Select slot 1 while slot 0 is playing -> must queue (pulse) until slot 0 finishes all 8 beats!
         cmd_tx
             .push(AudioCommand::ToggleSlot {
-                deck: DeckId::A,
-                stem: StemType::Vocals,
+                lane: 3,
                 slot: 1,
                 immediate: false,
             })
@@ -5317,25 +4407,23 @@ mod tests {
         let mut last = AudioStateFrame::default();
         let mut switched_at_frames = None;
 
-        // Render across 2.5 bars (10 beats = 220,500 frames) in 512-frame callbacks
         while total_frames < 220_500 {
             kernel.process_output(&mut out, 2);
             total_frames += block_frames;
             while let Ok(f) = tel_rx.pop() {
                 last = f;
             }
-            if switched_at_frames.is_none() && last.active_slots[0][3] == Some(1) {
+            if switched_at_frames.is_none() && last.active_slots[3] == Some(1) {
                 switched_at_frames = Some(total_frames);
             }
-            // Past 1 bar (88,200 frames) and before 2 bars (176,400 frames): slot 0 MUST still be playing and slot 1 queued!
             if total_frames >= 100_000 && total_frames <= 170_000 {
                 assert_eq!(
-                    last.active_slots[0][3],
+                    last.active_slots[3],
                     Some(0),
                     "Slot 0 must keep playing past Bar 1 until its 8-beat loop finishes (at {total_frames} frames)"
                 );
                 assert_eq!(
-                    last.queued_slots[0][3],
+                    last.queued_slots[3],
                     Some(1),
                     "Slot 1 must stay queued/pulsing until slot 0 finishes"
                 );
@@ -5343,22 +4431,19 @@ mod tests {
         }
 
         let sw = switched_at_frames.expect("Slot 1 should have started right when slot 0 finished");
-        // Telemetry emits every ~1470 frames (~30 Hz), so switch is observed right at/after 176,400 frames
         assert!(
             sw >= 176_400 && sw <= 176_400 + 3000,
             "Expected switch right at 8-beat loop end (176,400 frames), observed at {sw}"
         );
-        assert_eq!(last.active_slots[0][3], Some(1));
-        assert_eq!(last.queued_slots[0][3], None);
+        assert_eq!(last.active_slots[3], Some(1));
+        assert_eq!(last.queued_slots[3], None);
 
-        // Even with QuantizeMode::Off, selecting slot 2 while slot 1 is playing STILL queues until slot 1 finishes!
         cmd_tx
             .push(AudioCommand::SetQuantize(QuantizeMode::Off))
             .unwrap();
         cmd_tx
             .push(AudioCommand::ToggleSlot {
-                deck: DeckId::A,
-                stem: StemType::Vocals,
+                lane: 3,
                 slot: 2,
                 immediate: false,
             })
@@ -5369,14 +4454,12 @@ mod tests {
         while let Ok(f) = tel_rx.pop() {
             last = f;
         }
-        assert_eq!(last.active_slots[0][3], Some(1));
-        assert_eq!(last.queued_slots[0][3], Some(2));
+        assert_eq!(last.active_slots[3], Some(1));
+        assert_eq!(last.queued_slots[3], Some(2));
 
-        // Shift + Click (immediate: true) on queued slot 2 starts it IMMEDIATELY!
         cmd_tx
             .push(AudioCommand::ToggleSlot {
-                deck: DeckId::A,
-                stem: StemType::Vocals,
+                lane: 3,
                 slot: 2,
                 immediate: true,
             })
@@ -5387,17 +4470,15 @@ mod tests {
         while let Ok(f) = tel_rx.pop() {
             last = f;
         }
-        assert_eq!(last.active_slots[0][3], Some(2));
-        assert_eq!(last.queued_slots[0][3], None);
+        assert_eq!(last.active_slots[3], Some(2));
+        assert_eq!(last.queued_slots[3], None);
 
-        // Shift + Click (immediate: true) on slot 0 while slot 2 is playing switches IMMEDIATELY!
         cmd_tx
             .push(AudioCommand::SetQuantize(QuantizeMode::Bar1))
             .unwrap();
         cmd_tx
             .push(AudioCommand::ToggleSlot {
-                deck: DeckId::A,
-                stem: StemType::Vocals,
+                lane: 3,
                 slot: 0,
                 immediate: true,
             })
@@ -5408,8 +4489,8 @@ mod tests {
         while let Ok(f) = tel_rx.pop() {
             last = f;
         }
-        assert_eq!(last.active_slots[0][3], Some(0));
-        assert_eq!(last.queued_slots[0][3], None);
+        assert_eq!(last.active_slots[3], Some(0));
+        assert_eq!(last.queued_slots[3], None);
     }
 
     #[test]
@@ -5446,8 +4527,7 @@ mod tests {
         for slot in 0..2 {
             cmd_tx
                 .push(AudioCommand::LoadSlot {
-                    deck: DeckId::A,
-                    stem: StemType::Drums,
+                    lane: 0,
                     slot,
                     audio: LoadedSlotAudio::single_stem(
                         StemType::Drums,
@@ -5465,18 +4545,12 @@ mod tests {
                 .unwrap();
         }
         cmd_tx
-            .push(AudioCommand::TriggerSlot {
-                deck: DeckId::A,
-                stem: StemType::Drums,
-                slot: 0,
-            })
+            .push(AudioCommand::TriggerSlot { lane: 0, slot: 0 })
             .unwrap();
 
         let mut out_4ch = vec![0.0_f32; 2048 * 4];
         kernel.process_output(&mut out_4ch, 4);
 
-        // Simulate switching from a 4ch 44.1 kHz interface to 2ch 48 kHz External Headphones
-        // even with out-of-range saved master_channels [2, 3]!
         let routing_2ch = AudioRoutingConfig {
             device_name: Some("External Headphones".into()),
             master_channels: [2, 3],
@@ -5486,7 +4560,6 @@ mod tests {
         };
         kernel.reconfigure(48000, &routing_2ch);
 
-        // 1. Currently playing slot 0 must continue producing stereo audio on BOTH L and R channels!
         let mut out_2ch = vec![0.0_f32; 2048 * 2];
         kernel.process_output(&mut out_2ch, 2);
         let energy_l: f32 = out_2ch.chunks_exact(2).map(|f| f[0].abs()).sum();
@@ -5494,24 +4567,18 @@ mod tests {
         assert!(energy_l > 15.0, "Left channel should keep playing after device switch: {energy_l}");
         assert!(energy_r > 15.0, "Right channel should keep playing after device switch: {energy_r}");
 
-        // 2. Pre-loaded slot 1 (loaded BEFORE device switch) must still trigger & produce audio!
         cmd_tx
-            .push(AudioCommand::TriggerSlot {
-                deck: DeckId::A,
-                stem: StemType::Drums,
-                slot: 1,
-            })
+            .push(AudioCommand::TriggerSlot { lane: 0, slot: 1 })
             .unwrap();
         kernel.process_output(&mut out_2ch, 2);
         let mut last = None;
         while let Ok(f) = tel_rx.pop() {
             last = Some(f);
         }
-        assert_eq!(last.unwrap().active_slots[0][0], Some(1));
+        assert_eq!(last.unwrap().active_slots[0], Some(1));
         let slot1_energy: f32 = out_2ch.iter().map(|v| v.abs()).sum();
         assert!(slot1_energy > 20.0, "Pre-loaded slot 1 should remain playable after device switch");
 
-        // 3. Whole-track preview must also survive reconfigure across sample rate changes!
         cmd_tx.push(AudioCommand::StopAll).unwrap();
         cmd_tx
             .push(AudioCommand::LoadTrackPreview {
@@ -5537,7 +4604,7 @@ mod tests {
 
         let mut kernel = AudioKernel::new(44100, &routing, cmd_rx, tel_tx, g_tx);
 
-        // Source track is 96 BPM in 11A, while Master Deck is 140 BPM in 8A!
+        // Source track is 96 BPM in 11A, while Master Clock is 140 BPM in 8A!
         let sr = 44100;
         let mut samples = Vec::with_capacity(sr * 6 * 2);
         for i in 0..sr * 6 {
@@ -5553,13 +4620,7 @@ mod tests {
         });
         let (cam, cam_len) = LoadedSlotAudio::encode_camelot(Some("11A"));
 
-        cmd_tx
-            .push(AudioCommand::SetDeckBpm {
-                deck: DeckId::A,
-                bpm: 140.0,
-                unlock_sync: false,
-            })
-            .unwrap();
+        cmd_tx.push(AudioCommand::SetMasterBpm(140.0)).unwrap();
         cmd_tx
             .push(AudioCommand::StartCuePreview {
                 stem_type: StemType::Vocals,
@@ -5596,7 +4657,6 @@ mod tests {
             frame.cue_preview_position_sec
         );
 
-        // After startup ramp (~265 frames), output must match raw source samples (original pitch & gain)!
         for i in 600..2048 {
             let expected = samples[i * 2];
             assert!(
@@ -5673,11 +4733,10 @@ mod tests {
     }
 
     #[test]
-    fn parallel_four_deck_render_matches_serial_with_fx_active() {
+    fn parallel_sixteen_lane_render_matches_serial_with_fx_active() {
         let routing = AudioRoutingConfig::default();
         let sr = 48000u32;
 
-        // Build synthetic stereo stem buffer (2s at 120 BPM)
         let mut samples = Vec::with_capacity(sr as usize * 2 * 2);
         for i in 0..(sr as usize * 2) {
             let s = (2.0 * std::f32::consts::PI * 220.0 * i as f32 / sr as f32).sin() * 0.25;
@@ -5707,48 +4766,47 @@ mod tests {
                 ColorFxKind::Crush,
                 ColorFxKind::Jet,
             ];
-            for (di, deck) in DeckId::ALL.into_iter().enumerate() {
+            for lane in 0..NUM_LANES {
+                let stem = StemType::ALL[lane % 4];
                 cmd_tx
-                    .push(AudioCommand::SetDeckColorFx {
-                        deck,
-                        kind: fx_kinds[di],
+                    .push(AudioCommand::SetLaneColorFx {
+                        lane,
+                        kind: fx_kinds[lane / 4],
                     })
                     .unwrap();
                 cmd_tx
-                    .push(AudioCommand::SetDeckFilter {
-                        deck,
-                        filter: 0.55,
+                    .push(AudioCommand::SetLaneFilter { lane, filter: 0.55 })
+                    .unwrap();
+                cmd_tx
+                    .push(AudioCommand::LoadSlot {
+                        lane,
+                        slot: 0,
+                        audio: LoadedSlotAudio::single_stem(
+                            stem,
+                            Arc::clone(&buf),
+                            Arc::clone(&grid),
+                            0,
+                            4,
+                            0.0,
+                            WarpMode::BeatLock,
+                            cam,
+                            cam_len,
+                            if lane / 4 == 1 && stem.is_pitched() { 2 } else { 0 },
+                        ),
                     })
                     .unwrap();
-                for stem in StemType::ALL {
-                    cmd_tx
-                        .push(AudioCommand::LoadSlot {
-                            deck,
-                            stem,
-                            slot: 0,
-                            audio: LoadedSlotAudio::single_stem(
-                                stem,
-                                Arc::clone(&buf),
-                                Arc::clone(&grid),
-                                0,
-                                4,
-                                0.0,
-                                WarpMode::BeatLock,
-                                cam,
-                                cam_len,
-                                if di == 1 && stem.is_pitched() { 2 } else { 0 },
-                            ),
-                        })
-                        .unwrap();
-                    cmd_tx
-                        .push(AudioCommand::TriggerSlot {
-                            deck,
-                            stem,
-                            slot: 0,
-                        })
-                        .unwrap();
-                }
+                cmd_tx
+                    .push(AudioCommand::TriggerSlot { lane, slot: 0 })
+                    .unwrap();
             }
+            // Test partial lane_mask FX (lanes 0, 2, 5) + Master FX (unit 2)
+            cmd_tx
+                .push(AudioCommand::SetFxUnitRouting {
+                    unit: 0,
+                    lane_mask: (1 << 0) | (1 << 2) | (1 << 5),
+                    master: false,
+                })
+                .unwrap();
             cmd_tx
                 .push(AudioCommand::SetFxUnitEnabled {
                     unit: 0,
@@ -5780,16 +4838,19 @@ mod tests {
             }
             assert!(
                 max_diff < 1e-5,
-                "Parallel 4-deck output diverged from serial reference: max_diff={max_diff}"
+                "Parallel 16-lane output diverged from serial reference: max_diff={max_diff}"
             );
         }
 
         let energy: f32 = out_p.iter().map(|v| v.abs()).sum();
-        assert!(energy > 10.0, "Expected audible 4-deck parallel output, got energy={energy}");
+        assert!(
+            energy > 10.0,
+            "Expected audible 16-lane parallel output, got energy={energy}"
+        );
     }
 
     #[test]
-    fn quantized_launch_is_sub_block_sample_accurate_and_live_sync_aligns_phase() {
+    fn quantized_launch_is_sub_block_sample_accurate_across_lanes() {
         let routing = AudioRoutingConfig::default();
         let sr = 44100u32;
         let (mut cmd_tx, cmd_rx) = RingBuffer::<AudioCommand>::new(128);
@@ -5797,7 +4858,6 @@ mod tests {
         let (g_tx, _g_rx) = RingBuffer::<DeferredDrop>::new(64);
         let mut kernel = AudioKernel::new(sr, &routing, cmd_rx, tel_tx, g_tx);
 
-        // 120 BPM steady buffer (4s = 8 beats)
         let buf = Arc::new(StereoBuffer::new(vec![0.3; sr as usize * 4 * 2], sr));
         let grid = Arc::new(BeatGridData {
             beat_times: (0..9).map(|i| i as f64 * 0.5).collect(),
@@ -5818,72 +4878,48 @@ mod tests {
             0,
         );
 
-        cmd_tx.push(AudioCommand::SetDeckBpm { deck: DeckId::A, bpm: 120.0, unlock_sync: false }).unwrap();
-        cmd_tx.push(AudioCommand::SetDeckBpm { deck: DeckId::B, bpm: 113.0, unlock_sync: true }).unwrap();
-        cmd_tx.push(AudioCommand::SetQuantize(QuantizeMode::Beat1)).unwrap();
-        cmd_tx.push(AudioCommand::LoadSlot {
-            deck: DeckId::A,
-            stem: StemType::Drums,
-            slot: 0,
-            audio: slot_audio.clone(),
-        }).unwrap();
-        cmd_tx.push(AudioCommand::LoadSlot {
-            deck: DeckId::B,
-            stem: StemType::Drums,
-            slot: 0,
-            audio: slot_audio,
-        }).unwrap();
-        // Start Deck A immediately at beat 0
-        cmd_tx.push(AudioCommand::TriggerSlot { deck: DeckId::A, stem: StemType::Drums, slot: 0 }).unwrap();
+        cmd_tx.push(AudioCommand::SetMasterBpm(120.0)).unwrap();
+        cmd_tx
+            .push(AudioCommand::SetQuantize(QuantizeMode::Beat1))
+            .unwrap();
+        cmd_tx
+            .push(AudioCommand::LoadSlot {
+                lane: 0,
+                slot: 0,
+                audio: slot_audio.clone(),
+            })
+            .unwrap();
+        cmd_tx
+            .push(AudioCommand::LoadSlot {
+                lane: 7,
+                slot: 0,
+                audio: slot_audio,
+            })
+            .unwrap();
+        // Start Lane 0 immediately at beat 0
+        cmd_tx
+            .push(AudioCommand::TriggerSlot { lane: 0, slot: 0 })
+            .unwrap();
 
         let mut out = vec![0.0_f32; 512 * 2];
-        // Advance a few blocks so Deck A is mid-beat (~0.23 beats)
         for _ in 0..10 {
             kernel.process_output(&mut out, 2);
         }
 
-        // Enable Sync on Deck B and schedule quantized launch on Beat 1
-        cmd_tx.push(AudioCommand::SetDeckSync { deck: DeckId::B, sync: true }).unwrap();
-        cmd_tx.push(AudioCommand::TriggerSlot { deck: DeckId::B, stem: StemType::Drums, slot: 0 }).unwrap();
-
-        // Advance past Beat 1 (512 frames @ 44100 Hz @ 120 BPM = 0.02322 beats/block; 45 blocks > 1.04 beats)
+        // Schedule Lane 7 quantized on Beat 1
+        cmd_tx
+            .push(AudioCommand::TriggerSlot { lane: 7, slot: 0 })
+            .unwrap();
         for _ in 0..45 {
             kernel.process_output(&mut out, 2);
         }
 
-        // Deck A and Deck B beat phases must match within < 0.002 beats (< 1ms!) thanks to sub-block launch!
-        let phase_a = kernel.decks[0].voices[0].progress() * 8.0;
-        let phase_b = kernel.decks[1].voices[0].progress() * 8.0;
-        let phase_diff = ((phase_a as f64 - phase_b as f64) + 0.5).rem_euclid(1.0) - 0.5;
+        let phase_0 = kernel.voice(0).progress() * 8.0;
+        let phase_7 = kernel.voice(7).progress() * 8.0;
+        let phase_diff = ((phase_0 as f64 - phase_7 as f64) + 0.5).rem_euclid(1.0) - 0.5;
         assert!(
             phase_diff.abs() < 0.003,
-            "Sub-block quantized launch out of phase! phase_a={phase_a:.4}, phase_b={phase_b:.4}, diff={phase_diff:.5}"
-        );
-
-        // Now turn SYNC off on Deck B (runs at 113 BPM) so it drifts ~0.3 beats out of phase
-        cmd_tx.push(AudioCommand::SetDeckSync { deck: DeckId::B, sync: false }).unwrap();
-        for _ in 0..180 {
-            kernel.process_output(&mut out, 2);
-        }
-        let drifted_a = (kernel.decks[0].voices[0].progress() * 8.0) as f64;
-        let drifted_b = (kernel.decks[1].voices[0].progress() * 8.0) as f64;
-        let drifted_diff = ((drifted_a - drifted_b) + 0.5).rem_euclid(1.0) - 0.5;
-        assert!(
-            drifted_diff.abs() > 0.1,
-            "Expected unsynced Deck B to drift out of phase, got diff={drifted_diff:.4}"
-        );
-
-        // Re-engage SYNC on Deck B -> active voice must immediately phase-lock back to Master Clock!
-        cmd_tx.push(AudioCommand::SetDeckSync { deck: DeckId::B, sync: true }).unwrap();
-        for _ in 0..35 {
-            kernel.process_output(&mut out, 2);
-        }
-        let relocked_a = (kernel.decks[0].voices[0].progress() * 8.0) as f64;
-        let relocked_b = (kernel.decks[1].voices[0].progress() * 8.0) as f64;
-        let relocked_diff = ((relocked_a - relocked_b) + 0.5).rem_euclid(1.0) - 0.5;
-        assert!(
-            relocked_diff.abs() < 0.005,
-            "Live SYNC failed to re-align beat phase! a={relocked_a:.4}, b={relocked_b:.4}, diff={relocked_diff:.5}"
+            "Sub-block quantized launch out of phase! phase_0={phase_0:.4}, phase_7={phase_7:.4}, diff={phase_diff:.5}"
         );
     }
 
@@ -5896,7 +4932,6 @@ mod tests {
         let (g_tx, _g_rx) = RingBuffer::<DeferredDrop>::new(64);
         let mut kernel = AudioKernel::new(sr, &routing, cmd_rx, tel_tx, g_tx);
 
-        // 0.25s short vocal one-shot loaded into numbered Column 0 (StemType::Drums slot)
         let buf = Arc::new(StereoBuffer::new(vec![0.4; sr as usize * 2], sr));
         let grid = Arc::new(BeatGridData {
             beat_times: (0..5).map(|i| i as f64 * 0.5).collect(),
@@ -5922,20 +4957,19 @@ mod tests {
         slot_audio.start_sec = Some(0.0);
         slot_audio.end_sec = Some(0.20);
 
-        // Even with Bar1 quantize enabled globally, an unquantized one-shot fires immediately!
-        cmd_tx.push(AudioCommand::SetQuantize(QuantizeMode::Bar1)).unwrap();
+        cmd_tx
+            .push(AudioCommand::SetQuantize(QuantizeMode::Bar1))
+            .unwrap();
         cmd_tx
             .push(AudioCommand::LoadSlot {
-                deck: DeckId::A,
-                stem: StemType::Drums, // numbered column 0 holding a Vocal one-shot!
+                lane: 0,
                 slot: 0,
                 audio: slot_audio,
             })
             .unwrap();
         cmd_tx
             .push(AudioCommand::ToggleSlot {
-                deck: DeckId::A,
-                stem: StemType::Drums,
+                lane: 0,
                 slot: 0,
                 immediate: false,
             })
@@ -5944,26 +4978,28 @@ mod tests {
         let mut out = vec![0.0_f32; 512 * 2];
         kernel.process_output(&mut out, 2);
         assert_eq!(
-            kernel.decks[0].voices[0].active_slot,
+            kernel.voice(0).active_slot,
             Some(0),
             "Unquantized one-shot should fire immediately on first block"
         );
         let initial_energy: f32 = out.iter().map(|v| v.abs()).sum();
-        assert!(initial_energy > 1.0, "One-shot should output audible signal immediately");
+        assert!(
+            initial_energy > 1.0,
+            "One-shot should output audible signal immediately"
+        );
 
-        // Process 25 blocks (~0.29s > 0.20s one-shot duration) -> must auto-stop!
         for _ in 0..25 {
             kernel.process_output(&mut out, 2);
         }
         assert_eq!(
-            kernel.decks[0].voices[0].active_slot,
+            kernel.voice(0).active_slot,
             None,
             "One-shot sample should auto-stop after finishing instead of looping"
         );
     }
 
     #[test]
-    fn numbered_columns_support_per_sample_key_sync_toggle() {
+    fn lanes_support_per_sample_key_sync_toggle() {
         let routing = AudioRoutingConfig::default();
         let sr = 44100u32;
         let (mut cmd_tx, cmd_rx) = RingBuffer::<AudioCommand>::new(128);
@@ -5992,54 +5028,45 @@ mod tests {
         );
         slot_audio.key_sync = false;
 
-        // Load Melody sample into numbered Column 0, set Deck A key to 10A (+2 semitones away)
+        // Load Melody sample into Lane 0, set Master Key to 10A (+2 semitones away)
         cmd_tx
             .push(AudioCommand::LoadSlot {
-                deck: DeckId::A,
-                stem: StemType::Drums, // Column 0
+                lane: 0,
                 slot: 2,
                 audio: slot_audio,
             })
             .unwrap();
         let (k_bytes, k_len) = encode_camelot_bytes("10A");
         cmd_tx
-            .push(AudioCommand::SetDeckKey {
-                deck: DeckId::A,
+            .push(AudioCommand::SetMasterKey {
                 camelot_bytes: k_bytes,
                 camelot_len: k_len,
-                unlock_key_sync: false,
-                is_native: false,
+                allow_adjacent: true,
             })
             .unwrap();
         cmd_tx
-            .push(AudioCommand::TriggerSlot {
-                deck: DeckId::A,
-                stem: StemType::Drums,
-                slot: 2,
-            })
+            .push(AudioCommand::TriggerSlot { lane: 0, slot: 2 })
             .unwrap();
 
         let mut out = vec![0.0_f32; 512 * 2];
         kernel.process_output(&mut out, 2);
-        assert_eq!(kernel.decks[0].voices[0].active_slot, Some(2));
+        assert_eq!(kernel.voice(0).active_slot, Some(2));
         assert_eq!(
-            kernel.decks[0].voices[0].warper_pitch_semitones(StemType::Melody),
+            kernel.voice(0).warper_pitch_semitones(StemType::Melody),
             0,
-            "Sample with key_sync=false should not be pitched to deck master key"
+            "Sample with key_sync=false should not be pitched to Master Key"
         );
 
-        // Re-enable per-sample key_sync -> should now pitch-shift to match 10A (+2st from 8A)
         cmd_tx
             .push(AudioCommand::SetSlotKeySync {
-                deck: DeckId::A,
-                stem: StemType::Drums,
+                lane: 0,
                 slot: 2,
                 key_sync: true,
             })
             .unwrap();
         kernel.process_output(&mut out, 2);
         assert_eq!(
-            kernel.decks[0].voices[0].warper_pitch_semitones(StemType::Melody),
+            kernel.voice(0).warper_pitch_semitones(StemType::Melody),
             2,
             "Sample with key_sync=true should pitch-shift +2st from 8A to 10A"
         );
@@ -6076,37 +5103,31 @@ mod tests {
             )
         };
 
-        // Load Bass into Lane 0 Slot 0 and Drums into Lane 0 Slot 1 (exact screenshot scenario!)
         cmd_tx
             .push(AudioCommand::LoadSlot {
-                deck: DeckId::A,
-                stem: StemType::Drums, // Col 0
+                lane: 0,
                 slot: 0,
                 audio: make_slot(StemType::Bass, 0.25),
             })
             .unwrap();
         cmd_tx
             .push(AudioCommand::LoadSlot {
-                deck: DeckId::A,
-                stem: StemType::Drums, // Col 0
+                lane: 0,
                 slot: 1,
                 audio: make_slot(StemType::Drums, 0.45),
             })
             .unwrap();
 
-        // Start Slot 0 playing, then click Slot 1 -> queues Slot 1 as NEXT in Lane 0
         cmd_tx
             .push(AudioCommand::ToggleSlot {
-                deck: DeckId::A,
-                stem: StemType::Drums,
+                lane: 0,
                 slot: 0,
                 immediate: true,
             })
             .unwrap();
         cmd_tx
             .push(AudioCommand::ToggleSlot {
-                deck: DeckId::A,
-                stem: StemType::Drums,
+                lane: 0,
                 slot: 1,
                 immediate: false,
             })
@@ -6114,104 +5135,79 @@ mod tests {
 
         let mut out = vec![0.0_f32; 512 * 2];
         kernel.process_output(&mut out, 2);
-        assert_eq!(kernel.decks[0].voices[0].active_slot, Some(0));
-        assert_eq!(
-            kernel.decks[0].quantizer.queued_slot(DeckId::A, StemType::Drums),
-            Some(1)
-        );
+        assert_eq!(kernel.voice(0).active_slot, Some(0));
+        assert_eq!(kernel.quantizer.queued_slot(0), Some(1));
 
-        // 1. Move queued Slot 1 from Lane 0 to empty Lane 1 Slot 0:
-        //    Lane 0 Slot 0 must keep playing uninterrupted, queue clears, Lane 1 Slot 0 gets the sample!
+        // 1. Move queued Slot 1 from Lane 0 to empty Lane 1 Slot 0
         cmd_tx
             .push(AudioCommand::MoveOrSwapSlot {
-                src_deck: DeckId::A,
-                src_col: 0,
+                src_lane: 0,
                 src_slot: 1,
-                dst_deck: DeckId::A,
-                dst_col: 1,
+                dst_lane: 1,
                 dst_slot: 0,
             })
             .unwrap();
         kernel.process_output(&mut out, 2);
 
+        assert_eq!(kernel.voice(0).active_slot, Some(0));
+        assert!(!kernel.voice(0).is_stopping());
+        assert_eq!(kernel.quantizer.queued_slot(0), None);
+        assert!(kernel.voice(0).slots[1].is_none());
+        assert!(kernel.voice(1).slots[0].is_some());
         assert_eq!(
-            kernel.decks[0].voices[0].active_slot,
-            Some(0),
-            "Playing sample in Lane 0 Slot 0 must continue uninterrupted"
-        );
-        assert!(!kernel.decks[0].voices[0].is_stopping());
-        assert_eq!(
-            kernel.decks[0].quantizer.queued_slot(DeckId::A, StemType::Drums),
-            None,
-            "Queued NEXT trigger on Lane 0 should clear when queued slot moves out"
-        );
-        assert!(kernel.decks[0].voices[0].slots[1].is_none());
-        assert!(kernel.decks[0].voices[1].slots[0].is_some());
-        assert_eq!(
-            kernel.decks[0].voices[1].slots[0].as_ref().unwrap().active_stem_mask,
+            kernel.voice(1).slots[0].as_ref().unwrap().active_stem_mask,
             StemType::Drums.bit()
         );
 
-        // Trigger the moved sample in Lane 1 Slot 0 -> both Lane 0 and Lane 1 play together!
         cmd_tx
             .push(AudioCommand::ToggleSlot {
-                deck: DeckId::A,
-                stem: StemType::Bass, // Col 1
+                lane: 1,
                 slot: 0,
                 immediate: true,
             })
             .unwrap();
         kernel.process_output(&mut out, 2);
-        assert_eq!(kernel.decks[0].voices[0].active_slot, Some(0));
-        assert_eq!(kernel.decks[0].voices[1].active_slot, Some(0));
+        assert_eq!(kernel.voice(0).active_slot, Some(0));
+        assert_eq!(kernel.voice(1).active_slot, Some(0));
 
-        // 2. Reorder within Lane 0: move playing Slot 0 to Slot 3 -> active_slot remaps seamlessly!
+        // 2. Reorder within Lane 0: move playing Slot 0 to Slot 3
         cmd_tx
             .push(AudioCommand::MoveOrSwapSlot {
-                src_deck: DeckId::A,
-                src_col: 0,
+                src_lane: 0,
                 src_slot: 0,
-                dst_deck: DeckId::A,
-                dst_col: 0,
+                dst_lane: 0,
                 dst_slot: 3,
             })
             .unwrap();
         kernel.process_output(&mut out, 2);
-        assert_eq!(
-            kernel.decks[0].voices[0].active_slot,
-            Some(3),
-            "Active slot should follow the sample when reordered within the same lane"
-        );
-        assert!(!kernel.decks[0].voices[0].is_stopping());
-        assert!(kernel.decks[0].voices[0].slots[0].is_none());
-        assert!(kernel.decks[0].voices[0].slots[3].is_some());
+        assert_eq!(kernel.voice(0).active_slot, Some(3));
+        assert!(!kernel.voice(0).is_stopping());
+        assert!(kernel.voice(0).slots[0].is_none());
+        assert!(kernel.voice(0).slots[3].is_some());
 
-        // 3. Cross-deck swap: swap Deck A Lane 1 Slot 0 (Drums) with Deck B Lane 2 Slot 2 (Melody)
+        // 3. Cross-bank swap: swap Lane 1 Slot 0 (Drums) with Lane 10 Slot 2 (Melody)
         cmd_tx
             .push(AudioCommand::LoadSlot {
-                deck: DeckId::B,
-                stem: StemType::Melody, // Col 2
+                lane: 10,
                 slot: 2,
                 audio: make_slot(StemType::Melody, 0.35),
             })
             .unwrap();
         cmd_tx
             .push(AudioCommand::MoveOrSwapSlot {
-                src_deck: DeckId::A,
-                src_col: 1,
+                src_lane: 1,
                 src_slot: 0,
-                dst_deck: DeckId::B,
-                dst_col: 2,
+                dst_lane: 10,
                 dst_slot: 2,
             })
             .unwrap();
         kernel.process_output(&mut out, 2);
         assert_eq!(
-            kernel.decks[0].voices[1].slots[0].as_ref().unwrap().active_stem_mask,
+            kernel.voice(1).slots[0].as_ref().unwrap().active_stem_mask,
             StemType::Melody.bit()
         );
         assert_eq!(
-            kernel.decks[1].voices[2].slots[2].as_ref().unwrap().active_stem_mask,
+            kernel.voice(10).slots[2].as_ref().unwrap().active_stem_mask,
             StemType::Drums.bit()
         );
     }

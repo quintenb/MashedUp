@@ -65,7 +65,6 @@ import type { LibraryDragPayload } from "@/lib/libraryDrag";
 import { SamplePacksView } from "./SamplePacksView";
 import {
   CAMELOT_COLORS,
-  DECK_IDS,
   STEM_META,
   TRACK_COLOR_PALETTE,
   camelotSemitoneDistance,
@@ -74,8 +73,6 @@ import {
   isCamelotAdjacent,
   isCamelotCompatible,
   isMultiStemSelection,
-  type DeckCount,
-  type DeckId,
   type FolderNodeDto,
   type IngestJobDto,
   type LibraryRowDto,
@@ -83,6 +80,7 @@ import {
   type SamplePackDto,
   type StemType,
   type TrackDto,
+  type VisibleLaneCount,
 } from "@/types";
 
 export type LibraryDockMode = "collapsed" | "small" | "large";
@@ -91,7 +89,7 @@ interface LibraryViewProps {
   tracks: TrackDto[];
   samplePacks?: SamplePackDto[];
   ingestJobs: IngestJobDto[];
-  deckCount: DeckCount;
+  visibleLaneCount: VisibleLaneCount;
   masterCamelot: string;
   cuePreviewLoopId: string | null;
   trackPreviewTrackId: string | null;
@@ -105,9 +103,9 @@ interface LibraryViewProps {
   onChangeDockMode?: (mode: LibraryDockMode) => void;
   /** Allows dragging upward on the closed single bar to pull the library open. */
   onCollapsedBarPointerDown?: (e: React.PointerEvent<HTMLDivElement>) => void;
-  /** Called right after a track or loop is loaded onto a deck (e.g. to shrink from large back to small). */
+  /** Called right after a track or loop is loaded into the sample bank. */
   onTrackLoaded?: () => void;
-  /** Starts a pointer-driven drag from a track or loop row onto a RemixDeck. */
+  /** Starts a pointer-driven drag from a track or loop row onto the Sample Bank. */
   onStartDrag?: (payload: LibraryDragPayload, e: React.PointerEvent) => void;
 }
 
@@ -853,7 +851,7 @@ export const LibraryView: React.FC<LibraryViewProps> = React.memo(
     tracks,
     samplePacks = [],
     ingestJobs,
-    deckCount,
+    visibleLaneCount,
     masterCamelot,
     cuePreviewLoopId,
     trackPreviewTrackId,
@@ -909,7 +907,7 @@ export const LibraryView: React.FC<LibraryViewProps> = React.memo(
     const [loops, setLoops] = useState<LoopDto[]>([]);
 
     // Shared quick-load & actions state
-    const [targetDeck, setTargetDeck] = useState<DeckId>("A");
+    const [targetLane, setTargetLane] = useState<number>(0);
     const [seeding, setSeeding] = useState(false);
     const [importingDjay, setImportingDjay] = useState(false);
     const [reselectingTrackId, setReselectingTrackId] = useState<string | null>(null);
@@ -921,8 +919,11 @@ export const LibraryView: React.FC<LibraryViewProps> = React.memo(
     const tableScrollRef = useRef<HTMLDivElement | null>(null);
     const loopsScrollRef = useRef<HTMLDivElement | null>(null);
     const pendingFocusSearchRef = useRef(false);
-    const visibleDeckIds: DeckId[] = deckCount === 2 ? ["A", "B"] : DECK_IDS;
-    const effectiveTargetDeck: DeckId = visibleDeckIds.includes(targetDeck) ? targetDeck : "A";
+    const visibleLaneIndices = useMemo(
+      () => Array.from({ length: visibleLaneCount }, (_, i) => i),
+      [visibleLaneCount]
+    );
+    const effectiveTargetLane = targetLane < visibleLaneCount ? targetLane : 0;
 
     useEffect(() => {
       if (isCollapsedDock || !pendingFocusSearchRef.current) return;
@@ -1234,16 +1235,6 @@ export const LibraryView: React.FC<LibraryViewProps> = React.memo(
       }
     };
 
-    const handleLoadTrackToDeck = async (deck: DeckId, trackId: string, title: string) => {
-      try {
-        const count = await api.loadTrackToDeck(deck, trackId);
-        onNotify(`Loaded ${count} stem loops from "${title}" into Deck ${deck}`);
-        onTrackLoaded?.();
-      } catch (e) {
-        onNotify(`Load error: ${String(e)}`);
-      }
-    };
-
     const handleToggleRowPreview = useCallback(
       async (row: LibraryRowDto) => {
         const previewKey =
@@ -1384,11 +1375,11 @@ export const LibraryView: React.FC<LibraryViewProps> = React.memo(
       }
     };
 
-    const handleLoadLoop = async (loop: LoopDto, deck: DeckId) => {
+    const handleLoadLoop = async (loop: LoopDto, lane: number) => {
       try {
-        await api.loadLoopToSlot(deck, loop.slot_order, loop.id);
+        await api.loadSampleToSlot(lane, loop.slot_order, loop.id);
         onNotify(
-          `Loaded "${loop.label}" → Deck ${deck} ${loop.stem_type.toUpperCase()} #${loop.slot_order + 1}`
+          `Loaded "${loop.label}" → Lane ${lane + 1} · Slot ${loop.slot_order + 1}`
         );
         onTrackLoaded?.();
       } catch (e) {
@@ -1981,7 +1972,7 @@ export const LibraryView: React.FC<LibraryViewProps> = React.memo(
               <SamplePacksView
                 tracks={tracks}
                 samplePacks={samplePacks}
-                deckCount={deckCount}
+                visibleLaneCount={visibleLaneCount}
                 trackPreviewTrackId={trackPreviewTrackId}
                 trackPreviewPlaying={trackPreviewPlaying}
                 onRefreshLibrary={onRefreshLibrary}
@@ -2477,24 +2468,28 @@ export const LibraryView: React.FC<LibraryViewProps> = React.memo(
                   </span>
                 </div>
                 <div className="flex items-center gap-2">
-                  <span className="text-[11px] text-zinc-400">Quick-Load Target:</span>
+                  <span className="text-[11px] text-zinc-400">Quick-Load Lane:</span>
                   <ToggleGroup
                     spacing={0}
                     variant="outline"
                     size="sm"
-                    value={[effectiveTargetDeck]}
+                    value={[String(effectiveTargetLane)]}
                     onValueChange={(vals) => {
-                      const next = vals[0] as DeckId | undefined;
-                      if (next) setTargetDeck(next);
+                      const next = vals[0];
+                      if (next !== undefined) {
+                        const parsed = Number(next);
+                        if (Number.isInteger(parsed)) setTargetLane(parsed);
+                      }
                     }}
                   >
-                    {visibleDeckIds.map((d) => (
+                    {visibleLaneIndices.map((laneIdx) => (
                       <ToggleGroupItem
-                        key={d}
-                        value={d}
-                        className="h-6 px-2 font-mono text-[11px] data-pressed:bg-primary data-pressed:text-primary-foreground"
+                        key={laneIdx}
+                        value={String(laneIdx)}
+                        className="h-6 px-1.5 font-mono text-[11px] data-pressed:bg-primary data-pressed:text-primary-foreground"
+                        title={`Quick-load target: Lane ${laneIdx + 1}`}
                       >
-                        Deck {d}
+                        {laneIdx + 1}
                       </ToggleGroupItem>
                     ))}
                   </ToggleGroup>
@@ -2740,10 +2735,10 @@ export const LibraryView: React.FC<LibraryViewProps> = React.memo(
                           <TableCell className="text-right">
                             <Button
                               size="xs"
-                              onClick={() => handleLoadLoop(lp, effectiveTargetDeck)}
+                              onClick={() => handleLoadLoop(lp, effectiveTargetLane)}
                               className="h-6 px-2 font-mono text-[11px]"
                             >
-                              → {effectiveTargetDeck}
+                              → L{effectiveTargetLane + 1}
                             </Button>
                           </TableCell>
                         </TableRow>
