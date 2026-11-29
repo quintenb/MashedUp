@@ -70,6 +70,7 @@ import {
   camelotSemitoneDistance,
   canonicalizeActiveStems,
   formatActiveStemsShort,
+  getBlockSlotNumber,
   isCamelotAdjacent,
   isCamelotCompatible,
   isMultiStemSelection,
@@ -1379,7 +1380,7 @@ export const LibraryView: React.FC<LibraryViewProps> = React.memo(
       try {
         await api.loadSampleToSlot(lane, loop.slot_order, loop.id);
         onNotify(
-          `Loaded "${loop.label}" → Lane ${lane + 1} · Slot ${loop.slot_order + 1}`
+          `Loaded "${loop.label}" → Lane ${lane + 1} · Slot #${getBlockSlotNumber(lane, loop.slot_order)}`
         );
         onTrackLoaded?.();
       } catch (e) {

@@ -168,8 +168,7 @@ export const SamplePacksView: React.FC<SamplePacksViewProps> = React.memo(
     // Delete confirm dialog
     const [deleteTarget, setDeleteTarget] = useState<SamplePackDto | null>(null);
 
-    const visibleLaneBlocks =
-      visibleLaneCount === 8 ? LANE_BLOCK_TARGETS.slice(0, 2) : LANE_BLOCK_TARGETS;
+    const visibleLaneBlocks = LANE_BLOCK_TARGETS.slice(0, visibleLaneCount / 4);
 
     const readyTracks = useMemo(
       () => tracks.filter((t) => t.analysis_status === "ready"),
@@ -1214,20 +1213,39 @@ export const SamplePacksView: React.FC<SamplePacksViewProps> = React.memo(
                   </span>
                 </div>
               ) : (
-                <div className="grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-3">
+                <div className="grid grid-cols-[repeat(auto-fill,minmax(min(100%,320px),1fr))] gap-4">
                   {hubPacks.map((pack) => {
                     const installedLocal = installedByPublishedId.get(pack.id);
                     const bpm = formatBpmRange(pack.bpm_min, pack.bpm_max);
                     const shareUrl = `${hubUrl}/pack/${pack.id}`;
+                    const previewTracks = pack.tracks_preview.slice(0, 3);
+                    const remainingTrackCount =
+                      Math.max(pack.track_count, pack.tracks_preview.length) -
+                      previewTracks.length;
 
                     return (
                       <div
                         key={pack.id}
-                        className="flex flex-col overflow-hidden rounded-xl border border-white/[0.08] bg-[#121218] transition-colors hover:border-sky-500/40"
+                        className="group flex flex-col overflow-hidden rounded-xl border border-white/[0.08] bg-[#121218] transition-colors hover:border-sky-500/40"
                       >
                         <div
+                          role="button"
+                          tabIndex={0}
+                          onClick={() => {
+                            if (busyOp === null) void handleInspectHubLink(pack.id);
+                          }}
+                          onKeyDown={(e) => {
+                            if (
+                              busyOp === null &&
+                              (e.key === "Enter" || e.key === " ")
+                            ) {
+                              e.preventDefault();
+                              void handleInspectHubLink(pack.id);
+                            }
+                          }}
+                          title="Inspect pack tracks"
                           className={cn(
-                            "relative h-32 w-full overflow-hidden bg-gradient-to-br",
+                            "relative aspect-video w-full cursor-pointer overflow-hidden bg-gradient-to-br focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-500/60",
                             accentGradient(pack.accent_color)
                           )}
                         >
@@ -1235,37 +1253,56 @@ export const SamplePacksView: React.FC<SamplePacksViewProps> = React.memo(
                             <img
                               src={pack.cover_url}
                               alt={pack.name}
-                              className="size-full object-cover"
+                              className="size-full object-cover object-[50%_20%] transition-transform duration-300 group-hover:scale-[1.03]"
                             />
+                          ) : pack.tracks_preview.some((t) => t.artwork_url) ? (
+                            <div className="grid size-full grid-cols-2 grid-rows-2 gap-0.5 bg-black/30">
+                              {pack.tracks_preview.slice(0, 4).map((t) =>
+                                t.artwork_url ? (
+                                  <img
+                                    key={t.track_key}
+                                    src={t.artwork_url}
+                                    alt=""
+                                    className="size-full object-cover transition-transform duration-300 group-hover:scale-[1.03]"
+                                  />
+                                ) : (
+                                  <div
+                                    key={t.track_key}
+                                    className="flex size-full items-center justify-center bg-black/40 text-zinc-500"
+                                  >
+                                    <Music2 className="size-6" />
+                                  </div>
+                                )
+                              )}
+                            </div>
                           ) : (
                             <div className="flex size-full items-center justify-center">
-                              <Package className="size-10 text-zinc-500/80" />
+                              <Package className="size-11 text-zinc-500/80" />
                             </div>
                           )}
-                          <div className="absolute inset-x-0 bottom-0 h-14 bg-gradient-to-t from-[#121218] to-transparent" />
-                          <div className="absolute top-2 right-2 flex items-center gap-1">
-                            {installedLocal && (
-                              <span className="inline-flex items-center gap-1 rounded bg-emerald-600/90 px-2 py-0.5 text-[10px] font-semibold text-white">
-                                <Check className="size-3" />
-                                Installed
-                              </span>
-                            )}
-                            <span className="rounded bg-black/70 px-2 py-0.5 font-mono text-[10px] font-semibold text-zinc-200">
-                              {pack.track_count} tracks
+                          <div className="pointer-events-none absolute inset-x-0 bottom-0 h-10 bg-gradient-to-t from-[#121218]/90 via-[#121218]/25 to-transparent" />
+                          {installedLocal && (
+                            <span className="pointer-events-none absolute top-2.5 left-2.5 inline-flex items-center gap-1 rounded-full bg-emerald-600/90 px-2 py-0.5 text-[10px] font-semibold text-white shadow-sm ring-1 ring-black/20 backdrop-blur-md">
+                              <Check className="size-3" />
+                              Installed
                             </span>
-                          </div>
+                          )}
+                          <span className="pointer-events-none absolute top-2.5 right-2.5 rounded-full bg-black/65 px-2 py-0.5 font-mono text-[10px] font-semibold text-zinc-100 ring-1 ring-white/15 backdrop-blur-md">
+                            {pack.track_count}{" "}
+                            {pack.track_count === 1 ? "track" : "tracks"}
+                          </span>
                         </div>
 
-                        <div className="flex flex-1 flex-col gap-2.5 p-3">
+                        <div className="flex flex-1 flex-col gap-2 p-3.5">
                           <div>
-                            <div className="truncate text-sm font-bold text-white">
+                            <div className="truncate text-[15px] font-bold tracking-tight text-white">
                               {pack.name}
                             </div>
                             <div className="text-[11px] text-zinc-400">
                               by {pack.author}
                             </div>
                             {pack.description && (
-                              <p className="mt-1 line-clamp-2 text-[11px] text-zinc-400">
+                              <p className="mt-1 line-clamp-2 text-[11.5px] leading-snug text-zinc-400">
                                 {pack.description}
                               </p>
                             )}
@@ -1273,32 +1310,32 @@ export const SamplePacksView: React.FC<SamplePacksViewProps> = React.memo(
 
                           <div className="flex flex-wrap items-center gap-1.5 font-mono text-[10.5px]">
                             {bpm && (
-                              <span className="rounded bg-white/[0.06] px-1.5 py-0.5 text-zinc-200">
+                              <span className="rounded-md bg-white/[0.06] px-1.5 py-0.5 text-zinc-200">
                                 {bpm}
                               </span>
                             )}
-                            <span className="inline-flex items-center gap-1 rounded bg-white/[0.06] px-1.5 py-0.5 text-zinc-300">
+                            <span className="inline-flex items-center gap-1 rounded-md bg-white/[0.06] px-1.5 py-0.5 text-zinc-300">
                               <Layers className="size-3 text-emerald-400" />
                               {pack.loop_count} loops
                             </span>
-                            <span className="rounded bg-white/[0.06] px-1.5 py-0.5 text-zinc-400">
+                            <span className="rounded-md bg-white/[0.06] px-1.5 py-0.5 text-zinc-400">
                               {formatBytes(pack.total_size_bytes)}
                             </span>
                           </div>
 
-                          {pack.tracks_preview.length > 0 && (
-                            <div className="flex flex-wrap gap-1">
-                              {pack.tracks_preview.slice(0, 4).map((t) => (
+                          {previewTracks.length > 0 && (
+                            <div className="flex flex-wrap items-center gap-1">
+                              {previewTracks.map((t) => (
                                 <span
                                   key={t.track_key}
-                                  className="max-w-[140px] truncate rounded border border-white/[0.07] bg-black/35 px-1.5 py-0.5 text-[10px] text-zinc-300"
+                                  className="max-w-[130px] truncate rounded border border-white/[0.07] bg-black/35 px-1.5 py-0.5 text-[10px] text-zinc-300"
                                 >
                                   {t.title}
                                 </span>
                               ))}
-                              {pack.tracks_preview.length > 4 && (
+                              {remainingTrackCount > 0 && (
                                 <span className="rounded bg-white/[0.04] px-1.5 py-0.5 font-mono text-[10px] text-zinc-400">
-                                  +{pack.tracks_preview.length - 4} more
+                                  +{remainingTrackCount} more
                                 </span>
                               )}
                             </div>

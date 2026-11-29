@@ -12,10 +12,25 @@ import {
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { ScrollArea } from "@/components/ui/scroll-area";
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { cn } from "@/lib/utils";
-import type { MashupSceneDto, MashupSetDto, VisibleLaneCount } from "@/types";
+import {
+  NUM_LANES,
+  VISIBLE_LANE_COUNTS,
+  isVisibleLaneCount,
+  type MashupSceneDto,
+  type MashupSetDto,
+  type SlotPage,
+  type VisibleLaneCount,
+} from "@/types";
 
 interface ScenesBarProps {
   scenes: MashupSceneDto[];
@@ -23,6 +38,9 @@ interface ScenesBarProps {
   visibleLaneCount: VisibleLaneCount;
   onChangeVisibleLaneCount: (count: VisibleLaneCount) => void;
   hiddenActiveCount: number;
+  activePage: SlotPage | null;
+  pageActiveCounts: [number, number];
+  onChangeAllPages: (page: SlotPage) => void;
   compactMode: boolean;
   onToggleCompact: () => void;
   fxRackOpen: boolean;
@@ -39,6 +57,9 @@ export const ScenesBar: React.FC<ScenesBarProps> = React.memo(({
   visibleLaneCount,
   onChangeVisibleLaneCount,
   hiddenActiveCount,
+  activePage,
+  pageActiveCounts,
+  onChangeAllPages,
   compactMode,
   onToggleCompact,
   fxRackOpen,
@@ -151,6 +172,59 @@ export const ScenesBar: React.FC<ScenesBarProps> = React.memo(({
         </div>
 
         <div className="flex shrink-0 items-center gap-1.5">
+          <ToggleGroup
+            spacing={0}
+            variant="outline"
+            size="sm"
+            value={activePage !== null ? [String(activePage)] : []}
+            onValueChange={(vals) => {
+              const next = vals[0];
+              if (next === "0" || next === "1") {
+                onChangeAllPages(Number(next) as SlotPage);
+              }
+            }}
+            aria-label="Sample Bank slot page"
+          >
+            <ToggleGroupItem
+              value="0"
+              data-page-switch-target="all"
+              data-page-value="0"
+              className="h-6 gap-1 px-2 font-mono text-[11px] font-semibold data-pressed:bg-primary data-pressed:text-primary-foreground"
+              title={
+                pageActiveCounts[0] > 0
+                  ? `Page 1 · Slots #1–#16 (${pageActiveCounts[0]} active) — PageUp`
+                  : "Page 1 · Slots #1–#16 (PageUp)"
+              }
+            >
+              P1
+              {pageActiveCounts[0] > 0 && activePage !== 0 && (
+                <span
+                  className="inline-flex size-1.5 rounded-full bg-emerald-400"
+                  aria-label={`${pageActiveCounts[0]} active on Page 1`}
+                />
+              )}
+            </ToggleGroupItem>
+            <ToggleGroupItem
+              value="1"
+              data-page-switch-target="all"
+              data-page-value="1"
+              className="h-6 gap-1 px-2 font-mono text-[11px] font-semibold data-pressed:bg-sky-500 data-pressed:text-slate-950"
+              title={
+                pageActiveCounts[1] > 0
+                  ? `Page 2 · Slots #17–#32 (${pageActiveCounts[1]} active) — PageDown`
+                  : "Page 2 · Slots #17–#32 (PageDown)"
+              }
+            >
+              P2
+              {pageActiveCounts[1] > 0 && activePage !== 1 && (
+                <span
+                  className="inline-flex size-1.5 rounded-full bg-emerald-400"
+                  aria-label={`${pageActiveCounts[1]} active on Page 2`}
+                />
+              )}
+            </ToggleGroupItem>
+          </ToggleGroup>
+
           <Tooltip>
             <TooltipTrigger
               render={
@@ -178,73 +252,91 @@ export const ScenesBar: React.FC<ScenesBarProps> = React.memo(({
             </TooltipContent>
           </Tooltip>
 
-          <ToggleGroup
-            spacing={0}
-            variant="outline"
-            size="sm"
-            value={[String(visibleLaneCount)]}
-            onValueChange={(vals) => {
-              const next = vals[0];
-              if (next === "8" || next === "16") {
-                onChangeVisibleLaneCount(Number(next) as VisibleLaneCount);
+          <Select
+            value={String(visibleLaneCount)}
+            onValueChange={(val) => {
+              const next = Number(val);
+              if (isVisibleLaneCount(next)) {
+                onChangeVisibleLaneCount(next);
               }
             }}
-            aria-label="Visible sample bank lanes"
           >
-            <ToggleGroupItem
-              value="8"
-              className="h-6 gap-1 px-2 font-mono text-[11px] font-medium data-pressed:bg-primary data-pressed:text-primary-foreground"
-              title="8-Lane Bank View (Lanes 1–8)"
-            >
-              <Columns2 className="size-3" />
-              8 Lanes
-            </ToggleGroupItem>
-            <ToggleGroupItem
-              value="16"
-              className="h-6 gap-1 px-2 font-mono text-[11px] font-medium data-pressed:bg-primary data-pressed:text-primary-foreground"
+            <SelectTrigger
+              size="sm"
+              aria-label="Visible sample bank lanes"
               title={
                 hiddenActiveCount > 0
-                  ? `16-Lane Bank View (${hiddenActiveCount} active on Lanes 9–16)`
-                  : "16-Lane Bank View (Lanes 1–16)"
+                  ? `${visibleLaneCount}-Lane Bank View (${hiddenActiveCount} active on Lanes ${visibleLaneCount + 1}–${NUM_LANES})`
+                  : `${visibleLaneCount}-Lane Bank View (Lanes 1–${visibleLaneCount})`
               }
+              className="data-[size=sm]:h-6 gap-1 rounded-md bg-background/70 px-2 py-0 font-mono text-[11px] font-medium text-foreground hover:bg-muted/60 [&>svg:last-child]:size-3"
             >
-              <LayoutGrid className="size-3" />
-              16 Lanes
-              {hiddenActiveCount > 0 && (
-                <span
-                  className="ml-0.5 inline-flex size-1.5 rounded-full bg-emerald-400"
-                  aria-label={`${hiddenActiveCount} active lane${hiddenActiveCount === 1 ? "" : "s"} on Lanes 9–16`}
-                />
-              )}
-            </ToggleGroupItem>
-          </ToggleGroup>
+              <SelectValue>
+                <span className="flex items-center gap-1">
+                  {visibleLaneCount > 8 ? (
+                    <LayoutGrid className="size-3 text-primary" />
+                  ) : (
+                    <Columns2 className="size-3 text-primary" />
+                  )}
+                  <span>{visibleLaneCount} Lanes</span>
+                  {hiddenActiveCount > 0 && (
+                    <span
+                      className="ml-0.5 inline-flex size-1.5 rounded-full bg-emerald-400"
+                      aria-label={`${hiddenActiveCount} active lane${hiddenActiveCount === 1 ? "" : "s"} on Lanes ${visibleLaneCount + 1}–${NUM_LANES}`}
+                    />
+                  )}
+                </span>
+              </SelectValue>
+            </SelectTrigger>
+            <SelectContent align="end" alignItemWithTrigger={false} className="min-w-[148px]">
+              {VISIBLE_LANE_COUNTS.map((count) => {
+                const Icon = count > 8 ? LayoutGrid : Columns2;
+                return (
+                  <SelectItem key={count} value={String(count)} className="font-mono text-xs">
+                    <span className="flex flex-1 items-center gap-1.5">
+                      <Icon className="size-3.5 text-muted-foreground" />
+                      <span>{count} Lanes</span>
+                      <span className="ml-auto text-[10px] text-muted-foreground">
+                        L1–{count}
+                      </span>
+                    </span>
+                  </SelectItem>
+                );
+              })}
+            </SelectContent>
+          </Select>
 
-          {visibleLaneCount === 16 && (
-            <Tooltip>
-              <TooltipTrigger
-                render={
-                  <Button
-                    size="xs"
-                    variant="outline"
-                    onClick={onToggleCompact}
-                    className="h-6 gap-1 px-2 font-mono text-[11px] font-medium"
-                    aria-label={
-                      compactMode
-                        ? "Switch 16-lane view to 2×8 grid"
-                        : "Switch 16-lane view to 16×1 strip"
-                    }
-                  />
-                }
-              >
-                {compactMode ? "2×8" : "16×1"}
-              </TooltipTrigger>
-              <TooltipContent>
-                {compactMode
-                  ? "Show 16 lanes in two 8-lane rows (2×8)"
-                  : "Show all 16 lanes side-by-side (16×1 scrollable strip)"}
-              </TooltipContent>
-            </Tooltip>
-          )}
+          {visibleLaneCount > 8 && (() => {
+            const rowSize = visibleLaneCount / 2;
+            const gridLabel = `2×${rowSize}`;
+            const stripLabel = `${visibleLaneCount}×1`;
+            return (
+              <Tooltip>
+                <TooltipTrigger
+                  render={
+                    <Button
+                      size="xs"
+                      variant="outline"
+                      onClick={onToggleCompact}
+                      className="h-6 gap-1 px-2 font-mono text-[11px] font-medium"
+                      aria-label={
+                        compactMode
+                          ? `Switch ${visibleLaneCount}-lane view to ${gridLabel} grid`
+                          : `Switch ${visibleLaneCount}-lane view to ${stripLabel} strip`
+                      }
+                    />
+                  }
+                >
+                  {compactMode ? gridLabel : stripLabel}
+                </TooltipTrigger>
+                <TooltipContent>
+                  {compactMode
+                    ? `Show ${visibleLaneCount} lanes in two ${rowSize}-lane rows (${gridLabel})`
+                    : `Show all ${visibleLaneCount} lanes side-by-side (${stripLabel} scrollable strip)`}
+                </TooltipContent>
+              </Tooltip>
+            );
+          })()}
         </div>
 
         <Button size="xs" variant="default" onClick={() => setModalOpen(true)} className="gap-1.5">

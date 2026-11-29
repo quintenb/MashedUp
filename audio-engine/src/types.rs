@@ -6,6 +6,8 @@ use serde::{Deserialize, Serialize};
 pub const NUM_LANES: usize = 16;
 /// Sample pad slots per lane (Page 1 = slots 0..4, Page 2 = slots 4..8).
 pub const SLOTS_PER_LANE: usize = 8;
+/// Sample pad slots per visible page (4 slots per page, 2 pages per lane).
+pub const SLOTS_PER_PAGE: usize = 4;
 
 /// Four musical stem categories (used for sample metadata, pitch-sync rules, and default pad colors).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

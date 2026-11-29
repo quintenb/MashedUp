@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { toast } from "sonner";
 import { api, isTauri } from "./api";
 import { HardwareSettingsView, type SettingsSection } from "./components/HardwareSettingsView";
@@ -6,7 +6,6 @@ import { LibraryView } from "./components/LibraryView";
 import { MasterHeader, type AppView } from "./components/MasterHeader";
 import { PerformanceView } from "./components/PerformanceView";
 import { PrepEditorView } from "./components/PrepEditorView";
-import { SamplePacksView } from "./components/SamplePacksView";
 import { Toaster } from "./components/ui/sonner";
 import { TooltipProvider } from "./components/ui/tooltip";
 import { pushLiveMeterFrame, syncMetersFromTelemetry } from "./lib/liveMeters";
@@ -14,6 +13,7 @@ import {
   FX_FIRST_8_LANES_MASK,
   NUM_LANES,
   SLOTS_PER_LANE,
+  isVisibleLaneCount,
   type EngineTelemetry,
   type FxUnitSnapshot,
   type HardwareStatusDto,
@@ -34,8 +34,10 @@ const VISIBLE_LANES_STORAGE_KEY = "mashedup.visibleLaneCount";
 function readInitialVisibleLaneCount(): VisibleLaneCount {
   try {
     const raw = window.localStorage.getItem(VISIBLE_LANES_STORAGE_KEY);
-    if (raw === "8") return 8;
-    if (raw === "16") return 16;
+    if (raw !== null) {
+      const parsed = Number(raw);
+      if (isVisibleLaneCount(parsed)) return parsed;
+    }
   } catch {
     // Ignore storage errors in restricted contexts
   }
@@ -481,6 +483,11 @@ export default function App() {
     };
   }, [refreshLibrary, notify]);
 
+  const trackArtworkById = useMemo(
+    () => new Map<string, string | null>(tracks.map((t) => [t.id, t.artwork_key])),
+    [tracks]
+  );
+
   const activeIngestCount =
     ingestJobs.filter((j) => j.status === "queued" || j.status === "processing").length +
     (prepareProgress && !prepareProgress.done ? 1 : 0);
@@ -499,7 +506,6 @@ export default function App() {
           recording={telemetry.recording}
           hardware={hardware}
           activeIngestCount={activeIngestCount}
-          samplePackCount={samplePacks.length}
           onNotify={notify}
         />
 
@@ -510,11 +516,13 @@ export default function App() {
               lanes={telemetry.lanes}
               fxUnits={telemetry.fx_units}
               f1Units={hardware?.f1_units ?? []}
+              onHardwareChanged={setHardware}
               visibleLaneCount={visibleLaneCount}
               onChangeVisibleLaneCount={handleChangeVisibleLaneCount}
               masterBpm={telemetry.master_bpm}
               masterCamelot={telemetry.master_camelot}
               cuePreviewLoopId={telemetry.cue_preview_loop_id}
+              trackArtworkById={trackArtworkById}
               scenes={scenes}
               sets={sets}
               onScenesChanged={setScenes}
@@ -548,6 +556,7 @@ export default function App() {
               </div>
               {prepTrackId && (
                 <PrepEditorView
+                  isActive={view === "library"}
                   tracks={tracks}
                   ingestJobs={ingestJobs}
                   selectedTrackId={prepTrackId}
@@ -579,19 +588,6 @@ export default function App() {
                 />
               )}
             </div>
-          )}
-
-          {view === "packs" && (
-            <SamplePacksView
-              tracks={tracks}
-              samplePacks={samplePacks}
-              visibleLaneCount={visibleLaneCount}
-              trackPreviewTrackId={telemetry.track_preview_track_id}
-              trackPreviewPlaying={telemetry.track_preview_playing}
-              onRefreshLibrary={refreshLibrary}
-              onOpenPrep={handleOpenPrep}
-              onNotify={notify}
-            />
           )}
 
           {view === "hardware" && (

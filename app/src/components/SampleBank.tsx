@@ -2,11 +2,14 @@ import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   Check,
   ChevronDown,
+  Crown,
   Headphones,
+  Link2,
   MoreHorizontal,
   Pencil,
   Plus,
   RefreshCw,
+  RotateCcw,
   SlidersHorizontal,
   Square,
   Trash2,
@@ -14,7 +17,7 @@ import {
   VolumeX,
   Zap,
 } from "lucide-react";
-import { api } from "@/api";
+import { api, artworkUrl } from "@/api";
 import { Fader } from "@/components/audio-ui/fader";
 import { Knob } from "@/components/audio-ui/knob";
 import { ValueDisplay } from "@/components/audio-ui/value-display";
@@ -35,6 +38,7 @@ import {
   DropdownMenuGroup,
   DropdownMenuItem,
   DropdownMenuLabel,
+  DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { Input } from "@/components/ui/input";
@@ -49,22 +53,36 @@ import { Switch } from "@/components/ui/switch";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { liveMeters } from "@/lib/liveMeters";
 import { cn } from "@/lib/utils";
+import { FX_UNIT_STYLES } from "./FxRackBar";
 import { SlotWaveform } from "./SlotWaveform";
+import { StemBadges } from "./StemBadges";
 import {
+  BEAT_FX_META,
   CAMELOT_COLORS,
   CAMELOT_KEYS,
   COLOR_FX_LIST,
   COLOR_FX_META,
+  SLOTS_PER_PAGE,
   STEM_META,
   TRACK_COLOR_PALETTE,
+  camelotSemitoneDistance,
   canonicalizeActiveStems,
+  computeSlotTempoWarp,
   formatActiveStemsShort,
+  getBlockPageSlotRange,
+  getBlockSlotNumber,
+  isCamelotAdjacent,
+  parseCamelotMode,
   resolveSampleAccentColor,
+  transposeCamelotKey,
+  type BlockPageState,
   type ColorFxKind,
+  type FxUnitSnapshot,
   type KontrolF1UnitState,
   type LaneLayoutVariant,
   type LaneSnapshot,
   type SamplePlayMode,
+  type SlotPage,
   type SlotPickerTarget,
   type SlotSnapshot,
   type StemType,
@@ -73,11 +91,16 @@ import {
 
 interface SampleBankProps {
   lanes: LaneSnapshot[];
+  fxUnits: FxUnitSnapshot[];
+  visibleFxSlots: readonly number[];
   visibleLaneCount: VisibleLaneCount;
   layout: LaneLayoutVariant;
   masterBpm: number;
   masterCamelot: string;
+  trackArtworkById?: ReadonlyMap<string, string | null>;
   f1Units: KontrolF1UnitState[];
+  blockPages: readonly BlockPageState[];
+  onSetBlockPage: (blockIdx: number, page: SlotPage) => void;
   onOpenSamplePicker: (target: SlotPickerTarget) => void;
   onOpenPrep?: (trackId: string) => void;
   onNotify: (msg: string) => void;
@@ -150,7 +173,7 @@ const ColorFxPicker: React.FC<{
         aria-label={ariaLabel}
         title={`${meta.label}: ${meta.description} (click to switch Color FX)`}
         className={cn(
-          "audio-print inline-flex items-center gap-0.5 rounded px-1 py-[1px] transition-colors outline-none hover:bg-white/10 focus-visible:ring-1 focus-visible:ring-ring",
+          "audio-print inline-flex cursor-pointer items-center gap-0.5 rounded px-1 py-[1px] transition-colors outline-none hover:bg-white/10 focus-visible:ring-1 focus-visible:ring-ring",
           isCustom && "bg-white/[0.06] font-bold"
         )}
         style={isCustom ? { color: meta.accent } : undefined}
@@ -192,22 +215,476 @@ const ColorFxPicker: React.FC<{
   );
 });
 
+const formatSignedSemitones = (st: number) => (st > 0 ? `+${st}` : `${st}`);
+
+const CAMELOT_NAME_MAP = new Map<string, string>(CAMELOT_KEYS.map((k) => [k.code, k.name]));
+
+const SlotKeyBadgeDropdown: React.FC<{
+  laneIdx: number;
+  slot: SlotSnapshot;
+  nativeKey: string;
+  masterCamelot: string;
+  isPitchedSlot: boolean;
+  isShortRow: boolean;
+}> = React.memo(({ laneIdx, slot, nativeKey, masterCamelot, isPitchedSlot, isShortRow }) => {
+  const [open, setOpen] = useState(false);
+
+  const isKeySyncOff = slot.key_sync === false;
+  const applied = isPitchedSlot ? slot.applied_semitones : 0;
+  const hasKeyShift = isPitchedSlot && applied !== 0;
+  const effectiveKey = hasKeyShift
+    ? transposeCamelotKey(nativeKey, applied) ?? nativeKey
+    : nativeKey;
+  const nativeColor = CAMELOT_COLORS[nativeKey] ?? "#e4e4e7";
+  const effectiveColor = CAMELOT_COLORS[effectiveKey] ?? nativeColor;
+  const nativeName = CAMELOT_NAME_MAP.get(nativeKey) ?? "";
+  const effectiveName = CAMELOT_NAME_MAP.get(effectiveKey) ?? "";
+  const masterColor = CAMELOT_COLORS[masterCamelot] ?? "#38bdf8";
+
+  const isMatchedMaster = isPitchedSlot && !isKeySyncOff && slot.semitone_override === 0;
+  const isOwnKeyActive = isPitchedSlot && isKeySyncOff && slot.semitone_override === 0;
+  const isAdjacentToMaster = isCamelotAdjacent(nativeKey, masterCamelot);
+  const exactMasterShift = camelotSemitoneDistance(nativeKey, masterCamelot) ?? 0;
+  const autoMasterShift = isAdjacentToMaster ? 0 : exactMasterShift;
+
+  const mode = parseCamelotMode(nativeKey) ?? "A";
+  const masterHour = masterCamelot.slice(0, -1);
+  const modeKeys = useMemo(
+    () =>
+      CAMELOT_KEYS.filter((k) => k.code.endsWith(mode)).map((k) => ({
+        code: k.code,
+        name: k.name,
+        color: CAMELOT_COLORS[k.code] ?? "#e4e4e7",
+        dist: camelotSemitoneDistance(nativeKey, k.code) ?? 0,
+      })),
+    [mode, nativeKey]
+  );
+
+  const stopEvent = (e: React.SyntheticEvent) => {
+    e.stopPropagation();
+  };
+
+  const handleMatchMaster = () => {
+    api.setSlotKeySync(laneIdx, slot.slot_order, true);
+    if (slot.semitone_override !== 0) {
+      api.setSlotSemitoneOverride(laneIdx, slot.slot_order, 0);
+    }
+    setOpen(false);
+  };
+
+  const handleResetOwnKey = () => {
+    api.setSlotKeySync(laneIdx, slot.slot_order, false);
+    if (slot.semitone_override !== 0) {
+      api.setSlotSemitoneOverride(laneIdx, slot.slot_order, 0);
+    }
+    setOpen(false);
+  };
+
+  const handleSetMasterToOwn = () => {
+    api.setMasterCamelot(nativeKey);
+    setOpen(false);
+  };
+
+  const handleTransposeToKey = (targetCode: string, dist: number) => {
+    const matchesMasterHour = targetCode.slice(0, -1) === masterHour;
+    if (targetCode === nativeKey) {
+      api.setSlotKeySync(laneIdx, slot.slot_order, false);
+      api.setSlotSemitoneOverride(laneIdx, slot.slot_order, 0);
+    } else if (matchesMasterHour && !isAdjacentToMaster) {
+      api.setSlotKeySync(laneIdx, slot.slot_order, true);
+      api.setSlotSemitoneOverride(laneIdx, slot.slot_order, 0);
+    } else {
+      api.setSlotKeySync(laneIdx, slot.slot_order, false);
+      api.setSlotSemitoneOverride(laneIdx, slot.slot_order, dist);
+    }
+    setOpen(false);
+  };
+
+  const handleNudgeSemitone = (delta: number) => {
+    const next = Math.max(-24, Math.min(24, slot.semitone_override + delta));
+    api.setSlotSemitoneOverride(laneIdx, slot.slot_order, next);
+  };
+
+  const handleResetOverride = () => {
+    api.setSlotSemitoneOverride(laneIdx, slot.slot_order, 0);
+  };
+
+  const badgeTitle = !isPitchedSlot
+    ? `Key: ${nativeKey}${nativeName ? ` (${nativeName})` : ""} · Drums only (unpitched) — click to set Master Key`
+    : hasKeyShift
+      ? `Key: ${nativeKey}${nativeName ? ` (${nativeName})` : ""} → ${effectiveKey} (${formatSignedSemitones(applied)} st) — click to match or reset key`
+      : isOwnKeyActive
+        ? `Own Key: ${nativeKey}${nativeName ? ` (${nativeName})` : ""} (Key-Sync OFF) — click to match Master (${masterCamelot})`
+        : `Key: ${nativeKey}${nativeName ? ` (${nativeName})` : ""} (Synced to Master ${masterCamelot}) — click to match or reset key`;
+
+  const statusLine = !isPitchedSlot
+    ? "Drums only · unpitched (time-stretch only)"
+    : hasKeyShift
+      ? `Playing ${effectiveKey}${effectiveName ? ` · ${effectiveName}` : ""} (${formatSignedSemitones(applied)} st)`
+      : isOwnKeyActive
+        ? `Playing own key (${nativeKey}) · Key-Sync off`
+        : nativeKey === masterCamelot
+          ? `Matched to Master (${masterCamelot}) · 0 st`
+          : `Harmonic with Master (${masterCamelot}) · 0 st`;
+
+  const isAmberShift = hasKeyShift && (slot.key_distance_warning || Math.abs(applied) > 3);
+
+  return (
+    <DropdownMenu open={open} onOpenChange={setOpen}>
+      <DropdownMenuTrigger
+        data-slot-control="true"
+        onClick={stopEvent}
+        onPointerDown={stopEvent}
+        onKeyDown={(e) => {
+          if (e.key === "Enter" || e.key === " ") {
+            e.stopPropagation();
+          }
+        }}
+        title={badgeTitle}
+        aria-label={`Sample key ${nativeKey}${hasKeyShift ? `, shifted ${formatSignedSemitones(applied)} semitones` : ""}. Open key match menu`}
+        className={cn(
+          "group/key inline-flex shrink-0 cursor-pointer items-center rounded-full border font-mono font-bold leading-none select-none outline-none transition-all hover:brightness-125 focus-visible:ring-1 focus-visible:ring-ring",
+          isShortRow ? "gap-0.5 px-1.5 py-[1.5px] text-[10px]" : "gap-0.5 px-1.5 py-[2.5px] text-[10.5px]",
+          isOwnKeyActive && "border-dashed border-zinc-500/75 bg-zinc-900/75 hover:border-zinc-400"
+        )}
+        style={
+          isOwnKeyActive
+            ? undefined
+            : {
+                color: effectiveColor,
+                backgroundColor: `color-mix(in srgb, ${effectiveColor} 16%, rgba(8, 12, 20, 0.65))`,
+                borderColor: isAmberShift
+                  ? "rgba(251, 191, 36, 0.7)"
+                  : `color-mix(in srgb, ${effectiveColor} 45%, transparent)`,
+              }
+        }
+      >
+        <span
+          style={{
+            color: isOwnKeyActive
+              ? `color-mix(in srgb, ${nativeColor} 82%, #a1a1aa)`
+              : nativeColor,
+          }}
+        >
+          {nativeKey}
+        </span>
+        {hasKeyShift && (
+          <span
+            className={cn(
+              "rounded-full px-1 py-[1px] font-mono font-extrabold leading-none",
+              isShortRow ? "text-[9px]" : "text-[10.5px]",
+              isAmberShift
+                ? "bg-amber-500/25 text-amber-200"
+                : "bg-white/15 text-foreground"
+            )}
+          >
+            {formatSignedSemitones(applied)}
+          </span>
+        )}
+        {isOwnKeyActive && (
+          <span
+            className={cn(
+              "font-mono font-semibold tracking-tight text-zinc-400",
+              isShortRow ? "text-[8.5px]" : "text-[9.5px]"
+            )}
+          >
+            OWN
+          </span>
+        )}
+        <ChevronDown
+          className={cn(
+            "shrink-0 opacity-75 transition-transform group-hover/key:opacity-100",
+            isShortRow ? "size-2.5" : "size-3",
+            open && "rotate-180 opacity-100"
+          )}
+        />
+      </DropdownMenuTrigger>
+
+      <DropdownMenuContent
+        align="start"
+        sideOffset={5}
+        className="w-60 p-1.5"
+        onClick={stopEvent}
+        onPointerDown={stopEvent}
+        onKeyDown={stopEvent}
+      >
+        {/* Header: Own Key + Live Playing Status */}
+        <div className="px-1.5 py-1">
+          <div className="flex items-center justify-between gap-2">
+            <span className="font-mono text-[9.5px] font-semibold tracking-wider text-muted-foreground uppercase">
+              Sample Key
+            </span>
+            <span className="inline-flex items-center gap-1 font-mono text-[11px] font-bold">
+              <span style={{ color: nativeColor }}>{nativeKey}</span>
+              {nativeName && (
+                <span className="font-sans text-[10px] font-normal text-muted-foreground">
+                  · {nativeName}
+                </span>
+              )}
+            </span>
+          </div>
+          <div className="mt-0.5 truncate font-mono text-[10px] text-muted-foreground">
+            {statusLine}
+          </div>
+        </div>
+
+        <DropdownMenuSeparator />
+
+        <DropdownMenuGroup>
+          {isPitchedSlot && (
+            <>
+              <DropdownMenuItem
+                onClick={handleMatchMaster}
+                className={cn("flex items-center gap-2 py-1.5 text-xs", isMatchedMaster && "bg-accent/70")}
+              >
+                <Link2 className="size-3.5 shrink-0 text-sky-400" />
+                <div className="min-w-0 flex-1">
+                  <div className="flex items-center gap-1 font-semibold text-foreground">
+                    <span>Match Master</span>
+                    <span className="font-mono font-bold" style={{ color: masterColor }}>
+                      {masterCamelot}
+                    </span>
+                  </div>
+                  <div className="font-mono text-[10px] text-muted-foreground">
+                    {autoMasterShift === 0
+                      ? nativeKey === masterCamelot
+                        ? "Exact match · 0 st"
+                        : "Harmonic neighbor · 0 st"
+                      : `Auto Key-Sync · ${formatSignedSemitones(autoMasterShift)} st`}
+                  </div>
+                </div>
+                {isMatchedMaster && <Check className="size-3.5 shrink-0 text-emerald-400" />}
+              </DropdownMenuItem>
+
+              <DropdownMenuItem
+                onClick={handleResetOwnKey}
+                className={cn("flex items-center gap-2 py-1.5 text-xs", isOwnKeyActive && "bg-accent/70")}
+              >
+                <RotateCcw className="size-3.5 shrink-0 text-zinc-300" />
+                <div className="min-w-0 flex-1">
+                  <div className="flex items-center gap-1 font-semibold text-foreground">
+                    <span>Reset to Own Key</span>
+                    <span className="font-mono font-bold" style={{ color: nativeColor }}>
+                      {nativeKey}
+                    </span>
+                  </div>
+                  <div className="font-mono text-[10px] text-muted-foreground">
+                    Original pitch · 0 st (Key-Sync off)
+                  </div>
+                </div>
+                {isOwnKeyActive && <Check className="size-3.5 shrink-0 text-emerald-400" />}
+              </DropdownMenuItem>
+            </>
+          )}
+
+          {nativeKey !== masterCamelot && (
+            <DropdownMenuItem
+              onClick={handleSetMasterToOwn}
+              className="flex items-center gap-2 py-1.5 text-xs"
+            >
+              <Crown className="size-3.5 shrink-0 text-amber-400" />
+              <div className="min-w-0 flex-1">
+                <div className="flex items-center gap-1 font-semibold text-foreground">
+                  <span>Set Master to</span>
+                  <span className="font-mono font-bold" style={{ color: nativeColor }}>
+                    {nativeKey}
+                  </span>
+                </div>
+                <div className="font-mono text-[10px] text-muted-foreground">
+                  Match session key ({masterCamelot} → {nativeKey})
+                </div>
+              </div>
+            </DropdownMenuItem>
+          )}
+        </DropdownMenuGroup>
+
+        {isPitchedSlot && (
+          <>
+            <DropdownMenuSeparator />
+            <div className="px-1 py-1">
+              <div className="mb-1 flex items-center justify-between px-0.5 font-mono text-[9.5px] font-semibold tracking-wider text-muted-foreground uppercase">
+                <span>Match Key ({mode === "A" ? "Minor" : "Major"})</span>
+                <span className="text-[9px] font-normal normal-case">
+                  M = <span style={{ color: masterColor }}>{masterCamelot}</span>
+                </span>
+              </div>
+              <div className="grid grid-cols-4 gap-1">
+                {modeKeys.map((k) => {
+                  const isCurrent = effectiveKey === k.code;
+                  const isOwn = k.code === nativeKey;
+                  const isMasterHour =
+                    k.code === masterCamelot ||
+                    k.code.slice(0, -1) === masterCamelot.slice(0, -1);
+                  return (
+                    <button
+                      key={k.code}
+                      type="button"
+                      onClick={() => handleTransposeToKey(k.code, k.dist)}
+                      title={`${k.code} · ${k.name} (${formatSignedSemitones(k.dist)} st from ${nativeKey})${isOwn ? " — Own Key" : ""}${isMasterHour ? " — Master Key" : ""}`}
+                      className={cn(
+                        "relative flex cursor-pointer flex-col items-center justify-center rounded border px-1 py-1 font-mono leading-none transition-all hover:bg-accent/80",
+                        isCurrent
+                          ? "border-primary bg-primary/20 ring-1 ring-primary/60"
+                          : isMasterHour
+                            ? "border-sky-400/45 bg-sky-500/10"
+                            : "border-border/60 bg-background/50"
+                      )}
+                    >
+                      <span
+                        className="text-[10px] font-bold"
+                        style={{ color: k.color }}
+                      >
+                        {k.code}
+                      </span>
+                      <span className="mt-0.5 text-[8.5px] text-muted-foreground">
+                        {isOwn ? "own" : formatSignedSemitones(k.dist)}
+                      </span>
+                      {isMasterHour && (
+                        <span
+                          className="absolute top-0.5 right-0.5 text-[7px] font-extrabold leading-none"
+                          style={{ color: masterColor }}
+                        >
+                          M
+                        </span>
+                      )}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            <DropdownMenuSeparator />
+
+            {/* Fine Semitone Stepper (stays open for live nudging) */}
+            <div className="px-1 py-1">
+              <div className="mb-1 flex items-center justify-between px-0.5 font-mono text-[9.5px] font-semibold tracking-wider text-muted-foreground uppercase">
+                <span>Pitch Shift</span>
+                <span className="text-[9.5px] font-bold text-foreground">
+                  {formatSignedSemitones(applied)} st
+                </span>
+              </div>
+              <div className="grid grid-cols-5 gap-1">
+                <button
+                  type="button"
+                  onClick={() => handleNudgeSemitone(-12)}
+                  className="cursor-pointer rounded border border-border/70 bg-background/60 py-1 font-mono text-[10px] font-semibold text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+                  title="Down 1 octave (-12 st)"
+                >
+                  -12
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleNudgeSemitone(-1)}
+                  className="cursor-pointer rounded border border-border/70 bg-background/60 py-1 font-mono text-[10px] font-semibold text-foreground transition-colors hover:bg-accent"
+                  title="Down 1 semitone (-1 st)"
+                >
+                  -1
+                </button>
+                <button
+                  type="button"
+                  onClick={handleResetOverride}
+                  disabled={slot.semitone_override === 0}
+                  className="cursor-pointer rounded border border-border/70 bg-secondary/70 py-1 font-mono text-[10px] font-bold text-foreground transition-colors hover:bg-accent disabled:cursor-default disabled:opacity-45"
+                  title="Reset manual semitone shift to 0"
+                >
+                  0
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleNudgeSemitone(1)}
+                  className="cursor-pointer rounded border border-border/70 bg-background/60 py-1 font-mono text-[10px] font-semibold text-foreground transition-colors hover:bg-accent"
+                  title="Up 1 semitone (+1 st)"
+                >
+                  +1
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleNudgeSemitone(12)}
+                  className="cursor-pointer rounded border border-border/70 bg-background/60 py-1 font-mono text-[10px] font-semibold text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+                  title="Up 1 octave (+12 st)"
+                >
+                  +12
+                </button>
+              </div>
+            </div>
+          </>
+        )}
+      </DropdownMenuContent>
+    </DropdownMenu>
+  );
+});
+
+const SlotCoverArt: React.FC<{
+  artworkKey: string | null | undefined;
+  title: string;
+  stem: StemType;
+  accentColor: string;
+  compact: boolean;
+}> = React.memo(({ artworkKey, title, stem, accentColor, compact }) => {
+  const [failed, setFailed] = useState(false);
+  const src = !failed ? artworkUrl(artworkKey) : null;
+
+  useEffect(() => {
+    setFailed(false);
+  }, [artworkKey]);
+
+  if (!src) {
+    if (compact) return null;
+    const glyph = STEM_META[stem].short[0];
+    return (
+      <div
+        className="flex size-[34px] shrink-0 items-center justify-center rounded-[7px] border font-sans text-[14px] font-extrabold leading-none text-white select-none"
+        style={{
+          background: `radial-gradient(circle at 38% 30%, color-mix(in srgb, ${accentColor} 62%, #ffffff) 0%, ${accentColor} 48%, color-mix(in srgb, ${accentColor} 35%, #0c1220) 100%)`,
+          borderColor: `color-mix(in srgb, ${accentColor} 50%, rgba(255, 255, 255, 0.24))`,
+          boxShadow: `0 2px 8px color-mix(in srgb, ${accentColor} 35%, rgba(0, 0, 0, 0.6)), inset 0 1px 0 rgba(255, 255, 255, 0.35)`,
+          textShadow: "0 1px 3px rgba(0, 0, 0, 0.45)",
+        }}
+        aria-hidden="true"
+      >
+        {glyph}
+      </div>
+    );
+  }
+
+  return (
+    <img
+      src={src}
+      alt={title}
+      draggable={false}
+      loading="lazy"
+      decoding="async"
+      onError={() => setFailed(true)}
+      className={cn(
+        "shrink-0 bg-[#101622] object-cover select-none",
+        compact
+          ? "size-4 rounded-[4px] ring-1 ring-white/15"
+          : "size-[34px] rounded-[7px] shadow-[0_2px_6px_rgba(0,0,0,0.45),0_0_0_1px_rgba(255,255,255,0.16)]"
+      )}
+    />
+  );
+});
+
 interface F1LaneFocus {
   unitLabel: string;
   page: number; // 0 = Page 1, 1 = Page 2
   isBlockStart: boolean;
-  topBorderClass: string;
   badgeClass: string;
 }
 
 export const SampleBank: React.FC<SampleBankProps> = React.memo(
   ({
     lanes,
+    fxUnits,
+    visibleFxSlots,
     visibleLaneCount,
     layout,
     masterBpm,
     masterCamelot,
+    trackArtworkById,
     f1Units,
+    blockPages,
+    onSetBlockPage,
     onOpenSamplePicker,
     onOpenPrep,
     onNotify,
@@ -215,8 +692,19 @@ export const SampleBank: React.FC<SampleBankProps> = React.memo(
     dragTargetSlot = null,
     onSlotPointerDown,
   }) => {
-    const isShortRow = layout === "sixteen-grid";
-    const isStrip = layout === "sixteen-row";
+    const isShortRow = layout === "multi-row";
+    const isStrip = layout === "strip";
+    const isEightColGrid =
+      (layout === "single-row" && visibleLaneCount === 8) ||
+      (layout === "multi-row" && visibleLaneCount === 16);
+
+    const activeFxUnits = useMemo(
+      () =>
+        visibleFxSlots
+          .map((slotIdx) => fxUnits.find((u) => u.unit === slotIdx))
+          .filter((u): u is FxUnitSnapshot => Boolean(u)),
+      [fxUnits, visibleFxSlots]
+    );
 
     const [editingSlot, setEditingSlot] = useState<{
       laneIdx: number;
@@ -261,9 +749,6 @@ export const SampleBank: React.FC<SampleBankProps> = React.memo(
         const isFirstPair = u.pair === "L1_4";
         const startLane = (isFirstPair ? 0 : 4) + (u.secondary_active ? 8 : 0);
         const unitLabel = f1Units.length > 1 ? `F1·${idx + 1}` : "F1";
-        const topBorderClass = isFirstPair
-          ? "border-t-2 border-t-sky-400/80"
-          : "border-t-2 border-t-teal-400/80";
         const badgeClass = isFirstPair
           ? "border-sky-400/50 bg-sky-500/20 text-sky-200"
           : "border-teal-400/50 bg-teal-500/20 text-teal-200";
@@ -272,7 +757,6 @@ export const SampleBank: React.FC<SampleBankProps> = React.memo(
             unitLabel,
             page: u.bank,
             isBlockStart: offset === 0,
-            topBorderClass,
             badgeClass,
           });
         }
@@ -285,6 +769,15 @@ export const SampleBank: React.FC<SampleBankProps> = React.memo(
       [lanes, visibleLaneCount]
     );
 
+    const totalBankLoadedCount = useMemo(
+      () =>
+        lanes.reduce(
+          (sum, l) => sum + l.slots.filter((s) => s.state !== "empty").length,
+          0
+        ),
+      [lanes]
+    );
+
     const handleDropOnSlot = async (
       e: React.DragEvent,
       laneIdx: number,
@@ -295,7 +788,9 @@ export const SampleBank: React.FC<SampleBankProps> = React.memo(
       if (!loopId) return;
       try {
         await api.loadSampleToSlot(laneIdx, slotIdx, loopId);
-        onNotify(`Loaded sample into Lane ${laneIdx + 1} · Slot ${slotIdx + 1}`);
+        onNotify(
+          `Loaded sample into Lane ${laneIdx + 1} · Slot #${getBlockSlotNumber(laneIdx, slotIdx)}`
+        );
       } catch (err) {
         onNotify(`Drop load failed: ${String(err)}`);
       }
@@ -307,11 +802,38 @@ export const SampleBank: React.FC<SampleBankProps> = React.memo(
       api.setLaneLabel(laneIdx, cleaned || null);
     };
 
+    const handleSetSlotColor = async (slot: SlotSnapshot, color: string | null) => {
+      if (!slot.loop_id) return;
+      setSlotMenuState(null);
+      try {
+        await api.updateLoop(
+          color ? { id: slot.loop_id, color } : { id: slot.loop_id, clear_color: true }
+        );
+        setEditingSlot((prev) =>
+          prev && prev.slot.loop_id === slot.loop_id
+            ? { ...prev, slot: { ...prev.slot, color } }
+            : prev
+        );
+      } catch (err) {
+        onNotify(`Failed to update sample color: ${String(err)}`);
+      }
+    };
+
     const renderLane = (lane: LaneSnapshot) => {
       const laneIdx = lane.lane;
       const laneNum = laneIdx + 1;
       const blockIdx = Math.floor(laneIdx / 4);
+      const isBlockStart = laneIdx % 4 === 0;
       const focus = f1FocusByLane.get(laneIdx) ?? null;
+      const blockPage = blockPages[blockIdx] ?? {
+        page: 0 as SlotPage,
+        direction: "down" as const,
+        revision: 0,
+      };
+      const activePage = blockPage.page;
+      const pageStart = activePage * SLOTS_PER_PAGE;
+      const [pagePadStart, pagePadEnd] = getBlockPageSlotRange(activePage);
+      const visibleSlots = lane.slots.slice(pageStart, pageStart + SLOTS_PER_PAGE);
 
       const playingSlot =
         lane.active_slot !== null
@@ -326,135 +848,193 @@ export const SampleBank: React.FC<SampleBankProps> = React.memo(
         : queuedSlot
           ? resolveSampleAccentColor(queuedSlot.stem_type ?? "drums", queuedSlot.color).color
           : null;
+      const offPageActive =
+        playingSlot && Math.floor(playingSlot.slot_order / SLOTS_PER_PAGE) !== activePage
+          ? {
+              slot: playingSlot,
+              page: Math.floor(playingSlot.slot_order / SLOTS_PER_PAGE) as SlotPage,
+              kind: "playing" as const,
+            }
+          : queuedSlot && Math.floor(queuedSlot.slot_order / SLOTS_PER_PAGE) !== activePage
+            ? {
+                slot: queuedSlot,
+                page: Math.floor(queuedSlot.slot_order / SLOTS_PER_PAGE) as SlotPage,
+                kind: "queued" as const,
+              }
+            : null;
+      const offPageAccent = offPageActive
+        ? resolveSampleAccentColor(
+            offPageActive.slot.stem_type ?? "drums",
+            offPageActive.slot.color
+          ).color
+        : null;
 
       const colFxKind: ColorFxKind = lane.color_fx ?? "filter";
       const colFxMeta = COLOR_FX_META[colFxKind] ?? COLOR_FX_META.filter;
+
+      const p1LoadedCount = lane.slots
+        .slice(0, SLOTS_PER_PAGE)
+        .filter((s) => s.state !== "empty").length;
+      const p2LoadedCount = lane.slots
+        .slice(SLOTS_PER_PAGE)
+        .filter((s) => s.state !== "empty").length;
+      const laneLoadedCount = p1LoadedCount + p2LoadedCount;
+      const visiblePageLoadedCount = activePage === 0 ? p1LoadedCount : p2LoadedCount;
+      const hasBothPagesLoaded = p1LoadedCount > 0 && p2LoadedCount > 0;
 
       return (
         <div
           key={laneIdx}
           data-drop-lane={laneIdx}
           className={cn(
-            "relative flex min-h-0 min-w-0 flex-col gap-1.5 overflow-hidden rounded-xl border border-border bg-card p-1.5 shadow-sm transition-colors",
+            "relative flex h-fit max-h-full min-h-0 min-w-0 flex-col gap-1.5 overflow-hidden rounded-xl border border-border bg-card p-1.5 shadow-sm transition-colors",
             isStrip && "w-[164px] shrink-0",
-            focus?.topBorderClass,
             // Subtle visual gap marker between F1 4-lane blocks in 8-col grids
-            !isStrip && laneIdx % 4 === 0 && laneIdx % 8 !== 0 && "xl:ml-0.5"
+            isEightColGrid && laneIdx % 4 === 0 && laneIdx % 8 !== 0 && "xl:ml-0.5"
           )}
         >
-          {/* Lane Header: Active LED + Number + Editable Label + F1 Focus + Mute/Cue/Stop */}
-          <div className="flex shrink-0 items-center justify-between gap-1 border-b border-border/60 pb-1">
-            <div className="flex min-w-0 items-center gap-1">
-              <span
-                className={cn(
-                  "size-1.5 shrink-0 rounded-full transition-all",
-                  playingSlot
-                    ? "opacity-100"
-                    : queuedSlot
-                      ? "animate-pulse opacity-90"
-                      : "bg-muted-foreground/25"
-                )}
-                style={
-                  activeLedAccent
-                    ? {
-                        backgroundColor: activeLedAccent,
-                        boxShadow: `0 0 6px ${activeLedAccent}`,
-                      }
-                    : undefined
-                }
-              />
-
-              {editingLaneIdx === laneIdx ? (
-                <Input
-                  autoFocus
-                  value={laneLabelDraft}
-                  onChange={(e) => setLaneLabelDraft(e.target.value)}
-                  onBlur={() => commitLaneLabel(laneIdx)}
-                  onKeyDown={(e) => {
-                    if (e.key === "Enter") commitLaneLabel(laneIdx);
-                    if (e.key === "Escape") setEditingLaneIdx(null);
-                  }}
-                  placeholder={`Lane ${laneNum}`}
-                  className="h-5 w-20 px-1 text-[10px]"
-                />
-              ) : (
-                <button
-                  type="button"
-                  onClick={() => {
-                    setLaneLabelDraft(lane.label ?? "");
-                    setEditingLaneIdx(laneIdx);
-                  }}
-                  className="group inline-flex min-w-0 items-center gap-1 truncate rounded px-0.5 text-left font-mono text-[10px] font-bold tracking-wider text-foreground/90 hover:bg-white/[0.05]"
-                  title={`Lane ${laneNum}${lane.label ? ` · ${lane.label}` : ""} — click to rename`}
-                >
-                  <span
-                    className={cn(
-                      "inline-flex h-4 min-w-[18px] shrink-0 items-center justify-center rounded px-1 text-[10px] font-extrabold",
-                      BLOCK_BADGE_STYLES[blockIdx]
-                    )}
-                  >
-                    {laneNum}
-                  </span>
-                  {lane.label && (
-                    <span className="truncate font-sans text-[10px] font-semibold tracking-normal text-muted-foreground">
-                      {lane.label}
-                    </span>
-                  )}
-                </button>
+          {/* Merged Lane Header & Hardware Channel Strip */}
+          <div
+            className={cn(
+              "@container audio-body relative z-20 -mx-1.5 -mt-1.5 flex shrink-0 flex-col border-b border-border/75 transition-colors",
+              lane.muted &&
+                "bg-[color:color-mix(in_oklab,var(--destructive)_7%,var(--audio-body))]"
+            )}
+          >
+            {/* Top Bar: Identity, Status LED, Editable Label, F1/Page/Off-Page Badges & Stop */}
+            <div
+              className={cn(
+                "flex items-center justify-between gap-1 border-b border-white/[0.06] px-1.5 @[156px]:px-2",
+                isShortRow ? "py-1" : "pt-1.5 pb-1"
               )}
-
-              {focus?.isBlockStart && (
+            >
+              <div className="flex min-w-0 items-center gap-1">
                 <span
                   className={cn(
-                    "shrink-0 rounded border px-1 py-[1px] font-mono text-[8.5px] font-bold leading-none",
-                    focus.badgeClass
+                    "size-1.5 shrink-0 rounded-full transition-all",
+                    playingSlot
+                      ? "opacity-100"
+                      : queuedSlot
+                        ? "animate-pulse opacity-90"
+                        : "bg-muted-foreground/25"
                   )}
-                  title={`${focus.unitLabel} focused on Lanes ${laneNum}–${laneNum + 3} (Page ${focus.page + 1})`}
-                >
-                  {focus.unitLabel}
-                </span>
-              )}
+                  style={
+                    activeLedAccent
+                      ? {
+                          backgroundColor: activeLedAccent,
+                          boxShadow: `0 0 6px ${activeLedAccent}`,
+                        }
+                      : undefined
+                  }
+                />
 
-              {lane.muted && (
-                <span className="rounded bg-destructive/20 px-1 py-[1px] font-mono text-[8.5px] font-bold leading-none text-destructive ring-1 ring-destructive/40">
-                  M
-                </span>
-              )}
-            </div>
+                {editingLaneIdx === laneIdx ? (
+                  <Input
+                    autoFocus
+                    value={laneLabelDraft}
+                    onChange={(e) => setLaneLabelDraft(e.target.value)}
+                    onBlur={() => commitLaneLabel(laneIdx)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") commitLaneLabel(laneIdx);
+                      if (e.key === "Escape") setEditingLaneIdx(null);
+                    }}
+                    placeholder={`Lane ${laneNum}`}
+                    className="h-5 w-24 px-1 text-[10px]"
+                  />
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setLaneLabelDraft(lane.label ?? "");
+                      setEditingLaneIdx(laneIdx);
+                    }}
+                    className="group inline-flex min-w-0 cursor-pointer items-center gap-1 truncate rounded px-0.5 text-left font-mono text-[10px] font-bold tracking-wider text-foreground/90 hover:bg-white/[0.06]"
+                    title={`Lane ${laneNum}${lane.label ? ` · ${lane.label}` : ""} — click to rename`}
+                  >
+                    <span
+                      className={cn(
+                        "inline-flex h-4 min-w-[18px] shrink-0 items-center justify-center rounded px-1 text-[10px] font-extrabold",
+                        BLOCK_BADGE_STYLES[blockIdx]
+                      )}
+                    >
+                      {laneNum}
+                    </span>
+                    {lane.label && (
+                      <span className="truncate font-sans text-[10px] font-semibold tracking-normal text-muted-foreground">
+                        {lane.label}
+                      </span>
+                    )}
+                  </button>
+                )}
 
-            <div className="flex shrink-0 items-center gap-0.5">
-              <Button
-                size="icon-xs"
-                variant={lane.muted ? "destructive" : "ghost"}
-                className={cn(
-                  "size-5",
-                  !lane.muted && "text-muted-foreground hover:text-foreground"
+                {focus?.isBlockStart && (
+                  <span
+                    className={cn(
+                      "shrink-0 rounded border px-1 py-[1px] font-mono text-[8.5px] font-bold leading-none",
+                      focus.badgeClass
+                    )}
+                    title={`${focus.unitLabel} focused on Lanes ${laneNum}–${laneNum + 3} (Page ${activePage + 1})`}
+                  >
+                    {focus.unitLabel}
+                  </span>
                 )}
-                onClick={() => api.setLaneMute(laneIdx, !lane.muted)}
-                aria-label={`Mute Lane ${laneNum}`}
-                aria-pressed={lane.muted}
-                title="Mute / Punch-in"
-              >
-                {lane.muted ? <VolumeX className="size-3" /> : <Volume2 className="size-3" />}
-              </Button>
-              <Button
-                size="icon-xs"
-                variant={lane.cue ? "default" : "ghost"}
-                className={cn(
-                  "size-5",
-                  !lane.cue && "text-muted-foreground hover:text-foreground"
+
+                {isBlockStart && (
+                  <button
+                    key={`page-pill-${blockIdx}-${blockPage.revision}`}
+                    type="button"
+                    data-page-switch-target={String(blockIdx)}
+                    data-page-value={String(activePage === 0 ? 1 : 0)}
+                    onClick={() => onSetBlockPage(blockIdx, activePage === 0 ? 1 : 0)}
+                    className={cn(
+                      "shrink-0 cursor-pointer rounded border px-1 py-[1px] font-mono text-[8.5px] font-bold leading-none transition-colors",
+                      activePage === 1
+                        ? "border-sky-400/60 bg-sky-500/20 text-sky-200 hover:bg-sky-500/30"
+                        : "border-border/80 bg-background/70 text-muted-foreground hover:border-foreground/30 hover:text-foreground",
+                      blockPage.revision > 0 && "animate-page-pill-flash"
+                    )}
+                    title={`Lanes ${laneNum}–${laneNum + 3}: Page ${activePage + 1} (Slots #${pagePadStart}–#${pagePadEnd}) — click to switch to Page ${activePage === 0 ? 2 : 1}`}
+                  >
+                    P{activePage + 1}
+                  </button>
                 )}
-                onClick={() => api.setLaneCue(laneIdx, !lane.cue)}
-                aria-label={`Cue Lane ${laneNum}`}
-                aria-pressed={lane.cue}
-                title="Lane Headphone Cue"
-              >
-                <Headphones className="size-3" />
-              </Button>
+
+                {offPageActive && offPageAccent && (
+                  <button
+                    type="button"
+                    onClick={() => onSetBlockPage(blockIdx, offPageActive.page)}
+                    className={cn(
+                      "inline-flex shrink-0 cursor-pointer items-center gap-0.5 rounded border px-1 py-[1px] font-mono text-[8.5px] font-bold leading-none transition-opacity hover:opacity-100",
+                      offPageActive.kind === "queued" && "animate-pulse"
+                    )}
+                    style={{
+                      color: offPageAccent,
+                      borderColor: `color-mix(in srgb, ${offPageAccent} 55%, transparent)`,
+                      backgroundColor: `color-mix(in srgb, ${offPageAccent} 16%, transparent)`,
+                    }}
+                    title={`Slot #${getBlockSlotNumber(laneIdx, offPageActive.slot.slot_order)}${offPageActive.slot.label ? ` (${stripTrailingBarTag(offPageActive.slot.label)})` : ""} is ${offPageActive.kind} on Page ${offPageActive.page + 1} — click to view`}
+                  >
+                    <span>{offPageActive.kind === "playing" ? "▶" : "◷"}</span>
+                    <span>#{getBlockSlotNumber(laneIdx, offPageActive.slot.slot_order)}</span>
+                  </button>
+                )}
+
+                {lane.muted && (
+                  <span className="rounded bg-destructive/20 px-1 py-[1px] font-mono text-[8.5px] font-bold leading-none text-destructive ring-1 ring-destructive/40">
+                    M
+                  </span>
+                )}
+              </div>
+
               <Button
                 size="icon-xs"
                 variant="ghost"
-                className="size-5 text-muted-foreground hover:text-foreground"
+                className={cn(
+                  "size-5 shrink-0 transition-colors",
+                  playingSlot || queuedSlot
+                    ? "text-foreground/85 hover:bg-destructive/20 hover:text-destructive"
+                    : "text-muted-foreground/55 hover:text-foreground"
+                )}
                 onClick={() => api.stopLane(laneIdx)}
                 aria-label={`Stop Lane ${laneNum}`}
                 title={`Stop Lane ${laneNum}`}
@@ -462,80 +1042,412 @@ export const SampleBank: React.FC<SampleBankProps> = React.memo(
                 <Square className="size-2 fill-current" />
               </Button>
             </div>
+
+            {/* Channel Strip Bay: Single-Row Control Matrix (Color FX + Volume | Mute/Cue/Clear & Beat FX) */}
+            <div
+              className={cn(
+                "flex items-center gap-1.5 px-1.5 @[200px]:gap-2 @[200px]:px-2",
+                isShortRow ? "py-1" : "py-1.5"
+              )}
+            >
+              {/* Left Cluster: Color FX & Metered Volume Knobs */}
+              <div className="flex shrink-0 items-start gap-1 @[200px]:gap-1.5 @[248px]:gap-2">
+                <div
+                  className={cn("flex flex-col items-center", isShortRow ? "gap-0.5" : "gap-[2px]")}
+                  style={
+                    colFxKind !== "filter"
+                      ? ({ "--audio-accent": colFxMeta.accent } as React.CSSProperties)
+                      : undefined
+                  }
+                >
+                  <Knob
+                    aria-label={`Lane ${laneNum} ${colFxMeta.label}`}
+                    size="xs"
+                    className={isShortRow ? "size-7" : "size-7 @[190px]:size-8"}
+                    dragMode="vertical"
+                    min={-1}
+                    max={1}
+                    step={0.01}
+                    defaultValue={0}
+                    anchor={0}
+                    value={lane.filter}
+                    valueLabel="auto"
+                    formatValue={(v) => formatColorFxValue(colFxKind, v)}
+                    onValueChange={(v) => api.setLaneFilter(laneIdx, v)}
+                  />
+                  <ColorFxPicker
+                    kind={colFxKind}
+                    ariaLabel={`Select Lane ${laneNum} Color FX`}
+                    onChange={(next) => api.setLaneColorFx(laneIdx, next)}
+                  />
+                </div>
+
+                <div
+                  className={cn("flex flex-col items-center", isShortRow ? "gap-0.5" : "gap-[2px]")}
+                >
+                  <VolumeKnob
+                    aria-label={`Lane ${laneNum} Volume`}
+                    size="xs"
+                    className={isShortRow ? "size-7" : "size-7 @[190px]:size-8"}
+                    dragMode="vertical"
+                    min={0}
+                    max={1}
+                    step={0.01}
+                    defaultValue={0.9}
+                    value={lane.volume}
+                    valueLabel="auto"
+                    formatValue={formatPercent}
+                    onValueChange={(v) => api.setLaneVolume(laneIdx, v)}
+                    source={liveMeters.lanes[laneIdx]}
+                    meterMin={-60}
+                    meterMax={6}
+                    warnThreshold={-12}
+                    clipThreshold={0}
+                  />
+                  <span className="audio-print py-[1px]">VOL</span>
+                </div>
+              </div>
+
+              {/* Right Matrix: Utility Row (Mute · Cue · Clear) + Beat FX Assign Row */}
+              <div
+                className={cn(
+                  "flex min-w-0 flex-1 flex-col justify-center border-l border-white/[0.06] pl-1.5 @[200px]:pl-2",
+                  isShortRow ? "gap-[3px]" : "gap-1"
+                )}
+              >
+                <div className="flex items-center gap-[3px] @[200px]:gap-1">
+                  <button
+                    type="button"
+                    onClick={() => api.setLaneMute(laneIdx, !lane.muted)}
+                    aria-label={`Mute Lane ${laneNum}`}
+                    aria-pressed={lane.muted}
+                    title={
+                      lane.muted ? `Unmute Lane ${laneNum}` : `Mute / Punch-in Lane ${laneNum}`
+                    }
+                    className={cn(
+                      "inline-flex min-w-0 flex-1 cursor-pointer items-center justify-center gap-1 rounded border px-1 font-mono text-[8.5px] font-bold tracking-wider leading-none transition-all outline-none focus-visible:ring-1 focus-visible:ring-ring",
+                      isShortRow ? "h-[17px]" : "h-[19px] @[190px]:h-[21px]",
+                      lane.muted
+                        ? "border-destructive/80 bg-destructive text-destructive-foreground shadow-[0_0_8px_-2px_var(--destructive)]"
+                        : "border-white/[0.08] bg-background/55 text-muted-foreground hover:border-white/20 hover:bg-background/85 hover:text-foreground"
+                    )}
+                  >
+                    {lane.muted ? (
+                      <VolumeX className={cn("shrink-0", isShortRow ? "size-2.5" : "size-[11px]")} />
+                    ) : (
+                      <Volume2 className={cn("shrink-0", isShortRow ? "size-2.5" : "size-[11px]")} />
+                    )}
+                    <span className="hidden truncate @[248px]:inline">MUTE</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => api.setLaneCue(laneIdx, !lane.cue)}
+                    aria-label={`Cue Lane ${laneNum}`}
+                    aria-pressed={lane.cue}
+                    title={
+                      lane.cue
+                        ? `Disable Cue on Lane ${laneNum}`
+                        : `Lane ${laneNum} Headphone Cue`
+                    }
+                    className={cn(
+                      "inline-flex min-w-0 flex-1 cursor-pointer items-center justify-center gap-1 rounded border px-1 font-mono text-[8.5px] font-bold tracking-wider leading-none transition-all outline-none focus-visible:ring-1 focus-visible:ring-ring",
+                      isShortRow ? "h-[17px]" : "h-[19px] @[190px]:h-[21px]",
+                      lane.cue
+                        ? "border-primary/80 bg-primary text-primary-foreground shadow-[0_0_8px_-2px_var(--primary)]"
+                        : "border-white/[0.08] bg-background/55 text-muted-foreground hover:border-white/20 hover:bg-background/85 hover:text-foreground"
+                    )}
+                  >
+                    <Headphones
+                      className={cn("shrink-0", isShortRow ? "size-2.5" : "size-[11px]")}
+                    />
+                    <span className="hidden truncate @[248px]:inline">CUE</span>
+                  </button>
+
+                  <DropdownMenu>
+                    <DropdownMenuTrigger
+                      disabled={totalBankLoadedCount === 0}
+                      aria-label={`Clear slots in Lane ${laneNum}`}
+                      title={
+                        laneLoadedCount > 0
+                          ? `Clear slots in Lane ${laneNum} (${laneLoadedCount} loaded)`
+                          : totalBankLoadedCount > 0
+                            ? `Lane ${laneNum} is empty — click to clear all lanes`
+                            : "No loaded slots to clear"
+                      }
+                      className={cn(
+                        "inline-flex flex-1 cursor-pointer items-center justify-center rounded border transition-all outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-35 @[210px]:w-6 @[210px]:flex-none @[210px]:shrink-0",
+                        isShortRow ? "h-[17px]" : "h-[19px] @[190px]:h-[21px]",
+                        laneLoadedCount > 0
+                          ? "border-white/[0.08] bg-background/55 text-muted-foreground hover:border-destructive/50 hover:bg-destructive/15 hover:text-destructive data-popup-open:border-destructive/60 data-popup-open:bg-destructive/20 data-popup-open:text-destructive"
+                          : "border-white/[0.06] bg-background/35 text-muted-foreground/55 hover:border-destructive/40 hover:bg-destructive/10 hover:text-destructive data-popup-open:border-destructive/50 data-popup-open:bg-destructive/15 data-popup-open:text-destructive"
+                      )}
+                    >
+                      <Trash2 className={isShortRow ? "size-2.5" : "size-[11px]"} />
+                    </DropdownMenuTrigger>
+                    <DropdownMenuContent align="end" sideOffset={4} className="w-52">
+                      <DropdownMenuGroup>
+                        <DropdownMenuLabel className="font-mono text-[10px] tracking-wider text-muted-foreground uppercase">
+                          Clear Slots · Lane {laneNum}
+                        </DropdownMenuLabel>
+                        <DropdownMenuItem
+                          variant="destructive"
+                          disabled={laneLoadedCount === 0}
+                          onClick={() => {
+                            void api
+                              .clearLane(laneIdx)
+                              .then((count) => {
+                                if (count > 0) {
+                                  onNotify(
+                                    `Cleared ${count} ${count === 1 ? "slot" : "slots"} from Lane ${laneNum}`
+                                  );
+                                }
+                              })
+                              .catch((err) => onNotify(`Failed to clear lane: ${String(err)}`));
+                          }}
+                          className="flex items-center gap-2 py-1.5 text-xs"
+                        >
+                          <Trash2 className="size-3.5 shrink-0" />
+                          <div className="min-w-0 flex-1">
+                            <div className="font-semibold">Clear Lane {laneNum}</div>
+                            <div className="font-mono text-[10px] opacity-75">
+                              {laneLoadedCount === 0
+                                ? "No loaded slots"
+                                : hasBothPagesLoaded
+                                  ? `${laneLoadedCount} slots (P1: ${p1LoadedCount} · P2: ${p2LoadedCount})`
+                                  : `${laneLoadedCount} ${laneLoadedCount === 1 ? "slot" : "slots"}`}
+                            </div>
+                          </div>
+                        </DropdownMenuItem>
+
+                        {hasBothPagesLoaded && visiblePageLoadedCount > 0 && (
+                          <DropdownMenuItem
+                            variant="destructive"
+                            onClick={() => {
+                              void api
+                                .clearLane(laneIdx, activePage)
+                                .then((count) => {
+                                  if (count > 0) {
+                                    onNotify(
+                                      `Cleared ${count} ${count === 1 ? "slot" : "slots"} from Lane ${laneNum} · Page ${activePage + 1}`
+                                    );
+                                  }
+                                })
+                                .catch((err) => onNotify(`Failed to clear page: ${String(err)}`));
+                            }}
+                            className="flex items-center gap-2 py-1.5 text-xs"
+                          >
+                            <Trash2 className="size-3.5 shrink-0 opacity-80" />
+                            <div className="min-w-0 flex-1">
+                              <div className="font-semibold">Clear Page {activePage + 1} Only</div>
+                              <div className="font-mono text-[10px] opacity-75">
+                                Slots #{pagePadStart}–#{pagePadEnd} (
+                                {visiblePageLoadedCount}{" "}
+                                {visiblePageLoadedCount === 1 ? "slot" : "slots"})
+                              </div>
+                            </div>
+                          </DropdownMenuItem>
+                        )}
+                      </DropdownMenuGroup>
+
+                      <DropdownMenuSeparator />
+
+                      <DropdownMenuGroup>
+                        <DropdownMenuItem
+                          variant="destructive"
+                          disabled={totalBankLoadedCount === 0}
+                          onClick={() => {
+                            void api
+                              .clearAllLanes()
+                              .then((count) => {
+                                if (count > 0) {
+                                  onNotify(
+                                    `Cleared all ${count} ${count === 1 ? "slot" : "slots"} from Sample Bank`
+                                  );
+                                }
+                              })
+                              .catch((err) =>
+                                onNotify(`Failed to clear all lanes: ${String(err)}`)
+                              );
+                          }}
+                          className="flex items-center gap-2 py-1.5 text-xs"
+                        >
+                          <Trash2 className="size-3.5 shrink-0" />
+                          <div className="min-w-0 flex-1">
+                            <div className="font-semibold">Clear All Lanes</div>
+                            <div className="font-mono text-[10px] opacity-75">
+                              {totalBankLoadedCount}{" "}
+                              {totalBankLoadedCount === 1 ? "slot" : "slots"} across bank
+                            </div>
+                          </div>
+                        </DropdownMenuItem>
+                      </DropdownMenuGroup>
+                    </DropdownMenuContent>
+                  </DropdownMenu>
+                </div>
+
+                {activeFxUnits.length > 0 && (
+                  <div className="flex items-center gap-[2px] @[200px]:gap-1">
+                    <span className="audio-print hidden shrink-0 text-[8px] opacity-75 @[210px]:inline">
+                      FX
+                    </span>
+                    <div className="flex min-w-0 flex-1 items-center gap-[2px] @[200px]:gap-1">
+                      {activeFxUnits.map((unit) => {
+                        const style = FX_UNIT_STYLES[unit.unit] ?? FX_UNIT_STYLES[0];
+                        const meta = BEAT_FX_META[unit.kind] ?? BEAT_FX_META.dub_delay;
+                        const bit = 1 << laneIdx;
+                        const isMaster = unit.master;
+                        const isRouted = !isMaster && (unit.lane_mask & bit) !== 0;
+                        const isLive = isRouted && unit.enabled;
+
+                        const handleToggle = (e: React.MouseEvent<HTMLButtonElement>) => {
+                          if (e.shiftKey) {
+                            api.setFxUnitRouting(unit.unit, bit, false);
+                            return;
+                          }
+                          const baseMask = isMaster ? 0 : unit.lane_mask;
+                          api.setFxUnitRouting(unit.unit, baseMask ^ bit, false);
+                        };
+
+                        const title = isMaster
+                          ? `${style.label} (${meta.label}) — Master Bus (all lanes) · Click to switch to per-lane routing on Lane ${laneNum}`
+                          : isLive
+                            ? `${style.label} (${meta.label}) — ACTIVE on Lane ${laneNum} · Click to remove, Shift+Click to solo`
+                            : isRouted
+                              ? `${style.label} (${meta.label}) — Assigned to Lane ${laneNum} (FX off) · Click to remove, Shift+Click to solo`
+                              : `${style.label} (${meta.label}) — Click to assign to Lane ${laneNum} · Shift+Click to solo`;
+
+                        return (
+                          <button
+                            key={unit.unit}
+                            type="button"
+                            onClick={handleToggle}
+                            aria-label={`Route ${style.label} (${meta.label}) to Lane ${laneNum}`}
+                            aria-pressed={isRouted}
+                            title={title}
+                            className={cn(
+                              "inline-flex min-w-0 flex-1 cursor-pointer items-center justify-center gap-0.5 rounded border px-0.5 font-mono font-bold leading-none transition-all outline-none focus-visible:ring-1 focus-visible:ring-ring @[200px]:gap-1 @[200px]:px-1",
+                              isShortRow
+                                ? "h-[16px] text-[8.5px]"
+                                : "h-[18px] text-[8.5px] @[190px]:h-[20px] @[190px]:text-[9px]",
+                              isMaster
+                                ? unit.enabled
+                                  ? style.laneMasterActive
+                                  : style.laneMasterIdle
+                                : isLive
+                                  ? style.laneActive
+                                  : isRouted
+                                    ? style.laneAssigned
+                                    : "border-white/[0.08] bg-background/45 text-muted-foreground/65 hover:border-white/20 hover:bg-background/80 hover:text-foreground"
+                            )}
+                          >
+                            <span
+                              className={cn(
+                                "size-1.5 shrink-0 rounded-full transition-all",
+                                isLive
+                                  ? "bg-slate-950/80"
+                                  : isRouted || isMaster
+                                    ? style.dotAssigned
+                                    : "bg-muted-foreground/25",
+                                isMaster && !unit.enabled && "opacity-60"
+                              )}
+                            />
+                            <span className="shrink-0">{unit.unit + 1}</span>
+                            {isMaster ? (
+                              <span className="truncate text-[8px] font-semibold opacity-80">
+                                M
+                              </span>
+                            ) : (
+                              <span
+                                className={cn(
+                                  "hidden truncate text-[8px] font-semibold opacity-85",
+                                  activeFxUnits.length <= 2
+                                    ? "@[200px]:inline"
+                                    : "@[276px]:inline"
+                                )}
+                              >
+                                {meta.short}
+                              </span>
+                            )}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+              </div>
+            </div>
           </div>
 
-          {/* 8 Sample Pads (Page 1: slots 1–4, Page 2: slots 5–8) */}
+          {/* Active Page: 4 Sample Pads per lane (4-lane block Page 1: #1–#16, Page 2: #17–#32) */}
           <div
-            data-slot-scroll="true"
+            data-slot-viewport="true"
             className={cn(
-              "flex min-h-0 flex-1 flex-col gap-1 overflow-y-auto pr-0.5 transition-opacity [scrollbar-width:thin]",
+              "relative -m-0.5 flex min-h-0 flex-1 flex-col overflow-hidden transition-opacity",
               lane.muted && "opacity-55"
             )}
           >
-            {lane.slots.map((slot, slotIdx) => {
-              const isEmpty = slot.state === "empty";
-              const primaryStem: StemType = slot.stem_type ?? "drums";
-              const sampleAccent = resolveSampleAccentColor(primaryStem, slot.color);
-              const lengthInfo = isEmpty
-                ? null
-                : formatLoopLength(slot.beat_count, slot.bar_count);
-              const displayLabel = slot.label ? stripTrailingBarTag(slot.label) : "";
-              const slotActiveStems = isEmpty
-                ? []
-                : canonicalizeActiveStems(primaryStem, slot.active_stems);
-              const isOneShot = !isEmpty && slot.play_mode === "one_shot";
-              const isKeySyncOff = !isEmpty && slot.key_sync === false;
-              const slotHasPitched =
-                slotActiveStems.some((s) => s !== "drums") && !isKeySyncOff;
-              const hasKeyShift = slotHasPitched && slot.applied_semitones !== 0;
+            <div
+              key={`p${activePage}-r${blockPage.revision}`}
+              className={cn(
+                "grid min-h-0 flex-1 content-start overflow-y-auto p-0.5 [scrollbar-width:thin]",
+                isShortRow
+                  ? "grid-rows-[repeat(4,minmax(78px,96px))] gap-1"
+                  : "grid-rows-[repeat(4,minmax(122px,158px))] gap-1.5",
+                blockPage.revision > 0 &&
+                  (blockPage.direction === "down"
+                    ? "animate-slot-page-in-down"
+                    : "animate-slot-page-in-up")
+              )}
+            >
+              {visibleSlots.map((slot) => {
+                const isEmpty = slot.state === "empty";
+                const slotNum = getBlockSlotNumber(laneIdx, slot.slot_order);
+                const primaryStem: StemType = slot.stem_type ?? "drums";
+                const sampleAccent = resolveSampleAccentColor(primaryStem, slot.color);
+                const lengthInfo = isEmpty
+                  ? null
+                  : formatLoopLength(slot.beat_count, slot.bar_count);
+                const displayLabel = slot.label ? stripTrailingBarTag(slot.label) : "";
+                const slotActiveStems = isEmpty
+                  ? []
+                  : canonicalizeActiveStems(primaryStem, slot.active_stems);
+                const isOneShot = !isEmpty && slot.play_mode === "one_shot";
+                const isKeySyncOff = !isEmpty && slot.key_sync === false;
+                const isPitchedSlot = !isEmpty && slotActiveStems.some((s) => s !== "drums");
+                const appliedSemitones = isPitchedSlot ? slot.applied_semitones : 0;
+                const effectiveKey =
+                  slot.camelot_key && appliedSemitones !== 0
+                    ? transposeCamelotKey(slot.camelot_key, appliedSemitones) ?? slot.camelot_key
+                    : slot.camelot_key;
+                const hasFreeBounds =
+                  typeof slot.start_sec === "number" &&
+                  Number.isFinite(slot.start_sec) &&
+                  typeof slot.end_sec === "number" &&
+                  Number.isFinite(slot.end_sec) &&
+                  slot.end_sec > slot.start_sec;
+                const tempoWarp = isEmpty
+                  ? null
+                  : computeSlotTempoWarp(
+                      slot.bpm,
+                      masterBpm,
+                      slot.warp_enabled !== false && !hasFreeBounds
+                    );
 
-              const isDragSource =
-                dragSourceSlot !== null &&
-                dragSourceSlot.lane === laneIdx &&
-                dragSourceSlot.slot === slot.slot_order;
-              const isDragTarget =
-                dragTargetSlot !== null &&
-                dragTargetSlot.lane === laneIdx &&
-                dragTargetSlot.slot === slot.slot_order;
-              const isSwapTarget = isDragTarget && Boolean(dragTargetSlot?.isSwap);
-              const isMoveTarget = isDragTarget && !isSwapTarget;
+                const isDragSource =
+                  dragSourceSlot !== null &&
+                  dragSourceSlot.lane === laneIdx &&
+                  dragSourceSlot.slot === slot.slot_order;
+                const isDragTarget =
+                  dragTargetSlot !== null &&
+                  dragTargetSlot.lane === laneIdx &&
+                  dragTargetSlot.slot === slot.slot_order;
+                const isSwapTarget = isDragTarget && Boolean(dragTargetSlot?.isSwap);
+                const isMoveTarget = isDragTarget && !isSwapTarget;
 
-              return (
-                <React.Fragment key={slot.slot_order}>
-                  {slotIdx === 4 && (
-                    <div
-                      role="separator"
-                      aria-label="Page 2 (Slots 5–8)"
-                      title="Page 2 (Slots 5–8)"
-                      className="my-0.5 flex shrink-0 items-center gap-1.5 px-0.5"
-                    >
-                      <span
-                        className={cn(
-                          "h-0 flex-1 border-t border-dashed",
-                          focus?.page === 1
-                            ? "border-sky-400/70"
-                            : "border-muted-foreground/35"
-                        )}
-                      />
-                      <span
-                        className={cn(
-                          "font-mono text-[9.5px] font-semibold tracking-wider whitespace-nowrap uppercase",
-                          focus?.page === 1 ? "text-sky-300" : "text-muted-foreground"
-                        )}
-                      >
-                        {isShortRow ? "P2" : "PAGE 2"}
-                      </span>
-                      <span
-                        className={cn(
-                          "h-0 flex-1 border-t border-dashed",
-                          focus?.page === 1
-                            ? "border-sky-400/70"
-                            : "border-muted-foreground/35"
-                        )}
-                      />
-                    </div>
-                  )}
+                return (
                   <div
+                    key={slot.slot_order}
                     role="button"
                     tabIndex={0}
                     data-drop-lane={laneIdx}
@@ -545,10 +1457,12 @@ export const SampleBank: React.FC<SampleBankProps> = React.memo(
                     onPointerDown={(e) => {
                       if (isEmpty || !onSlotPointerDown) return;
                       if (e.button !== 0) return;
-                      if ((e.target as HTMLElement).closest("button")) return;
+                      if ((e.target as HTMLElement).closest("button, [data-slot-control='true']"))
+                        return;
                       onSlotPointerDown(laneIdx, slot, e);
                     }}
                     onClick={(e) => {
+                      if ((e.target as HTMLElement).closest("[data-slot-control='true']")) return;
                       if (isEmpty) {
                         onOpenSamplePicker({
                           lane: laneIdx,
@@ -570,6 +1484,7 @@ export const SampleBank: React.FC<SampleBankProps> = React.memo(
                       });
                     }}
                     onKeyDown={(e) => {
+                      if ((e.target as HTMLElement).closest("[data-slot-control='true']")) return;
                       if (e.key !== "Enter" && e.key !== " ") return;
                       e.preventDefault();
                       if (isEmpty) {
@@ -582,14 +1497,16 @@ export const SampleBank: React.FC<SampleBankProps> = React.memo(
                       api.toggleSlot(laneIdx, slot.slot_order, e.shiftKey);
                     }}
                     className={cn(
-                      "group/slot @container relative flex shrink-0 cursor-pointer flex-col gap-0.5 overflow-hidden rounded-md border px-1.5 py-1 select-none outline-none transition-all focus-visible:ring-1 focus-visible:ring-ring",
-                      isShortRow ? "h-[60px]" : "h-[84px]",
+                      "group/slot relative flex min-h-0 cursor-pointer flex-col border select-none outline-none transition-colors focus-visible:ring-1 focus-visible:ring-ring",
+                      !isEmpty && "@container overflow-hidden",
+                      isShortRow
+                        ? "gap-1 rounded-lg px-1.5 py-1"
+                        : "gap-2 rounded-[12px] px-2.5 py-2.5",
                       isEmpty &&
-                        "items-center justify-center border-dashed border-border/70 bg-background/30 opacity-50 hover:border-primary/50 hover:bg-primary/[0.06] hover:opacity-100",
+                        "items-center justify-center border-dashed border-border/35 bg-background/15 hover:border-primary/50 hover:bg-primary/[0.06]",
                       slot.state === "loaded" &&
-                        "border-border border-l-[3px] bg-background/75 hover:border-border/90 hover:bg-accent/70",
-                      slot.state === "playing" &&
-                        "border-[color:var(--slot-color)] bg-[color:var(--slot-bg)] shadow-[0_0_12px_-3px_var(--slot-color)]",
+                        !slot.color &&
+                        "border-white/[0.12] bg-[linear-gradient(180deg,#212838_0%,#171c28_100%)] shadow-[inset_0_1px_0_rgba(255,255,255,0.12),0_4px_12px_-3px_rgba(0,0,0,0.6)] hover:border-white/[0.20] hover:bg-[linear-gradient(180deg,#262f42_0%,#1b2130_100%)]",
                       slot.state === "queued" &&
                         "animate-pad-queued border-[color:var(--slot-color)]",
                       isDragSource && "scale-[0.98] border-dashed opacity-40",
@@ -603,33 +1520,68 @@ export const SampleBank: React.FC<SampleBankProps> = React.memo(
                         ? ({
                             "--slot-color": sampleAccent.color,
                             "--slot-bg": sampleAccent.bg,
-                            ...(slot.state === "loaded"
-                              ? { borderLeftColor: sampleAccent.color }
-                              : {}),
-                          } as React.CSSProperties)
+                            ...(slot.state === "playing" && !isDragTarget
+                              ? {
+                                  backgroundImage: `linear-gradient(180deg, color-mix(in srgb, ${sampleAccent.color} 26%, #1c2435) 0%, color-mix(in srgb, ${sampleAccent.color} 16%, #131926) 100%)`,
+                                  borderColor: `color-mix(in srgb, ${sampleAccent.color} 58%, rgba(255, 255, 255, 0.16))`,
+                                  boxShadow: `inset 0 1px 0 color-mix(in srgb, ${sampleAccent.color} 35%, rgba(255, 255, 255, 0.14)), 0 0 18px -5px color-mix(in srgb, ${sampleAccent.color} 55%, transparent), 0 4px 12px -3px rgba(0, 0, 0, 0.65)`,
+                                }
+                              : slot.state === "loaded" && slot.color && !isDragTarget
+                                ? {
+                                    backgroundImage: `linear-gradient(180deg, color-mix(in srgb, ${sampleAccent.color} 12%, #212838) 0%, color-mix(in srgb, ${sampleAccent.color} 7%, #171c28) 100%)`,
+                                    borderColor: `color-mix(in srgb, ${sampleAccent.color} 40%, rgba(255, 255, 255, 0.12))`,
+                                    boxShadow:
+                                      "inset 0 1px 0 rgba(255, 255, 255, 0.12), 0 4px 12px -3px rgba(0, 0, 0, 0.6)",
+                                  }
+                                : {}),
+                          } as React.CSSProperties & Record<string, string>)
                         : undefined
                     }
                     title={
                       !isEmpty && slot.label && lengthInfo
-                        ? `${displayLabel}${slot.track_title ? ` — ${slot.track_title}` : ""}\nStems: ${formatActiveStemsShort(slotActiveStems)} · Mode: ${isOneShot ? "One-Shot" : `Loop (${lengthInfo.full})`}${slot.bpm ? `\nNative: ${slot.bpm.toFixed(1)} BPM` : ""}${slot.camelot_key ? ` · ${slot.camelot_key}` : ""}${isKeySyncOff ? " (Key-Sync OFF)" : ` · Shift: ${slot.applied_semitones >= 0 ? "+" : ""}${slot.applied_semitones}st`}\nLeft-click: play/stop · Shift+Click: instant · Drag: move/swap · Right-click: Edit`
-                        : `Click to pick a sample for Lane ${laneNum} · Slot ${slot.slot_order + 1}`
+                        ? `${displayLabel}${slot.track_title ? ` — ${slot.track_title}` : ""}\nStems: ${formatActiveStemsShort(slotActiveStems)} · Mode: ${isOneShot ? "One-Shot" : `Loop (${lengthInfo.full})`}${
+                            tempoWarp
+                              ? `\nBPM: ${tempoWarp.nativeBpm.toFixed(1)} BPM${
+                                  tempoWarp.isWarped
+                                    ? ` → ${tempoWarp.effectiveMasterBpm.toFixed(1)} BPM (${tempoWarp.octaveScale === 0.5 ? "½× " : tempoWarp.octaveScale === 2 ? "2× " : ""}${tempoWarp.formattedDelta} pitch)`
+                                    : " (Warp OFF)"
+                                }`
+                              : ""
+                          }${
+                            slot.camelot_key
+                              ? ` · Key: ${slot.camelot_key}${
+                                  appliedSemitones !== 0 && effectiveKey
+                                    ? ` → ${effectiveKey} (${formatSignedSemitones(appliedSemitones)}st)`
+                                    : isKeySyncOff
+                                      ? " (Own Key · Sync OFF)"
+                                      : ""
+                                }`
+                              : ""
+                          }\n${isOneShot ? "Left-click: trigger/restart · Shift+Click: stop" : "Left-click: play/stop · Shift+Click: instant"} · Drag: move/swap · Right-click: Edit`
+                        : `Click to pick a sample for Lane ${laneNum} · Slot #${slotNum} (Page ${activePage + 1})`
                     }
                   >
                     {isEmpty ? (
                       <div
                         className={cn(
-                          "flex items-center gap-1 font-mono text-[10px] transition-colors",
+                          "flex items-center gap-1 font-mono transition-colors",
+                          isShortRow ? "text-[10px]" : "text-xs",
                           isDragTarget
                             ? "font-semibold text-sky-300"
-                            : "text-muted-foreground group-hover/slot:text-primary"
+                            : "text-muted-foreground/50 group-hover/slot:text-primary"
                         )}
                       >
                         {isDragTarget ? (
-                          <span>Drop · #{slot.slot_order + 1}</span>
+                          <span>Drop · #{slotNum}</span>
                         ) : (
                           <>
-                            <Plus className="size-3 opacity-60 group-hover/slot:opacity-100" />
-                            <span>#{slot.slot_order + 1}</span>
+                            <Plus
+                              className={cn(
+                                "text-muted-foreground/35 transition-colors group-hover/slot:text-primary",
+                                isShortRow ? "size-3" : "size-3.5"
+                              )}
+                            />
+                            <span>#{slotNum}</span>
                           </>
                         )}
                       </div>
@@ -640,117 +1592,239 @@ export const SampleBank: React.FC<SampleBankProps> = React.memo(
                             SWAP
                           </span>
                         )}
-                        <div className="flex items-center justify-between gap-1 font-mono text-[10px] text-muted-foreground">
-                          <div className="flex min-w-0 items-center gap-1 overflow-hidden">
-                            <span
-                              className="inline-flex shrink-0 items-center rounded border px-1 py-[1px] font-mono text-[8.5px] font-bold leading-none"
-                              style={{
-                                backgroundColor: sampleAccent.bg,
-                                borderColor: sampleAccent.border,
-                                color: sampleAccent.color,
-                              }}
-                            >
-                              {slotActiveStems.length === 4
-                                ? "MIX"
-                                : slotActiveStems.length > 1
-                                  ? slotActiveStems
-                                      .map((s) => STEM_META[s].short[0])
-                                      .join("+")
-                                  : STEM_META[primaryStem].short}
-                            </span>
-                            {isOneShot && (
-                              <span className="inline-flex shrink-0 items-center rounded bg-amber-500/20 px-1 py-[1px] font-mono text-[8.5px] font-bold leading-none text-amber-300">
-                                1S
-                              </span>
-                            )}
-                            {slot.bpm && (
-                              <span className="hidden shrink-0 font-mono text-[9.5px] tabular-nums text-muted-foreground @[132px]:inline">
-                                {Math.round(slot.bpm)}
-                              </span>
-                            )}
-                            {slot.camelot_key && (
-                              <span
-                                className="shrink-0 font-mono text-[9.5px] font-bold"
-                                style={{
-                                  color: isKeySyncOff
-                                    ? undefined
-                                    : CAMELOT_COLORS[slot.camelot_key],
+                        {/* Row 1: Cover Art / Stem Glyph, Sharp Titles, Beat-LED Pill & Menu */}
+                        {isShortRow ? (
+                          <div className="flex shrink-0 items-center gap-1.5">
+                            <SlotCoverArt
+                              artworkKey={
+                                slot.track_id ? trackArtworkById?.get(slot.track_id) : null
+                              }
+                              title={slot.track_title ?? displayLabel}
+                              stem={primaryStem}
+                              accentColor={sampleAccent.color}
+                              compact={true}
+                            />
+                            <div className="min-w-0 flex-1 truncate text-[11px] font-bold leading-tight tracking-[-0.01em] text-[#f8fafc]">
+                              {displayLabel}
+                            </div>
+                            <div className="flex shrink-0 items-center gap-1">
+                              {lengthInfo && !isOneShot && (
+                                <SlotBeatCountdown
+                                  laneIdx={laneIdx}
+                                  totalBeats={lengthInfo.beats}
+                                  barsLabel={`${lengthInfo.bars}b`}
+                                  playing={slot.state === "playing"}
+                                  queued={slot.state === "queued"}
+                                  color={sampleAccent.color}
+                                  compact={true}
+                                />
+                              )}
+                              <button
+                                type="button"
+                                data-slot-control="true"
+                                className="hidden size-4 items-center justify-center rounded-[5px] border border-white/[0.12] bg-white/[0.05] text-[#94a3b8] transition-colors hover:border-white/25 hover:bg-white/10 hover:text-white group-hover/slot:inline-flex focus:inline-flex"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  const rect = e.currentTarget.getBoundingClientRect();
+                                  setSlotMenuState({
+                                    laneIdx,
+                                    slot,
+                                    x: rect.left,
+                                    y: rect.bottom + 4,
+                                  });
                                 }}
+                                title="Replace, Edit, Color, or Clear sample"
                               >
-                                {slot.camelot_key}
-                              </span>
-                            )}
-                            {hasKeyShift && (
-                              <span
-                                className={cn(
-                                  "shrink-0 rounded px-0.5 font-mono text-[9px] font-bold leading-none",
-                                  slot.key_distance_warning
-                                    ? "bg-amber-500/20 text-amber-200"
-                                    : "bg-primary/20 text-primary"
-                                )}
+                                <MoreHorizontal className="size-3" />
+                              </button>
+                            </div>
+                          </div>
+                        ) : (
+                          <div className="flex shrink-0 items-center gap-2">
+                            <SlotCoverArt
+                              artworkKey={
+                                slot.track_id ? trackArtworkById?.get(slot.track_id) : null
+                              }
+                              title={slot.track_title ?? displayLabel}
+                              stem={primaryStem}
+                              accentColor={sampleAccent.color}
+                              compact={false}
+                            />
+                            <div className="flex min-w-0 flex-1 flex-col gap-0.5">
+                              <div className="truncate text-[13.5px] font-bold leading-[1.15] tracking-[-0.01em] text-[#f8fafc]">
+                                {displayLabel}
+                              </div>
+                              {slot.track_title && (
+                                <div className="truncate text-[11px] font-normal leading-[1.2] text-[#93a1b8]">
+                                  {slot.track_title}
+                                </div>
+                              )}
+                            </div>
+                            <div className="flex shrink-0 items-center gap-1.5">
+                              {lengthInfo && !isOneShot && (
+                                <SlotBeatCountdown
+                                  laneIdx={laneIdx}
+                                  totalBeats={lengthInfo.beats}
+                                  barsLabel={`${lengthInfo.bars}b`}
+                                  playing={slot.state === "playing"}
+                                  queued={slot.state === "queued"}
+                                  color={sampleAccent.color}
+                                  compact={false}
+                                />
+                              )}
+                              <button
+                                type="button"
+                                data-slot-control="true"
+                                className="inline-flex size-6 items-center justify-center rounded-[7px] border border-white/[0.12] bg-white/[0.05] text-[#94a3b8] transition-colors hover:border-white/25 hover:bg-white/10 hover:text-white"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  const rect = e.currentTarget.getBoundingClientRect();
+                                  setSlotMenuState({
+                                    laneIdx,
+                                    slot,
+                                    x: rect.left,
+                                    y: rect.bottom + 4,
+                                  });
+                                }}
+                                title="Replace, Edit, Color, or Clear sample"
                               >
-                                {slot.applied_semitones > 0
-                                  ? `+${slot.applied_semitones}`
-                                  : slot.applied_semitones}
-                              </span>
-                            )}
-                            {isKeySyncOff && (
-                              <span className="shrink-0 rounded bg-zinc-800 px-1 py-[1px] font-mono text-[8.5px] leading-none text-zinc-400">
-                                OFF
-                              </span>
-                            )}
-                          </div>
-                          <div className="flex shrink-0 items-center gap-0.5">
-                            {lengthInfo && !isOneShot && (
-                              <SlotBeatCountdown
-                                laneIdx={laneIdx}
-                                totalBeats={lengthInfo.beats}
-                                playing={slot.state === "playing"}
-                                queued={slot.state === "queued"}
-                                color={sampleAccent.color}
-                              />
-                            )}
-                            <button
-                              type="button"
-                              className="inline-flex size-4 items-center justify-center rounded bg-background/60 text-muted-foreground opacity-0 transition-opacity hover:bg-background hover:text-foreground group-hover/slot:opacity-100 focus:opacity-100"
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                const rect = e.currentTarget.getBoundingClientRect();
-                                setSlotMenuState({
-                                  laneIdx,
-                                  slot,
-                                  x: rect.left,
-                                  y: rect.bottom + 4,
-                                });
-                              }}
-                              title="Replace, Edit, or Clear sample"
-                            >
-                              <MoreHorizontal className="size-3" />
-                            </button>
-                          </div>
-                        </div>
-
-                        <div className="truncate text-[11px] leading-snug font-semibold text-foreground">
-                          {displayLabel}
-                        </div>
-
-                        {!isShortRow && (
-                          <div className="flex flex-nowrap items-center gap-1 overflow-hidden">
-                            {slot.track_title && (
-                              <span className="truncate text-[10px] text-muted-foreground/80">
-                                {slot.track_title}
-                              </span>
-                            )}
-                            {lengthInfo && (
-                              <span className="ml-auto inline-flex shrink-0 items-center rounded bg-secondary/80 px-1 py-0.5 font-mono text-[9.5px] font-semibold leading-none text-secondary-foreground">
-                                {isOneShot && slot.start_sec != null && slot.end_sec != null
-                                  ? `${(slot.end_sec - slot.start_sec).toFixed(1)}s`
-                                  : `${lengthInfo.bars}b`}
-                              </span>
-                            )}
+                                <MoreHorizontal className="size-3.5" />
+                              </button>
+                            </div>
                           </div>
                         )}
 
+                        {/* Crisp Full-Width Horizontal Divider */}
+                        <div className="h-px w-full shrink-0 bg-white/[0.09]" />
+
+                        {/* Row 2: Soft Stem Chip (Left) + Sharp BPM, Delta & Key Dropdown (Right) */}
+                        <div className="flex shrink-0 items-center justify-between gap-1.5 font-mono leading-none">
+                          <div className="flex min-w-0 items-center gap-1">
+                            {slotActiveStems.length === 1 ? (
+                              (() => {
+                                const stemMeta = STEM_META[slotActiveStems[0]];
+                                return (
+                                  <span
+                                    className={cn(
+                                      "inline-flex shrink-0 items-center rounded-[5px] border font-mono font-extrabold leading-none tracking-[0.06em] uppercase",
+                                      isShortRow
+                                        ? "px-1.5 py-[2px] text-[9px]"
+                                        : "px-2 py-[3.5px] text-[10px]"
+                                    )}
+                                    style={{
+                                      color: `color-mix(in srgb, ${stemMeta.color} 78%, #ffffff)`,
+                                      backgroundColor: `color-mix(in srgb, ${stemMeta.color} 20%, rgba(10, 14, 24, 0.55))`,
+                                      borderColor: `color-mix(in srgb, ${stemMeta.color} 28%, transparent)`,
+                                    }}
+                                  >
+                                    {isShortRow ? (
+                                      stemMeta.short
+                                    ) : (
+                                      <>
+                                        <span className="hidden @[210px]:inline">
+                                          {stemMeta.label}
+                                        </span>
+                                        <span className="@[210px]:hidden">{stemMeta.short}</span>
+                                      </>
+                                    )}
+                                  </span>
+                                );
+                              })()
+                            ) : (
+                              <StemBadges stems={slotActiveStems} compact={isShortRow} />
+                            )}
+                            {isOneShot && (
+                              <span
+                                className={cn(
+                                  "inline-flex shrink-0 items-center rounded-[5px] border border-amber-500/30 bg-amber-500/20 font-mono font-extrabold leading-none text-amber-300",
+                                  isShortRow
+                                    ? "px-1 py-[2px] text-[9px]"
+                                    : "px-1.5 py-[3.5px] text-[9.5px]"
+                                )}
+                              >
+                                1S
+                              </span>
+                            )}
+                          </div>
+
+                          <div className="flex shrink-0 items-center gap-1.5">
+                            {tempoWarp && (
+                              <span
+                                className={cn(
+                                  "inline-flex shrink-0 items-baseline gap-1 font-mono leading-none tabular-nums",
+                                  isShortRow ? "text-[10px]" : "text-[11.5px]"
+                                )}
+                                title={
+                                  tempoWarp.isWarped
+                                    ? `Synced to ${tempoWarp.effectiveMasterBpm.toFixed(1)} BPM (Original ${tempoWarp.nativeBpm.toFixed(1)} BPM · ${tempoWarp.octaveScale === 0.5 ? "Half-time ½× · " : tempoWarp.octaveScale === 2 ? "Double-time 2× · " : ""}${tempoWarp.formattedDelta} tempo warp)`
+                                    : `Original ${tempoWarp.nativeBpm.toFixed(1)} BPM (Tempo Warp OFF — playing at native speed)`
+                                }
+                              >
+                                <span className="font-bold text-[#f8fafc]">
+                                  {Number.isInteger(Number(tempoWarp.effectiveMasterBpm.toFixed(1)))
+                                    ? Math.round(tempoWarp.effectiveMasterBpm)
+                                    : tempoWarp.effectiveMasterBpm.toFixed(1)}
+                                </span>
+                                <span
+                                  className={cn(
+                                    "font-semibold tracking-tight text-[#8b99b1]",
+                                    isShortRow
+                                      ? "hidden text-[8.5px] @[185px]:inline"
+                                      : "hidden text-[9.5px] @[175px]:inline"
+                                  )}
+                                >
+                                  BPM
+                                </span>
+                                <span className="text-white/25" aria-hidden="true">
+                                  ·
+                                </span>
+                                {tempoWarp.isWarped ? (
+                                  <span
+                                    className={cn(
+                                      "font-bold",
+                                      isShortRow ? "text-[9.5px]" : "text-[11px]",
+                                      Math.abs(tempoWarp.percentDelta) < 0.05
+                                        ? "text-emerald-400"
+                                        : Math.abs(tempoWarp.percentDelta) <= 4
+                                          ? "text-sky-400"
+                                          : Math.abs(tempoWarp.percentDelta) <= 8
+                                            ? "text-amber-300"
+                                            : "text-rose-400"
+                                    )}
+                                  >
+                                    {tempoWarp.octaveScale === 0.5
+                                      ? "½× "
+                                      : tempoWarp.octaveScale === 2
+                                        ? "2× "
+                                        : ""}
+                                    {tempoWarp.formattedDelta}
+                                  </span>
+                                ) : (
+                                  <span
+                                    className={cn(
+                                      "font-bold text-zinc-400",
+                                      isShortRow ? "text-[9px]" : "text-[10px]"
+                                    )}
+                                  >
+                                    RAW
+                                  </span>
+                                )}
+                              </span>
+                            )}
+                            {slot.camelot_key && (
+                              <SlotKeyBadgeDropdown
+                                laneIdx={laneIdx}
+                                slot={slot}
+                                nativeKey={slot.camelot_key}
+                                masterCamelot={masterCamelot}
+                                isPitchedSlot={isPitchedSlot}
+                                isShortRow={isShortRow}
+                              />
+                            )}
+                          </div>
+                        </div>
+
+                        {/* Row 3: Recessed Waveform Well */}
                         <SlotWaveform
                           peaks={slot.waveform_peaks}
                           laneIdx={laneIdx}
@@ -761,91 +1835,50 @@ export const SampleBank: React.FC<SampleBankProps> = React.memo(
                           color={sampleAccent.color}
                           energyScore={slot.energy_score}
                           compact={isShortRow}
+                          className={
+                            isShortRow
+                              ? "mt-0 h-auto min-h-[18px] flex-1 shrink rounded-[5px] border border-white/[0.08] bg-[rgba(7,10,17,0.88)] shadow-[inset_0_1px_3px_rgba(0,0,0,0.75)] ring-0"
+                              : "mt-0 h-auto min-h-[34px] flex-1 shrink rounded-[7px] border border-white/[0.08] bg-[rgba(7,10,17,0.88)] shadow-[inset_0_2px_5px_rgba(0,0,0,0.75)] ring-0"
+                          }
                         />
                       </>
                     )}
                   </div>
-                </React.Fragment>
-              );
-            })}
-          </div>
-
-          {/* Per-Lane Hardware Channel Strip: Color FX + Metered Volume */}
-          <div className="@container audio-body flex shrink-0 flex-col rounded-md border border-border/70 px-1.5 py-1.5">
-            <div className="flex w-full min-w-0 flex-col items-center justify-center gap-2 @[92px]:flex-row @[92px]:justify-evenly @[92px]:gap-2">
-              <div
-                className="flex flex-col items-center gap-1 pt-1"
-                style={
-                  colFxKind !== "filter"
-                    ? ({ "--audio-accent": colFxMeta.accent } as React.CSSProperties)
-                    : undefined
-                }
-              >
-                <Knob
-                  aria-label={`Lane ${laneNum} ${colFxMeta.label}`}
-                  size="xs"
-                  dragMode="vertical"
-                  min={-1}
-                  max={1}
-                  step={0.01}
-                  defaultValue={0}
-                  anchor={0}
-                  value={lane.filter}
-                  valueLabel="auto"
-                  formatValue={(v) => formatColorFxValue(colFxKind, v)}
-                  onValueChange={(v) => api.setLaneFilter(laneIdx, v)}
-                />
-                <ColorFxPicker
-                  kind={colFxKind}
-                  ariaLabel={`Select Lane ${laneNum} Color FX`}
-                  onChange={(next) => api.setLaneColorFx(laneIdx, next)}
-                />
-              </div>
-
-              <div className="flex flex-col items-center gap-1 pt-1">
-                <VolumeKnob
-                  aria-label={`Lane ${laneNum} Volume`}
-                  size="xs"
-                  dragMode="vertical"
-                  min={0}
-                  max={1}
-                  step={0.01}
-                  defaultValue={0.9}
-                  value={lane.volume}
-                  valueLabel="auto"
-                  formatValue={formatPercent}
-                  onValueChange={(v) => api.setLaneVolume(laneIdx, v)}
-                  source={liveMeters.lanes[laneIdx]}
-                  meterMin={-60}
-                  meterMax={6}
-                  warnThreshold={-12}
-                  clipThreshold={0}
-                />
-                <span className="audio-print">VOL</span>
-              </div>
+                );
+              })}
             </div>
           </div>
         </div>
       );
     };
 
+    const multiRowSplit = visibleLaneCount / 2;
+    const multiRowGridClass =
+      visibleLaneCount === 12
+        ? "grid min-h-0 grid-cols-2 gap-1.5 sm:grid-cols-3 xl:grid-cols-6 xl:grid-rows-[minmax(0,1fr)]"
+        : "grid min-h-0 grid-cols-2 gap-1.5 sm:grid-cols-4 xl:grid-cols-8 xl:grid-rows-[minmax(0,1fr)]";
+    const singleRowGridClass =
+      visibleLaneCount === 4
+        ? "grid min-h-0 flex-1 grid-cols-2 gap-1.5 sm:grid-cols-4 sm:grid-rows-[minmax(0,1fr)]"
+        : "grid min-h-0 flex-1 grid-cols-2 gap-1.5 sm:grid-cols-4 xl:grid-cols-8 xl:grid-rows-[minmax(0,1fr)]";
+
     return (
       <section aria-label="Sample Bank" className="relative flex min-h-0 flex-1 flex-col">
-        {layout === "sixteen-row" ? (
-          <div className="flex min-h-0 flex-1 gap-1.5 overflow-x-auto pb-1 [scrollbar-width:thin]">
+        {layout === "strip" ? (
+          <div className="flex min-h-0 flex-1 items-start gap-1.5 overflow-x-auto pb-1 [scrollbar-width:thin]">
             {visibleLanes.map(renderLane)}
           </div>
-        ) : layout === "sixteen-grid" ? (
+        ) : layout === "multi-row" ? (
           <div className="grid min-h-0 flex-1 grid-cols-1 gap-2 lg:grid-rows-2">
-            <div className="grid min-h-0 grid-cols-2 gap-1.5 sm:grid-cols-4 xl:grid-cols-8">
-              {visibleLanes.slice(0, 8).map(renderLane)}
+            <div className={multiRowGridClass}>
+              {visibleLanes.slice(0, multiRowSplit).map(renderLane)}
             </div>
-            <div className="grid min-h-0 grid-cols-2 gap-1.5 sm:grid-cols-4 xl:grid-cols-8">
-              {visibleLanes.slice(8, 16).map(renderLane)}
+            <div className={multiRowGridClass}>
+              {visibleLanes.slice(multiRowSplit, visibleLaneCount).map(renderLane)}
             </div>
           </div>
         ) : (
-          <div className="grid min-h-0 flex-1 grid-cols-2 gap-1.5 sm:grid-cols-4 xl:grid-cols-8">
+          <div className={singleRowGridClass}>
             {visibleLanes.map(renderLane)}
           </div>
         )}
@@ -853,21 +1886,28 @@ export const SampleBank: React.FC<SampleBankProps> = React.memo(
         {/* Right-click / … Floating Slot Context Menu */}
         {slotMenuState && (
           <div
-            className="fixed z-50 min-w-[180px] rounded-lg border border-border bg-popover p-1 text-xs shadow-2xl"
+            className="fixed z-50 min-w-[208px] rounded-lg border border-border bg-popover p-1 text-xs shadow-2xl"
             style={{
-              left: Math.min(
-                slotMenuState.x,
-                (typeof window !== "undefined" ? window.innerWidth : 1200) - 200
+              left: Math.max(
+                8,
+                Math.min(
+                  slotMenuState.x,
+                  (typeof window !== "undefined" ? window.innerWidth : 1200) - 224
+                )
               ),
-              top: Math.min(
-                slotMenuState.y,
-                (typeof window !== "undefined" ? window.innerHeight : 800) - 180
+              top: Math.max(
+                8,
+                Math.min(
+                  slotMenuState.y,
+                  (typeof window !== "undefined" ? window.innerHeight : 800) - 250
+                )
               ),
             }}
             onPointerDown={(e) => e.stopPropagation()}
           >
             <div className="px-2 py-1 font-mono text-[10px] font-semibold text-muted-foreground">
-              Lane {slotMenuState.laneIdx + 1} · Slot {slotMenuState.slot.slot_order + 1}
+              Lane {slotMenuState.laneIdx + 1} · Slot #
+              {getBlockSlotNumber(slotMenuState.laneIdx, slotMenuState.slot.slot_order)}
             </div>
             <button
               type="button"
@@ -906,6 +1946,54 @@ export const SampleBank: React.FC<SampleBankProps> = React.memo(
                 <Pencil className="size-3.5 text-muted-foreground" />
                 <span>Open Song in Prepare</span>
               </button>
+            )}
+            {slotMenuState.slot.loop_id && (
+              <>
+                <div className="my-1 h-px bg-border/70" />
+                <div className="px-2 py-1.5">
+                  <div className="mb-1.5 flex items-center justify-between">
+                    <span className="font-mono text-[10px] font-semibold text-muted-foreground">
+                      Color
+                    </span>
+                    {slotMenuState.slot.color && (
+                      <button
+                        type="button"
+                        className="rounded px-1 py-0.5 font-mono text-[9.5px] text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+                        onClick={() => void handleSetSlotColor(slotMenuState.slot, null)}
+                      >
+                        Auto
+                      </button>
+                    )}
+                  </div>
+                  <div className="grid grid-cols-8 gap-1.5">
+                    {TRACK_COLOR_PALETTE.map((c) => {
+                      const isActive = slotMenuState.slot.color === c.id;
+                      return (
+                        <button
+                          key={c.id}
+                          type="button"
+                          title={isActive ? `${c.label} (click to reset)` : c.label}
+                          aria-label={`Set color to ${c.label}`}
+                          aria-pressed={isActive}
+                          onClick={() =>
+                            void handleSetSlotColor(
+                              slotMenuState.slot,
+                              isActive ? null : c.id
+                            )
+                          }
+                          className={cn(
+                            "flex size-4.5 cursor-pointer items-center justify-center rounded-full transition-transform hover:scale-115 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                            isActive && "ring-2 ring-white ring-offset-1 ring-offset-popover"
+                          )}
+                          style={{ backgroundColor: c.hex }}
+                        >
+                          {isActive && <Check className="size-2.5 stroke-[3] text-slate-950" />}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              </>
             )}
             <div className="my-1 h-px bg-border/70" />
             <button
@@ -957,11 +2045,9 @@ export const SampleBank: React.FC<SampleBankProps> = React.memo(
                           background: accent.bg,
                         }}
                       >
-                        LANE {laneIdx + 1} · SLOT #{slot.slot_order + 1}
+                        LANE {laneIdx + 1} · SLOT #{getBlockSlotNumber(laneIdx, slot.slot_order)}
                       </Badge>
-                      <Badge variant="secondary" className="font-mono text-[10px]">
-                        {formatActiveStemsShort(activeStems)}
-                      </Badge>
+                      <StemBadges stems={activeStems} mode="full" />
                       <Badge variant="outline" className="font-mono text-[10px]">
                         {isOneShot
                           ? "ONE-SHOT"
@@ -1121,13 +2207,26 @@ export const SampleBank: React.FC<SampleBankProps> = React.memo(
                         onValueChange={(vals) => {
                           const nextMode = vals[0] as SamplePlayMode | undefined;
                           if (!nextMode) return;
+                          const autoEnableQuantize =
+                            nextMode === "one_shot" && isWarpOn && !slot.quantize_oneshot;
                           api.setSlotPlayMode(laneIdx, slot.slot_order, nextMode);
+                          if (autoEnableQuantize) {
+                            api.setSlotQuantizeOneshot(laneIdx, slot.slot_order, true);
+                          }
                           if (slot.loop_id) {
-                            void persistMetaUpdate({ id: slot.loop_id, play_mode: nextMode });
+                            void persistMetaUpdate({
+                              id: slot.loop_id,
+                              play_mode: nextMode,
+                              ...(autoEnableQuantize ? { quantize_oneshot: true } : {}),
+                            });
                           }
                           setEditingSlot({
                             ...editingSlot,
-                            slot: { ...slot, play_mode: nextMode },
+                            slot: {
+                              ...slot,
+                              play_mode: nextMode,
+                              ...(autoEnableQuantize ? { quantize_oneshot: true } : {}),
+                            },
                           });
                         }}
                       >
@@ -1445,53 +2544,93 @@ export const SampleBank: React.FC<SampleBankProps> = React.memo(
   }
 );
 
-const RING_R = 5.5;
-const RING_CIRC = 2 * Math.PI * RING_R;
+const BEAT_DOT_INDICES = [0, 1, 2, 3] as const;
 
-function computeRemainingBeats(progress: number, totalBeats: number): number {
+function computeBeatCountdownState(progress: number, totalBeats: number) {
   const safeTotal = Math.max(1, Math.round(totalBeats));
   const clamped = Math.max(0, Math.min(1, Number.isFinite(progress) ? progress : 0));
-  const elapsedBeats = Math.min(safeTotal - 1, Math.floor(clamped * safeTotal));
-  return Math.max(0, safeTotal - 1 - elapsedBeats);
+  const elapsedFloat = clamped * safeTotal;
+  const elapsedBeat = Math.min(safeTotal - 1, Math.floor(elapsedFloat));
+  const beatFrac = elapsedFloat - Math.floor(elapsedFloat);
+  return {
+    remaining: Math.max(0, safeTotal - 1 - elapsedBeat),
+    beatInBar: elapsedBeat % 4,
+    isPulse: beatFrac < 0.24,
+  };
+}
+
+function splitPaddedCount(value: number, digits: number): { pad: string; num: string } {
+  const num = String(Math.max(0, value));
+  const padLen = Math.max(0, digits - num.length);
+  return { pad: padLen > 0 ? "0".repeat(padLen) : "", num };
 }
 
 const SlotBeatCountdown: React.FC<{
   laneIdx: number;
   totalBeats: number;
+  barsLabel?: string;
   playing: boolean;
   queued: boolean;
   color: string;
-}> = React.memo(({ laneIdx, totalBeats, playing, queued, color }) => {
-  const circleRef = useRef<SVGCircleElement | null>(null);
-  const countRef = useRef<HTMLSpanElement | null>(null);
+  compact?: boolean;
+}> = React.memo(({ laneIdx, totalBeats, barsLabel, playing, queued, color, compact = false }) => {
+  const dotRefs = useRef<(HTMLSpanElement | null)[]>([]);
+  const padRef = useRef<HTMLSpanElement | null>(null);
+  const numRef = useRef<HTMLSpanElement | null>(null);
+
+  const safeTotal = Math.max(1, Math.round(totalBeats));
+  const digits = Math.max(2, String(Math.max(0, safeTotal - 1)).length);
 
   useEffect(() => {
     if (!playing) return;
     let lastShown = -1;
+    let lastBeatInBar = -1;
+    let lastPulse = false;
+
+    const activeGlow = `0 0 7px 1px ${color}, 0 0 2px color-mix(in srgb, ${color} 60%, #ffffff)`;
+    const pulseBg = `color-mix(in srgb, ${color} 72%, #ffffff)`;
+
     const apply = (prog: number) => {
-      const clamped = Math.max(0, Math.min(1, Number.isFinite(prog) ? prog : 0));
-      const circleEl = circleRef.current;
-      if (circleEl) {
-        circleEl.style.strokeDashoffset = String(RING_CIRC * (1 - clamped));
-      }
-      const remaining = computeRemainingBeats(clamped, totalBeats);
-      if (remaining !== lastShown) {
-        lastShown = remaining;
-        const countEl = countRef.current;
-        if (countEl) {
-          countEl.textContent = String(remaining);
+      const { remaining, beatInBar, isPulse } = computeBeatCountdownState(prog, safeTotal);
+
+      if (beatInBar !== lastBeatInBar || isPulse !== lastPulse) {
+        lastBeatInBar = beatInBar;
+        lastPulse = isPulse;
+        for (let i = 0; i < 4; i++) {
+          const dot = dotRefs.current[i];
+          if (!dot) continue;
+          if (i === beatInBar) {
+            dot.style.backgroundColor = isPulse ? pulseBg : color;
+            dot.style.boxShadow = activeGlow;
+            dot.style.transform = isPulse ? "scale(1.14)" : "";
+          } else {
+            dot.style.backgroundColor = "";
+            dot.style.boxShadow = "";
+            dot.style.transform = "";
+          }
         }
       }
+
+      if (remaining !== lastShown) {
+        lastShown = remaining;
+        const { pad, num } = splitPaddedCount(remaining, digits);
+        if (padRef.current) padRef.current.textContent = pad;
+        if (numRef.current) numRef.current.textContent = num;
+      }
     };
+
     apply(liveMeters.getLaneProgress(laneIdx));
     return liveMeters.subscribeLaneProgress(laneIdx, apply);
-  }, [laneIdx, playing, totalBeats]);
+  }, [laneIdx, playing, safeTotal, color, digits]);
 
   if (!playing) {
     if (queued) {
       return (
         <span
-          className="inline-flex h-4 shrink-0 items-center gap-1 rounded border px-1 font-mono text-[9px] font-bold tracking-wider uppercase leading-none"
+          className={cn(
+            "inline-flex shrink-0 items-center gap-1 rounded-full border font-mono font-bold tracking-wider uppercase leading-none",
+            compact ? "h-4 px-1.5 text-[8.5px]" : "h-6 px-2 text-[9.5px]"
+          )}
           style={{
             color,
             backgroundColor: `color-mix(in srgb, ${color} 18%, rgba(9, 12, 18, 0.88))`,
@@ -1507,51 +2646,100 @@ const SlotBeatCountdown: React.FC<{
         </span>
       );
     }
-    return (
-      <span
-        className="inline-flex h-4 shrink-0 items-center rounded bg-background/60 px-1 font-mono text-[10px] font-semibold leading-none tabular-nums text-muted-foreground"
-        title={`${totalBeats} ${totalBeats === 1 ? "beat" : "beats"}`}
-      >
-        {totalBeats}
-      </span>
-    );
+    if (!compact && barsLabel) {
+      return (
+        <span
+          className="inline-flex h-6 shrink-0 items-center gap-1.5 rounded-full bg-[rgba(8,12,20,0.84)] px-2 font-mono text-[10.5px] font-bold leading-none text-[#7c8aa3] tabular-nums select-none shadow-[inset_0_1px_3px_rgba(0,0,0,0.75),0_0_0_1px_rgba(255,255,255,0.11)]"
+          title={`Loop length: ${barsLabel} (${totalBeats} ${totalBeats === 1 ? "beat" : "beats"})`}
+        >
+          <span
+            className="hidden items-center gap-[3.5px] @[215px]:inline-flex"
+            aria-hidden="true"
+          >
+            {BEAT_DOT_INDICES.map((i) => (
+              <span
+                key={i}
+                className="size-[5px] shrink-0 rounded-full bg-slate-400/25"
+              />
+            ))}
+          </span>
+          <span
+            className="hidden h-2.5 w-px shrink-0 bg-white/14 @[215px]:inline-block"
+            aria-hidden="true"
+          />
+          <span>{barsLabel}</span>
+        </span>
+      );
+    }
+    return null;
   }
 
-  const initialRemaining = computeRemainingBeats(
-    liveMeters.getLaneProgress(laneIdx),
-    totalBeats
-  );
+  const initial = computeBeatCountdownState(liveMeters.getLaneProgress(laneIdx), safeTotal);
+  const initialSplit = splitPaddedCount(initial.remaining, digits);
+  const isThreeDigit = digits >= 3;
 
   return (
     <span
-      className="inline-flex h-4 shrink-0 items-center gap-1 rounded bg-background/75 px-1 font-mono text-[10px] font-bold leading-none tabular-nums ring-1 ring-white/10"
+      className={cn(
+        "inline-flex shrink-0 items-center justify-between rounded-full bg-[rgba(8,12,20,0.84)] font-mono font-bold leading-none tabular-nums select-none shadow-[inset_0_1px_3px_rgba(0,0,0,0.75),0_0_0_1px_rgba(255,255,255,0.11)]",
+        compact
+          ? cn("h-4 px-[5px] text-[9.5px]", isThreeDigit ? "w-[66px]" : "w-[60px]")
+          : cn("h-6 pl-[8px] pr-[8px] text-[10.5px]", isThreeDigit ? "w-[82px]" : "w-[76px]")
+      )}
       title={`Beats remaining (of ${totalBeats})`}
     >
-      <svg width={11} height={11} viewBox="0 0 14 14" aria-hidden="true" className="shrink-0">
-        <circle
-          cx={7}
-          cy={7}
-          r={RING_R}
-          fill="none"
-          stroke="currentColor"
-          className="text-border"
-          strokeWidth={2}
-        />
-        <circle
-          ref={circleRef}
-          cx={7}
-          cy={7}
-          r={RING_R}
-          fill="none"
-          stroke={color}
-          strokeWidth={2}
-          strokeDasharray={RING_CIRC}
-          strokeDashoffset={RING_CIRC}
-          transform="rotate(-90 7 7)"
-        />
-      </svg>
-      <span ref={countRef} style={{ color }}>
-        {initialRemaining}
+      <span
+        className={cn("inline-flex items-center", compact ? "gap-[2.5px]" : "gap-[3.5px]")}
+        aria-hidden="true"
+      >
+        {BEAT_DOT_INDICES.map((i) => {
+          const isActive = i === initial.beatInBar;
+          return (
+            <span
+              key={i}
+              ref={(el) => {
+                dotRefs.current[i] = el;
+              }}
+              className={cn(
+                "shrink-0 rounded-full bg-slate-400/25 shadow-[inset_0_1px_1px_rgba(0,0,0,0.55)] transition-[background-color,box-shadow,transform] duration-75 motion-reduce:transition-none",
+                compact ? "size-[5px]" : "size-[5px]"
+              )}
+              style={
+                isActive
+                  ? {
+                      backgroundColor: initial.isPulse
+                        ? `color-mix(in srgb, ${color} 72%, #ffffff)`
+                        : color,
+                      boxShadow: `0 0 7px 1px ${color}, 0 0 2px color-mix(in srgb, ${color} 60%, #ffffff)`,
+                      transform: initial.isPulse ? "scale(1.14)" : undefined,
+                    }
+                  : undefined
+              }
+            />
+          );
+        })}
+      </span>
+      <span
+        className={cn("w-px shrink-0 bg-white/14", compact ? "h-2" : "h-2.5")}
+        aria-hidden="true"
+      />
+      <span
+        className={cn(
+          "text-right tracking-[-0.02em]",
+          compact
+            ? isThreeDigit
+              ? "w-[20px]"
+              : "w-[15px]"
+            : isThreeDigit
+              ? "w-[24px]"
+              : "w-[18px]"
+        )}
+        style={{ color: `color-mix(in srgb, ${color} 84%, #ffffff)` }}
+      >
+        <span ref={padRef} className="opacity-35">
+          {initialSplit.pad}
+        </span>
+        <span ref={numRef}>{initialSplit.num}</span>
       </span>
     </span>
   );

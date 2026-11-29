@@ -202,19 +202,27 @@ impl LoopWarper {
         let initial_ratio = (effective_master_bpm / local_bpm).clamp(0.4, 2.5);
         self.read_pos_frames = anchor_frame;
 
+        // Signalsmith Stretch's analysis window is centered `input_latency()` frames BEFORE the
+        // end of the seek buffer. Feed pre-roll before `anchor_frame` followed by `input_latency()`
+        // frames starting AT `anchor_frame` so `anchor_frame` lands on the exact analysis center
+        // and `self.read_pos_frames` advances to `anchor_frame + input_latency * sr_ratio`.
         let latency_in = self.stretch.input_latency().min(MAX_SCRATCH_FRAMES);
         if latency_in > 0 {
-            self.fill_preroll_chunk(anchor_frame, latency_in);
+            let pre_frames = latency_in.min(MAX_SCRATCH_FRAMES.saturating_sub(latency_in));
+            let total_seek = self.fill_seek_centered_chunk(anchor_frame, pre_frames, latency_in);
             self.stretch
-                .seek(&self.in_scratch[..latency_in * 2], initial_ratio);
+                .seek(&self.in_scratch[..total_seek * 2], initial_ratio);
         }
         let latency_out = self.stretch.output_latency().min(MAX_SCRATCH_FRAMES);
         if latency_out > 0 {
             let lat_beats =
                 (effective_master_bpm / 60.0) * (latency_out as f64 / self.output_sample_rate);
             let target_beat = anchor_beat + lat_beats;
-            let ideal_src =
-                self.beatgrid_span_src_frames(anchor_beat, target_beat, latency_out as f64 * initial_ratio * sr_ratio);
+            let ideal_src = self.beatgrid_span_src_frames(
+                anchor_beat,
+                target_beat,
+                latency_out as f64 * initial_ratio * sr_ratio,
+            );
             let in_lat = ((ideal_src / sr_ratio).round() as usize).clamp(1, MAX_SCRATCH_FRAMES);
             self.fill_source_chunk(in_lat);
             self.stretch.process(
@@ -422,6 +430,79 @@ impl LoopWarper {
         self.start_delay_frames = delay_frames;
     }
 
+    /// Position a newly triggered warped sample at an explicit `loop_beat` (positive for mid-bar
+    /// beat-synced starts, negative for quantized `pickup_ms` lead-in, `0.0` for exact Beat 1)
+    /// before its first `render()` call so beat alignment is sample-accurate from frame 0.
+    pub fn set_initial_loop_beat(&mut self, loop_beat: f64, master_bpm: f64) {
+        if !self.warp_enabled || self.buffer.is_none() || !loop_beat.is_finite() {
+            return;
+        }
+        let _ = self.resolve_octave_scale(master_bpm);
+        let loop_beats = (self.end_beat.saturating_sub(self.start_beat)).max(1) as f64;
+        self.loop_beat_pos = if loop_beat < 0.0 {
+            loop_beat
+        } else {
+            loop_beat.rem_euclid(loop_beats)
+        };
+        self.read_pos_frames = self.loop_beat_to_frame(self.loop_beat_pos);
+        self.stretch_active = false;
+        self.has_rendered = false;
+    }
+
+    /// Snap a newly triggered warped loop's starting position to match `master_beat_pos`'s bar phase
+    /// (inside Bar 1 of the loop) so even immediate / unquantized triggers (`Shift+Click` or
+    /// `Quantize::Off`) lock dead-tight to the Master Clock beat and bar grid immediately!
+    pub fn align_start_to_master_beat(&mut self, master_beat_pos: f64, master_bpm: f64) {
+        if !self.warp_enabled || self.one_shot || self.buffer.is_none() {
+            return;
+        }
+        let scale = self.resolve_octave_scale(master_bpm);
+        let loop_beats = (self.end_beat.saturating_sub(self.start_beat)).max(1) as f64;
+        let bar_span = 4.0_f64.min(loop_beats);
+        let phase = (master_beat_pos * scale).rem_euclid(bar_span);
+        self.set_initial_loop_beat(phase, master_bpm);
+    }
+
+    /// Drop any negative `pickup_ms` pre-roll offset so Beat 1 starts directly at `loop_beat_pos = 0.0`.
+    pub fn clear_pickup_offset(&mut self) {
+        if self.loop_beat_pos < 0.0 && self.buffer.is_some() {
+            self.loop_beat_pos = 0.0;
+            self.read_pos_frames = self.loop_beat_to_frame(0.0);
+            self.stretch_active = false;
+            self.has_rendered = false;
+        }
+    }
+
+    #[inline]
+    pub fn is_warp_enabled(&self) -> bool {
+        self.warp_enabled
+    }
+
+    #[inline]
+    pub fn loop_len_beats(&self) -> f64 {
+        (self.end_beat.saturating_sub(self.start_beat)).max(1) as f64
+    }
+
+    /// Returns `true` if this running warped loop's current beat phase is aligned with `master_beat`
+    /// (and its octave-scaled loop cycle ends cleanly on a beat/bar boundary).
+    pub fn is_aligned_to_master_beat(&self, master_beat: f64, master_bpm: f64) -> bool {
+        if !self.warp_enabled || self.one_shot || self.buffer.is_none() || self.loop_beat_pos < 0.0
+        {
+            return false;
+        }
+        let scale = resolve_octave_tempo_scale(master_bpm, self.loop_nominal_bpm, self.octave_scale);
+        let expected_phase = (master_beat * scale).rem_euclid(1.0);
+        let actual_phase = self.loop_beat_pos.rem_euclid(1.0);
+        let err = ((expected_phase - actual_phase + 0.5).rem_euclid(1.0) - 0.5).abs();
+        err < 0.04
+    }
+
+    /// Master-clock beat duration of one full loop cycle (accounting for half/double-time octave scale).
+    pub fn master_beats_per_loop(&self, master_bpm: f64) -> f64 {
+        let scale = resolve_octave_tempo_scale(master_bpm, self.loop_nominal_bpm, self.octave_scale);
+        self.loop_len_beats() / scale.max(0.25)
+    }
+
     /// Smoothly phase-align this active warper's beat phase to `master_beat_pos` (nearest beat
     /// within `±0.5` beat, accounting for half/double-time octave scaling). The closed-loop servo
     /// glides the audio into dead-tight phase alignment without clicks or restarts.
@@ -450,6 +531,33 @@ impl LoopWarper {
 
     pub fn set_warp_mode(&mut self, warp_mode: WarpMode) {
         self.warp_mode = warp_mode;
+    }
+
+    /// Toggle tempo warping live on an active voice without stopping playback.
+    pub fn set_warp_enabled(&mut self, warp_enabled: bool) {
+        let has_free_bounds = self.free_start_sec.is_some() && self.free_end_sec.is_some();
+        let next = warp_enabled && !has_free_bounds;
+        if self.warp_enabled == next {
+            return;
+        }
+        self.warp_enabled = next;
+        self.is_variable_grid = next
+            && self
+                .beatgrid
+                .as_ref()
+                .map(|g| g.is_variable_in_range(self.start_beat, self.end_beat))
+                .unwrap_or(false);
+        self.native_playback = !self.warp_enabled && self.semitones == 0;
+        self.stretch_active = false;
+        self.has_rendered = false;
+        if self.buffer.is_some() {
+            if self.warp_enabled {
+                self.read_pos_frames = self.loop_beat_to_frame(self.loop_beat_pos);
+            } else {
+                // Keep current heard source position seamlessly when disabling tempo warp
+                self.read_pos_frames = self.loop_beat_to_frame(self.loop_beat_pos);
+            }
+        }
     }
 
     pub fn stop(&mut self) {
@@ -633,13 +741,42 @@ impl LoopWarper {
         }
     }
 
+    /// Advance a source frame position forward by `delta_src_frames` (e.g. `input_latency * sr_ratio`),
+    /// wrapping cleanly around the loop ring `[start_f, end_f)` (or clamping to `end_f` for one-shots).
+    fn advance_frame_in_ring(&self, frame: f64, delta_src_frames: f64) -> f64 {
+        let Some(buf) = &self.buffer else {
+            return (frame + delta_src_frames).max(0.0);
+        };
+        let src_sr = buf.sample_rate.max(1) as f64;
+        let max_frame = buf.num_frames().saturating_sub(1) as f64;
+        if max_frame <= 1.0 {
+            return 0.0;
+        }
+        let start_f = (self.loop_start_sec() * src_sr).clamp(0.0, max_frame - 1.0);
+        let end_f = (self.loop_end_sec() * src_sr).clamp(start_f + 64.0, max_frame);
+        let loop_len_f = (end_f - start_f).max(64.0);
+
+        let moved = frame + delta_src_frames;
+        if self.one_shot {
+            return moved.clamp(0.0, end_f);
+        }
+        if moved < start_f {
+            moved.max(0.0)
+        } else if moved >= end_f {
+            start_f + (moved - start_f).rem_euclid(loop_len_f)
+        } else {
+            moved
+        }
+    }
+
     /// Compute signed phase error (in source frames) between predicted cursor `cur_pos + ideal_span`
-    /// and the beatgrid target frame `target_frame`, respecting loop ring wrap-around.
+    /// and the beatgrid target frame `target_center_frame + extra_src_offset`, respecting loop ring wrap-around.
     fn signed_ring_phase_error(
         &self,
         cur_pos: f64,
         ideal_span: f64,
-        target_frame: f64,
+        target_center_frame: f64,
+        extra_src_offset: f64,
         cur_beat: f64,
         target_beat: f64,
     ) -> f64 {
@@ -655,18 +792,27 @@ impl LoopWarper {
         let end_f = (self.loop_end_sec() * src_sr).clamp(start_f + 64.0, max_frame);
         let loop_len_f = (end_f - start_f).max(64.0);
 
-        if cur_pos < start_f || cur_beat < 0.0 {
-            // Pre-loop pickup region: unwrap target_frame linearly relative to start_f
+        if self.one_shot {
+            let linear_target = (target_center_frame + extra_src_offset).clamp(0.0, end_f);
+            return linear_target - (cur_pos + ideal_span);
+        }
+
+        if cur_pos < start_f {
+            // Pre-loop pickup region: unwrap target linearly relative to start_f
             let loop_beats = (self.end_beat.saturating_sub(self.start_beat)).max(1) as f64;
             let linear_target = if target_beat < 0.0 {
-                target_frame
+                target_center_frame + extra_src_offset
             } else {
                 let wraps = (target_beat / loop_beats).floor().max(0.0);
-                target_frame + wraps * loop_len_f
+                target_center_frame + wraps * loop_len_f + extra_src_offset
             };
             return linear_target - (cur_pos + ideal_span);
         }
 
+        let target_frame = self.advance_frame_in_ring(target_center_frame, extra_src_offset);
+        if cur_beat < 0.0 && target_frame < start_f {
+            return target_frame - (cur_pos + ideal_span);
+        }
         let predicted = cur_pos + ideal_span;
         let diff = target_frame - predicted;
         ((diff + 0.5 * loop_len_f).rem_euclid(loop_len_f)) - 0.5 * loop_len_f
@@ -714,8 +860,11 @@ impl LoopWarper {
                 self.apply_pitch_settings();
                 let latency_in = self.stretch.input_latency().min(MAX_SCRATCH_FRAMES);
                 if latency_in > 0 {
-                    self.fill_preroll_chunk(self.read_pos_frames, latency_in);
-                    self.stretch.seek(&self.in_scratch[..latency_in * 2], 1.0);
+                    let pre_frames =
+                        latency_in.min(MAX_SCRATCH_FRAMES.saturating_sub(latency_in));
+                    let total_seek =
+                        self.fill_seek_centered_chunk(self.read_pos_frames, pre_frames, latency_in);
+                    self.stretch.seek(&self.in_scratch[..total_seek * 2], 1.0);
                 }
                 let latency_out = self.stretch.output_latency().min(MAX_SCRATCH_FRAMES);
                 if latency_out > 0 {
@@ -779,6 +928,7 @@ impl LoopWarper {
                 self.read_pos_frames,
                 dry_ideal_span,
                 dry_target_frame,
+                0.0,
                 self.loop_beat_pos,
                 next_heard_beat,
             )
@@ -786,6 +936,7 @@ impl LoopWarper {
             // Check if the stretch input cursor is also tightly locked before exiting STFT
             let lat_beats = (effective_master_bpm / 60.0)
                 * (self.stretch.output_latency() as f64 / self.output_sample_rate);
+            let in_lat_src = self.stretch.input_latency() as f64 * sr_ratio;
             let cur_in_beat = self.loop_beat_pos + lat_beats;
             let next_in_beat = next_heard_beat + lat_beats;
             let in_span = self.beatgrid_span_src_frames(
@@ -793,11 +944,12 @@ impl LoopWarper {
                 next_in_beat,
                 out_frames as f64 * nominal_ratio * sr_ratio,
             );
-            let in_target = self.loop_beat_to_frame(next_in_beat);
+            let in_center_target = self.loop_beat_to_frame(next_in_beat);
             self.signed_ring_phase_error(
                 self.read_pos_frames,
                 in_span,
-                in_target,
+                in_center_target,
+                in_lat_src,
                 cur_in_beat,
                 next_in_beat,
             )
@@ -863,10 +1015,12 @@ impl LoopWarper {
                 0
             };
 
-            // Closed-loop elastic beatgrid servo: target the exact source frame for
-            // `next_heard_beat + output_latency` so beat boundaries and wraps NEVER drift!
+            // Closed-loop elastic beatgrid servo: target the exact STFT input write cursor for
+            // `next_heard_beat + output_latency` plus `input_latency()` so stretched audio aligns
+            // sample-accurately with the Master Clock, bypassed voices, and across stem presets!
             let lat_beats = (effective_master_bpm / 60.0)
                 * (self.stretch.output_latency() as f64 / self.output_sample_rate);
+            let in_lat_src = self.stretch.input_latency() as f64 * sr_ratio;
             let cur_in_beat = self.loop_beat_pos + lat_beats;
             let target_in_beat = next_heard_beat + lat_beats;
             let ideal_span_src = self.beatgrid_span_src_frames(
@@ -874,11 +1028,12 @@ impl LoopWarper {
                 target_in_beat,
                 out_frames as f64 * nominal_ratio * sr_ratio,
             );
-            let target_in_frame = self.loop_beat_to_frame(target_in_beat);
+            let target_center_frame = self.loop_beat_to_frame(target_in_beat);
             let phase_err_src = self.signed_ring_phase_error(
                 self.read_pos_frames,
                 ideal_span_src,
-                target_in_frame,
+                target_center_frame,
+                in_lat_src,
                 cur_in_beat,
                 target_in_beat,
             );
@@ -1101,6 +1256,29 @@ impl LoopWarper {
             .unwrap_or(2.0)
     }
 
+    /// Fill `pre_frames` of smoothly faded pre-roll immediately BEFORE `anchor_frame` followed by
+    /// `post_frames` (`= input_latency()`) read forward starting AT `anchor_frame`, leaving
+    /// `self.read_pos_frames` advanced to `anchor_frame + post_frames * sr_ratio` (with exact
+    /// loop-wrap/one-shot handling). This places `anchor_frame` on Signalsmith Stretch's exact
+    /// STFT analysis center so stretched output has 0 ms latency relative to the Master Clock.
+    fn fill_seek_centered_chunk(
+        &mut self,
+        anchor_frame: f64,
+        pre_frames: usize,
+        post_frames: usize,
+    ) -> usize {
+        let pre = pre_frames.min(MAX_SCRATCH_FRAMES);
+        let post = post_frames.min(MAX_SCRATCH_FRAMES.saturating_sub(pre));
+        if pre > 0 {
+            self.fill_preroll_chunk(anchor_frame, pre);
+        }
+        self.read_pos_frames = anchor_frame;
+        if post > 0 {
+            self.fill_source_chunk_into(pre, post, false);
+        }
+        pre + post
+    }
+
     /// Fill `len` frames (at `output_sample_rate`) of smoothly faded pre-roll immediately BEFORE
     /// `trigger_frame` for `seek()`. When `trigger_frame` is near the start of the file (e.g. Beat 0),
     /// wraps seamlessly into the tail of the loop so Signalsmith Stretch receives valid pre-roll.
@@ -1142,8 +1320,17 @@ impl LoopWarper {
     /// a **6ms equal-power wrap crossfade**, so Signalsmith Stretch always receives device-rate PCM
     /// and never shifts pitch when `src_sr != output_sample_rate` (e.g. 44.1 kHz stems on 48 kHz).
     fn fill_source_chunk(&mut self, in_frames: usize) {
+        self.fill_source_chunk_into(0, in_frames, true);
+    }
+
+    fn fill_source_chunk_into(
+        &mut self,
+        dst_frame_offset: usize,
+        in_frames: usize,
+        mark_finished: bool,
+    ) {
         let Some(buf) = &self.buffer else {
-            self.in_scratch[..in_frames * 2].fill(0.0);
+            self.in_scratch[dst_frame_offset * 2..(dst_frame_offset + in_frames) * 2].fill(0.0);
             return;
         };
 
@@ -1151,7 +1338,7 @@ impl LoopWarper {
         let step = src_sr / self.output_sample_rate;
         let max_frame = buf.num_frames().saturating_sub(1) as f64;
         if max_frame <= 1.0 {
-            self.in_scratch[..in_frames * 2].fill(0.0);
+            self.in_scratch[dst_frame_offset * 2..(dst_frame_offset + in_frames) * 2].fill(0.0);
             return;
         }
 
@@ -1161,10 +1348,11 @@ impl LoopWarper {
         let xfade_frames = (0.006 * src_sr).min(loop_len * 0.15).max(8.0); // 6ms equal-power wrap crossfade
 
         for i in 0..in_frames {
+            let dst = dst_frame_offset + i;
             if self.one_shot && self.read_pos_frames >= end_f {
-                self.in_scratch[i * 2] = 0.0;
-                self.in_scratch[i * 2 + 1] = 0.0;
-                if !self.warp_enabled {
+                self.in_scratch[dst * 2] = 0.0;
+                self.in_scratch[dst * 2 + 1] = 0.0;
+                if mark_finished && !self.warp_enabled {
                     self.finished = true;
                 }
                 continue;
@@ -1188,14 +1376,14 @@ impl LoopWarper {
                 }
             }
 
-            self.in_scratch[i * 2] = l;
-            self.in_scratch[i * 2 + 1] = r;
+            self.in_scratch[dst * 2] = l;
+            self.in_scratch[dst * 2 + 1] = r;
 
             self.read_pos_frames += step;
             if self.read_pos_frames >= end_f {
                 if self.one_shot {
                     self.read_pos_frames = end_f;
-                    if !self.warp_enabled {
+                    if mark_finished && !self.warp_enabled {
                         self.finished = true;
                     }
                 } else {
@@ -1497,9 +1685,11 @@ mod tests {
             assert!(out.iter().all(|v| v.is_finite()));
         }
 
-        // Verify the STFT input cursor stayed locked to exact `loop_beat_pos + output_latency`
+        // Verify the STFT input cursor stayed locked to exact `loop_beat_pos + output_latency + input_latency`
         let lat_beats = (master_bpm / 60.0) * (warper.stretch.output_latency() as f64 / sr as f64);
-        let expected_in_frame = warper.loop_beat_to_frame(warper.loop_beat_pos + lat_beats);
+        let center_frame = warper.loop_beat_to_frame(warper.loop_beat_pos + lat_beats);
+        let expected_in_frame =
+            warper.advance_frame_in_ring(center_frame, warper.stretch.input_latency() as f64);
         let start_f = grid.beat_time(0) * sr as f64;
         let end_f = grid.beat_time(8) * sr as f64;
         let loop_len = end_f - start_f;
@@ -1584,7 +1774,8 @@ mod tests {
         let loop_len = end_f - start_f;
         let expected_cur = if warper.stretch_active {
             let lat_beats = (120.0 / 60.0) * (warper.stretch.output_latency() as f64 / sr as f64);
-            warper.loop_beat_to_frame(warper.loop_beat_pos() + lat_beats)
+            let center_frame = warper.loop_beat_to_frame(warper.loop_beat_pos() + lat_beats);
+            warper.advance_frame_in_ring(center_frame, warper.stretch.input_latency() as f64)
         } else {
             target_frame
         };
@@ -1594,5 +1785,133 @@ mod tests {
             err.abs() < 3.0,
             "Live SYNC phase servo failed to converge: err={err:.3} frames"
         );
+    }
+
+    /// Build a synthetic beat-click track with short 4ms burst pulses centered on each beat.
+    fn make_beat_pulse_buffer(bpm: f64, num_beats: usize, sr: u32) -> (Arc<StereoBuffer>, Arc<BeatGridData>) {
+        let beat_sec = 60.0 / bpm;
+        let total_sec = (num_beats as f64 + 2.0) * beat_sec;
+        let total_frames = (total_sec * sr as f64).ceil() as usize;
+        let mut samples = vec![0.0_f32; total_frames * 2];
+        // Add low-level background bed so Signalsmith's silence gate stays open between kicks
+        for f in 0..total_frames {
+            let bed = (2.0 * std::f64::consts::PI * 120.0 * f as f64 / sr as f64).sin() as f32 * 0.02;
+            samples[f * 2] = bed;
+            samples[f * 2 + 1] = bed;
+        }
+        let pulse_half = (sr as f64 * 0.002).round() as isize;
+        let mut beat_times = Vec::with_capacity(num_beats + 1);
+        for b in 0..=num_beats {
+            let t = b as f64 * beat_sec;
+            beat_times.push(t);
+            let center = (t * sr as f64).round() as isize;
+            for d in -pulse_half..=pulse_half {
+                let idx = center + d;
+                if idx >= 0 && (idx as usize) < total_frames {
+                    let u = d as f32 / (pulse_half.max(1) as f32);
+                    let env = 0.5 * (1.0 + (std::f32::consts::PI * u).cos());
+                    let burst = env * 0.9 * (2.0 * std::f32::consts::PI * 1000.0 * (d as f32) / sr as f32).cos();
+                    samples[idx as usize * 2] += burst;
+                    samples[idx as usize * 2 + 1] += burst;
+                }
+            }
+        }
+        let downbeats = (0..=num_beats).step_by(4).collect();
+        (
+            Arc::new(StereoBuffer::new(samples, sr)),
+            Arc::new(BeatGridData {
+                beat_times,
+                downbeat_indices: downbeats,
+                avg_bpm: bpm,
+            }),
+        )
+    }
+
+    fn find_peak_offset_ms(mono: &[f32], expected_frame: usize, window_frames: usize, sr: u32) -> f64 {
+        let lo = expected_frame.saturating_sub(window_frames);
+        let hi = (expected_frame + window_frames).min(mono.len());
+        let mut best_idx = expected_frame;
+        let mut best_val = -1.0_f32;
+        for i in lo..hi {
+            let v = mono[i].abs();
+            if v > best_val {
+                best_val = v;
+                best_idx = i;
+            }
+        }
+        assert!(best_val > 0.15, "Beat transient missing near frame {expected_frame} (peak={best_val:.3})");
+        (best_idx as f64 - expected_frame as f64) * 1000.0 / sr as f64
+    }
+
+    #[test]
+    fn stretched_125_bpm_drums_align_tightly_with_126_bpm_master_transients() {
+        let out_sr = 48000_u32;
+        let src_sr = 44100_u32;
+        let master_bpm = 126.0_f64;
+
+        let (buf_126, grid_126) = make_beat_pulse_buffer(126.0, 8, src_sr);
+        let (buf_125, grid_125) = make_beat_pulse_buffer(125.0, 8, src_sr);
+
+        // Voice A: 126 BPM Vocals (runs in zero-STFT bypass at 126 Master)
+        let mut vox_126 = LoopWarper::new_for_stem(StemType::Vocals, out_sr);
+        vox_126.trigger_loop(buf_126, grid_126, 0, 8, WarpMode::BeatLock, 0.0, 0, false);
+
+        // Voice B: 125 BPM Drums (stretched +0.8% via preset_cheaper)
+        let mut drm_125 = LoopWarper::new_for_stem(StemType::Drums, out_sr);
+        drm_125.trigger_loop(buf_125.clone(), grid_125.clone(), 0, 8, WarpMode::BeatLock, 0.0, 0, false);
+
+        // Voice C: 125 BPM Bass (stretched +0.8% via preset_default)
+        let mut bas_125 = LoopWarper::new_for_stem(StemType::Bass, out_sr);
+        bas_125.trigger_loop(buf_125, grid_125, 0, 8, WarpMode::BeatLock, 0.0, 0, false);
+
+        // Render ~5.5 seconds (>11 master beats, wrapping across the 8-beat loop boundary)
+        let block_frames = 512usize;
+        let num_blocks = 520usize;
+        let mut vox_mono = Vec::with_capacity(block_frames * num_blocks);
+        let mut drm_mono = Vec::with_capacity(block_frames * num_blocks);
+        let mut bas_mono = Vec::with_capacity(block_frames * num_blocks);
+        let mut tmp = vec![0.0_f32; block_frames * 2];
+
+        for _ in 0..num_blocks {
+            vox_126.render(master_bpm, &mut tmp);
+            for i in 0..block_frames {
+                vox_mono.push(tmp[i * 2]);
+            }
+            drm_125.render(master_bpm, &mut tmp);
+            for i in 0..block_frames {
+                drm_mono.push(tmp[i * 2]);
+            }
+            bas_125.render(master_bpm, &mut tmp);
+            for i in 0..block_frames {
+                bas_mono.push(tmp[i * 2]);
+            }
+        }
+
+        // Check beats 1..=10 against exact 126 BPM Master Clock timestamps (window ±100ms)
+        let master_beat_frames = (60.0 / master_bpm) * out_sr as f64;
+        let search_win = (out_sr as f64 * 0.10) as usize;
+        for beat in 1..=10 {
+            let expected = (beat as f64 * master_beat_frames).round() as usize;
+            let vox_err_ms = find_peak_offset_ms(&vox_mono, expected, search_win, out_sr);
+            let drm_err_ms = find_peak_offset_ms(&drm_mono, expected, search_win, out_sr);
+            let bas_err_ms = find_peak_offset_ms(&bas_mono, expected, search_win, out_sr);
+
+            assert!(
+                vox_err_ms.abs() < 2.5,
+                "Beat {beat}: 126 BPM bypassed voice misaligned by {vox_err_ms:+.2} ms"
+            );
+            assert!(
+                drm_err_ms.abs() < 6.0,
+                "Beat {beat}: 125 BPM stretched Drums misaligned by {drm_err_ms:+.2} ms (vs 126 BPM master)"
+            );
+            assert!(
+                bas_err_ms.abs() < 6.0,
+                "Beat {beat}: 125 BPM stretched Bass misaligned by {bas_err_ms:+.2} ms (vs 126 BPM master)"
+            );
+            assert!(
+                (drm_err_ms - bas_err_ms).abs() < 6.0,
+                "Beat {beat}: Drums ({drm_err_ms:+.2} ms) vs Bass ({bas_err_ms:+.2} ms) out of phase"
+            );
+        }
     }
 }

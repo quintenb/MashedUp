@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from "react";
+import React, { useMemo, useRef } from "react";
 import { ChevronLeft, ChevronRight, Plus, Power, Sparkles, X } from "lucide-react";
 import { api } from "@/api";
 import { Knob } from "@/components/audio-ui/knob";
@@ -17,8 +17,8 @@ import {
   BEAT_DIVISIONS,
   BEAT_FX_LIST,
   BEAT_FX_META,
-  FX_ALL_LANES_MASK,
   FX_FIRST_8_LANES_MASK,
+  NUM_LANES,
   type BeatDivision,
   type BeatFxKind,
   type FxUnitSnapshot,
@@ -27,52 +27,29 @@ import {
 
 interface FxRackBarProps {
   fxUnits: FxUnitSnapshot[];
+  visibleSlots: readonly number[];
   visibleLaneCount: VisibleLaneCount;
+  onAddFx: (slotIdx: number, kind?: BeatFxKind) => void;
+  onRemoveFx: (unitIdx: number) => void;
 }
 
-const VISIBLE_SLOTS_STORAGE_KEY = "mashedup.fxVisibleSlots.v2";
 const SLOT_INDICES = [0, 1, 2] as const;
-const FIRST_8_LANES = [0, 1, 2, 3, 4, 5, 6, 7] as const;
-const SECOND_8_LANES = [8, 9, 10, 11, 12, 13, 14, 15] as const;
 
-function readInitialVisibleSlots(): number[] {
-  try {
-    const raw = window.localStorage.getItem(VISIBLE_SLOTS_STORAGE_KEY);
-    if (raw) {
-      const parsed = JSON.parse(raw);
-      if (Array.isArray(parsed)) {
-        return parsed
-          .filter((n): n is number => typeof n === "number" && n >= 0 && n <= 2)
-          .filter((n, idx, arr) => arr.indexOf(n) === idx);
-      }
-    }
-  } catch {
-    // Ignore storage errors
-  }
-  return [0, 1];
-}
-
-function laneBlockPillClass(laneIdx: number): string {
-  const block = Math.floor(laneIdx / 4);
-  switch (block) {
-    case 0:
-      return "border-sky-500/80 bg-sky-600 text-white shadow-[0_0_8px_-2px_rgba(56,189,248,0.65)]";
-    case 1:
-      return "border-teal-500/80 bg-teal-600 text-white shadow-[0_0_8px_-2px_rgba(20,184,166,0.65)]";
-    case 2:
-      return "border-amber-500/80 bg-amber-600 text-white shadow-[0_0_8px_-2px_rgba(245,158,11,0.65)]";
-    default:
-      return "border-purple-500/80 bg-purple-600 text-white shadow-[0_0_8px_-2px_rgba(168,85,247,0.65)]";
-  }
-}
-
-const UNIT_STYLES = [
+export const FX_UNIT_STYLES = [
   {
     label: "FX 1",
     accent: "#38bdf8",
     badge: "bg-sky-500/20 text-sky-300 border-sky-500/50",
     activeRing: "border-sky-500/65 bg-sky-500/[0.06] shadow-[0_0_16px_-6px_rgba(56,189,248,0.5)]",
     onBtn: "border-sky-400/80 bg-sky-500 text-slate-950 hover:bg-sky-400",
+    laneAssigned: "border-sky-500/55 bg-sky-500/18 text-sky-200 hover:bg-sky-500/28",
+    laneActive:
+      "border-sky-400 bg-sky-500 text-slate-950 shadow-[0_0_10px_-2px_rgba(56,189,248,0.8)] hover:bg-sky-400",
+    laneMasterIdle:
+      "border-dashed border-sky-500/40 bg-sky-500/[0.07] text-sky-300/75 hover:border-sky-400/70 hover:bg-sky-500/15",
+    laneMasterActive:
+      "border-dashed border-sky-400/85 bg-sky-500/25 text-sky-100 shadow-[0_0_8px_-2px_rgba(56,189,248,0.55)] hover:bg-sky-500/35",
+    dotAssigned: "bg-sky-400",
   },
   {
     label: "FX 2",
@@ -80,6 +57,14 @@ const UNIT_STYLES = [
     badge: "bg-amber-500/20 text-amber-300 border-amber-500/50",
     activeRing: "border-amber-500/65 bg-amber-500/[0.06] shadow-[0_0_16px_-6px_rgba(245,158,11,0.5)]",
     onBtn: "border-amber-400/80 bg-amber-500 text-slate-950 hover:bg-amber-400",
+    laneAssigned: "border-amber-500/55 bg-amber-500/18 text-amber-200 hover:bg-amber-500/28",
+    laneActive:
+      "border-amber-400 bg-amber-500 text-slate-950 shadow-[0_0_10px_-2px_rgba(245,158,11,0.8)] hover:bg-amber-400",
+    laneMasterIdle:
+      "border-dashed border-amber-500/40 bg-amber-500/[0.07] text-amber-300/75 hover:border-amber-400/70 hover:bg-amber-500/15",
+    laneMasterActive:
+      "border-dashed border-amber-400/85 bg-amber-500/25 text-amber-100 shadow-[0_0_8px_-2px_rgba(245,158,11,0.55)] hover:bg-amber-500/35",
+    dotAssigned: "bg-amber-400",
   },
   {
     label: "FX 3",
@@ -88,6 +73,14 @@ const UNIT_STYLES = [
     activeRing:
       "border-emerald-500/65 bg-emerald-500/[0.06] shadow-[0_0_16px_-6px_rgba(16,185,129,0.5)]",
     onBtn: "border-emerald-400/80 bg-emerald-500 text-slate-950 hover:bg-emerald-400",
+    laneAssigned: "border-emerald-500/55 bg-emerald-500/18 text-emerald-200 hover:bg-emerald-500/28",
+    laneActive:
+      "border-emerald-400 bg-emerald-500 text-slate-950 shadow-[0_0_10px_-2px_rgba(16,185,129,0.8)] hover:bg-emerald-400",
+    laneMasterIdle:
+      "border-dashed border-emerald-500/40 bg-emerald-500/[0.07] text-emerald-300/75 hover:border-emerald-400/70 hover:bg-emerald-500/15",
+    laneMasterActive:
+      "border-dashed border-emerald-400/85 bg-emerald-500/25 text-emerald-100 shadow-[0_0_8px_-2px_rgba(16,185,129,0.55)] hover:bg-emerald-500/35",
+    dotAssigned: "bg-emerald-400",
   },
 ] as const;
 
@@ -97,7 +90,7 @@ const EmptyFxSlotCard: React.FC<{
   slotIdx: number;
   onAdd: (slotIdx: number, kind?: BeatFxKind) => void;
 }> = React.memo(({ slotIdx, onAdd }) => {
-  const style = UNIT_STYLES[slotIdx] ?? UNIT_STYLES[0];
+  const style = FX_UNIT_STYLES[slotIdx] ?? FX_UNIT_STYLES[0];
   return (
     <div className="flex min-h-[92px] min-w-0 flex-col items-center justify-center gap-1.5 rounded-lg border border-dashed border-border/75 bg-background/25 px-3 py-2 text-center transition-colors hover:border-border hover:bg-background/45">
       <button
@@ -132,7 +125,7 @@ const FxModuleCard: React.FC<{
   onRemove: (unitIdx: number) => void;
 }> = React.memo(({ unit, visibleLaneCount, onRemove }) => {
   const holdActiveRef = useRef(false);
-  const style = UNIT_STYLES[unit.unit] ?? UNIT_STYLES[0];
+  const style = FX_UNIT_STYLES[unit.unit] ?? FX_UNIT_STYLES[0];
   const meta = BEAT_FX_META[unit.kind] ?? BEAT_FX_META.dub_delay;
   const divIdx = Math.max(
     0,
@@ -140,20 +133,39 @@ const FxModuleCard: React.FC<{
   );
   const divLabel = BEAT_DIVISIONS[divIdx]?.label ?? "3/4";
   const isMaster = unit.master;
-  const showUpperLanes = visibleLaneCount === 16 || (unit.lane_mask & 0xff00) !== 0;
-  const targetAllMask = visibleLaneCount === 16 ? FX_ALL_LANES_MASK : FX_FIRST_8_LANES_MASK;
-  const isAllLanes = !isMaster && (unit.lane_mask & targetAllMask) === targetAllMask;
+
+  const assignedLanes = useMemo(() => {
+    const list: number[] = [];
+    for (let i = 0; i < NUM_LANES; i++) {
+      if ((unit.lane_mask & (1 << i)) !== 0) {
+        list.push(i + 1);
+      }
+    }
+    return list;
+  }, [unit.lane_mask]);
+
+  const routingSummary = useMemo(() => {
+    if (isMaster) return "Master Bus";
+    if (assignedLanes.length === 0) return "No lanes";
+    const allVisibleAssigned =
+      assignedLanes.length === visibleLaneCount &&
+      assignedLanes.every((n) => n <= visibleLaneCount);
+    if (allVisibleAssigned) return `L1–L${visibleLaneCount}`;
+    if (assignedLanes.length <= 4) {
+      return assignedLanes.map((n) => `L${n}`).join(" · ");
+    }
+    return `${assignedLanes.length} lanes`;
+  }, [isMaster, assignedLanes, visibleLaneCount]);
+
+  const routingTooltip = isMaster
+    ? `${style.label} is routed to Master Bus (all lanes)`
+    : assignedLanes.length === 0
+      ? `No lanes assigned — toggle ${style.label} in any lane header below`
+      : `Assigned to Lanes ${assignedLanes.join(", ")} — toggle per lane in the lane headers below`;
 
   const stepDivision = (delta: number) => {
     const nextIdx = (divIdx + delta + BEAT_DIVISIONS.length) % BEAT_DIVISIONS.length;
     api.setFxUnitBeatDiv(unit.unit, BEAT_DIVISIONS[nextIdx].id);
-  };
-
-  const toggleLane = (laneIdx: number) => {
-    const bit = 1 << laneIdx;
-    const baseMask = isMaster ? 0 : unit.lane_mask;
-    const nextMask = baseMask ^ bit;
-    api.setFxUnitRouting(unit.unit, nextMask, false);
   };
 
   const toggleMaster = () => {
@@ -165,8 +177,8 @@ const FxModuleCard: React.FC<{
     }
   };
 
-  const selectAllLanes = () => {
-    api.setFxUnitRouting(unit.unit, targetAllMask, false);
+  const clearLanes = () => {
+    api.setFxUnitRouting(unit.unit, 0, false);
   };
 
   const handleHoldStart = (e: React.PointerEvent<HTMLButtonElement>) => {
@@ -348,7 +360,7 @@ const FxModuleCard: React.FC<{
         </div>
       </div>
 
-      {/* Bottom Row: Knobs | Lane Routing Matrix (MSTR / ALL / Lanes 1–8 / 9–16) */}
+      {/* Bottom Row: Knobs | Master Bus Toggle & Live Lane Assignment Summary */}
       <div className="flex items-center gap-2 border-t border-border/50 pt-1.5">
         <div className="flex shrink-0 items-center gap-2">
           <div className="flex flex-col items-center gap-0.5">
@@ -388,85 +400,47 @@ const FxModuleCard: React.FC<{
 
         <span className="h-8 w-px shrink-0 bg-border/75" aria-hidden="true" />
 
-        {/* Per-Lane & Master Routing Matrix */}
-        <div className="flex min-w-0 flex-1 flex-col gap-1">
-          <div className="flex flex-wrap items-center gap-0.5">
+        <div className="flex min-w-0 flex-1 items-center justify-between gap-1.5">
+          <div className="flex min-w-0 items-center gap-1.5">
             <button
               type="button"
               onClick={toggleMaster}
               aria-pressed={isMaster}
               title={`Apply ${style.label} to Master Bus (all lanes)`}
               className={cn(
-                "inline-flex h-5 items-center justify-center rounded border px-1.5 font-mono text-[9.5px] font-bold tracking-wide transition-colors",
+                "inline-flex h-6 shrink-0 cursor-pointer items-center justify-center rounded border px-2 font-mono text-[10px] font-bold tracking-wide transition-colors",
                 isMaster
-                  ? "border-emerald-500/80 bg-emerald-500/25 text-emerald-200"
+                  ? "border-emerald-500/80 bg-emerald-500/25 text-emerald-200 shadow-[0_0_8px_-2px_rgba(16,185,129,0.45)]"
                   : "border-border/60 bg-background/70 text-muted-foreground hover:bg-white/5 hover:text-foreground"
               )}
             >
               MSTR
             </button>
-            <button
-              type="button"
-              onClick={selectAllLanes}
-              aria-pressed={isAllLanes}
-              title={`Route ${style.label} to Lanes 1–${visibleLaneCount}`}
+
+            <span
               className={cn(
-                "inline-flex h-5 items-center justify-center rounded border px-1 font-mono text-[9px] font-bold transition-colors",
-                isAllLanes
-                  ? "border-white/25 bg-white/15 text-foreground"
-                  : "border-border/50 bg-background/60 text-muted-foreground hover:bg-white/5 hover:text-foreground"
+                "truncate font-mono text-[10px]",
+                isMaster
+                  ? "font-semibold text-emerald-300/90"
+                  : assignedLanes.length > 0
+                    ? "text-foreground/80"
+                    : "text-muted-foreground/65"
               )}
+              title={routingTooltip}
             >
-              ALL
-            </button>
-            {FIRST_8_LANES.map((laneIdx) => {
-              const active = !isMaster && (unit.lane_mask & (1 << laneIdx)) !== 0;
-              return (
-                <button
-                  key={laneIdx}
-                  type="button"
-                  onClick={() => toggleLane(laneIdx)}
-                  aria-pressed={active}
-                  title={`Apply ${style.label} to Lane ${laneIdx + 1}`}
-                  className={cn(
-                    "inline-flex h-5 min-w-[20px] items-center justify-center rounded border px-1 font-mono text-[10px] font-bold transition-colors",
-                    active
-                      ? laneBlockPillClass(laneIdx)
-                      : "border-border/60 bg-background/70 text-muted-foreground hover:bg-white/5 hover:text-foreground"
-                  )}
-                >
-                  {laneIdx + 1}
-                </button>
-              );
-            })}
+              {routingSummary}
+            </span>
           </div>
 
-          {showUpperLanes && (
-            <div className="flex flex-wrap items-center gap-0.5">
-              <span className="mr-0.5 font-mono text-[8.5px] font-semibold text-muted-foreground/70">
-                9–16
-              </span>
-              {SECOND_8_LANES.map((laneIdx) => {
-                const active = !isMaster && (unit.lane_mask & (1 << laneIdx)) !== 0;
-                return (
-                  <button
-                    key={laneIdx}
-                    type="button"
-                    onClick={() => toggleLane(laneIdx)}
-                    aria-pressed={active}
-                    title={`Apply ${style.label} to Lane ${laneIdx + 1}`}
-                    className={cn(
-                      "inline-flex h-4.5 min-w-[20px] items-center justify-center rounded border px-0.5 font-mono text-[9.5px] font-bold transition-colors",
-                      active
-                        ? laneBlockPillClass(laneIdx)
-                        : "border-border/60 bg-background/70 text-muted-foreground hover:bg-white/5 hover:text-foreground"
-                    )}
-                  >
-                    {laneIdx + 1}
-                  </button>
-                );
-              })}
-            </div>
+          {!isMaster && assignedLanes.length > 0 && (
+            <button
+              type="button"
+              onClick={clearLanes}
+              title={`Clear all lane assignments for ${style.label}`}
+              className="shrink-0 cursor-pointer rounded border border-border/50 bg-background/60 px-1.5 py-0.5 font-mono text-[9px] font-semibold text-muted-foreground transition-colors hover:border-white/20 hover:bg-white/10 hover:text-foreground"
+            >
+              Clear
+            </button>
           )}
         </div>
       </div>
@@ -474,87 +448,35 @@ const FxModuleCard: React.FC<{
   );
 });
 
-export const FxRackBar: React.FC<FxRackBarProps> = React.memo(({ fxUnits, visibleLaneCount }) => {
-  const [visibleSlots, setVisibleSlots] = useState<number[]>(readInitialVisibleSlots);
-
-  // If hardware enables a hidden slot (0..2), reveal it automatically
-  useEffect(() => {
-    setVisibleSlots((prev) => {
-      const toReveal = fxUnits
-        .filter((u) => u.unit <= 2 && u.enabled && !prev.includes(u.unit))
-        .map((u) => u.unit);
-      if (toReveal.length === 0) return prev;
-      const next = [...prev, ...toReveal].sort((a, b) => a - b);
-      try {
-        window.localStorage.setItem(VISIBLE_SLOTS_STORAGE_KEY, JSON.stringify(next));
-      } catch {
-        // Ignore storage errors
-      }
-      return next;
-    });
-  }, [fxUnits]);
-
-  const handleAddFx = useCallback(
-    (slotIdx: number, kind?: BeatFxKind) => {
-      if (kind) {
-        api.setFxUnitKind(slotIdx, kind);
-      }
-      setVisibleSlots((prev) => {
-        if (prev.includes(slotIdx)) return prev;
-        const next = [...prev, slotIdx].sort((a, b) => a - b);
-        try {
-          window.localStorage.setItem(VISIBLE_SLOTS_STORAGE_KEY, JSON.stringify(next));
-        } catch {
-          // Ignore storage errors
-        }
-        return next;
-      });
-    },
-    []
-  );
-
-  const handleRemoveFx = useCallback(
-    (unitIdx: number) => {
-      api.setFxUnitEnabled(unitIdx, false);
-      setVisibleSlots((prev) => {
-        const next = prev.filter((i) => i !== unitIdx);
-        try {
-          window.localStorage.setItem(VISIBLE_SLOTS_STORAGE_KEY, JSON.stringify(next));
-        } catch {
-          // Ignore storage errors
-        }
-        return next;
-      });
-    },
-    []
-  );
-
-  return (
-    <section
-      aria-label="Global Effects Bar"
-      className="audio-body grid shrink-0 grid-cols-1 gap-2 rounded-xl border border-border p-1.5 lg:grid-cols-3"
-    >
-      {SLOT_INDICES.map((slotIdx) => {
-        const isPopulated = visibleSlots.includes(slotIdx);
-        const unit = fxUnits.find((u) => u.unit === slotIdx);
-        if (!isPopulated || !unit) {
+export const FxRackBar: React.FC<FxRackBarProps> = React.memo(
+  ({ fxUnits, visibleSlots, visibleLaneCount, onAddFx, onRemoveFx }) => {
+    return (
+      <section
+        aria-label="Global Effects Bar"
+        className="audio-body grid shrink-0 grid-cols-1 gap-2 rounded-xl border border-border p-1.5 lg:grid-cols-3"
+      >
+        {SLOT_INDICES.map((slotIdx) => {
+          const isPopulated = visibleSlots.includes(slotIdx);
+          const unit = fxUnits.find((u) => u.unit === slotIdx);
+          if (!isPopulated || !unit) {
+            return (
+              <EmptyFxSlotCard
+                key={`empty-${slotIdx}`}
+                slotIdx={slotIdx}
+                onAdd={onAddFx}
+              />
+            );
+          }
           return (
-            <EmptyFxSlotCard
-              key={`empty-${slotIdx}`}
-              slotIdx={slotIdx}
-              onAdd={handleAddFx}
+            <FxModuleCard
+              key={unit.unit}
+              unit={unit}
+              visibleLaneCount={visibleLaneCount}
+              onRemove={onRemoveFx}
             />
           );
-        }
-        return (
-          <FxModuleCard
-            key={unit.unit}
-            unit={unit}
-            visibleLaneCount={visibleLaneCount}
-            onRemove={handleRemoveFx}
-          />
-        );
-      })}
-    </section>
-  );
-});
+        })}
+      </section>
+    );
+  }
+);

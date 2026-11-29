@@ -161,7 +161,7 @@ const LALALAI_EXTRACTION_LEVELS: { id: LalalAiExtractionLevel; label: string }[]
 const F1_MAPPING_ITEMS: { control: string; action: string }[] = [
   {
     control: "4×4 RGB Pads",
-    action: "Queue next loop / stop playing across focused 4 lanes (Shift + Pad starts directly)",
+    action: "Loops: queue / stop (Shift + Pad starts directly) · One-Shots: trigger / restart (Shift + Pad stops)",
   },
   { control: "Browse Encoder", action: "Switch Page 1 (Slots 1–4) / Page 2 (Slots 5–8)" },
   { control: "Browse Push", action: "Switch 4-lane block (Lanes 1–4 ↔ 9–12 or 5–8 ↔ 13–16)" },

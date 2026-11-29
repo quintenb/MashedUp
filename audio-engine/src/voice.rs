@@ -10,8 +10,8 @@ use crate::camelot::compute_key_sync_mode;
 use crate::decoder::StereoBuffer;
 use crate::dsp::{ColorFxProcessor, GainSmoother, PeakMeter};
 use crate::rt_pool::{mix_add_in_place, mix_add_scaled};
-use crate::types::{BeatGridData, ColorFxKind, SamplePlayMode, StemType, WarpMode};
-use crate::warp::LoopWarper;
+use crate::types::{BeatGridData, ColorFxKind, QuantizeMode, SamplePlayMode, StemType, WarpMode};
+use crate::warp::{resolve_octave_tempo_scale, LoopWarper};
 
 /// Up to 4 `Arc<StereoBuffer>`s and 1 `Arc<BeatGridData>` returned for off-thread drop.
 pub type DroppedVoiceResources = ([Option<Arc<StereoBuffer>>; 4], Option<Arc<BeatGridData>>);
@@ -336,6 +336,7 @@ impl StemVoice {
         if self.active_slot.is_none() && !self.color_fx.has_tail() {
             self.color_fx.reset();
         }
+        self.pending_handoff = None;
         self.active_slot = Some(slot_idx);
         self.stopping = false;
         self.env_gain = 0.0;
@@ -534,6 +535,118 @@ impl StemVoice {
         }
     }
 
+    /// Position all running stem warpers at an explicit initial `loop_beat` before rendering
+    /// (used for quantized vocal `pickup_ms` lead-in and beat-synced immediate launches).
+    pub fn set_initial_loop_beat(&mut self, loop_beat: f64, master_bpm: f64) {
+        if self.active_slot.is_none() {
+            return;
+        }
+        for (si, w) in self.warpers.iter_mut().enumerate() {
+            if (self.running_stem_mask & (1 << si)) != 0 {
+                w.set_initial_loop_beat(loop_beat, master_bpm);
+            }
+        }
+    }
+
+    /// Snap a newly triggered warped loop's starting position to match `master_beat_pos`'s bar phase
+    /// so immediate / unquantized launches lock dead-tight to the Master Clock beat & bar grid.
+    pub fn align_start_to_master_beat(&mut self, master_beat_pos: f64, master_bpm: f64) {
+        if self.active_slot.is_none() {
+            return;
+        }
+        for (si, w) in self.warpers.iter_mut().enumerate() {
+            if (self.running_stem_mask & (1 << si)) != 0 {
+                w.align_start_to_master_beat(master_beat_pos, master_bpm);
+            }
+        }
+    }
+
+    /// Clear any negative `pickup_ms` pre-roll offset so Beat 1 begins directly at `loop_beat_pos = 0.0`.
+    pub fn clear_pickup_offset(&mut self) {
+        if self.active_slot.is_none() {
+            return;
+        }
+        for (si, w) in self.warpers.iter_mut().enumerate() {
+            if (self.running_stem_mask & (1 << si)) != 0 {
+                w.clear_pickup_offset();
+            }
+        }
+    }
+
+    /// Resolve the octave tempo multiplier (`0.5`, `1.0`, or `2.0`) for `slot_idx` at `master_bpm`.
+    pub fn slot_octave_scale(&self, slot_idx: usize, master_bpm: f64) -> f64 {
+        let Some(slot) = self.slots.get(slot_idx).and_then(|s| s.as_ref()) else {
+            return 1.0;
+        };
+        if !slot.warp_enabled || (slot.start_sec.is_some() && slot.end_sec.is_some()) {
+            return 1.0;
+        }
+        let end_clamped = slot.end_beat.max(slot.start_beat + 1);
+        let nominal = slot.beatgrid.nominal_loop_bpm(slot.start_beat, end_clamped);
+        resolve_octave_tempo_scale(master_bpm, nominal, 0.0)
+    }
+
+    /// Compute the vocal `pickup_ms` lead-in duration in **Master Clock beats** for `slot_idx`
+    /// so the quantizer can fire early by this amount and land Beat 1 sample-accurately on the beat!
+    pub fn slot_pickup_master_beats(&self, slot_idx: usize, master_bpm: f64) -> f64 {
+        let Some(slot) = self.slots.get(slot_idx).and_then(|s| s.as_ref()) else {
+            return 0.0;
+        };
+        if !slot.warp_enabled || (slot.start_sec.is_some() && slot.end_sec.is_some()) {
+            return 0.0;
+        }
+        let pickup_sec = (slot.pickup_ms / 1000.0).clamp(0.0, 0.75);
+        if pickup_sec <= 0.001 {
+            return 0.0;
+        }
+        let start_sec = slot.beatgrid.beat_time(slot.start_beat);
+        let actual_pickup_sec = (start_sec - (start_sec - pickup_sec).max(0.0)).max(0.0);
+        if actual_pickup_sec <= 0.001 {
+            return 0.0;
+        }
+        let lead_step = if slot.start_beat > 0 {
+            (slot.beatgrid.beat_time(slot.start_beat)
+                - slot.beatgrid.beat_time(slot.start_beat - 1))
+            .clamp(0.18, 2.0)
+        } else {
+            (slot.beatgrid.beat_time(1) - slot.beatgrid.beat_time(0)).clamp(0.18, 2.0)
+        };
+        let pickup_loop_beats = actual_pickup_sec / lead_step;
+        let octave_scale = self.slot_octave_scale(slot_idx, master_bpm);
+        (pickup_loop_beats / octave_scale.max(0.25)).max(0.0)
+    }
+
+    /// Returns `true` iff this voice is currently playing a warped, beat-synced loop whose cycle
+    /// end lands cleanly on a Master Clock beat/bar boundary (safe for `OnLoopEnd` handoff).
+    /// Returns `false` for one-shots, unwarped samples, off-phase loops, or odd-length loops whose
+    /// end wouldn't align with the active quantize grid.
+    pub fn can_handoff_on_loop_end(
+        &self,
+        master_beat: f64,
+        master_bpm: f64,
+        quantize: QuantizeMode,
+    ) -> bool {
+        let Some(active_idx) = self.active_slot else {
+            return false;
+        };
+        if self.stopping || self.slot_is_oneshot(active_idx) {
+            return false;
+        }
+        let Some(warper) = self.primary_running_warper() else {
+            return false;
+        };
+        if !warper.is_aligned_to_master_beat(master_beat, master_bpm) {
+            return false;
+        }
+        let master_beats = warper.master_beats_per_loop(master_bpm);
+        let align_grid = match quantize {
+            QuantizeMode::Off | QuantizeMode::Beat1 => 1.0,
+            QuantizeMode::Bar1 | QuantizeMode::Bar4 | QuantizeMode::Phrase => 4.0,
+        };
+        let rem = master_beats.rem_euclid(align_grid);
+        rem < 1e-3 || (align_grid - rem) < 1e-3
+    }
+
     /// Smoothly phase-align all running stem warpers in this voice to `master_beat_pos` (mod 1 beat).
     pub fn sync_phase_to_master_beat(&mut self, master_beat_pos: f64, master_bpm: f64) {
         if self.active_slot.is_none() || self.stopping {
@@ -544,6 +657,14 @@ impl StemVoice {
                 w.sync_phase_to_master_beat(master_beat_pos, master_bpm);
             }
         }
+    }
+
+    pub fn slot_is_oneshot(&self, slot_idx: usize) -> bool {
+        self.slots
+            .get(slot_idx)
+            .and_then(|s| s.as_ref())
+            .map(|s| matches!(s.play_mode, SamplePlayMode::OneShot))
+            .unwrap_or(false)
     }
 
     pub fn slot_is_unquantized_oneshot(&self, slot_idx: usize) -> bool {
@@ -600,6 +721,13 @@ impl StemVoice {
     pub fn set_slot_warp_enabled(&mut self, slot_idx: usize, warp_enabled: bool) {
         if let Some(slot) = self.slots.get_mut(slot_idx).and_then(|s| s.as_mut()) {
             slot.warp_enabled = warp_enabled;
+            if self.active_slot == Some(slot_idx) {
+                for (si, w) in self.warpers.iter_mut().enumerate() {
+                    if (self.running_stem_mask & (1 << si)) != 0 {
+                        w.set_warp_enabled(warp_enabled);
+                    }
+                }
+            }
         }
     }
 
@@ -767,6 +895,7 @@ impl StemVoice {
                 std::str::from_utf8(&handoff.camelot_bytes[..handoff.camelot_len as usize])
                     .unwrap_or("8A");
             let old = self.trigger_slot(handoff.slot, cam_str, true, handoff.allow_adjacent);
+            self.clear_pickup_offset();
             self.pending_drop = old;
             let rem = frames.saturating_sub(split);
             if rem > 0 {

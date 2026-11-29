@@ -150,6 +150,20 @@ impl HardwareManager {
         units.clone()
     }
 
+    /// Set the active pad page (`0` = Slots 1–4, `1` = Slots 5–8) for connected Kontrol F1 units.
+    /// If `block` is `Some(0..=3)`, only updates units currently focused on that 4-lane block;
+    /// if `None`, updates all connected F1 units.
+    pub fn set_f1_bank(&self, block: Option<usize>, bank: u8) -> Vec<KontrolF1UnitState> {
+        let mut units = self.f1_units.lock().unwrap();
+        let clamped = bank.min(1);
+        for u in units.iter_mut() {
+            if block.map_or(true, |b| u.active_block_index() == b) {
+                u.set_bank(clamped);
+            }
+        }
+        units.clone()
+    }
+
     /// Spawn the low-latency Kontrol F1 HID polling (250 Hz full queue drain) + change-driven RGB LED thread.
     pub fn start_f1_background_loop(&self, app: AppHandle) {
         if self.f1_thread_running.swap(true, Ordering::SeqCst) {

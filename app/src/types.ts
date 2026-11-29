@@ -1,7 +1,45 @@
 export const NUM_LANES = 16;
+export const LANES_PER_BLOCK = 4;
 export const SLOTS_PER_LANE = 8;
-export type VisibleLaneCount = 8 | 16;
-export type LaneLayoutVariant = "eight-lanes" | "sixteen-row" | "sixteen-grid";
+export const SLOTS_PER_PAGE = 4;
+export const PADS_PER_PAGE = LANES_PER_BLOCK * SLOTS_PER_PAGE;
+export type SlotPage = 0 | 1;
+
+/**
+ * 1-based slot number within a 4-lane Kontrol F1 block, counting across rows
+ * and continuing onto Page 2:
+ *   Page 1 (slot 0..3): Row 1 = #1..#4, Row 2 = #5..#8, Row 3 = #9..#12, Row 4 = #13..#16
+ *   Page 2 (slot 4..7): Row 1 = #17..#20, Row 2 = #21..#24, Row 3 = #25..#28, Row 4 = #29..#32
+ */
+export function getBlockSlotNumber(laneIdx: number, slotOrder: number): number {
+  const colInBlock = ((laneIdx % LANES_PER_BLOCK) + LANES_PER_BLOCK) % LANES_PER_BLOCK;
+  return slotOrder * LANES_PER_BLOCK + colInBlock + 1;
+}
+
+/** 1-based inclusive [start, end] slot range for a 4-lane block page (P1: [1, 16], P2: [17, 32]). */
+export function getBlockPageSlotRange(page: SlotPage): [number, number] {
+  const start = page * PADS_PER_PAGE + 1;
+  return [start, start + PADS_PER_PAGE - 1];
+}
+export interface BlockPageState {
+  page: SlotPage;
+  direction: "down" | "up";
+  revision: number;
+}
+export const VISIBLE_LANE_COUNTS = [4, 8, 12, 16] as const;
+export type VisibleLaneCount = (typeof VISIBLE_LANE_COUNTS)[number];
+export type LaneLayoutVariant = "single-row" | "multi-row" | "strip";
+
+export function isVisibleLaneCount(value: number): value is VisibleLaneCount {
+  return value === 4 || value === 8 || value === 12 || value === 16;
+}
+
+export function roundUpVisibleLaneCount(minLanes: number): VisibleLaneCount {
+  if (minLanes <= 4) return 4;
+  if (minLanes <= 8) return 8;
+  if (minLanes <= 12) return 12;
+  return 16;
+}
 export type StemType = "drums" | "bass" | "melody" | "vocals";
 export type WarpMode = "beat_lock" | "bar_lock";
 export type SamplePlayMode = "loop" | "one_shot";
@@ -283,12 +321,102 @@ const CAMELOT_PITCH_CLASS: Record<number, number> = {
   12: 4,
 };
 
+const PITCH_CLASS_TO_CAMELOT_HOUR: Record<number, number> = {
+  11: 1,
+  6: 2,
+  1: 3,
+  8: 4,
+  3: 5,
+  10: 6,
+  5: 7,
+  0: 8,
+  7: 9,
+  2: 10,
+  9: 11,
+  4: 12,
+};
+
 function parseCamelotHour(code: string | null | undefined): number | null {
   if (!code) return null;
   const m = /^(\d{1,2})[AB]$/i.exec(code.trim());
   if (!m) return null;
   const h = Number(m[1]);
   return h >= 1 && h <= 12 ? h : null;
+}
+
+export function parseCamelotMode(code: string | null | undefined): "A" | "B" | null {
+  if (!code) return null;
+  const m = /^(\d{1,2})([AB])$/i.exec(code.trim());
+  if (!m) return null;
+  const h = Number(m[1]);
+  if (h < 1 || h > 12) return null;
+  return m[2].toUpperCase() as "A" | "B";
+}
+
+/** Transpose a Camelot code by `semitones`, keeping its A/B minor/major mode. */
+export function transposeCamelotKey(
+  code: string | null | undefined,
+  semitones: number
+): string | null {
+  const hour = parseCamelotHour(code);
+  const mode = parseCamelotMode(code);
+  if (hour === null || mode === null) return null;
+  const pc = CAMELOT_PITCH_CLASS[hour];
+  const shiftedPc = (((pc + Math.round(semitones)) % 12) + 12) % 12;
+  const nextHour = PITCH_CLASS_TO_CAMELOT_HOUR[shiftedPc];
+  return nextHour ? `${nextHour}${mode}` : null;
+}
+
+export interface SlotTempoWarpInfo {
+  nativeBpm: number;
+  effectiveMasterBpm: number;
+  octaveScale: 0.5 | 1 | 2;
+  percentDelta: number;
+  formattedDelta: string;
+  isWarped: boolean;
+}
+
+/**
+ * Compute how much a sample's playback speed/pitch (%) shifts to match `masterBpm`,
+ * mirroring `resolve_octave_tempo_scale` in `audio-engine/src/warp.rs`.
+ */
+export function computeSlotTempoWarp(
+  nativeBpm: number | null | undefined,
+  masterBpm: number,
+  warpEnabled = true
+): SlotTempoWarpInfo | null {
+  if (nativeBpm == null || !Number.isFinite(nativeBpm) || nativeBpm <= 0) return null;
+  if (!Number.isFinite(masterBpm) || masterBpm <= 0) return null;
+
+  if (!warpEnabled) {
+    return {
+      nativeBpm,
+      effectiveMasterBpm: nativeBpm,
+      octaveScale: 1,
+      percentDelta: 0,
+      formattedDelta: "0%",
+      isWarped: false,
+    };
+  }
+
+  const ratio = Math.min(10, Math.max(0.1, masterBpm / Math.max(20, nativeBpm)));
+  const octaveScale: 0.5 | 1 | 2 = ratio >= 1.48 ? 0.5 : ratio <= 0.68 ? 2 : 1;
+  const effectiveMasterBpm = masterBpm * octaveScale;
+  const percentDelta = ((effectiveMasterBpm - nativeBpm) / nativeBpm) * 100;
+  const rounded = Math.round(percentDelta * 10) / 10;
+  const formattedDelta =
+    Math.abs(rounded) < 0.05
+      ? "0%"
+      : `${rounded > 0 ? "+" : ""}${rounded.toFixed(1)}%`;
+
+  return {
+    nativeBpm,
+    effectiveMasterBpm,
+    octaveScale,
+    percentDelta,
+    formattedDelta,
+    isWarped: true,
+  };
 }
 
 /** Circular distance (0..6) between two Camelot wheel hours (12 wraps to 1). */
@@ -556,6 +684,7 @@ export interface LoopDto {
   stem_type: StemType;
   active_stems: StemType[];
   slot_order: number;
+  prep_slot?: number | null;
   label: string;
   lyrics_text: string | null;
   start_beat: number;

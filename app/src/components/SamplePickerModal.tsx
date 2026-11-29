@@ -1,8 +1,9 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   Check,
   FolderOpen,
   Headphones,
+  Layers,
   Loader2,
   Music2,
   Plus,
@@ -23,30 +24,40 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
+import {
+  planLoadSongSamplesByColor,
+  type SongColorLoadPlan,
+} from "@/lib/samplePlacement";
 import { cn } from "@/lib/utils";
+import { StemBadges } from "./StemBadges";
 import {
   CAMELOT_COLORS,
-  STEM_META,
   camelotSemitoneDistance,
   canonicalizeActiveStems,
-  formatActiveStemsShort,
+  getBlockSlotNumber,
   isCamelotAdjacent,
   resolveSampleAccentColor,
+  type BlockPageState,
   type FolderNodeDto,
   type LaneSnapshot,
   type LibraryRowDto,
   type LoopDto,
   type SlotPickerTarget,
+  type VisibleLaneCount,
 } from "@/types";
 
 interface SamplePickerModalProps {
   target: SlotPickerTarget | null;
   lane: LaneSnapshot | null;
+  lanes: LaneSnapshot[];
+  visibleLaneCount: VisibleLaneCount;
+  blockPages?: readonly BlockPageState[];
   masterBpm: number;
   masterCamelot: string;
   cuePreviewLoopId: string | null;
   onClose: () => void;
   onPickSample: (target: SlotPickerTarget, sample: LoopDto) => Promise<void>;
+  onPickAllSamples: (songTitle: string, plan: SongColorLoadPlan) => Promise<void>;
   onPrepareSongForSlot: (filePath: string, target: SlotPickerTarget) => void;
 }
 
@@ -83,11 +94,15 @@ const SongThumb: React.FC<{ artworkKey: string | null; title: string }> = React.
 export const SamplePickerModal: React.FC<SamplePickerModalProps> = ({
   target,
   lane,
+  lanes,
+  visibleLaneCount,
+  blockPages,
   masterBpm,
   masterCamelot,
   cuePreviewLoopId,
   onClose,
   onPickSample,
+  onPickAllSamples,
   onPrepareSongForSlot,
 }) => {
   const open = target !== null;
@@ -100,6 +115,9 @@ export const SamplePickerModal: React.FC<SamplePickerModalProps> = ({
   const [samples, setSamples] = useState<LoopDto[]>([]);
   const [loadingSamples, setLoadingSamples] = useState(false);
   const [assigningId, setAssigningId] = useState<string | null>(null);
+  const [loadingAll, setLoadingAll] = useState(false);
+  const wasOpenRef = useRef(open);
+  const didAuditionRef = useRef(false);
 
   // Load library folders & songs when modal opens or scope changes
   useEffect(() => {
@@ -193,7 +211,14 @@ export const SamplePickerModal: React.FC<SamplePickerModalProps> = ({
       .getTrackDetail(selectedRow.track_id)
       .then((detail) => {
         if (!cancelled) {
-          setSamples(detail.loops.filter((l) => !l.is_hidden));
+          const visible = detail.loops.filter((l) => !l.is_hidden);
+          visible.sort((a, b) => {
+            const aSlot = typeof a.prep_slot === "number" ? a.prep_slot : Number.MAX_SAFE_INTEGER;
+            const bSlot = typeof b.prep_slot === "number" ? b.prep_slot : Number.MAX_SAFE_INTEGER;
+            if (aSlot !== bSlot) return aSlot - bSlot;
+            return a.slot_order - b.slot_order;
+          });
+          setSamples(visible);
         }
       })
       .catch(() => {
@@ -207,12 +232,16 @@ export const SamplePickerModal: React.FC<SamplePickerModalProps> = ({
     };
   }, [open, selectedRow]);
 
-  // Stop cue preview when closing modal
+  // Stop cue preview only when closing a modal session that started an audition
+  // (never interfere with cue previews started in PrepEditorView or LibraryView while this modal is closed!)
   useEffect(() => {
-    if (!open && cuePreviewLoopId) {
+    const wasOpen = wasOpenRef.current;
+    wasOpenRef.current = open;
+    if (wasOpen && !open && didAuditionRef.current) {
+      didAuditionRef.current = false;
       api.stopCuePreview().catch(() => {});
     }
-  }, [open, cuePreviewLoopId]);
+  }, [open]);
 
   const filteredRows = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -226,11 +255,34 @@ export const SamplePickerModal: React.FC<SamplePickerModalProps> = ({
     });
   }, [rows, search]);
 
+  const loadAllPlan = useMemo<SongColorLoadPlan | null>(() => {
+    if (!target || samples.length === 0) return null;
+    return planLoadSongSamplesByColor(samples, lanes, target, visibleLaneCount, blockPages);
+  }, [samples, lanes, target, visibleLaneCount, blockPages]);
+
+  const loadAllTooltip = useMemo(() => {
+    if (!loadAllPlan || loadAllPlan.placements.length === 0) {
+      return "No empty slots available in Sample Bank";
+    }
+    const count = loadAllPlan.placements.length;
+    const sampleWord = count === 1 ? "sample" : "samples";
+    if (loadAllPlan.lanesUsed.length === 1) {
+      return `Load ${count} ${sampleWord} into Lane ${loadAllPlan.lanesUsed[0] + 1}${
+        loadAllPlan.skipped > 0 ? ` (${loadAllPlan.skipped} skipped — bank full)` : ""
+      }`;
+    }
+    const laneList = loadAllPlan.lanesUsed.map((l) => l + 1).join(", ");
+    return `Load ${count} ${sampleWord} grouped by color into Lanes ${laneList}${
+      loadAllPlan.expandToLaneCount ? ` (expands to ${loadAllPlan.expandToLaneCount} lanes)` : ""
+    }${loadAllPlan.skipped > 0 ? ` (${loadAllPlan.skipped} skipped — bank full)` : ""}`;
+  }, [loadAllPlan]);
+
   const handleSelectSample = async (sample: LoopDto) => {
-    if (!target || assigningId) return;
+    if (!target || assigningId || loadingAll) return;
     setAssigningId(sample.id);
     try {
-      if (cuePreviewLoopId) {
+      if (didAuditionRef.current || cuePreviewLoopId) {
+        didAuditionRef.current = false;
         await api.stopCuePreview().catch(() => {});
       }
       await onPickSample(target, sample);
@@ -240,12 +292,32 @@ export const SamplePickerModal: React.FC<SamplePickerModalProps> = ({
     }
   };
 
+  const handleLoadAllSamples = async () => {
+    if (!target || !selectedRow || !loadAllPlan || loadAllPlan.placements.length === 0) return;
+    if (assigningId || loadingAll) return;
+    setLoadingAll(true);
+    try {
+      if (didAuditionRef.current || cuePreviewLoopId) {
+        didAuditionRef.current = false;
+        await api.stopCuePreview().catch(() => {});
+      }
+      await onPickAllSamples(selectedRow.title, loadAllPlan);
+      onClose();
+    } finally {
+      setLoadingAll(false);
+    }
+  };
+
   const toggleAudition = (e: React.MouseEvent, sample: LoopDto) => {
     e.stopPropagation();
     if (cuePreviewLoopId === sample.id) {
+      didAuditionRef.current = false;
       api.stopCuePreview().catch(() => {});
     } else {
-      api.startCuePreview(sample.id, false, true).catch(() => {});
+      didAuditionRef.current = true;
+      api.startCuePreview(sample.id, false, true).catch(() => {
+        didAuditionRef.current = false;
+      });
     }
   };
 
@@ -254,7 +326,7 @@ export const SamplePickerModal: React.FC<SamplePickerModalProps> = ({
       ? `Lane ${target.lane + 1} (${lane.label.trim()})`
       : `Lane ${target.lane + 1}`
     : "";
-  const slotLabel = target ? `Slot ${target.slot + 1}` : "";
+  const slotLabel = target ? `Slot #${getBlockSlotNumber(target.lane, target.slot)}` : "";
   const targetKey = masterCamelot || null;
   const targetBpm = masterBpm || null;
 
@@ -451,18 +523,45 @@ export const SamplePickerModal: React.FC<SamplePickerModalProps> = ({
                     </div>
                   </div>
                   {target && (
-                    <Button
-                      size="xs"
-                      variant="outline"
-                      className="h-7 shrink-0 gap-1 border-primary/40 bg-primary/10 px-2 text-[11px] font-semibold text-primary hover:bg-primary/20"
-                      onClick={() => {
-                        onPrepareSongForSlot(selectedRow.file_path, target);
-                        onClose();
-                      }}
-                    >
-                      <Wand2 className="size-3" />
-                      Prepare New
-                    </Button>
+                    <div className="flex shrink-0 items-center gap-1.5">
+                      {!loadingSamples && samples.length > 0 && (
+                        <Button
+                          type="button"
+                          size="xs"
+                          variant="outline"
+                          disabled={
+                            loadingAll ||
+                            assigningId !== null ||
+                            !loadAllPlan ||
+                            loadAllPlan.placements.length === 0
+                          }
+                          title={loadAllTooltip}
+                          className="h-7 shrink-0 gap-1 border-emerald-500/40 bg-emerald-500/15 px-2 text-[11px] font-semibold text-emerald-300 hover:bg-emerald-500/25"
+                          onClick={() => void handleLoadAllSamples()}
+                        >
+                          {loadingAll ? (
+                            <Loader2 className="size-3 animate-spin" />
+                          ) : (
+                            <Layers className="size-3" />
+                          )}
+                          Load All{samples.length > 1 ? ` (${samples.length})` : ""}
+                        </Button>
+                      )}
+                      <Button
+                        type="button"
+                        size="xs"
+                        variant="outline"
+                        disabled={loadingAll}
+                        className="h-7 shrink-0 gap-1 border-primary/40 bg-primary/10 px-2 text-[11px] font-semibold text-primary hover:bg-primary/20"
+                        onClick={() => {
+                          onPrepareSongForSlot(selectedRow.file_path, target);
+                          onClose();
+                        }}
+                      >
+                        <Wand2 className="size-3" />
+                        Prepare New
+                      </Button>
+                    </div>
                   )}
                 </div>
 
@@ -510,7 +609,10 @@ export const SamplePickerModal: React.FC<SamplePickerModalProps> = ({
                           sample.stem_type,
                           sample.active_stems
                         );
-                        const accent = resolveSampleAccentColor(sample.stem_type, sample.color);
+                        const accent = resolveSampleAccentColor(
+                          activeStems[0] ?? sample.stem_type,
+                          sample.color
+                        );
                         const isAuditioning = cuePreviewLoopId === sample.id;
                         const isOneShot = sample.play_mode === "one_shot";
                         const sampleBpm = sample.bpm ?? sample.track_bpm;
@@ -572,16 +674,7 @@ export const SamplePickerModal: React.FC<SamplePickerModalProps> = ({
                             {/* Sample Info */}
                             <div className="min-w-0 flex-1">
                               <div className="flex items-center gap-1.5">
-                                <span
-                                  className="shrink-0 rounded border px-1 py-0.5 font-mono text-[9.5px] font-bold leading-none"
-                                  style={{
-                                    backgroundColor: accent.bg,
-                                    borderColor: accent.border,
-                                    color: accent.color,
-                                  }}
-                                >
-                                  {formatActiveStemsShort(activeStems)}
-                                </span>
+                                <StemBadges stems={activeStems} mode="full" />
                                 <span className="truncate text-xs font-semibold text-foreground">
                                   {sample.label}
                                 </span>
@@ -637,7 +730,7 @@ export const SamplePickerModal: React.FC<SamplePickerModalProps> = ({
                               type="button"
                               size="xs"
                               variant="secondary"
-                              disabled={isAssigning}
+                              disabled={isAssigning || loadingAll || assigningId !== null}
                               className="h-7 shrink-0 gap-1 px-2 text-[11px] font-semibold opacity-85 group-hover:opacity-100"
                               onClick={(e) => {
                                 e.stopPropagation();

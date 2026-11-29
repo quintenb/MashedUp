@@ -189,6 +189,115 @@
   animation: stemEqBounce 0.85s ease-in-out infinite;
 }
 
+@keyframes slotPageEnterDown {
+  0% {
+    opacity: 0.12;
+    transform: translate3d(0, 18px, 0);
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+@keyframes slotPageEnterUp {
+  0% {
+    opacity: 0.12;
+    transform: translate3d(0, -18px, 0);
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+@keyframes pagePillFlash {
+  0% {
+    box-shadow: 0 0 0 0 color-mix(in srgb, var(--primary) 75%, transparent);
+    filter: brightness(1.4);
+  }
+  100% {
+    box-shadow: 0 0 0 6px transparent;
+    filter: brightness(1);
+  }
+}
+
+.animate-slot-page-in-down {
+  animation: slotPageEnterDown 165ms cubic-bezier(0.2, 0.9, 0.25, 1) backwards;
+}
+
+.animate-slot-page-in-up {
+  animation: slotPageEnterUp 165ms cubic-bezier(0.2, 0.9, 0.25, 1) backwards;
+}
+
+.animate-page-pill-flash {
+  animation: pagePillFlash 260ms ease-out both;
+}
+
+@keyframes stemSeparatingGlow {
+  0%,
+  100% {
+    border-color: color-mix(in srgb, var(--stem-color, var(--primary)) 45%, #090e18);
+    box-shadow:
+      0 2px 10px rgb(0 0 0 / 0.85),
+      0 0 0 0 transparent;
+  }
+  50% {
+    border-color: color-mix(in srgb, var(--stem-color, var(--primary)) 90%, #090e18);
+    box-shadow:
+      0 2px 10px rgb(0 0 0 / 0.85),
+      0 0 12px -2px color-mix(in srgb, var(--stem-color, var(--primary)) 55%, transparent);
+  }
+}
+
+@keyframes stemSeparatingSweep {
+  0% {
+    transform: translateX(-120%);
+  }
+  100% {
+    transform: translateX(120%);
+  }
+}
+
+.animate-stem-separating {
+  position: relative;
+  overflow: hidden;
+  isolation: isolate;
+  background-color: color-mix(in srgb, var(--stem-color, var(--primary)) 10%, #090e18);
+  border-color: color-mix(in srgb, var(--stem-color, var(--primary)) 55%, #090e18);
+  box-shadow: 0 2px 10px rgb(0 0 0 / 0.85);
+  animation: stemSeparatingGlow 2.2s ease-in-out infinite;
+  animation-delay: var(--stem-delay, 0ms);
+}
+
+.animate-stem-separating::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: 0;
+  pointer-events: none;
+  background: linear-gradient(
+    105deg,
+    transparent 20%,
+    color-mix(in srgb, var(--stem-color, var(--primary)) 22%, transparent) 50%,
+    transparent 80%
+  );
+  animation: stemSeparatingSweep 2.2s ease-in-out infinite;
+  animation-delay: var(--stem-delay, 0ms);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-slot-page-in-down,
+  .animate-slot-page-in-up,
+  .animate-page-pill-flash {
+    animation-duration: 1ms;
+  }
+  .animate-stem-separating,
+  .animate-stem-separating::before {
+    animation: none;
+  }
+}
+
 /* audio/ui Hardware Skin */
 .skin-hardware {
   --audio-depth: 1;

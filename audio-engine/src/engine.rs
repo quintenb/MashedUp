@@ -30,7 +30,7 @@ use crate::types::{
     AudioDeviceInfo, AudioRoutingConfig, BeatDivision, BeatFxKind, BeatGridData, ColorFxKind,
     EngineTelemetry, FxUnitSnapshot, LaneSnapshot, LiveMeterFrame, LoopSlotMeta, QuantizeMode,
     RecorderFormat, SamplePlayMode, SlotSnapshot, SlotState, StemType, WarpMode, NUM_LANES,
-    SLOTS_PER_LANE,
+    SLOTS_PER_LANE, SLOTS_PER_PAGE,
 };
 use crate::voice::{DroppedVoiceResources, LoadedSlotAudio, StemVoice};
 
@@ -67,6 +67,10 @@ pub enum AudioCommand {
         lane: usize,
         slot: usize,
         immediate: bool,
+    },
+    /// Atomically launch/stop all 16 lanes of a Mashup Scene on the exact same quantized beat!
+    TriggerScene {
+        slots: [Option<usize>; NUM_LANES],
     },
     StopLane {
         lane: usize,
@@ -291,7 +295,7 @@ pub struct AudioKernel {
     allow_adjacent_key: bool,
     quantize: QuantizeMode,
     quantizer: QuantizerQueue,
-    due_actions: Vec<(f64, QuantizedAction)>,
+    due_actions: Vec<(f64, f64, QuantizedAction)>,
 
     master_channels: [usize; 2],
     cue_channels: [usize; 2],
@@ -511,7 +515,9 @@ impl AudioKernel {
         if lane >= NUM_LANES {
             return;
         }
-        if !self.any_lane_active() {
+        let had_active = self.any_lane_active();
+        self.clock.playing = true;
+        if !had_active && !self.quantizer.has_pending_beat_events() {
             // Align master clock downbeat to beat 0 so the first loop starts with zero delay
             // and all subsequent quantized loops lock cleanly to it.
             self.clock.beat_pos = 0.0;
@@ -520,27 +526,111 @@ impl AudioKernel {
         let (cam, len) = self.master_camelot();
         let cam_str = std::str::from_utf8(&cam[..len as usize]).unwrap_or("8A");
         let allow_adjacent = self.allow_adjacent_key;
+        let master_beat = self.clock.beat_pos;
+        let master_bpm = self.clock.bpm;
         let old = self
             .voice_mut(lane)
             .trigger_slot(slot, cam_str, true, allow_adjacent);
+        // Immediate launches start on-beat rather than late by `pickup_ms`; if other lanes are
+        // already playing, lock warped loops directly onto the current Master Clock bar phase!
+        self.voice_mut(lane).clear_pickup_offset();
+        if had_active {
+            self.voice_mut(lane)
+                .align_start_to_master_beat(master_beat, master_bpm);
+        }
         self.defer_drop(old);
+    }
+
+    fn schedule_slot_at_beat_rt(&mut self, lane: usize, slot: usize, target_beat: f64) {
+        if lane >= NUM_LANES {
+            return;
+        }
+        let pickup_master_beats = self
+            .voice(lane)
+            .slot_pickup_master_beats(slot, self.clock.bpm);
+        let fire_beat = (target_beat - pickup_master_beats).max(self.clock.beat_pos);
+        self.quantizer.schedule_with_pickup(
+            fire_beat,
+            target_beat,
+            QuantizedAction::TriggerSlot { lane, slot },
+        );
     }
 
     fn trigger_slot_rt(&mut self, lane: usize, slot: usize) {
         if lane >= NUM_LANES {
             return;
         }
+        self.clock.playing = true;
         let is_unquantized_oneshot = self.voice(lane).slot_is_unquantized_oneshot(slot);
-        let immediate = is_unquantized_oneshot
-            || self.quantize == QuantizeMode::Off
-            || !self.clock.playing
-            || !self.any_lane_active();
+        let has_active_or_queued =
+            self.any_lane_active() || self.quantizer.has_pending_beat_events();
+        let immediate =
+            is_unquantized_oneshot || self.quantize == QuantizeMode::Off || !has_active_or_queued;
         if immediate {
             self.launch_slot_now_rt(lane, slot);
         } else {
             let target = self.clock.next_quantized_beat(self.quantize);
-            self.quantizer
-                .schedule(target, QuantizedAction::TriggerSlot { lane, slot });
+            self.schedule_slot_at_beat_rt(lane, slot, target);
+        }
+    }
+
+    fn trigger_scene_rt(&mut self, slots: [Option<usize>; NUM_LANES]) {
+        let any_target = slots
+            .iter()
+            .enumerate()
+            .any(|(lane, s)| s.map(|idx| self.voice(lane).slots.get(idx).and_then(|x| x.as_ref()).is_some()).unwrap_or(false));
+        if any_target {
+            self.clock.playing = true;
+        }
+        let had_active = self.any_lane_active();
+        let immediate = self.quantize == QuantizeMode::Off
+            || (!had_active && !self.quantizer.has_pending_beat_events());
+
+        if immediate {
+            if !had_active && !self.quantizer.has_pending_beat_events() {
+                self.clock.beat_pos = 0.0;
+            }
+            let (cam, len) = self.master_camelot();
+            let cam_str = std::str::from_utf8(&cam[..len as usize]).unwrap_or("8A");
+            let allow_adjacent = self.allow_adjacent_key;
+            let master_beat = self.clock.beat_pos;
+            let master_bpm = self.clock.bpm;
+            for lane in 0..NUM_LANES {
+                self.quantizer.clear_lane(lane);
+                match slots[lane] {
+                    Some(slot) if slot < SLOTS_PER_LANE => {
+                        let old = self
+                            .voice_mut(lane)
+                            .trigger_slot(slot, cam_str, true, allow_adjacent);
+                        self.voice_mut(lane).clear_pickup_offset();
+                        if had_active {
+                            self.voice_mut(lane)
+                                .align_start_to_master_beat(master_beat, master_bpm);
+                        }
+                        self.defer_drop(old);
+                    }
+                    _ => {
+                        self.voice_mut(lane).stop();
+                    }
+                }
+            }
+        } else {
+            let target = self.clock.next_quantized_beat(self.quantize);
+            for lane in 0..NUM_LANES {
+                match slots[lane] {
+                    Some(slot) if slot < SLOTS_PER_LANE => {
+                        self.schedule_slot_at_beat_rt(lane, slot, target);
+                    }
+                    _ => {
+                        if self.voice(lane).active_slot.is_some()
+                            || self.quantizer.queued_slot(lane).is_some()
+                        {
+                            self.quantizer
+                                .schedule(target, QuantizedAction::StopLane { lane });
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -616,9 +706,23 @@ impl AudioKernel {
                     if lane >= NUM_LANES {
                         continue;
                     }
-                    let is_unquantized_oneshot =
-                        self.voice(lane).slot_is_unquantized_oneshot(slot);
-                    if immediate {
+                    let is_oneshot = self.voice(lane).slot_is_oneshot(slot);
+                    if is_oneshot {
+                        // One-shots retrigger from the start on plain press and stop on Shift-press.
+                        if immediate {
+                            if self.quantizer.queued_slot(lane) == Some(slot) {
+                                self.quantizer.clear_lane(lane);
+                            }
+                            if self.voice(lane).active_slot == Some(slot) {
+                                self.quantizer.clear_lane(lane);
+                                self.voice_mut(lane).stop();
+                            }
+                        } else if self.voice(lane).slot_is_unquantized_oneshot(slot) {
+                            self.launch_slot_now_rt(lane, slot);
+                        } else {
+                            self.trigger_slot_rt(lane, slot);
+                        }
+                    } else if immediate {
                         self.launch_slot_now_rt(lane, slot);
                     } else if self.quantizer.queued_slot(lane) == Some(slot) {
                         self.quantizer.clear_lane(lane);
@@ -627,16 +731,25 @@ impl AudioKernel {
                     {
                         self.quantizer.clear_lane(lane);
                         self.voice_mut(lane).stop();
-                    } else if is_unquantized_oneshot {
-                        self.launch_slot_now_rt(lane, slot);
                     } else if self.voice(lane).active_slot.is_some()
                         && !self.voice(lane).is_stopping()
                     {
-                        self.quantizer
-                            .schedule_on_loop_end(QuantizedAction::TriggerSlot { lane, slot });
+                        if self.voice(lane).can_handoff_on_loop_end(
+                            self.clock.beat_pos,
+                            self.clock.bpm,
+                            self.quantize,
+                        ) {
+                            self.quantizer
+                                .schedule_on_loop_end(QuantizedAction::TriggerSlot { lane, slot });
+                        } else {
+                            self.trigger_slot_rt(lane, slot);
+                        }
                     } else {
                         self.trigger_slot_rt(lane, slot);
                     }
+                }
+                AudioCommand::TriggerScene { slots } => {
+                    self.trigger_scene_rt(slots);
                 }
                 AudioCommand::StopLane { lane } => {
                     if lane < NUM_LANES {
@@ -997,11 +1110,11 @@ impl AudioKernel {
         let allow_adjacent = self.allow_adjacent_key;
 
         self.quantizer
-            .drain_due_with_targets(master_beat, &mut self.due_actions);
+            .drain_due_with_downbeats(master_beat, &mut self.due_actions);
         if !self.due_actions.is_empty() {
             let cam_str = std::str::from_utf8(&cam[..cam_len as usize]).unwrap_or("8A");
             for i in 0..self.due_actions.len() {
-                let (target_beat, action) = self.due_actions[i];
+                let (fire_beat, downbeat_beat, action) = self.due_actions[i];
                 match action {
                     QuantizedAction::TriggerSlot { lane, slot } => {
                         if lane >= NUM_LANES {
@@ -1010,8 +1123,17 @@ impl AudioKernel {
                         let old = self
                             .voice_mut(lane)
                             .trigger_slot(slot, cam_str, true, allow_adjacent);
-                        if beat_span > 1e-9 && target_beat > prev_master_beat {
-                            let frac = ((target_beat - prev_master_beat) / beat_span).clamp(0.0, 1.0);
+                        let effective_fire = fire_beat.max(prev_master_beat);
+                        let lead_in_master = (downbeat_beat - effective_fire).max(0.0);
+                        if lead_in_master > 1e-6 {
+                            let scale = self.voice(lane).slot_octave_scale(slot, master_bpm);
+                            self.voice_mut(lane)
+                                .set_initial_loop_beat(-(lead_in_master * scale), master_bpm);
+                        } else {
+                            self.voice_mut(lane).clear_pickup_offset();
+                        }
+                        if beat_span > 1e-9 && fire_beat > prev_master_beat {
+                            let frac = ((fire_beat - prev_master_beat) / beat_span).clamp(0.0, 1.0);
                             let delay = ((frac * frames as f64).round() as usize).min(frames);
                             self.voice_mut(lane).set_start_delay_frames(delay);
                         }
@@ -1035,20 +1157,25 @@ impl AudioKernel {
         for lane in 0..NUM_LANES {
             if let Some(queued_slot) = self.quantizer.queued_on_loop_end(lane) {
                 let voice = self.voice(lane);
-                let split_opt = if voice.active_slot.is_none() || voice.is_stopping() {
-                    Some(0)
-                } else {
-                    voice
-                        .frames_until_loop_end(master_bpm)
-                        .filter(|&rem| rem <= frames)
-                };
-                if let Some(split_frame) = split_opt {
+                if voice.active_slot.is_none() || voice.is_stopping() {
+                    self.quantizer.take_on_loop_end(lane);
+                    if self.any_lane_active() && self.quantize != QuantizeMode::Off {
+                        let target = self.clock.next_quantized_beat(self.quantize);
+                        self.schedule_slot_at_beat_rt(lane, queued_slot, target);
+                    } else {
+                        self.launch_slot_now_rt(lane, queued_slot);
+                    }
+                } else if let Some(split_frame) = voice
+                    .frames_until_loop_end(master_bpm)
+                    .filter(|&rem| rem <= frames)
+                {
                     self.quantizer.take_on_loop_end(lane);
                     if split_frame == 0 {
                         let cam_str = std::str::from_utf8(&cam[..cam_len as usize]).unwrap_or("8A");
                         let old = self
                             .voice_mut(lane)
                             .trigger_slot(queued_slot, cam_str, true, allow_adjacent);
+                        self.voice_mut(lane).clear_pickup_offset();
                         self.defer_drop(old);
                     } else {
                         self.voice_mut(lane).schedule_split_handoff(
@@ -1605,6 +1732,7 @@ pub struct AudioEngine {
     structural_rev: AtomicU64,
     waveform_rev: AtomicU64,
     cue_preview_gen: AtomicU64,
+    track_preview_gen: AtomicU64,
 }
 
 // `cpal::Stream` is !Send on some platforms, but on macOS CoreAudio it is safe to hold behind a Mutex
@@ -1670,6 +1798,7 @@ impl AudioEngine {
             structural_rev: AtomicU64::new(1),
             waveform_rev: AtomicU64::new(1),
             cue_preview_gen: AtomicU64::new(0),
+            track_preview_gen: AtomicU64::new(0),
         }
     }
 
@@ -1938,7 +2067,14 @@ impl AudioEngine {
         let sample_bpm = meta
             .bpm
             .filter(|b| b.is_finite() && *b >= 40.0 && *b <= 240.0)
-            .unwrap_or(eff_grid.avg_bpm);
+            .unwrap_or_else(|| {
+                let nom = eff_grid.nominal_loop_bpm(meta.start_beat, meta.end_beat);
+                if nom.is_finite() && nom >= 40.0 && nom <= 240.0 {
+                    nom
+                } else {
+                    eff_grid.avg_bpm
+                }
+            });
         let sample_cam = if meta.key_sync && has_pitched_stem(&meta.active_stems) {
             meta.camelot_key.clone()
         } else {
@@ -2106,10 +2242,19 @@ impl AudioEngine {
             if stem_buffers.iter().all(|b| b.is_none()) {
                 continue;
             }
-            let grid = grid_map
-                .entry(meta.track_id.clone())
-                .or_insert_with(|| Arc::new(meta.beatgrid.clone()))
-                .clone();
+            let has_bpm_override = meta
+                .bpm
+                .filter(|b| b.is_finite() && *b >= 40.0 && *b <= 240.0)
+                .map(|b| (b - meta.beatgrid.nominal_loop_bpm(meta.start_beat, meta.end_beat)).abs() >= 0.05)
+                .unwrap_or(false);
+            let grid = if has_bpm_override {
+                Arc::new(effective_sample_beatgrid(&meta))
+            } else {
+                grid_map
+                    .entry(meta.track_id.clone())
+                    .or_insert_with(|| Arc::new(meta.beatgrid.clone()))
+                    .clone()
+            };
             let lane = start_lane + meta.stem_type.index();
             meta.slot_order = slot;
             let audio = build_loaded_slot_audio(stem_buffers, grid, &meta);
@@ -2168,6 +2313,61 @@ impl AudioEngine {
         let _ = inner.cmd_tx.push(AudioCommand::ClearSlot { lane, slot });
         self.bump_waveform_rev();
         self.bump_rev();
+    }
+
+    /// Clear all loaded slots in a lane (all 8 slots when `page` is `None`, or a single
+    /// 4-slot page when `page` is `Some(0)` or `Some(1)`). Returns the number of slots cleared.
+    pub fn clear_lane(&self, lane: usize, page: Option<usize>) -> usize {
+        if lane >= NUM_LANES {
+            return 0;
+        }
+        let range = match page {
+            Some(p) => {
+                let start = p.saturating_mul(SLOTS_PER_PAGE);
+                if start >= SLOTS_PER_LANE {
+                    return 0;
+                }
+                start..(start + SLOTS_PER_PAGE).min(SLOTS_PER_LANE)
+            }
+            None => 0..SLOTS_PER_LANE,
+        };
+
+        let mut inner = self.inner.lock().unwrap();
+        drain_garbage(&mut inner);
+        let mut cleared = 0usize;
+        for slot in range {
+            if inner.lanes[lane].slots[slot].is_some() {
+                cleared += 1;
+            }
+            inner.lanes[lane].clear_slot(slot);
+            let _ = inner.cmd_tx.push(AudioCommand::ClearSlot { lane, slot });
+        }
+        if cleared > 0 {
+            self.bump_waveform_rev();
+            self.bump_rev();
+        }
+        cleared
+    }
+
+    /// Clear all loaded slots across all 16 lanes. Returns the total number of slots cleared.
+    pub fn clear_all_lanes(&self) -> usize {
+        let mut inner = self.inner.lock().unwrap();
+        drain_garbage(&mut inner);
+        let mut cleared = 0usize;
+        for lane in 0..NUM_LANES {
+            for slot in 0..SLOTS_PER_LANE {
+                if inner.lanes[lane].slots[slot].is_some() {
+                    cleared += 1;
+                    inner.lanes[lane].clear_slot(slot);
+                    let _ = inner.cmd_tx.push(AudioCommand::ClearSlot { lane, slot });
+                }
+            }
+        }
+        if cleared > 0 {
+            self.bump_waveform_rev();
+            self.bump_rev();
+        }
+        cleared
     }
 
     /// Move a loaded sample from `(src_lane, src_slot)` to `(dst_lane, dst_slot)`,
@@ -2240,6 +2440,7 @@ impl AudioEngine {
         let mut inner = self.inner.lock().unwrap();
         drain_garbage(&mut inner);
         if inner.lanes[lane].slots[slot].is_some() {
+            inner.playing = true;
             let _ = inner.cmd_tx.push(AudioCommand::TriggerSlot { lane, slot });
             self.bump_rev();
         }
@@ -2252,6 +2453,7 @@ impl AudioEngine {
         let mut inner = self.inner.lock().unwrap();
         drain_garbage(&mut inner);
         if inner.lanes[lane].slots[slot].is_some() {
+            inner.playing = true;
             let _ = inner.cmd_tx.push(AudioCommand::ToggleSlot {
                 lane,
                 slot,
@@ -2284,6 +2486,7 @@ impl AudioEngine {
 
     pub fn stop_all(&self) {
         self.cue_preview_gen.fetch_add(1, Ordering::SeqCst);
+        self.track_preview_gen.fetch_add(1, Ordering::SeqCst);
         let mut inner = self.inner.lock().unwrap();
         inner.cue_preview_loop_id = None;
         inner.track_preview_playing = false;
@@ -2618,6 +2821,7 @@ impl AudioEngine {
         sync_to_master: bool,
     ) -> Result<()> {
         let gen = self.cue_preview_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        self.track_preview_gen.fetch_add(1, Ordering::SeqCst);
         meta.active_stems = canonicalize_active_stems(meta.stem_type, &meta.active_stems);
         let stem_buffers = decode_meta_stem_buffers(&self.buffer_cache, &meta, preload_all_stems)?;
 
@@ -2631,15 +2835,16 @@ impl AudioEngine {
                 loaded_mask |= stem.bit();
             }
         }
+        let eff_grid = Arc::new(effective_sample_beatgrid(&meta));
         let initial_pos_sec = {
             let start_sec = match (meta.start_sec, meta.end_sec) {
                 (Some(s), Some(_)) => s.max(0.0),
-                _ => meta.beatgrid.beat_time(meta.start_beat),
+                _ => eff_grid.beat_time(meta.start_beat),
             };
             let pickup_sec = (meta.pickup_ms / 1000.0).clamp(0.0, 0.75);
             (start_sec - pickup_sec).max(0.0)
         };
-        let audio = build_loaded_slot_audio(stem_buffers, Arc::new(meta.beatgrid.clone()), &meta);
+        let audio = build_loaded_slot_audio(stem_buffers, eff_grid, &meta);
         let mut inner = self.inner.lock().unwrap();
         if self.cue_preview_gen.load(Ordering::SeqCst) != gen {
             return Ok(());
@@ -2650,6 +2855,7 @@ impl AudioEngine {
         inner.cue_preview_loop_id = Some(meta.loop_id);
         inner.cue_preview_loaded_mask = loaded_mask;
         inner.cue_preview_position_sec = initial_pos_sec;
+        self.track_preview_gen.fetch_add(1, Ordering::SeqCst);
         inner.track_preview_playing = false;
         inner.track_preview_seq = inner.track_preview_seq.wrapping_add(1);
         let seq = inner.track_preview_seq;
@@ -2696,6 +2902,13 @@ impl AudioEngine {
         inner.track_preview_track_id.as_deref() == Some(track_id)
     }
 
+    /// Claim a generation token before decoding track preview audio off-thread so that any
+    /// concurrent `stop_track_preview`, `set_track_preview_playing`, `start_cue_preview`, or
+    /// newer load request atomically cancels this stale decode before it can start playback.
+    pub fn begin_track_preview_request(&self) -> u64 {
+        self.track_preview_gen.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
     /// Load a decoded full-track stereo buffer into the Prep Editor whole-track preview player.
     pub fn load_track_preview(
         &self,
@@ -2704,9 +2917,28 @@ impl AudioEngine {
         start_sec: f64,
         autoplay: bool,
     ) {
+        let req_gen = self.begin_track_preview_request();
+        self.load_track_preview_if_current(req_gen, track_id, buffer, start_sec, autoplay);
+    }
+
+    /// Commit a decoded full-track stereo buffer only if `req_gen` is still the latest track-preview request.
+    pub fn load_track_preview_if_current(
+        &self,
+        req_gen: u64,
+        track_id: String,
+        buffer: Arc<StereoBuffer>,
+        start_sec: f64,
+        autoplay: bool,
+    ) -> bool {
+        if self.track_preview_gen.load(Ordering::SeqCst) != req_gen {
+            return false;
+        }
         let duration_sec = buffer.duration_sec();
         let clamped_start = start_sec.clamp(0.0, duration_sec);
         let mut inner = self.inner.lock().unwrap();
+        if self.track_preview_gen.load(Ordering::SeqCst) != req_gen {
+            return false;
+        }
         drain_garbage(&mut inner);
         inner.track_preview_seq = inner.track_preview_seq.wrapping_add(1);
         let seq = inner.track_preview_seq;
@@ -2726,6 +2958,7 @@ impl AudioEngine {
             seq,
         });
         self.bump_rev();
+        true
     }
 
     /// Load 4 separated stem buffers into the Prep Editor whole-track preview player with live stem checkboxes.
@@ -2737,6 +2970,30 @@ impl AudioEngine {
         start_sec: f64,
         autoplay: bool,
     ) {
+        let req_gen = self.begin_track_preview_request();
+        self.load_track_preview_stems_if_current(
+            req_gen,
+            track_id,
+            stems,
+            active_stems,
+            start_sec,
+            autoplay,
+        );
+    }
+
+    /// Commit decoded stem buffers only if `req_gen` is still the latest track-preview request.
+    pub fn load_track_preview_stems_if_current(
+        &self,
+        req_gen: u64,
+        track_id: String,
+        stems: [Option<Arc<StereoBuffer>>; 4],
+        active_stems: &[StemType],
+        start_sec: f64,
+        autoplay: bool,
+    ) -> bool {
+        if self.track_preview_gen.load(Ordering::SeqCst) != req_gen {
+            return false;
+        }
         let duration_sec = stems
             .iter()
             .flatten()
@@ -2747,6 +3004,9 @@ impl AudioEngine {
         let stem_mask = if raw_mask == 0 { 0b1111 } else { raw_mask };
 
         let mut inner = self.inner.lock().unwrap();
+        if self.track_preview_gen.load(Ordering::SeqCst) != req_gen {
+            return false;
+        }
         drain_garbage(&mut inner);
         inner.track_preview_seq = inner.track_preview_seq.wrapping_add(1);
         let seq = inner.track_preview_seq;
@@ -2767,6 +3027,7 @@ impl AudioEngine {
             seq,
         });
         self.bump_rev();
+        true
     }
 
     /// Smoothly mute/unmute stems on the Prep Editor whole-track preview player in real time (6ms ramp).
@@ -2783,6 +3044,7 @@ impl AudioEngine {
 
     /// Play or pause the currently loaded whole-track preview. Returns `false` if no track is loaded.
     pub fn set_track_preview_playing(&self, playing: bool) -> bool {
+        self.track_preview_gen.fetch_add(1, Ordering::SeqCst);
         let mut inner = self.inner.lock().unwrap();
         if inner.track_preview_track_id.is_none() {
             return false;
@@ -2834,6 +3096,7 @@ impl AudioEngine {
 
     /// Pause and rewind the whole-track preview playhead back to `0.0`.
     pub fn stop_track_preview(&self) {
+        self.track_preview_gen.fetch_add(1, Ordering::SeqCst);
         let mut inner = self.inner.lock().unwrap();
         inner.track_preview_seq = inner.track_preview_seq.wrapping_add(1);
         let seq = inner.track_preview_seq;
@@ -2883,16 +3146,22 @@ impl AudioEngine {
     /// Trigger a Global Mashup Scene quantized across all 16 lanes simultaneously!
     pub fn trigger_scene(&self, active_slots: &[Option<usize>; NUM_LANES]) {
         let mut inner = self.inner.lock().unwrap();
+        let mut validated = [None; NUM_LANES];
+        let mut any_slot = false;
         for lane in 0..NUM_LANES {
-            match active_slots[lane] {
-                Some(slot) if slot < SLOTS_PER_LANE && inner.lanes[lane].slots[slot].is_some() => {
-                    let _ = inner.cmd_tx.push(AudioCommand::TriggerSlot { lane, slot });
-                }
-                _ => {
-                    let _ = inner.cmd_tx.push(AudioCommand::StopLane { lane });
+            if let Some(slot) = active_slots[lane] {
+                if slot < SLOTS_PER_LANE && inner.lanes[lane].slots[slot].is_some() {
+                    validated[lane] = Some(slot);
+                    any_slot = true;
                 }
             }
         }
+        if any_slot {
+            inner.playing = true;
+        }
+        let _ = inner
+            .cmd_tx
+            .push(AudioCommand::TriggerScene { slots: validated });
         self.bump_rev();
     }
 
@@ -4999,6 +5268,308 @@ mod tests {
     }
 
     #[test]
+    fn one_shot_repress_restarts_and_shift_press_stops() {
+        let routing = AudioRoutingConfig::default();
+        let sr = 44100u32;
+        let (mut cmd_tx, cmd_rx) = RingBuffer::<AudioCommand>::new(128);
+        let (tel_tx, _tel_rx) = RingBuffer::<AudioStateFrame>::new(32);
+        let (g_tx, _g_rx) = RingBuffer::<DeferredDrop>::new(64);
+        let mut kernel = AudioKernel::new(sr, &routing, cmd_rx, tel_tx, g_tx);
+
+        let buf = Arc::new(StereoBuffer::new(vec![0.4; sr as usize * 2 * 2], sr));
+        let grid = Arc::new(BeatGridData {
+            beat_times: (0..9).map(|i| i as f64 * 0.5).collect(),
+            downbeat_indices: vec![0, 4, 8],
+            avg_bpm: 120.0,
+        });
+        let (cam, cam_len) = LoadedSlotAudio::encode_camelot(Some("8A"));
+        let mut oneshot = LoadedSlotAudio::single_stem(
+            StemType::Vocals,
+            buf.clone(),
+            grid.clone(),
+            0,
+            4,
+            0.0,
+            WarpMode::BeatLock,
+            cam,
+            cam_len,
+            0,
+        );
+        oneshot.play_mode = SamplePlayMode::OneShot;
+        oneshot.quantize_oneshot = false;
+        oneshot.warp_enabled = false;
+        oneshot.start_sec = Some(0.0);
+        oneshot.end_sec = Some(1.0);
+
+        let loop_slot = LoadedSlotAudio::single_stem(
+            StemType::Drums,
+            buf,
+            grid,
+            0,
+            4,
+            0.0,
+            WarpMode::BeatLock,
+            cam,
+            cam_len,
+            0,
+        );
+
+        cmd_tx
+            .push(AudioCommand::LoadSlot {
+                lane: 0,
+                slot: 0,
+                audio: oneshot,
+            })
+            .unwrap();
+        cmd_tx
+            .push(AudioCommand::LoadSlot {
+                lane: 0,
+                slot: 1,
+                audio: loop_slot,
+            })
+            .unwrap();
+
+        let mut out = vec![0.0_f32; 512 * 2];
+
+        // Shift-press on an idle one-shot must NOT start it
+        cmd_tx
+            .push(AudioCommand::ToggleSlot {
+                lane: 0,
+                slot: 0,
+                immediate: true,
+            })
+            .unwrap();
+        kernel.process_output(&mut out, 2);
+        assert_eq!(kernel.voice(0).active_slot, None);
+
+        // Plain press starts the one-shot immediately
+        cmd_tx
+            .push(AudioCommand::ToggleSlot {
+                lane: 0,
+                slot: 0,
+                immediate: false,
+            })
+            .unwrap();
+        for _ in 0..40 {
+            kernel.process_output(&mut out, 2);
+        }
+        assert_eq!(kernel.voice(0).active_slot, Some(0));
+        let mid_progress = kernel.voice(0).progress();
+        assert!(
+            mid_progress > 0.35,
+            "One-shot should have progressed past 35% after ~0.46s, got {mid_progress}"
+        );
+
+        // Pressing the button again while active restarts from the beginning instead of stopping
+        cmd_tx
+            .push(AudioCommand::ToggleSlot {
+                lane: 0,
+                slot: 0,
+                immediate: false,
+            })
+            .unwrap();
+        kernel.process_output(&mut out, 2);
+        assert_eq!(
+            kernel.voice(0).active_slot,
+            Some(0),
+            "Pressing an active one-shot again must keep playing (not stop)"
+        );
+        assert!(!kernel.voice(0).is_stopping());
+        let restarted_progress = kernel.voice(0).progress();
+        assert!(
+            restarted_progress < 0.1,
+            "Repressed one-shot should restart near 0.0, got {restarted_progress}"
+        );
+
+        // Shift-press stops the active one-shot
+        cmd_tx
+            .push(AudioCommand::ToggleSlot {
+                lane: 0,
+                slot: 0,
+                immediate: true,
+            })
+            .unwrap();
+        for _ in 0..4 {
+            kernel.process_output(&mut out, 2);
+        }
+        assert_eq!(
+            kernel.voice(0).active_slot,
+            None,
+            "Shift-press on an active one-shot should stop it"
+        );
+
+        // Shift-pressing an idle one-shot must not stop a different playing slot on the same lane
+        cmd_tx
+            .push(AudioCommand::ToggleSlot {
+                lane: 0,
+                slot: 1,
+                immediate: false,
+            })
+            .unwrap();
+        kernel.process_output(&mut out, 2);
+        assert_eq!(kernel.voice(0).active_slot, Some(1));
+
+        cmd_tx
+            .push(AudioCommand::ToggleSlot {
+                lane: 0,
+                slot: 0,
+                immediate: true,
+            })
+            .unwrap();
+        for _ in 0..4 {
+            kernel.process_output(&mut out, 2);
+        }
+        assert_eq!(
+            kernel.voice(0).active_slot,
+            Some(1),
+            "Shift-press on idle one-shot slot 0 must not stop active loop slot 1"
+        );
+    }
+
+    #[test]
+    fn quantized_one_shot_repress_retriggers_and_shift_press_cancels_and_stops() {
+        let routing = AudioRoutingConfig::default();
+        let sr = 44100u32;
+        let (mut cmd_tx, cmd_rx) = RingBuffer::<AudioCommand>::new(128);
+        let (tel_tx, _tel_rx) = RingBuffer::<AudioStateFrame>::new(32);
+        let (g_tx, _g_rx) = RingBuffer::<DeferredDrop>::new(64);
+        let mut kernel = AudioKernel::new(sr, &routing, cmd_rx, tel_tx, g_tx);
+
+        let buf = Arc::new(StereoBuffer::new(vec![0.4; sr as usize * 4 * 2], sr));
+        let grid = Arc::new(BeatGridData {
+            beat_times: (0..17).map(|i| i as f64 * 0.5).collect(),
+            downbeat_indices: vec![0, 4, 8, 12, 16],
+            avg_bpm: 120.0,
+        });
+        let (cam, cam_len) = LoadedSlotAudio::encode_camelot(Some("8A"));
+
+        let mut q_oneshot = LoadedSlotAudio::single_stem(
+            StemType::Vocals,
+            buf.clone(),
+            grid.clone(),
+            0,
+            8,
+            0.0,
+            WarpMode::BeatLock,
+            cam,
+            cam_len,
+            0,
+        );
+        q_oneshot.play_mode = SamplePlayMode::OneShot;
+        q_oneshot.quantize_oneshot = true;
+        q_oneshot.warp_enabled = false;
+        q_oneshot.start_sec = Some(0.0);
+        q_oneshot.end_sec = Some(1.5);
+
+        let bg_loop = LoadedSlotAudio::single_stem(
+            StemType::Drums,
+            buf,
+            grid,
+            0,
+            8,
+            0.0,
+            WarpMode::BeatLock,
+            cam,
+            cam_len,
+            0,
+        );
+
+        cmd_tx.push(AudioCommand::SetMasterBpm(120.0)).unwrap();
+        cmd_tx
+            .push(AudioCommand::SetQuantize(QuantizeMode::Beat1))
+            .unwrap();
+        cmd_tx
+            .push(AudioCommand::LoadSlot {
+                lane: 0,
+                slot: 0,
+                audio: q_oneshot,
+            })
+            .unwrap();
+        cmd_tx
+            .push(AudioCommand::LoadSlot {
+                lane: 1,
+                slot: 0,
+                audio: bg_loop,
+            })
+            .unwrap();
+        // Start background loop on Lane 1 so another lane is active and quantize applies
+        cmd_tx
+            .push(AudioCommand::ToggleSlot {
+                lane: 1,
+                slot: 0,
+                immediate: false,
+            })
+            .unwrap();
+
+        let mut out = vec![0.0_f32; 512 * 2];
+        kernel.process_output(&mut out, 2);
+
+        // Plain press queues the quantized one-shot; Shift-press cancels it
+        cmd_tx
+            .push(AudioCommand::ToggleSlot {
+                lane: 0,
+                slot: 0,
+                immediate: false,
+            })
+            .unwrap();
+        kernel.process_output(&mut out, 2);
+        assert_eq!(kernel.quantizer.queued_slot(0), Some(0));
+        assert_eq!(kernel.voice(0).active_slot, None);
+
+        cmd_tx
+            .push(AudioCommand::ToggleSlot {
+                lane: 0,
+                slot: 0,
+                immediate: true,
+            })
+            .unwrap();
+        kernel.process_output(&mut out, 2);
+        assert_eq!(kernel.quantizer.queued_slot(0), None);
+        assert_eq!(kernel.voice(0).active_slot, None);
+
+        // Queue again and let it fire on the next beat (0.5s = ~44 blocks at 512 frames)
+        cmd_tx
+            .push(AudioCommand::ToggleSlot {
+                lane: 0,
+                slot: 0,
+                immediate: false,
+            })
+            .unwrap();
+        for _ in 0..50 {
+            kernel.process_output(&mut out, 2);
+        }
+        assert_eq!(kernel.voice(0).active_slot, Some(0));
+        assert_eq!(kernel.quantizer.queued_slot(0), None);
+
+        // Pressing again while playing schedules a quantized retrigger instead of stopping
+        cmd_tx
+            .push(AudioCommand::ToggleSlot {
+                lane: 0,
+                slot: 0,
+                immediate: false,
+            })
+            .unwrap();
+        kernel.process_output(&mut out, 2);
+        assert_eq!(kernel.voice(0).active_slot, Some(0));
+        assert!(!kernel.voice(0).is_stopping());
+        assert_eq!(kernel.quantizer.queued_slot(0), Some(0));
+
+        // Shift-press clears the queued retrigger AND stops the playing one-shot
+        cmd_tx
+            .push(AudioCommand::ToggleSlot {
+                lane: 0,
+                slot: 0,
+                immediate: true,
+            })
+            .unwrap();
+        for _ in 0..4 {
+            kernel.process_output(&mut out, 2);
+        }
+        assert_eq!(kernel.quantizer.queued_slot(0), None);
+        assert_eq!(kernel.voice(0).active_slot, None);
+    }
+
+    #[test]
     fn lanes_support_per_sample_key_sync_toggle() {
         let routing = AudioRoutingConfig::default();
         let sr = 44100u32;
@@ -5210,5 +5781,591 @@ mod tests {
             kernel.voice(10).slots[2].as_ref().unwrap().active_stem_mask,
             StemType::Drums.bit()
         );
+    }
+
+    #[test]
+    fn stop_and_pause_cancel_in_flight_track_preview_decode_requests() {
+        let routing = AudioRoutingConfig::default();
+        let (cmd_tx, cmd_rx) = RingBuffer::<AudioCommand>::new(64);
+        let (tel_tx, tel_rx) = RingBuffer::<AudioStateFrame>::new(16);
+        let (g_tx, g_rx) = RingBuffer::<DeferredDrop>::new(64);
+        let kernel = Arc::new(Mutex::new(AudioKernel::new(
+            44100, &routing, cmd_rx, tel_tx, g_tx,
+        )));
+
+        let engine = AudioEngine {
+            inner: Mutex::new(EngineInner {
+                stream: None,
+                kernel: Arc::clone(&kernel),
+                active_device: None,
+                routing,
+                cmd_tx,
+                telemetry_rx: tel_rx,
+                garbage_rx: g_rx,
+                last_frame: AudioStateFrame::default(),
+                master_bpm: 124.0,
+                master_camelot: "8A".into(),
+                allow_adjacent_key: true,
+                quantize: QuantizeMode::Bar1,
+                playing: true,
+                lanes: std::array::from_fn(|_| MirrorLane::new()),
+                fx_units: std::array::from_fn(FxUnitSnapshot::default_unit),
+                cue_preview_loop_id: None,
+                cue_preview_loaded_mask: 0,
+                cue_preview_position_sec: 0.0,
+                cue_preview_seq: 0,
+                track_preview_track_id: None,
+                track_preview_playing: false,
+                track_preview_position_sec: 0.0,
+                track_preview_duration_sec: 0.0,
+                track_preview_seq: 0,
+                recorder: None,
+                last_recording_path: None,
+            }),
+            buffer_cache: Arc::new(AudioBufferCache::default()),
+            structural_rev: AtomicU64::new(1),
+            waveform_rev: AtomicU64::new(1),
+            cue_preview_gen: AtomicU64::new(0),
+            track_preview_gen: AtomicU64::new(0),
+        };
+
+        let buf = Arc::new(StereoBuffer::new(vec![0.25_f32; 44100 * 2], 44100));
+
+        // 1. Navigating away (stop_track_preview) cancels an in-flight full-track decode
+        let req1 = engine.begin_track_preview_request();
+        engine.stop_track_preview();
+        assert!(!engine.load_track_preview_if_current(
+            req1,
+            "track-1".into(),
+            Arc::clone(&buf),
+            0.0,
+            true,
+        ));
+        assert!(!engine.is_track_preview_loaded("track-1"));
+        assert!(!engine.telemetry().track_preview_playing);
+
+        // 2. Pausing before the first decode completes also cancels an in-flight stem decode
+        let req2 = engine.begin_track_preview_request();
+        assert!(!engine.set_track_preview_playing(false));
+        assert!(!engine.load_track_preview_stems_if_current(
+            req2,
+            "track-2".into(),
+            [Some(Arc::clone(&buf)), None, None, None],
+            &[StemType::Drums],
+            0.0,
+            true,
+        ));
+        assert!(!engine.is_track_preview_loaded("track-2"));
+        assert!(!engine.telemetry().track_preview_playing);
+
+        // 3. A current (uncancelled) request succeeds and starts playback
+        let req3 = engine.begin_track_preview_request();
+        assert!(engine.load_track_preview_if_current(
+            req3,
+            "track-3".into(),
+            Arc::clone(&buf),
+            0.0,
+            true,
+        ));
+        assert!(engine.is_track_preview_loaded("track-3"));
+        assert!(engine.telemetry().track_preview_playing);
+
+        // 4. Subsequent stop_track_preview stops playback cleanly
+        engine.stop_track_preview();
+        assert!(!engine.telemetry().track_preview_playing);
+    }
+
+    /// Build a synthetic beat-pulse stem with sharp 4ms tone bursts centered on each beat.
+    fn make_pulse_slot(
+        stem: StemType,
+        bpm: f64,
+        start_beat: usize,
+        end_beat: usize,
+        pickup_ms: f64,
+        sr: u32,
+        semitone_override: i32,
+    ) -> LoadedSlotAudio {
+        let total_beats = end_beat + 4;
+        let beat_sec = 60.0 / bpm;
+        let total_frames = ((total_beats as f64 + 2.0) * beat_sec * sr as f64).ceil() as usize;
+        let mut samples = vec![0.0_f32; total_frames * 2];
+        for f in 0..total_frames {
+            let bed =
+                (2.0 * std::f64::consts::PI * 110.0 * f as f64 / sr as f64).sin() as f32 * 0.015;
+            samples[f * 2] = bed;
+            samples[f * 2 + 1] = bed;
+        }
+        let pulse_half = (sr as f64 * 0.002).round() as isize;
+        let mut beat_times = Vec::with_capacity(total_beats + 1);
+        for b in 0..=total_beats {
+            let t = b as f64 * beat_sec;
+            beat_times.push(t);
+            let center = (t * sr as f64).round() as isize;
+            for d in -pulse_half..=pulse_half {
+                let idx = center + d;
+                if idx >= 0 && (idx as usize) < total_frames {
+                    let u = d as f32 / (pulse_half.max(1) as f32);
+                    let env = 0.5 * (1.0 + (std::f32::consts::PI * u).cos());
+                    let burst = env
+                        * 0.85
+                        * (2.0 * std::f32::consts::PI * 1000.0 * (d as f32) / sr as f32).cos();
+                    samples[idx as usize * 2] += burst;
+                    samples[idx as usize * 2 + 1] += burst;
+                }
+            }
+        }
+        let downbeats = (0..=total_beats).step_by(4).collect();
+        let buf = Arc::new(StereoBuffer::new(samples, sr));
+        let grid = Arc::new(BeatGridData {
+            beat_times,
+            downbeat_indices: downbeats,
+            avg_bpm: bpm,
+        });
+        let (cam, cam_len) = LoadedSlotAudio::encode_camelot(Some("8A"));
+        LoadedSlotAudio::single_stem(
+            stem,
+            buf,
+            grid,
+            start_beat,
+            end_beat,
+            pickup_ms,
+            WarpMode::BeatLock,
+            cam,
+            cam_len,
+            semitone_override,
+        )
+    }
+
+    fn find_transient_offset_ms(
+        mono: &[f32],
+        expected_frame: usize,
+        window_frames: usize,
+        sr: u32,
+    ) -> f64 {
+        let lo = expected_frame.saturating_sub(window_frames);
+        let hi = (expected_frame + window_frames).min(mono.len());
+        let mut best_idx = expected_frame;
+        let mut best_val = -1.0_f32;
+        for i in lo..hi {
+            let v = mono[i].abs();
+            if v > best_val {
+                best_val = v;
+                best_idx = i;
+            }
+        }
+        assert!(
+            best_val > 0.10,
+            "Missing beat transient near frame {expected_frame} (peak={best_val:.3})"
+        );
+        (best_idx as f64 - expected_frame as f64) * 1000.0 / sr as f64
+    }
+
+    #[test]
+    fn quantized_launch_with_pickup_ms_lands_downbeat_on_exact_master_beat() {
+        let routing = AudioRoutingConfig::default();
+        let sr = 44100u32;
+        let (mut cmd_tx, cmd_rx) = RingBuffer::<AudioCommand>::new(128);
+        let (tel_tx, _tel_rx) = RingBuffer::<AudioStateFrame>::new(32);
+        let (g_tx, _g_rx) = RingBuffer::<DeferredDrop>::new(64);
+        let mut kernel = AudioKernel::new(sr, &routing, cmd_rx, tel_tx, g_tx);
+
+        // Lane 0: 125 BPM drums (no pickup); Lane 1: 104 BPM vocals with 240ms pickup starting at beat 4
+        let drums = make_pulse_slot(StemType::Drums, 125.0, 0, 16, 0.0, sr, 0);
+        let vocals = make_pulse_slot(StemType::Vocals, 104.0, 4, 20, 240.0, sr, 0);
+
+        cmd_tx.push(AudioCommand::SetMasterBpm(125.0)).unwrap();
+        cmd_tx
+            .push(AudioCommand::SetQuantize(QuantizeMode::Bar1))
+            .unwrap();
+        cmd_tx
+            .push(AudioCommand::LoadSlot {
+                lane: 0,
+                slot: 0,
+                audio: drums,
+            })
+            .unwrap();
+        cmd_tx
+            .push(AudioCommand::LoadSlot {
+                lane: 1,
+                slot: 0,
+                audio: vocals,
+            })
+            .unwrap();
+        cmd_tx
+            .push(AudioCommand::ToggleSlot {
+                lane: 0,
+                slot: 0,
+                immediate: false,
+            })
+            .unwrap();
+
+        let block = 512usize;
+        let mut out = vec![0.0_f32; block * 2];
+        // Advance ~1.5 beats into Bar 1
+        for _ in 0..60 {
+            kernel.process_output(&mut out, 2);
+        }
+        // Queue Lane 1 (with 240ms pickup) for Bar 2 (beat 4.0)
+        cmd_tx
+            .push(AudioCommand::ToggleSlot {
+                lane: 1,
+                slot: 0,
+                immediate: false,
+            })
+            .unwrap();
+        // Mute Lane 0 right after bar 2 starts so we can measure Lane 1's exact transients on beats 5..8!
+        for _ in 0..120 {
+            kernel.process_output(&mut out, 2);
+        }
+
+        // Verify Lane 0 and Lane 1 loop beat phases are dead-locked (< 0.005 beats error, NOT 0.42 beats late!)
+        let phase_0 = kernel.voice(0).progress() * 16.0;
+        let phase_1 = kernel.voice(1).progress() * 16.0;
+        let beat_diff = ((phase_0 as f64 - phase_1 as f64) + 0.5).rem_euclid(1.0) - 0.5;
+        assert!(
+            beat_diff.abs() < 0.005,
+            "Vocal with 240ms pickup misaligned after quantized Bar1 launch! phase_0={phase_0:.4}, phase_1={phase_1:.4}, diff={beat_diff:.5}"
+        );
+    }
+
+    #[test]
+    fn immediate_shift_or_quantize_off_launch_aligns_beats_to_active_lanes() {
+        let routing = AudioRoutingConfig::default();
+        let sr = 44100u32;
+        let (mut cmd_tx, cmd_rx) = RingBuffer::<AudioCommand>::new(128);
+        let (tel_tx, _tel_rx) = RingBuffer::<AudioStateFrame>::new(32);
+        let (g_tx, _g_rx) = RingBuffer::<DeferredDrop>::new(64);
+        let mut kernel = AudioKernel::new(sr, &routing, cmd_rx, tel_tx, g_tx);
+
+        let drums = make_pulse_slot(StemType::Drums, 124.0, 0, 16, 0.0, sr, 0);
+        let vox = make_pulse_slot(StemType::Vocals, 104.0, 4, 20, 0.0, sr, 0);
+
+        cmd_tx.push(AudioCommand::SetMasterBpm(125.0)).unwrap();
+        cmd_tx
+            .push(AudioCommand::SetQuantize(QuantizeMode::Bar1))
+            .unwrap();
+        cmd_tx
+            .push(AudioCommand::LoadSlot {
+                lane: 0,
+                slot: 0,
+                audio: drums,
+            })
+            .unwrap();
+        cmd_tx
+            .push(AudioCommand::LoadSlot {
+                lane: 1,
+                slot: 0,
+                audio: vox,
+            })
+            .unwrap();
+        cmd_tx
+            .push(AudioCommand::ToggleSlot {
+                lane: 0,
+                slot: 0,
+                immediate: false,
+            })
+            .unwrap();
+
+        let mut out = vec![0.0_f32; 512 * 2];
+        // Advance to mid-bar (around beat 2.63)
+        for _ in 0..109 {
+            kernel.process_output(&mut out, 2);
+        }
+
+        // Shift+Click (immediate) Lane 1 mid-bar: MUST start immediately AND beat-align to Lane 0!
+        cmd_tx
+            .push(AudioCommand::ToggleSlot {
+                lane: 1,
+                slot: 0,
+                immediate: true,
+            })
+            .unwrap();
+        for _ in 0..20 {
+            kernel.process_output(&mut out, 2);
+        }
+
+        let phase_0 = kernel.voice(0).progress() * 16.0;
+        let phase_1 = kernel.voice(1).progress() * 16.0;
+        let bar_diff = ((phase_0 as f64 - phase_1 as f64) + 2.0).rem_euclid(4.0) - 2.0;
+        assert!(
+            bar_diff.abs() < 0.005,
+            "Immediate mid-bar launch out of beat/bar sync! phase_0={phase_0:.4}, phase_1={phase_1:.4}, bar_diff={bar_diff:.5}"
+        );
+    }
+
+    #[test]
+    fn switching_from_unquantized_oneshot_to_loop_quantizes_to_master_grid() {
+        let routing = AudioRoutingConfig::default();
+        let sr = 44100u32;
+        let (mut cmd_tx, cmd_rx) = RingBuffer::<AudioCommand>::new(128);
+        let (tel_tx, _tel_rx) = RingBuffer::<AudioStateFrame>::new(32);
+        let (g_tx, _g_rx) = RingBuffer::<DeferredDrop>::new(64);
+        let mut kernel = AudioKernel::new(sr, &routing, cmd_rx, tel_tx, g_tx);
+
+        let drums = make_pulse_slot(StemType::Drums, 125.0, 0, 16, 0.0, sr, 0);
+        let mut oneshot = make_pulse_slot(StemType::Vocals, 104.0, 0, 8, 0.0, sr, 0);
+        oneshot.play_mode = SamplePlayMode::OneShot;
+        oneshot.quantize_oneshot = false;
+        let vox_loop = make_pulse_slot(StemType::Vocals, 104.0, 0, 16, 0.0, sr, 0);
+
+        cmd_tx.push(AudioCommand::SetMasterBpm(125.0)).unwrap();
+        cmd_tx
+            .push(AudioCommand::SetQuantize(QuantizeMode::Bar1))
+            .unwrap();
+        cmd_tx
+            .push(AudioCommand::LoadSlot {
+                lane: 1,
+                slot: 0,
+                audio: drums,
+            })
+            .unwrap();
+        cmd_tx
+            .push(AudioCommand::LoadSlot {
+                lane: 0,
+                slot: 0,
+                audio: oneshot,
+            })
+            .unwrap();
+        cmd_tx
+            .push(AudioCommand::LoadSlot {
+                lane: 0,
+                slot: 1,
+                audio: vox_loop,
+            })
+            .unwrap();
+
+        // Start Drums on Lane 1
+        cmd_tx
+            .push(AudioCommand::ToggleSlot {
+                lane: 1,
+                slot: 0,
+                immediate: false,
+            })
+            .unwrap();
+        let mut out = vec![0.0_f32; 512 * 2];
+        // Advance ~1.4 beats (off-beat)
+        for _ in 0..58 {
+            kernel.process_output(&mut out, 2);
+        }
+
+        // Fire unquantized One-Shot on Lane 0 (starts off-beat!)
+        cmd_tx
+            .push(AudioCommand::ToggleSlot {
+                lane: 0,
+                slot: 0,
+                immediate: false,
+            })
+            .unwrap();
+        kernel.process_output(&mut out, 2);
+        assert_eq!(kernel.voice(0).active_slot, Some(0));
+
+        // Now click VOX loop (Slot 1) in Lane 0 while One-Shot is playing:
+        // Must quantize to Master Clock Bar 2 (beat 4.0) instead of chaining off the off-beat One-Shot end!
+        cmd_tx
+            .push(AudioCommand::ToggleSlot {
+                lane: 0,
+                slot: 1,
+                immediate: false,
+            })
+            .unwrap();
+        for _ in 0..140 {
+            kernel.process_output(&mut out, 2);
+        }
+
+        assert_eq!(kernel.voice(0).active_slot, Some(1));
+        let phase_drums = kernel.voice(1).progress() * 16.0;
+        let phase_vox = kernel.voice(0).progress() * 16.0;
+        let bar_diff = ((phase_drums as f64 - phase_vox as f64) + 2.0).rem_euclid(4.0) - 2.0;
+        assert!(
+            bar_diff.abs() < 0.005,
+            "VOX loop chained off unquantized one-shot out of sync! drums={phase_drums:.4}, vox={phase_vox:.4}, diff={bar_diff:.5}"
+        );
+    }
+
+    #[test]
+    fn trigger_scene_starts_and_stops_all_lanes_on_exact_same_beat() {
+        let routing = AudioRoutingConfig::default();
+        let sr = 44100u32;
+        let (mut cmd_tx, cmd_rx) = RingBuffer::<AudioCommand>::new(128);
+        let (tel_tx, _tel_rx) = RingBuffer::<AudioStateFrame>::new(32);
+        let (g_tx, _g_rx) = RingBuffer::<DeferredDrop>::new(64);
+        let mut kernel = AudioKernel::new(sr, &routing, cmd_rx, tel_tx, g_tx);
+
+        let slot_a = make_pulse_slot(StemType::Drums, 124.0, 0, 16, 0.0, sr, 0);
+        let slot_b = make_pulse_slot(StemType::Vocals, 104.0, 0, 16, 0.0, sr, 0);
+        let slot_c = make_pulse_slot(StemType::Melody, 134.0, 0, 16, 0.0, sr, 0);
+
+        cmd_tx.push(AudioCommand::SetMasterBpm(125.0)).unwrap();
+        cmd_tx
+            .push(AudioCommand::SetQuantize(QuantizeMode::Bar1))
+            .unwrap();
+        cmd_tx
+            .push(AudioCommand::LoadSlot {
+                lane: 0,
+                slot: 0,
+                audio: slot_a,
+            })
+            .unwrap();
+        cmd_tx
+            .push(AudioCommand::LoadSlot {
+                lane: 1,
+                slot: 0,
+                audio: slot_b,
+            })
+            .unwrap();
+        cmd_tx
+            .push(AudioCommand::LoadSlot {
+                lane: 2,
+                slot: 0,
+                audio: slot_c,
+            })
+            .unwrap();
+
+        // 1. Trigger Scene [lane 0, lane 1] from silence: BOTH must launch immediately at beat 0!
+        let mut scene1 = [None; NUM_LANES];
+        scene1[0] = Some(0);
+        scene1[1] = Some(0);
+        cmd_tx
+            .push(AudioCommand::TriggerScene { slots: scene1 })
+            .unwrap();
+
+        let mut out = vec![0.0_f32; 512 * 2];
+        kernel.process_output(&mut out, 2);
+        assert_eq!(kernel.voice(0).active_slot, Some(0));
+        assert_eq!(
+            kernel.voice(1).active_slot,
+            Some(0),
+            "All lanes in a scene triggered from silence must start together on beat 0!"
+        );
+        assert!(
+            (kernel.voice(0).progress() - kernel.voice(1).progress()).abs() < 1e-4,
+            "Scene lanes must have identical phase"
+        );
+
+        // 2. While playing mid-bar (~beat 1.5), trigger Scene 2 [lane 2 only]:
+        //    Lane 0 & 1 must NOT stop early, and Lane 2 must launch quantized on Bar 2 together with their stop!
+        for _ in 0..60 {
+            kernel.process_output(&mut out, 2);
+        }
+        let mut scene2 = [None; NUM_LANES];
+        scene2[2] = Some(0);
+        cmd_tx
+            .push(AudioCommand::TriggerScene { slots: scene2 })
+            .unwrap();
+        kernel.process_output(&mut out, 2);
+        assert_eq!(kernel.voice(0).active_slot, Some(0));
+        assert!(!kernel.voice(0).is_stopping());
+        assert_eq!(kernel.voice(2).active_slot, None);
+        assert_eq!(kernel.quantizer.queued_slot(2), Some(0));
+
+        // Advance past Bar 2 (beat 4.0)
+        for _ in 0..130 {
+            kernel.process_output(&mut out, 2);
+        }
+        assert_eq!(kernel.voice(0).active_slot, None);
+        assert_eq!(kernel.voice(1).active_slot, None);
+        assert_eq!(kernel.voice(2).active_slot, Some(0));
+    }
+
+    #[test]
+    fn quantized_multi_bpm_launches_align_actual_audio_transients_tightly() {
+        // Reproduces the exact screenshot scenario at 125 BPM Master:
+        // - 104 BPM Vocals (+20.2%, preset_default)
+        // - 124 BPM Drums (+0.8%, preset_cheaper)
+        // - 134 BPM Drums (-6.7%, preset_cheaper)
+        let out_sr = 48000u32;
+        let src_sr = 44100u32;
+        let master_bpm = 125.0_f64;
+        let block = 512usize;
+
+        let render_isolated_quantized = |stem: StemType, bpm: f64, semitones: i32| -> Vec<f32> {
+            let routing = AudioRoutingConfig::default();
+            let (mut cmd_tx, cmd_rx) = RingBuffer::<AudioCommand>::new(128);
+            let (tel_tx, _tel_rx) = RingBuffer::<AudioStateFrame>::new(32);
+            let (g_tx, _g_rx) = RingBuffer::<DeferredDrop>::new(64);
+            let mut kernel = AudioKernel::new(out_sr, &routing, cmd_rx, tel_tx, g_tx);
+
+            // Muted reference lane running from beat 0 so Lane 1 launches quantized on Bar 2 (beat 4.0)
+            let ref_slot = make_pulse_slot(StemType::Drums, master_bpm, 0, 16, 0.0, src_sr, 0);
+            let target_slot = make_pulse_slot(stem, bpm, 4, 20, 0.0, src_sr, semitones);
+
+            cmd_tx.push(AudioCommand::SetMasterBpm(master_bpm)).unwrap();
+            cmd_tx
+                .push(AudioCommand::SetQuantize(QuantizeMode::Bar1))
+                .unwrap();
+            cmd_tx
+                .push(AudioCommand::SetLaneMute {
+                    lane: 0,
+                    muted: true,
+                })
+                .unwrap();
+            cmd_tx
+                .push(AudioCommand::LoadSlot {
+                    lane: 0,
+                    slot: 0,
+                    audio: ref_slot,
+                })
+                .unwrap();
+            cmd_tx
+                .push(AudioCommand::LoadSlot {
+                    lane: 1,
+                    slot: 0,
+                    audio: target_slot,
+                })
+                .unwrap();
+            cmd_tx
+                .push(AudioCommand::ToggleSlot {
+                    lane: 0,
+                    slot: 0,
+                    immediate: false,
+                })
+                .unwrap();
+
+            let mut out = vec![0.0_f32; block * 2];
+            let mut mono = Vec::with_capacity(block * 520);
+            for blk in 0..520 {
+                if blk == 37 {
+                    // Queue Lane 1 mid-bar (~beat 0.8) so it launches sub-block sample-accurately on Beat 4.0!
+                    cmd_tx
+                        .push(AudioCommand::ToggleSlot {
+                            lane: 1,
+                            slot: 0,
+                            immediate: false,
+                        })
+                        .unwrap();
+                }
+                kernel.process_output(&mut out, 2);
+                for i in 0..block {
+                    mono.push(out[i * 2]);
+                }
+            }
+            mono
+        };
+
+        let vox_104 = render_isolated_quantized(StemType::Vocals, 104.0, 2);
+        let drm_124 = render_isolated_quantized(StemType::Drums, 124.0, 0);
+        let drm_134 = render_isolated_quantized(StemType::Drums, 134.0, 0);
+
+        let beat_frames = (60.0 / master_bpm) * out_sr as f64;
+        let search_win = (out_sr as f64 * 0.12) as usize;
+        // Check beats 5..=10 (after quantized launch on beat 4.0!)
+        for beat in 5..=10 {
+            let expected = (beat as f64 * beat_frames).round() as usize;
+            let err_104 = find_transient_offset_ms(&vox_104, expected, search_win, out_sr);
+            let err_124 = find_transient_offset_ms(&drm_124, expected, search_win, out_sr);
+            let err_134 = find_transient_offset_ms(&drm_134, expected, search_win, out_sr);
+            assert!(
+                err_104.abs() < 8.0,
+                "Beat {beat}: 104 BPM (+20.2%, +2st) Vocals misaligned by {err_104:+.2} ms"
+            );
+            assert!(
+                err_124.abs() < 8.0,
+                "Beat {beat}: 124 BPM (+0.8%) Drums misaligned by {err_124:+.2} ms"
+            );
+            assert!(
+                err_134.abs() < 8.0,
+                "Beat {beat}: 134 BPM (-6.7%) Drums misaligned by {err_134:+.2} ms"
+            );
+        }
     }
 }

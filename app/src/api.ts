@@ -101,6 +101,9 @@ export const api = {
   loadTrackToLanes: (startLane: number, trackId: string) =>
     invoke<number>("load_track_to_lanes", { startLane, trackId }),
   clearSlot: (lane: number, slot: number) => invoke<void>("clear_slot", { lane, slot }),
+  clearLane: (lane: number, page?: number | null) =>
+    invoke<number>("clear_lane", { lane, page: page ?? null }),
+  clearAllLanes: () => invoke<number>("clear_all_lanes"),
   moveOrSwapSlot: (srcLane: number, srcSlot: number, dstLane: number, dstSlot: number) =>
     invoke<boolean>("move_or_swap_slot", {
       srcLane,
@@ -342,16 +345,22 @@ export const api = {
     start_sec?: number | null;
     end_sec?: number | null;
     color?: string | null;
+    prep_slot?: number | null;
   }) => invoke<string>("create_custom_loop", { input }),
-  duplicateLoop: (loopId: string) => invoke<string>("duplicate_loop", { loopId }),
+  duplicateLoop: (loopId: string, prepSlot?: number | null) =>
+    invoke<string>("duplicate_loop", { loopId, prepSlot: prepSlot ?? null }),
   deleteLoop: (loopId: string) => invoke<void>("delete_loop", { loopId }),
   reorderLoops: (trackId: string, stemType: StemType, orderedIds: string[]) =>
     invoke<void>("reorder_loops", { trackId, stemType, orderedIds }),
+  setPrepSlots: (trackId: string, assignments: { id: string; prep_slot: number }[]) =>
+    invoke<void>("set_prep_slots", { trackId, assignments }),
 
   // Hardware (2x Kontrol F1 HID + Pioneer DDJ-FLX10 MIDI-Learn)
   getHardwareStatus: () => invoke<HardwareStatusDto>("get_hardware_status"),
   rescanHardware: () => invoke<HardwareStatusDto>("rescan_hardware"),
   swapF1LanePairs: () => invoke<HardwareStatusDto>("swap_f1_lane_pairs"),
+  setF1Bank: (bank: 0 | 1, block?: number | null) =>
+    invoke<HardwareStatusDto>("set_f1_bank", { block: block ?? null, bank }),
   connectMidiPort: (portName: string) => invoke<HardwareStatusDto>("connect_midi_port", { portName }),
   disconnectMidi: () => invoke<HardwareStatusDto>("disconnect_midi"),
   armMidiLearn: (target: Record<string, unknown>, label: string) =>

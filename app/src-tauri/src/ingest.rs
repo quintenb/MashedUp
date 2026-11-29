@@ -1649,6 +1649,7 @@ pub fn seed_demo_tracks(store: &LibraryStore, stems_cache_dir: &Path) -> Result<
             stem_type: stem.into(),
             active_stems: vec![stem.into()],
             slot_order: slot,
+            prep_slot: None,
             label: label.into(),
             lyrics_text: lyrics.map(str::to_string),
             start_beat: sb,

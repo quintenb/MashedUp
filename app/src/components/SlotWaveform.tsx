@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { liveMeters } from "@/lib/liveMeters";
 import { cn } from "@/lib/utils";
 
@@ -20,34 +20,68 @@ interface SlotWaveformProps {
   className?: string;
 }
 
-/**
- * Compute subtle musical bar/phrase grid positions in normalized `0..1` loop progress space.
- * Returns normalized positions paired with whether each tick is a major 4-bar phrase boundary.
- */
-function getGridTicks(totalBeats: number): { pos: number; major: boolean }[] {
-  const beats = Math.max(1, Math.round(totalBeats));
-  const bars = beats / 4;
-  if (bars < 2) return [];
+type GridTickTier = "beat" | "bar" | "phrase";
 
-  let stepBeats = 4; // every 1 bar
-  if (bars > 16) {
-    stepBeats = 16; // every 4 bars
-  } else if (bars > 8) {
+interface GridTick {
+  pos: number;
+  tier: GridTickTier;
+  dense: boolean;
+}
+
+/**
+ * Compute beat, bar, and 4-bar phrase grid positions in normalized `0..1` loop progress space.
+ * Adapts grid density to the rendered width so beat and bar lines stay clearly legible
+ * from 1-bar chops through 32-bar sections without crowding narrow cards.
+ */
+function getGridTicks(totalBeats: number, width: number): GridTick[] {
+  const beats = Math.max(1, Math.round(totalBeats));
+  if (beats <= 1 || width <= 0) return [];
+
+  const pxPerBeat = width / beats;
+  const pxPerBar = (4 / beats) * width;
+  const pxPer2Bars = (8 / beats) * width;
+  const pxPer4Bars = (16 / beats) * width;
+
+  let stepBeats: number;
+  if (pxPerBeat >= 3.5) {
+    stepBeats = 1; // every beat (with bar & phrase hierarchy)
+  } else if (pxPerBar >= 6) {
+    stepBeats = 4; // every 1 bar
+  } else if (pxPer2Bars >= 6) {
     stepBeats = 8; // every 2 bars
+  } else if (pxPer4Bars >= 4) {
+    stepBeats = 16; // every 4-bar phrase
+  } else {
+    stepBeats = 32; // every 8 bars for ultra-long clips
   }
 
-  const ticks: { pos: number; major: boolean }[] = [];
+  const denseBeat = stepBeats === 1 && pxPerBeat < 6.5;
+  const ticks: GridTick[] = [];
   for (let b = stepBeats; b < beats; b += stepBeats) {
     const pos = b / beats;
-    const major = b % 16 === 0;
-    ticks.push({ pos, major });
+    const tier: GridTickTier =
+      b % 16 === 0 ? "phrase" : b % 4 === 0 ? "bar" : "beat";
+    ticks.push({ pos, tier, dense: tier === "beat" ? denseBeat : false });
   }
   return ticks;
 }
 
+/** Detect warm yellow/amber/orange waveform colors so bar lines switch to crisp white instead of blending into amber. */
+function isWarmYellowOrAmber(hex: string): boolean {
+  const m = /^#?([0-9a-f]{6})$/i.exec(hex.trim());
+  if (!m) return false;
+  const n = parseInt(m[1], 16);
+  const r = (n >> 16) & 255;
+  const g = (n >> 8) & 255;
+  const b = n & 255;
+  return r > 180 && g > 120 && b < 90;
+}
+
 /**
- * Hardware-style mini loop waveform display for Remix Deck pad cards:
- * - Static HiDPI `<canvas>` renders the beat-aligned waveform + subtle bar ticks once per resize/load.
+ * Hardware-style mini loop waveform display for Sample Bank & Prep Editor cards:
+ * - Static HiDPI waveform `<canvas>` renders alternating bar shading + continuous padded waveform.
+ * - Declarative `<svg>` overlay renders beat/bar/phrase lines ABOVE the unplayed scrim so lines
+ *   stay crisp across both played and unplayed regions with zero extra canvas backing stores.
  * - Live 60fps playhead needle + played/unplayed tint overlays update directly via DOM refs
  *   (zero React re-renders and zero canvas redraws during playback).
  */
@@ -71,6 +105,7 @@ export const SlotWaveform: React.FC<SlotWaveformProps> = React.memo(
     const wrapRef = useRef<HTMLDivElement | null>(null);
     const canvasRef = useRef<HTMLCanvasElement | null>(null);
     const overlayGroupRef = useRef<HTMLDivElement | null>(null);
+    const playheadGroupRef = useRef<HTMLDivElement | null>(null);
     const playedOverlayRef = useRef<HTMLDivElement | null>(null);
     const unplayedMaskRef = useRef<HTMLDivElement | null>(null);
     const playheadRef = useRef<HTMLDivElement | null>(null);
@@ -78,7 +113,7 @@ export const SlotWaveform: React.FC<SlotWaveformProps> = React.memo(
     const [size, setSize] = useState<{ w: number; h: number }>({ w: 0, h: 0 });
     const showPlayheadOverlay = playing || prepPlayheadMode !== null;
 
-    // Track actual pixel dimensions so canvas stays razor-sharp across 2-deck, 4-compact, and 4-grid layouts
+    // Track actual pixel dimensions so canvas & SVG stay razor-sharp across all layouts
     useEffect(() => {
       const el = wrapRef.current;
       if (!el) return;
@@ -96,7 +131,7 @@ export const SlotWaveform: React.FC<SlotWaveformProps> = React.memo(
       return () => ro.disconnect();
     }, []);
 
-    // Draw static waveform + subtle bar ticks onto HiDPI canvas whenever peaks/size/color/state change
+    // Draw static padded continuous waveform + alternating bar shading onto HiDPI canvas
     useEffect(() => {
       const canvas = canvasRef.current;
       if (!canvas || size.w <= 0 || size.h <= 0) return;
@@ -117,28 +152,25 @@ export const SlotWaveform: React.FC<SlotWaveformProps> = React.memo(
       const width = size.w;
       const height = size.h;
       const midY = height / 2;
+      const beats = Math.max(1, Math.round(totalBeats));
+      const pxPerBar = (4 / beats) * width;
 
-      // 1. Subtle bar / phrase vertical guide ticks
-      const ticks = getGridTicks(totalBeats);
-      if (ticks.length > 0) {
-        for (const tick of ticks) {
-          const x = Math.round(tick.pos * width) + 0.5;
-          ctx.strokeStyle = tick.major
-            ? "rgba(255, 255, 255, 0.14)"
-            : "rgba(255, 255, 255, 0.065)";
-          ctx.lineWidth = 1;
-          ctx.beginPath();
-          ctx.moveTo(x, 1);
-          ctx.lineTo(x, height - 1);
-          ctx.stroke();
+      // 1. Subtle alternating bar background shading so bars are immediately countable
+      if (beats > 4 && pxPerBar >= 8) {
+        ctx.fillStyle = "rgba(255, 255, 255, 0.045)";
+        for (let bar = 1; bar * 4 < beats; bar += 2) {
+          const x0 = ((bar * 4) / beats) * width;
+          const x1 = Math.min(width, (((bar + 1) * 4) / beats) * width);
+          ctx.fillRect(x0, 0, x1 - x0, height);
         }
       }
 
       // 2. Subtle center baseline
-      ctx.fillStyle = "rgba(255, 255, 255, 0.07)";
+      ctx.fillStyle = "rgba(255, 255, 255, 0.08)";
       ctx.fillRect(0, Math.round(midY) - 0.5, width, 1);
 
-      // 3. Waveform bars (centered mirrored peaks)
+      // 3. Continuous smooth mirrored waveform with top/bottom padding so beat lines stand out
+      //    clearly both in the top/bottom margins and across the waveform silhouette
       const hasPeaks = Array.isArray(peaks) && peaks.length > 0;
       if (!hasPeaks) {
         // Graceful fallback before waveform arrives: subtle energy indicator hairline
@@ -152,20 +184,14 @@ export const SlotWaveform: React.FC<SlotWaveformProps> = React.memo(
       }
 
       const n = peaks.length;
-      const barStep = width < 110 ? 2 : 3;
-      const barW = width < 110 ? 1.4 : 2;
-      const numBars = Math.max(8, Math.floor((width - 2) / barStep));
-      const padX = Math.max(1, (width - numBars * barStep + (barStep - barW)) / 2);
-      const maxHalfH = Math.max(2, height * 0.44);
+      const padY = height <= 28 ? Math.max(4.5, height * 0.22) : Math.max(9, height * 0.16);
+      const maxHalfH = Math.max(2, height / 2 - padY);
+      const cols = Math.max(8, Math.round(width));
+      const halfHeights = new Float32Array(cols);
 
-      ctx.save();
-      ctx.fillStyle = color;
-      ctx.globalAlpha = playing ? 0.96 : queued ? 0.86 : 0.78;
-      ctx.beginPath();
-
-      for (let i = 0; i < numBars; i++) {
-        const bStart = (i / numBars) * n;
-        const bEnd = ((i + 1) / numBars) * n;
+      for (let col = 0; col < cols; col++) {
+        const bStart = (col / cols) * n;
+        const bEnd = ((col + 1) / cols) * n;
         const i0 = Math.max(0, Math.floor(bStart));
         const i1 = Math.min(n, Math.max(i0 + 1, Math.ceil(bEnd)));
 
@@ -183,22 +209,90 @@ export const SlotWaveform: React.FC<SlotWaveformProps> = React.memo(
         const norm = Math.max(0, Math.min(1, peak / 255));
         // Mild square-root lift keeps subtle transients visible in compact height without flattening drops
         const shaped = norm > 0.005 ? Math.pow(norm, 0.82) : 0;
-        const halfH = Math.max(1, shaped * maxHalfH);
-        const x = padX + i * barStep;
-        ctx.rect(x, midY - halfH, barW, halfH * 2);
+        halfHeights[col] = Math.max(1, shaped * maxHalfH);
       }
 
+      ctx.save();
+      ctx.fillStyle = color;
+      ctx.globalAlpha = playing ? 0.80 : queued ? 0.72 : 0.64;
+      ctx.beginPath();
+      ctx.moveTo(0, midY - halfHeights[0]);
+      for (let col = 1; col < cols; col++) {
+        ctx.lineTo(col + 0.5, midY - halfHeights[col]);
+      }
+      ctx.lineTo(width, midY - halfHeights[cols - 1]);
+      ctx.lineTo(width, midY + halfHeights[cols - 1]);
+      for (let col = cols - 1; col >= 1; col--) {
+        ctx.lineTo(col + 0.5, midY + halfHeights[col]);
+      }
+      ctx.lineTo(0, midY + halfHeights[0]);
+      ctx.closePath();
       ctx.fill();
       ctx.restore();
     }, [peaks, size.w, size.h, color, totalBeats, playing, queued, energyScore]);
+
+    // Precompute crisp SVG path strings for beat / bar / phrase grid lines (updates only on resize/beat/color change)
+    const gridSvg = useMemo(() => {
+      const width = size.w;
+      const height = size.h;
+      if (width <= 0 || height <= 0) return null;
+      const ticks = getGridTicks(totalBeats, width);
+      if (ticks.length === 0) return null;
+
+      const isCompactH = height <= 22;
+      const pxPerBar = (4 / Math.max(1, Math.round(totalBeats))) * width;
+      const warmWf = isWarmYellowOrAmber(color);
+      const barStroke = warmWf ? "rgba(255, 255, 255, 0.84)" : "rgba(251, 191, 36, 0.88)";
+      const phraseStroke = warmWf ? "rgba(255, 255, 255, 0.98)" : "rgba(253, 224, 71, 0.98)";
+
+      const denseBeatXs: number[] = [];
+      const spaciousBeatXs: number[] = [];
+      const barXs: number[] = [];
+      const phraseXs: number[] = [];
+
+      for (const tick of ticks) {
+        const x = Math.round(tick.pos * width) + 0.5;
+        if (tick.tier === "phrase") {
+          phraseXs.push(x);
+        } else if (tick.tier === "bar") {
+          barXs.push(x);
+        } else if (!tick.dense) {
+          spaciousBeatXs.push(x);
+        } else if (!isCompactH) {
+          denseBeatXs.push(x);
+        }
+      }
+
+      const toVerticalPath = (xs: number[]) =>
+        xs.length > 0 ? xs.map((x) => `M${x} 0V${height}`).join("") : "";
+
+      return {
+        width,
+        height,
+        denseBeatD: toVerticalPath(denseBeatXs),
+        spaciousBeatD: toVerticalPath(spaciousBeatXs),
+        barD: toVerticalPath(barXs),
+        barHalo: pxPerBar >= 9,
+        phraseD: toVerticalPath(phraseXs),
+        phraseXs,
+        capH: height <= 28 ? 3 : 4,
+        showCaps: height >= 20,
+        barStroke,
+        phraseStroke,
+      };
+    }, [size.w, size.h, totalBeats, color]);
 
     // Drive 60fps playhead needle & played/unplayed masks directly via DOM refs (zero React renders)
     useEffect(() => {
       if (!showPlayheadOverlay) return;
 
       const setOverlayVisible = (visible: boolean) => {
+        const opacity = visible ? "1" : "0";
         if (overlayGroupRef.current) {
-          overlayGroupRef.current.style.opacity = visible ? "1" : "0";
+          overlayGroupRef.current.style.opacity = opacity;
+        }
+        if (playheadGroupRef.current) {
+          playheadGroupRef.current.style.opacity = opacity;
         }
       };
 
@@ -344,12 +438,108 @@ export const SlotWaveform: React.FC<SlotWaveformProps> = React.memo(
                 transform: "scaleX(0)",
               }}
             />
-            {/* Gentle dimming scrim over unplayed portion so played progress pops clearly */}
+            {/* Gentle dimming scrim over unplayed waveform (sits beneath beat/bar grid) */}
             <div
               ref={unplayedMaskRef}
-              className="pointer-events-none absolute inset-0 origin-right bg-[#090c12]/48 will-change-transform"
+              className="pointer-events-none absolute inset-0 origin-right bg-[#090c12]/44 will-change-transform"
               style={{ transform: "scaleX(1)" }}
             />
+          </div>
+        )}
+
+        {/* Declarative vector beat/bar/phrase grid sits above the unplayed scrim so lines stay crisp everywhere */}
+        {gridSvg && (
+          <svg
+            viewBox={`0 0 ${gridSvg.width} ${gridSvg.height}`}
+            preserveAspectRatio="none"
+            className="pointer-events-none absolute inset-0 block size-full"
+          >
+            {gridSvg.denseBeatD && (
+              <path
+                d={gridSvg.denseBeatD}
+                stroke="rgba(255, 255, 255, 0.25)"
+                strokeWidth={1}
+                fill="none"
+              />
+            )}
+            {gridSvg.spaciousBeatD && (
+              <>
+                <path
+                  d={gridSvg.spaciousBeatD}
+                  stroke="rgba(9, 12, 18, 0.35)"
+                  strokeWidth={2}
+                  fill="none"
+                />
+                <path
+                  d={gridSvg.spaciousBeatD}
+                  stroke="rgba(255, 255, 255, 0.38)"
+                  strokeWidth={1}
+                  fill="none"
+                />
+              </>
+            )}
+            {gridSvg.barD && (
+              <>
+                {gridSvg.barHalo && (
+                  <path
+                    d={gridSvg.barD}
+                    stroke="rgba(9, 12, 18, 0.65)"
+                    strokeWidth={2.4}
+                    fill="none"
+                  />
+                )}
+                <path
+                  d={gridSvg.barD}
+                  stroke={gridSvg.barStroke}
+                  strokeWidth={1.15}
+                  fill="none"
+                />
+              </>
+            )}
+            {gridSvg.phraseD && (
+              <>
+                <path
+                  d={gridSvg.phraseD}
+                  stroke="rgba(9, 12, 18, 0.80)"
+                  strokeWidth={3}
+                  fill="none"
+                />
+                <path
+                  d={gridSvg.phraseD}
+                  stroke={gridSvg.phraseStroke}
+                  strokeWidth={1.5}
+                  fill="none"
+                />
+                {gridSvg.showCaps &&
+                  gridSvg.phraseXs.map((x) => (
+                    <React.Fragment key={x}>
+                      <rect
+                        x={x - 1.5}
+                        y={0}
+                        width={3}
+                        height={gridSvg.capH}
+                        fill={gridSvg.phraseStroke}
+                      />
+                      <rect
+                        x={x - 1.5}
+                        y={gridSvg.height - gridSvg.capH}
+                        width={3}
+                        height={gridSvg.capH}
+                        fill={gridSvg.phraseStroke}
+                      />
+                    </React.Fragment>
+                  ))}
+              </>
+            )}
+          </svg>
+        )}
+
+        {showPlayheadOverlay && (
+          <div
+            ref={playheadGroupRef}
+            className="pointer-events-none absolute inset-0"
+            style={{ opacity: playing || prepPlayheadMode === "loop" ? 1 : 0 }}
+          >
             {/* Crisp bright vertical playhead needle + tiny top pointer cap */}
             <div
               ref={playheadRef}

@@ -1620,6 +1620,7 @@ fn persist_installed_track(
                 lp.active_stems.clone()
             },
             slot_order: lp.slot_order,
+            prep_slot: None,
             label: lp.label.clone(),
             lyrics_text: lp.lyrics_text.clone(),
             start_beat: lp.start_beat,

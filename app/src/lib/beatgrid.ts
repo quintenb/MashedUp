@@ -340,3 +340,723 @@ export function nudgeSectionsForBeatgrid(
     };
   });
 }
+
+export type SelectionSnapMode = "off" | "1/4" | "1/2" | "1" | "bar";
+
+export const SELECTION_SNAP_OPTIONS: readonly {
+  value: SelectionSnapMode;
+  label: string;
+  beats: number | null;
+}[] = [
+  { value: "off", label: "Off", beats: null },
+  { value: "1/4", label: "1/4 beat", beats: 0.25 },
+  { value: "1/2", label: "1/2 beat", beats: 0.5 },
+  { value: "1", label: "1 beat", beats: 1 },
+  { value: "bar", label: "1 bar", beats: 4 },
+];
+
+export function isSelectionSnapMode(value: unknown): value is SelectionSnapMode {
+  return (
+    value === "off" ||
+    value === "1/4" ||
+    value === "1/2" ||
+    value === "1" ||
+    value === "bar"
+  );
+}
+
+export function getSelectionSnapLabel(mode: SelectionSnapMode): string {
+  return SELECTION_SNAP_OPTIONS.find((opt) => opt.value === mode)?.label ?? "1 beat";
+}
+
+export function getSelectionSnapSubdivision(mode: SelectionSnapMode): number | null {
+  switch (mode) {
+    case "1/4":
+      return 4;
+    case "1/2":
+      return 2;
+    case "1":
+      return 1;
+    default:
+      return null;
+  }
+}
+
+export interface SnappedTimelinePoint {
+  sec: number;
+  /** Nearest integer beat index clamped to `[0, beatTimes.length - 1]` */
+  nearestBeat: number;
+  /** Exact grid beat position (e.g. `4`, `4.5`, `4.25`, or `< 0` before beat 0), or `null` when off-grid */
+  beatPos: number | null;
+  /** True iff `sec` lands directly on an existing integer beat timestamp `beatTimes[nearestBeat]` */
+  isExactBeat: boolean;
+}
+
+export interface SnappedSelectionRange {
+  startSec: number;
+  endSec: number;
+  startBeat: number;
+  endBeat: number;
+  startBeatPos: number | null;
+  endBeatPos: number | null;
+  /** True when exact `startSec`/`endSec` bounds must be stored (sub-beat, free-time, or pre-beat-0 start) */
+  usesExactBounds: boolean;
+}
+
+const EDGE_SNAP_EPSILON_SEC = 0.03;
+const MIN_FREE_SPAN_SEC = 0.05;
+
+function clampBeatStepSec(step: number): number {
+  if (!Number.isFinite(step) || step <= 0) return 0.5;
+  return Math.max(0.12, Math.min(2.5, step));
+}
+
+function buildBarCandidates(
+  beatTimes: readonly number[],
+  downbeatIndices: readonly number[],
+  durationSec: number
+): SnappedTimelinePoint[] {
+  const n = beatTimes.length;
+  const maxIdx = n - 1;
+  const rawBars =
+    downbeatIndices.length >= 1
+      ? [...new Set(downbeatIndices.filter((i) => i >= 0 && i <= maxIdx))].sort((a, b) => a - b)
+      : Array.from({ length: Math.floor(maxIdx / 4) + 1 }, (_, k) => k * 4);
+  const barIndices = rawBars.length > 0 ? rawBars : [0];
+
+  const candidates: SnappedTimelinePoint[] = [];
+  const pushUnique = (pt: SnappedTimelinePoint) => {
+    const prev = candidates[candidates.length - 1];
+    if (prev && Math.abs(prev.sec - pt.sec) < 0.005) return;
+    candidates.push(pt);
+  };
+
+  const firstBarIdx = barIndices[0];
+  const firstBarSec = beatTimes[firstBarIdx] ?? 0;
+  if (firstBarSec >= EDGE_SNAP_EPSILON_SEC) {
+    if (beatTimes[0] >= EDGE_SNAP_EPSILON_SEC) {
+      pushUnique({ sec: 0, nearestBeat: 0, beatPos: null, isExactBeat: false });
+    }
+    if (firstBarIdx > 0) {
+      pushUnique({
+        sec: round5(beatTimes[0]),
+        nearestBeat: 0,
+        beatPos: 0,
+        isExactBeat: true,
+      });
+    }
+  }
+
+  for (const bIdx of barIndices) {
+    pushUnique({
+      sec: round5(beatTimes[bIdx]),
+      nearestBeat: bIdx,
+      beatPos: bIdx,
+      isExactBeat: true,
+    });
+  }
+
+  const lastBarIdx = barIndices[barIndices.length - 1];
+  if (lastBarIdx < maxIdx && durationSec - beatTimes[lastBarIdx] >= EDGE_SNAP_EPSILON_SEC) {
+    pushUnique({
+      sec: round5(beatTimes[maxIdx]),
+      nearestBeat: maxIdx,
+      beatPos: maxIdx,
+      isExactBeat: true,
+    });
+  }
+  const lastCand = candidates[candidates.length - 1];
+  if (!lastCand || durationSec - lastCand.sec >= EDGE_SNAP_EPSILON_SEC) {
+    pushUnique({
+      sec: round5(durationSec),
+      nearestBeat: maxIdx,
+      beatPos: null,
+      isExactBeat: false,
+    });
+  }
+
+  return candidates;
+}
+
+function buildPreBeatZeroCandidates(
+  beatTimes: readonly number[],
+  subdiv: number
+): SnappedTimelinePoint[] {
+  const firstSec = beatTimes[0];
+  const firstStep = clampBeatStepSec(beatTimes[1] - beatTimes[0]);
+  const stepSec = firstStep / subdiv;
+  const out: SnappedTimelinePoint[] = [];
+
+  // Exact track start (00:00.0) so the user can always select from the very beginning
+  const exactZeroSteps = firstSec / stepSec;
+  const nearStepCount = Math.round(exactZeroSteps);
+  const zeroBeatPos =
+    nearStepCount > 0 && Math.abs(exactZeroSteps - nearStepCount) < 0.08
+      ? round5(-nearStepCount / subdiv)
+      : null;
+  out.push({
+    sec: 0,
+    nearestBeat: 0,
+    beatPos: zeroBeatPos,
+    isExactBeat: false,
+  });
+
+  // Extrapolated beat/sub-beat grid points strictly between 0 and beatTimes[0]
+  const backward: SnappedTimelinePoint[] = [];
+  for (let k = 1; k <= 256; k++) {
+    const t = firstSec - k * stepSec;
+    if (t <= 0.015) break;
+    backward.push({
+      sec: round5(t),
+      nearestBeat: 0,
+      beatPos: round5(-k / subdiv),
+      isExactBeat: false,
+    });
+  }
+  backward.reverse();
+  out.push(...backward);
+
+  out.push({
+    sec: round5(firstSec),
+    nearestBeat: 0,
+    beatPos: 0,
+    isExactBeat: true,
+  });
+
+  return out;
+}
+
+function buildPostLastBeatCandidates(
+  beatTimes: readonly number[],
+  durationSec: number,
+  subdiv: number
+): SnappedTimelinePoint[] {
+  const n = beatTimes.length;
+  const lastIdx = n - 1;
+  const lastSec = beatTimes[lastIdx];
+  const lastStep = clampBeatStepSec(beatTimes[lastIdx] - beatTimes[lastIdx - 1]);
+  const stepSec = lastStep / subdiv;
+  const out: SnappedTimelinePoint[] = [
+    {
+      sec: round5(lastSec),
+      nearestBeat: lastIdx,
+      beatPos: lastIdx,
+      isExactBeat: true,
+    },
+  ];
+
+  for (let k = 1; k <= 256; k++) {
+    const t = lastSec + k * stepSec;
+    if (t >= durationSec - 0.015) break;
+    out.push({
+      sec: round5(t),
+      nearestBeat: lastIdx,
+      beatPos: round5(lastIdx + k / subdiv),
+      isExactBeat: false,
+    });
+  }
+
+  const exactEndSteps = (durationSec - lastSec) / stepSec;
+  const nearEndCount = Math.round(exactEndSteps);
+  const endBeatPos =
+    nearEndCount > 0 && Math.abs(exactEndSteps - nearEndCount) < 0.08
+      ? round5(lastIdx + nearEndCount / subdiv)
+      : null;
+  out.push({
+    sec: round5(durationSec),
+    nearestBeat: lastIdx,
+    beatPos: endBeatPos,
+    isExactBeat: false,
+  });
+
+  return out;
+}
+
+function pickNearestCandidate(
+  candidates: readonly SnappedTimelinePoint[],
+  targetSec: number
+): SnappedTimelinePoint {
+  let best = candidates[0];
+  let bestDist = Math.abs(best.sec - targetSec);
+  for (let i = 1; i < candidates.length; i++) {
+    const d = Math.abs(candidates[i].sec - targetSec);
+    if (d < bestDist) {
+      best = candidates[i];
+      bestDist = d;
+    }
+  }
+  return best;
+}
+
+/**
+ * Snap a timeline timestamp (in seconds) to the active beat/sub-beat/bar grid,
+ * including exact track start `0.0s` (and extrapolated pre-beat-0 / post-last-beat steps)
+ * so the user can always select from the very start or end of a track.
+ */
+export function snapTimeToBeatgrid(
+  targetSec: number,
+  beatTimes: readonly number[],
+  downbeatIndices: readonly number[],
+  durationSec: number,
+  snapMode: SelectionSnapMode
+): SnappedTimelinePoint {
+  const safeDur = Math.max(0, Number.isFinite(durationSec) ? durationSec : 0);
+  if (safeDur <= 0) {
+    return { sec: 0, nearestBeat: 0, beatPos: null, isExactBeat: false };
+  }
+  const clampedSec = Math.max(0, Math.min(safeDur, Number.isFinite(targetSec) ? targetSec : 0));
+
+  if (snapMode === "off" || beatTimes.length < 2) {
+    const nearestBeat = beatTimes.length > 0 ? findNearestBeat(beatTimes, clampedSec) : 0;
+    return {
+      sec: round5(clampedSec),
+      nearestBeat,
+      beatPos: null,
+      isExactBeat: false,
+    };
+  }
+
+  if (snapMode === "bar") {
+    const candidates = buildBarCandidates(beatTimes, downbeatIndices, safeDur);
+    return pickNearestCandidate(candidates, clampedSec);
+  }
+
+  const subdiv = getSelectionSnapSubdivision(snapMode) ?? 1;
+  const n = beatTimes.length;
+
+  // Before beat 0: allow snapping cleanly to 0.0s and extrapolated pre-beat-0 grid points
+  if (clampedSec <= beatTimes[0]) {
+    if (beatTimes[0] < EDGE_SNAP_EPSILON_SEC) {
+      return {
+        sec: round5(beatTimes[0]),
+        nearestBeat: 0,
+        beatPos: 0,
+        isExactBeat: true,
+      };
+    }
+    const candidates = buildPreBeatZeroCandidates(beatTimes, subdiv);
+    return pickNearestCandidate(candidates, clampedSec);
+  }
+
+  // After last beat: allow snapping to extrapolated tail grid points and exact track end
+  if (clampedSec >= beatTimes[n - 1]) {
+    if (safeDur - beatTimes[n - 1] < EDGE_SNAP_EPSILON_SEC) {
+      return {
+        sec: round5(beatTimes[n - 1]),
+        nearestBeat: n - 1,
+        beatPos: n - 1,
+        isExactBeat: true,
+      };
+    }
+    const candidates = buildPostLastBeatCandidates(beatTimes, safeDur, subdiv);
+    return pickNearestCandidate(candidates, clampedSec);
+  }
+
+  // Inside [beatTimes[0], beatTimes[n - 1]]: binary search enclosing beat interval
+  let lo = 0;
+  let hi = n - 2;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    if (beatTimes[mid + 1] < clampedSec) {
+      lo = mid + 1;
+    } else if (beatTimes[mid] > clampedSec) {
+      hi = mid - 1;
+    } else {
+      lo = mid;
+      break;
+    }
+  }
+  const idx = Math.max(0, Math.min(n - 2, lo));
+  const t0 = beatTimes[idx];
+  const t1 = beatTimes[idx + 1];
+  const span = t1 - t0;
+  if (span <= 1e-6) {
+    return {
+      sec: round5(t0),
+      nearestBeat: idx,
+      beatPos: idx,
+      isExactBeat: true,
+    };
+  }
+
+  const stepIdx = Math.round(((clampedSec - t0) / span) * subdiv);
+  if (stepIdx <= 0) {
+    return { sec: round5(t0), nearestBeat: idx, beatPos: idx, isExactBeat: true };
+  }
+  if (stepIdx >= subdiv) {
+    return { sec: round5(t1), nearestBeat: idx + 1, beatPos: idx + 1, isExactBeat: true };
+  }
+  const frac = stepIdx / subdiv;
+  return {
+    sec: round5(t0 + frac * span),
+    nearestBeat: frac < 0.5 ? idx : idx + 1,
+    beatPos: round5(idx + frac),
+    isExactBeat: false,
+  };
+}
+
+/**
+ * Step a snapped point forward (`+1`) or backward (`-1`) by one snap grid increment.
+ */
+export function stepSnappedPoint(
+  point: SnappedTimelinePoint,
+  direction: -1 | 1,
+  beatTimes: readonly number[],
+  downbeatIndices: readonly number[],
+  durationSec: number,
+  snapMode: SelectionSnapMode
+): SnappedTimelinePoint {
+  const safeDur = Math.max(0, Number.isFinite(durationSec) ? durationSec : 0);
+  if (snapMode === "off" || beatTimes.length < 2) {
+    const nextSec = Math.max(0, Math.min(safeDur, point.sec + direction * MIN_FREE_SPAN_SEC));
+    return {
+      sec: round5(nextSec),
+      nearestBeat: beatTimes.length > 0 ? findNearestBeat(beatTimes, nextSec) : 0,
+      beatPos: null,
+      isExactBeat: false,
+    };
+  }
+
+  if (snapMode === "bar") {
+    const candidates = buildBarCandidates(beatTimes, downbeatIndices, safeDur);
+    if (direction > 0) {
+      const next = candidates.find((c) => c.sec > point.sec + 0.005);
+      return next ?? candidates[candidates.length - 1];
+    }
+    for (let i = candidates.length - 1; i >= 0; i--) {
+      if (candidates[i].sec < point.sec - 0.005) return candidates[i];
+    }
+    return candidates[0];
+  }
+
+  const subdiv = getSelectionSnapSubdivision(snapMode) ?? 1;
+  const n = beatTimes.length;
+  const firstStep = clampBeatStepSec(beatTimes[1] - beatTimes[0]);
+  const lastStep = clampBeatStepSec(beatTimes[n - 1] - beatTimes[n - 2]);
+
+  // Pre-beat-0 region: step cleanly through the discrete pre-beat-0 candidate list
+  if (
+    beatTimes[0] >= EDGE_SNAP_EPSILON_SEC &&
+    (point.sec < beatTimes[0] - 0.005 || (direction < 0 && point.sec <= beatTimes[0] + 0.005))
+  ) {
+    const pre = buildPreBeatZeroCandidates(beatTimes, subdiv);
+    if (direction > 0) {
+      const next = pre.find((c) => c.sec > point.sec + 0.005);
+      if (next) return next;
+    } else {
+      for (let i = pre.length - 1; i >= 0; i--) {
+        if (pre[i].sec < point.sec - 0.005) return pre[i];
+      }
+      return pre[0];
+    }
+  }
+
+  // Post-last-beat region: step cleanly through tail candidates
+  if (
+    safeDur - beatTimes[n - 1] >= EDGE_SNAP_EPSILON_SEC &&
+    (point.sec > beatTimes[n - 1] + 0.005 ||
+      (direction > 0 && point.sec >= beatTimes[n - 1] - 0.005))
+  ) {
+    const post = buildPostLastBeatCandidates(beatTimes, safeDur, subdiv);
+    if (direction > 0) {
+      const next = post.find((c) => c.sec > point.sec + 0.005);
+      return next ?? post[post.length - 1];
+    }
+    for (let i = post.length - 1; i >= 0; i--) {
+      if (post[i].sec < point.sec - 0.005) return post[i];
+    }
+  }
+
+  // Inside beatgrid: step by exact 1/subdiv beat
+  const baseBeatPos =
+    point.beatPos !== null
+      ? Math.round(point.beatPos * subdiv)
+      : Math.round(point.nearestBeat * subdiv);
+  const nextSubIdx = baseBeatPos + direction;
+  const maxSubIdx = (n - 1) * subdiv;
+
+  if (nextSubIdx < 0) {
+    if (beatTimes[0] < EDGE_SNAP_EPSILON_SEC) {
+      return { sec: round5(beatTimes[0]), nearestBeat: 0, beatPos: 0, isExactBeat: true };
+    }
+    const targetSec = Math.max(0, beatTimes[0] + (nextSubIdx / subdiv) * firstStep);
+    return snapTimeToBeatgrid(targetSec, beatTimes, downbeatIndices, safeDur, snapMode);
+  }
+  if (nextSubIdx > maxSubIdx) {
+    if (safeDur - beatTimes[n - 1] < EDGE_SNAP_EPSILON_SEC) {
+      return {
+        sec: round5(beatTimes[n - 1]),
+        nearestBeat: n - 1,
+        beatPos: n - 1,
+        isExactBeat: true,
+      };
+    }
+    const targetSec = Math.min(
+      safeDur,
+      beatTimes[n - 1] + ((nextSubIdx - maxSubIdx) / subdiv) * lastStep
+    );
+    return snapTimeToBeatgrid(targetSec, beatTimes, downbeatIndices, safeDur, snapMode);
+  }
+
+  const beatIdx = Math.floor(nextSubIdx / subdiv);
+  const rem = nextSubIdx - beatIdx * subdiv;
+  if (rem === 0) {
+    return {
+      sec: round5(beatTimes[beatIdx]),
+      nearestBeat: beatIdx,
+      beatPos: beatIdx,
+      isExactBeat: true,
+    };
+  }
+  const frac = rem / subdiv;
+  const t0 = beatTimes[beatIdx];
+  const t1 = beatTimes[Math.min(n - 1, beatIdx + 1)];
+  return {
+    sec: round5(t0 + frac * (t1 - t0)),
+    nearestBeat: frac < 0.5 ? beatIdx : Math.min(n - 1, beatIdx + 1),
+    beatPos: round5(beatIdx + frac),
+    isExactBeat: false,
+  };
+}
+
+function clampBeatPair(
+  startBeatRaw: number,
+  endBeatRaw: number,
+  beatCount: number
+): { startBeat: number; endBeat: number } {
+  if (beatCount < 2) {
+    return { startBeat: 0, endBeat: 4 };
+  }
+  const maxBeat = beatCount - 1;
+  const startBeat = Math.max(0, Math.min(maxBeat - 1, startBeatRaw));
+  const endBeat = Math.max(startBeat + 1, Math.min(maxBeat, endBeatRaw));
+  return { startBeat, endBeat };
+}
+
+/**
+ * Compute a snapped timeline selection range between two dragged timestamps (`secA`, `secB`).
+ */
+export function computeSnappedRange(
+  secA: number,
+  secB: number,
+  beatTimes: readonly number[],
+  downbeatIndices: readonly number[],
+  durationSec: number,
+  snapMode: SelectionSnapMode
+): SnappedSelectionRange {
+  const safeDur = Math.max(MIN_FREE_SPAN_SEC, Number.isFinite(durationSec) ? durationSec : 1);
+  const rawStart = Math.max(0, Math.min(safeDur, Math.min(secA, secB)));
+  const rawEnd = Math.max(0, Math.min(safeDur, Math.max(secA, secB)));
+
+  if (snapMode === "off" || beatTimes.length < 2) {
+    const startSec = Math.min(rawStart, Math.max(0, safeDur - MIN_FREE_SPAN_SEC));
+    const endSec = Math.min(safeDur, Math.max(startSec + MIN_FREE_SPAN_SEC, rawEnd));
+    const rawSb = beatTimes.length >= 2 ? findNearestBeat(beatTimes, startSec) : 0;
+    const rawEb = beatTimes.length >= 2 ? findNearestBeat(beatTimes, endSec) : 4;
+    const { startBeat, endBeat } = clampBeatPair(rawSb, rawEb, beatTimes.length);
+    return {
+      startSec: round5(startSec),
+      endSec: round5(endSec),
+      startBeat,
+      endBeat,
+      startBeatPos: null,
+      endBeatPos: null,
+      usesExactBounds: true,
+    };
+  }
+
+  let startPt = snapTimeToBeatgrid(rawStart, beatTimes, downbeatIndices, safeDur, snapMode);
+  let endPt = snapTimeToBeatgrid(rawEnd, beatTimes, downbeatIndices, safeDur, snapMode);
+
+  if (endPt.sec <= startPt.sec + 0.005) {
+    const steppedEnd = stepSnappedPoint(
+      startPt,
+      1,
+      beatTimes,
+      downbeatIndices,
+      safeDur,
+      snapMode
+    );
+    if (steppedEnd.sec > startPt.sec + 0.005) {
+      endPt = steppedEnd;
+    } else {
+      const steppedStart = stepSnappedPoint(
+        endPt,
+        -1,
+        beatTimes,
+        downbeatIndices,
+        safeDur,
+        snapMode
+      );
+      if (steppedStart.sec < endPt.sec - 0.005) {
+        startPt = steppedStart;
+      }
+    }
+  }
+
+  const finalStartSec = round5(Math.max(0, Math.min(startPt.sec, safeDur - 0.01)));
+  const finalEndSec = round5(Math.min(safeDur, Math.max(finalStartSec + 0.01, endPt.sec)));
+  const { startBeat, endBeat } = clampBeatPair(
+    startPt.nearestBeat,
+    endPt.nearestBeat,
+    beatTimes.length
+  );
+
+  return {
+    startSec: finalStartSec,
+    endSec: finalEndSec,
+    startBeat,
+    endBeat,
+    startBeatPos: startPt.beatPos,
+    endBeatPos: endPt.beatPos,
+    usesExactBounds: !startPt.isExactBeat || !endPt.isExactBeat,
+  };
+}
+
+function isSecExactBeat(
+  sec: number,
+  beatIdx: number,
+  beatTimes: readonly number[]
+): boolean {
+  if (beatIdx < 0 || beatIdx >= beatTimes.length) return false;
+  return Math.abs(sec - beatTimes[beatIdx]) < 0.002;
+}
+
+/**
+ * Snap one dragged edge (`"start"` or `"end"`) of an existing selection range without disturbing
+ * the opposite edge.
+ */
+export function snapSelectionEdge(
+  edge: "start" | "end",
+  targetSec: number,
+  current: SnappedSelectionRange,
+  beatTimes: readonly number[],
+  downbeatIndices: readonly number[],
+  durationSec: number,
+  snapMode: SelectionSnapMode
+): SnappedSelectionRange {
+  const safeDur = Math.max(MIN_FREE_SPAN_SEC, Number.isFinite(durationSec) ? durationSec : 1);
+  const clampedTarget = Math.max(0, Math.min(safeDur, Number.isFinite(targetSec) ? targetSec : 0));
+
+  if (snapMode === "off" || beatTimes.length < 2) {
+    if (edge === "start") {
+      const nextStartSec = round5(
+        Math.max(0, Math.min(clampedTarget, current.endSec - MIN_FREE_SPAN_SEC))
+      );
+      const rawSb = beatTimes.length >= 2 ? findNearestBeat(beatTimes, nextStartSec) : current.startBeat;
+      const rawEb = beatTimes.length >= 2 ? findNearestBeat(beatTimes, current.endSec) : current.endBeat;
+      const { startBeat, endBeat } = clampBeatPair(rawSb, rawEb, beatTimes.length);
+      return {
+        startSec: nextStartSec,
+        endSec: current.endSec,
+        startBeat,
+        endBeat,
+        startBeatPos: null,
+        endBeatPos: current.endBeatPos,
+        usesExactBounds: true,
+      };
+    } else {
+      const nextEndSec = round5(
+        Math.min(safeDur, Math.max(clampedTarget, current.startSec + MIN_FREE_SPAN_SEC))
+      );
+      const rawSb = beatTimes.length >= 2 ? findNearestBeat(beatTimes, current.startSec) : current.startBeat;
+      const rawEb = beatTimes.length >= 2 ? findNearestBeat(beatTimes, nextEndSec) : current.endBeat;
+      const { startBeat, endBeat } = clampBeatPair(rawSb, rawEb, beatTimes.length);
+      return {
+        startSec: current.startSec,
+        endSec: nextEndSec,
+        startBeat,
+        endBeat,
+        startBeatPos: current.startBeatPos,
+        endBeatPos: null,
+        usesExactBounds: true,
+      };
+    }
+  }
+
+  if (edge === "start") {
+    let startPt = snapTimeToBeatgrid(
+      clampedTarget,
+      beatTimes,
+      downbeatIndices,
+      safeDur,
+      snapMode
+    );
+    if (startPt.sec >= current.endSec - 0.005) {
+      const endAnchor: SnappedTimelinePoint = {
+        sec: current.endSec,
+        nearestBeat: current.endBeat,
+        beatPos: current.endBeatPos,
+        isExactBeat: isSecExactBeat(current.endSec, current.endBeat, beatTimes),
+      };
+      startPt = stepSnappedPoint(
+        endAnchor,
+        -1,
+        beatTimes,
+        downbeatIndices,
+        safeDur,
+        snapMode
+      );
+    }
+    const nextStartSec = round5(
+      Math.max(0, Math.min(startPt.sec, Math.max(0, current.endSec - 0.01)))
+    );
+    const endIsExact = isSecExactBeat(current.endSec, current.endBeat, beatTimes);
+    const { startBeat, endBeat } = clampBeatPair(
+      startPt.nearestBeat,
+      current.endBeat,
+      beatTimes.length
+    );
+    return {
+      startSec: nextStartSec,
+      endSec: current.endSec,
+      startBeat,
+      endBeat,
+      startBeatPos: startPt.beatPos,
+      endBeatPos: current.endBeatPos,
+      usesExactBounds: !startPt.isExactBeat || !endIsExact,
+    };
+  } else {
+    let endPt = snapTimeToBeatgrid(
+      clampedTarget,
+      beatTimes,
+      downbeatIndices,
+      safeDur,
+      snapMode
+    );
+    if (endPt.sec <= current.startSec + 0.005) {
+      const startAnchor: SnappedTimelinePoint = {
+        sec: current.startSec,
+        nearestBeat: current.startBeat,
+        beatPos: current.startBeatPos,
+        isExactBeat: isSecExactBeat(current.startSec, current.startBeat, beatTimes),
+      };
+      endPt = stepSnappedPoint(
+        startAnchor,
+        1,
+        beatTimes,
+        downbeatIndices,
+        safeDur,
+        snapMode
+      );
+    }
+    const nextEndSec = round5(
+      Math.min(safeDur, Math.max(endPt.sec, Math.min(safeDur, current.startSec + 0.01)))
+    );
+    const startIsExact = isSecExactBeat(current.startSec, current.startBeat, beatTimes);
+    const { startBeat, endBeat } = clampBeatPair(
+      current.startBeat,
+      endPt.nearestBeat,
+      beatTimes.length
+    );
+    return {
+      startSec: current.startSec,
+      endSec: nextEndSec,
+      startBeat,
+      endBeat,
+      startBeatPos: current.startBeatPos,
+      endBeatPos: endPt.beatPos,
+      usesExactBounds: !startIsExact || !endPt.isExactBeat,
+    };
+  }
+}

@@ -22,8 +22,8 @@ use tauri::{AppHandle, Emitter, State};
 
 use crate::db::{
     resolve_stem_file, CreateSamplePackInput, LoopDto, LoopFilterQuery, LoopUpdateInput,
-    MashupSceneDto, MashupSetDto, NewLoopInput, SamplePackDto, SectionDto, TrackDetailDto,
-    TrackDto, UpdateSamplePackInput,
+    MashupSceneDto, MashupSetDto, NewLoopInput, PrepSlotAssignment, SamplePackDto, SectionDto,
+    TrackDetailDto, TrackDto, UpdateSamplePackInput,
 };
 use crate::hardware::HardwareStatusDto;
 use crate::ingest::{
@@ -127,6 +127,16 @@ pub async fn load_track_to_lanes(
 #[tauri::command]
 pub fn clear_slot(state: State<'_, AppState>, lane: usize, slot: usize) {
     state.engine.clear_slot(lane, slot);
+}
+
+#[tauri::command]
+pub fn clear_lane(state: State<'_, AppState>, lane: usize, page: Option<usize>) -> usize {
+    state.engine.clear_lane(lane, page)
+}
+
+#[tauri::command]
+pub fn clear_all_lanes(state: State<'_, AppState>) -> usize {
+    state.engine.clear_all_lanes()
 }
 
 #[tauri::command]
@@ -451,9 +461,11 @@ pub async fn play_track_preview(
             engine.set_track_preview_playing(true);
             return Ok(());
         }
+        let req_gen = engine.begin_track_preview_request();
         if let Some(stems) = decode_track_stem_buffers(&store, &engine, &track_id)? {
             let mask_stems = active_stems.unwrap_or_else(|| StemType::ALL.to_vec());
-            engine.load_track_preview_stems(
+            engine.load_track_preview_stems_if_current(
+                req_gen,
                 track_id,
                 stems,
                 &mask_stems,
@@ -463,7 +475,7 @@ pub async fn play_track_preview(
             return Ok(());
         }
         let buf = decode_full_track_buffer(&store, &engine, &track_id)?;
-        engine.load_track_preview(track_id, buf, start_sec.unwrap_or(0.0), true);
+        engine.load_track_preview_if_current(req_gen, track_id, buf, start_sec.unwrap_or(0.0), true);
         Ok(())
     })
     .await
@@ -496,13 +508,21 @@ pub async fn seek_track_preview(
             engine.seek_track_preview(position_sec);
             return Ok(());
         }
+        let req_gen = engine.begin_track_preview_request();
         if let Some(stems) = decode_track_stem_buffers(&store, &engine, &track_id)? {
             let mask_stems = active_stems.unwrap_or_else(|| StemType::ALL.to_vec());
-            engine.load_track_preview_stems(track_id, stems, &mask_stems, position_sec, false);
+            engine.load_track_preview_stems_if_current(
+                req_gen,
+                track_id,
+                stems,
+                &mask_stems,
+                position_sec,
+                false,
+            );
             return Ok(());
         }
         let buf = decode_full_track_buffer(&store, &engine, &track_id)?;
-        engine.load_track_preview(track_id, buf, position_sec, false);
+        engine.load_track_preview_if_current(req_gen, track_id, buf, position_sec, false);
         Ok(())
     })
     .await
@@ -529,6 +549,7 @@ pub async fn play_file_preview(
             engine.set_track_preview_playing(true);
             return Ok(());
         }
+        let req_gen = engine.begin_track_preview_request();
         let path = PathBuf::from(&file_path);
         if !path.is_file() {
             return Err(format!("Audio file not found: {file_path}"));
@@ -537,7 +558,13 @@ pub async fn play_file_preview(
             .buffer_cache()
             .get_or_decode(&path)
             .map_err(err_str)?;
-        engine.load_track_preview(file_path, buf, start_sec.unwrap_or(0.0), true);
+        engine.load_track_preview_if_current(
+            req_gen,
+            file_path,
+            buf,
+            start_sec.unwrap_or(0.0),
+            true,
+        );
         Ok(())
     })
     .await
@@ -1519,9 +1546,17 @@ pub async fn create_custom_loop(
 }
 
 #[tauri::command]
-pub async fn duplicate_loop(state: State<'_, AppState>, loop_id: String) -> Result<String, String> {
+pub async fn duplicate_loop(
+    state: State<'_, AppState>,
+    loop_id: String,
+    prep_slot: Option<usize>,
+) -> Result<String, String> {
     let store = Arc::clone(&state.store);
-    blocking(move || store.duplicate_loop(&loop_id).map_err(err_str)).await
+    blocking(move || match prep_slot {
+        Some(slot) => store.duplicate_loop_to_slot(&loop_id, slot).map_err(err_str),
+        None => store.duplicate_loop(&loop_id).map_err(err_str),
+    })
+    .await
 }
 
 #[tauri::command]
@@ -1544,6 +1579,16 @@ pub async fn reorder_loops(
             .map_err(err_str)
     })
     .await
+}
+
+#[tauri::command]
+pub async fn set_prep_slots(
+    state: State<'_, AppState>,
+    track_id: String,
+    assignments: Vec<PrepSlotAssignment>,
+) -> Result<(), String> {
+    let store = Arc::clone(&state.store);
+    blocking(move || store.set_prep_slots(&track_id, &assignments).map_err(err_str)).await
 }
 
 // ============================================================================
@@ -1571,6 +1616,20 @@ pub async fn swap_f1_lane_pairs(state: State<'_, AppState>) -> Result<HardwareSt
     let hardware = Arc::clone(&state.hardware);
     blocking(move || {
         hardware.swap_f1_lane_pairs();
+        Ok(hardware.status())
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn set_f1_bank(
+    state: State<'_, AppState>,
+    block: Option<usize>,
+    bank: u8,
+) -> Result<HardwareStatusDto, String> {
+    let hardware = Arc::clone(&state.hardware);
+    blocking(move || {
+        hardware.set_f1_bank(block, bank);
         Ok(hardware.status())
     })
     .await

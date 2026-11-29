@@ -1,11 +1,10 @@
 import React, { useEffect, useRef, useState } from "react";
 import {
-  Disc3,
   Headphones,
   Library,
-  Package,
   Pause,
   Play,
+  Radio,
   Settings,
   Square,
 } from "lucide-react";
@@ -36,7 +35,7 @@ import {
   type RecorderFormat,
 } from "@/types";
 
-export type AppView = "performance" | "library" | "packs" | "hardware";
+export type AppView = "performance" | "library" | "hardware";
 
 interface MasterHeaderProps {
   view: AppView;
@@ -49,7 +48,6 @@ interface MasterHeaderProps {
   recording: boolean;
   hardware: HardwareStatusDto | null;
   activeIngestCount: number;
-  samplePackCount: number;
   onNotify: (msg: string) => void;
 }
 
@@ -141,7 +139,6 @@ export const MasterHeader: React.FC<MasterHeaderProps> = React.memo(
     recording,
     hardware,
     activeIngestCount,
-    samplePackCount,
     onNotify,
   }) => {
     const [recFormat, setRecFormat] = useState<RecorderFormat>("wav");
@@ -201,8 +198,8 @@ export const MasterHeader: React.FC<MasterHeaderProps> = React.memo(
         >
           <TabsList className="h-8 bg-background/70 ring-1 ring-border">
             <TabsTrigger value="performance" className="gap-1.5 px-2 text-xs">
-              <Disc3 className="size-3.5" />
-              Sample Bank
+              <Radio className="size-3.5" />
+              Live
             </TabsTrigger>
             <TabsTrigger value="library" className="gap-1.5 px-2 text-xs">
               <Library className="size-3.5" />
@@ -210,15 +207,6 @@ export const MasterHeader: React.FC<MasterHeaderProps> = React.memo(
               {activeIngestCount > 0 && (
                 <Badge variant="secondary" className="h-4 px-1.5 text-[10px] font-semibold text-primary">
                   {activeIngestCount}
-                </Badge>
-              )}
-            </TabsTrigger>
-            <TabsTrigger value="packs" className="gap-1.5 px-2 text-xs">
-              <Package className="size-3.5" />
-              Sample Packs
-              {samplePackCount > 0 && (
-                <Badge variant="secondary" className="h-4 px-1.5 text-[10px] font-semibold text-sky-300">
-                  {samplePackCount}
                 </Badge>
               )}
             </TabsTrigger>

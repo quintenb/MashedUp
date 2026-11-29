@@ -74,7 +74,8 @@ CREATE TABLE IF NOT EXISTS loops (
     start_sec REAL,
     end_sec REAL,
     color TEXT,
-    audio_file_path TEXT
+    audio_file_path TEXT,
+    prep_slot INTEGER
 );
 
 CREATE INDEX IF NOT EXISTS idx_loops_track_stem_slot
@@ -300,6 +301,8 @@ pub struct LoopDto {
     pub stem_type: String,
     pub active_stems: Vec<String>,
     pub slot_order: usize,
+    #[serde(default)]
+    pub prep_slot: Option<usize>,
     pub label: String,
     pub lyrics_text: Option<String>,
     pub start_beat: usize,
@@ -408,6 +411,14 @@ pub struct NewLoopInput {
     pub end_sec: Option<f64>,
     #[serde(default)]
     pub color: Option<String>,
+    #[serde(default)]
+    pub prep_slot: Option<usize>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PrepSlotAssignment {
+    pub id: String,
+    pub prep_slot: usize,
 }
 
 fn deserialize_scene_active_slots<'de, D>(
@@ -648,7 +659,8 @@ impl LibraryStore {
                     end_beat, bar_count, pickup_ms, energy_score, seam_score, warp_mode,
                     is_pinned, is_hidden, active_stems_json, section_index,
                     bpm_override, camelot_override, musical_key_override, key_sync,
-                    play_mode, quantize_oneshot, warp_enabled, start_sec, end_sec, color
+                    play_mode, quantize_oneshot, warp_enabled, start_sec, end_sec, color,
+                    prep_slot
              FROM loops
              WHERE track_id = ?1
              ORDER BY stem_type ASC, slot_order ASC",
@@ -673,6 +685,9 @@ impl LibraryStore {
                 let start_sec: Option<f64> = r.get(24)?;
                 let end_sec: Option<f64> = r.get(25)?;
                 let color: Option<String> = r.get(26)?;
+                let prep_slot = r
+                    .get::<_, Option<i64>>(27)?
+                    .and_then(|v| usize::try_from(v).ok());
                 Ok(LoopDto {
                     id: r.get(0)?,
                     track_id: r.get(1)?,
@@ -696,6 +711,7 @@ impl LibraryStore {
                     stem_type,
                     active_stems,
                     slot_order: r.get::<_, i64>(3)?.max(0) as usize,
+                    prep_slot,
                     label: r.get(4)?,
                     lyrics_text: r.get(5)?,
                     start_beat: r.get::<_, i64>(6)?.max(0) as usize,
@@ -952,7 +968,7 @@ impl LibraryStore {
                 energy_score: lp.energy_score,
                 seam_score: lp.seam_score,
                 warp_mode: WarpMode::from_str_name(&lp.warp_mode),
-                bpm: lp.bpm,
+                bpm: lp.bpm_override,
                 camelot_key: lp.camelot_key.or(lp.track_camelot),
                 musical_key: lp.musical_key.or(lp.track_musical_key),
                 semitone_override: 0,
@@ -1056,7 +1072,7 @@ impl LibraryStore {
                             l.seam_score, l.warp_mode, l.is_pinned, l.is_hidden, l.active_stems_json,
                             l.section_index, l.bpm_override, l.camelot_override, l.musical_key_override,
                             l.key_sync, l.play_mode, l.quantize_oneshot, l.warp_enabled,
-                            l.start_sec, l.end_sec, l.color
+                            l.start_sec, l.end_sec, l.color, l.prep_slot
                      FROM loops_fts
                      JOIN loops l ON l.rowid = loops_fts.rowid
                      JOIN tracks t ON t.id = l.track_id
@@ -1080,7 +1096,7 @@ impl LibraryStore {
                                 l.seam_score, l.warp_mode, l.is_pinned, l.is_hidden, l.active_stems_json,
                                 l.section_index, l.bpm_override, l.camelot_override, l.musical_key_override,
                                 l.key_sync, l.play_mode, l.quantize_oneshot, l.warp_enabled,
-                                l.start_sec, l.end_sec, l.color
+                                l.start_sec, l.end_sec, l.color, l.prep_slot
                          FROM loops l
                          JOIN tracks t ON t.id = l.track_id
                          WHERE l.is_hidden = 0
@@ -1103,7 +1119,7 @@ impl LibraryStore {
                         l.seam_score, l.warp_mode, l.is_pinned, l.is_hidden, l.active_stems_json,
                         l.section_index, l.bpm_override, l.camelot_override, l.musical_key_override,
                         l.key_sync, l.play_mode, l.quantize_oneshot, l.warp_enabled,
-                        l.start_sec, l.end_sec, l.color
+                        l.start_sec, l.end_sec, l.color, l.prep_slot
                  FROM loops l
                  JOIN tracks t ON t.id = l.track_id
                  WHERE l.is_hidden = 0
@@ -1318,7 +1334,7 @@ impl LibraryStore {
             energy_score: row.energy_score,
             seam_score: row.seam_score,
             warp_mode: WarpMode::from_str_name(&row.warp_mode),
-            bpm: row.bpm_override.or(Some(row.avg_bpm)),
+            bpm: row.bpm_override,
             camelot_key: row.camelot_override.or(row.camelot_key),
             musical_key: row.musical_key_override.or(row.musical_key),
             semitone_override: 0,
@@ -1707,16 +1723,17 @@ impl LibraryStore {
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty());
+        let prep_slot = input.prep_slot.map(|v| v as i64);
         conn.execute(
             "INSERT INTO loops (
                 id, track_id, stem_type, slot_order, label, lyrics_text,
                 start_beat, end_beat, bar_count, pickup_ms, energy_score,
                 seam_score, warp_mode, is_pinned, is_hidden, active_stems_json,
                 bpm_override, camelot_override, key_sync, play_mode,
-                quantize_oneshot, warp_enabled, start_sec, end_sec, color
+                quantize_oneshot, warp_enabled, start_sec, end_sec, color, prep_slot
             ) VALUES (
                 ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 0.5, 0.9, 'beat_lock', 1, 0, ?11,
-                ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20
+                ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21
             )",
             params![
                 id,
@@ -1739,6 +1756,7 @@ impl LibraryStore {
                 input.start_sec,
                 input.end_sec,
                 color,
+                prep_slot,
             ],
         )?;
         Ok(id)
@@ -1902,6 +1920,157 @@ impl LibraryStore {
         }
         tx.commit()?;
         Ok(())
+    }
+
+    /// Persist flat Prep Editor pad slot indices (`0..15`) for samples belonging to `track_id`.
+    pub fn set_prep_slots(&self, track_id: &str, assignments: &[PrepSlotAssignment]) -> Result<()> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        for item in assignments {
+            tx.execute(
+                "UPDATE loops SET prep_slot = ?1 WHERE id = ?2 AND track_id = ?3",
+                params![item.prep_slot as i64, item.id, track_id],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Duplicate a sample directly into a specific flat Prep pad slot, copying all sample settings.
+    pub fn duplicate_loop_to_slot(&self, loop_id: &str, prep_slot: usize) -> Result<String> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+
+        struct FullSourceLoop {
+            track_id: String,
+            stem_type: String,
+            label: String,
+            lyrics_text: Option<String>,
+            start_beat: i64,
+            end_beat: i64,
+            bar_count: i64,
+            pickup_ms: f64,
+            energy_score: f64,
+            seam_score: f64,
+            warp_mode: String,
+            active_stems_json: Option<String>,
+            bpm_override: Option<f64>,
+            camelot_override: Option<String>,
+            musical_key_override: Option<String>,
+            key_sync: i32,
+            play_mode: String,
+            quantize_oneshot: i32,
+            warp_enabled: i32,
+            start_sec: Option<f64>,
+            end_sec: Option<f64>,
+            color: Option<String>,
+        }
+
+        let source = tx
+            .query_row(
+                "SELECT track_id, stem_type, label, lyrics_text,
+                        start_beat, end_beat, bar_count, pickup_ms,
+                        energy_score, seam_score, warp_mode, active_stems_json,
+                        bpm_override, camelot_override, musical_key_override,
+                        COALESCE(key_sync, 1), COALESCE(play_mode, 'loop'),
+                        COALESCE(quantize_oneshot, 0), COALESCE(warp_enabled, 1),
+                        start_sec, end_sec, color
+                 FROM loops WHERE id = ?1",
+                params![loop_id],
+                |r| {
+                    Ok(FullSourceLoop {
+                        track_id: r.get(0)?,
+                        stem_type: r.get(1)?,
+                        label: r.get(2)?,
+                        lyrics_text: r.get(3)?,
+                        start_beat: r.get(4)?,
+                        end_beat: r.get(5)?,
+                        bar_count: r.get(6)?,
+                        pickup_ms: r.get(7)?,
+                        energy_score: r.get(8)?,
+                        seam_score: r.get(9)?,
+                        warp_mode: r.get(10)?,
+                        active_stems_json: r.get(11)?,
+                        bpm_override: r.get(12)?,
+                        camelot_override: r.get(13)?,
+                        musical_key_override: r.get(14)?,
+                        key_sync: r.get(15)?,
+                        play_mode: r.get(16)?,
+                        quantize_oneshot: r.get(17)?,
+                        warp_enabled: r.get(18)?,
+                        start_sec: r.get(19)?,
+                        end_sec: r.get(20)?,
+                        color: r.get(21)?,
+                    })
+                },
+            )
+            .optional()?
+            .ok_or_else(|| anyhow::anyhow!("Sample not found: {loop_id}"))?;
+
+        let existing_labels: HashSet<String> = {
+            let mut stmt = tx.prepare("SELECT label FROM loops WHERE track_id = ?1")?;
+            let rows = stmt.query_map(params![source.track_id], |r| r.get::<_, String>(0))?;
+            rows.filter_map(Result::ok).collect()
+        };
+        let copy_label = next_copy_label(&source.label, &existing_labels);
+
+        let next_slot_order: i64 = tx
+            .query_row(
+                "SELECT COALESCE(MAX(slot_order) + 1, 0) FROM loops WHERE track_id = ?1 AND stem_type = ?2",
+                params![source.track_id, source.stem_type],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+
+        let new_id = format!(
+            "{}_{}_sample_{}",
+            source.track_id,
+            source.stem_type,
+            &uuid::Uuid::new_v4().simple().to_string()[..6]
+        );
+
+        tx.execute(
+            "INSERT INTO loops (
+                id, track_id, stem_type, slot_order, label, lyrics_text,
+                start_beat, end_beat, bar_count, pickup_ms, energy_score,
+                seam_score, warp_mode, is_pinned, is_hidden, section_index, active_stems_json,
+                bpm_override, camelot_override, musical_key_override, key_sync,
+                play_mode, quantize_oneshot, warp_enabled, start_sec, end_sec, color, prep_slot
+            ) VALUES (
+                ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, 1, 0, NULL, ?14,
+                ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25
+            )",
+            params![
+                new_id,
+                source.track_id,
+                source.stem_type,
+                next_slot_order,
+                copy_label,
+                source.lyrics_text,
+                source.start_beat,
+                source.end_beat,
+                source.bar_count.max(1),
+                source.pickup_ms,
+                source.energy_score,
+                source.seam_score,
+                source.warp_mode,
+                source.active_stems_json,
+                source.bpm_override,
+                source.camelot_override,
+                source.musical_key_override,
+                source.key_sync,
+                source.play_mode,
+                source.quantize_oneshot,
+                source.warp_enabled,
+                source.start_sec,
+                source.end_sec,
+                source.color,
+                prep_slot as i64,
+            ],
+        )?;
+
+        tx.commit()?;
+        Ok(new_id)
     }
 
     pub fn delete_track(&self, track_id: &str) -> Result<()> {
@@ -2849,7 +3018,7 @@ fn ensure_loops_active_stems_column(conn: &Connection) -> Result<()> {
         .query_map([], |r| r.get::<_, String>(1))?
         .filter_map(Result::ok)
         .collect();
-    let migrations: [(&str, &str); 13] = [
+    let migrations: [(&str, &str); 14] = [
         ("active_stems_json", "ALTER TABLE loops ADD COLUMN active_stems_json TEXT"),
         ("section_index", "ALTER TABLE loops ADD COLUMN section_index INTEGER"),
         ("bpm_override", "ALTER TABLE loops ADD COLUMN bpm_override REAL"),
@@ -2863,6 +3032,7 @@ fn ensure_loops_active_stems_column(conn: &Connection) -> Result<()> {
         ("end_sec", "ALTER TABLE loops ADD COLUMN end_sec REAL"),
         ("color", "ALTER TABLE loops ADD COLUMN color TEXT"),
         ("audio_file_path", "ALTER TABLE loops ADD COLUMN audio_file_path TEXT"),
+        ("prep_slot", "ALTER TABLE loops ADD COLUMN prep_slot INTEGER"),
     ];
     for (col_name, sql) in migrations {
         if !cols.iter().any(|c| c == col_name) {
@@ -2967,6 +3137,11 @@ fn map_loop_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<LoopDto> {
     let start_sec: Option<f64> = r.get(29).ok().flatten();
     let end_sec: Option<f64> = r.get(30).ok().flatten();
     let color: Option<String> = r.get(31).ok().flatten();
+    let prep_slot = r
+        .get::<_, Option<i64>>(32)
+        .ok()
+        .flatten()
+        .and_then(|v| usize::try_from(v).ok());
     Ok(LoopDto {
         id: r.get(0)?,
         track_id: r.get(1)?,
@@ -2990,6 +3165,7 @@ fn map_loop_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<LoopDto> {
         stem_type,
         active_stems,
         slot_order: r.get::<_, i64>(8)?.max(0) as usize,
+        prep_slot,
         label: r.get(9)?,
         lyrics_text: r.get(10)?,
         start_beat: r.get::<_, i64>(11)?.max(0) as usize,
@@ -3639,6 +3815,110 @@ mod tests {
         }
         assert_eq!(store.get_track_detail("tdup").unwrap().loops.len(), 8);
         assert!(store.duplicate_loop("l0").is_err());
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn prep_slots_create_move_swap_and_duplicate_to_slot() {
+        let tmp_dir =
+            std::env::temp_dir().join(format!("mashedup_prep_slot_test_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let db_path = tmp_dir.join("prep_slots.db");
+        let store = LibraryStore::open(db_path).unwrap();
+
+        {
+            let conn = store.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO tracks (id, file_path, title, avg_bpm, camelot_key, analysis_status)
+                 VALUES ('tp', '/tmp/tp.wav', 'Prep Track', 128.0, '8A', 'ready')",
+                [],
+            )
+            .unwrap();
+        }
+
+        let id_a = store
+            .create_custom_loop(&NewLoopInput {
+                track_id: "tp".into(),
+                stem_type: "drums".into(),
+                label: "Groove A".into(),
+                start_beat: 0,
+                end_beat: 16,
+                bar_count: 4,
+                pickup_ms: 0.0,
+                lyrics_text: None,
+                active_stems: Some(vec!["drums".into(), "bass".into()]),
+                play_mode: Some("one_shot".into()),
+                key_sync: Some(false),
+                prep_slot: Some(3),
+                ..Default::default()
+            })
+            .unwrap();
+
+        let id_b = store
+            .create_custom_loop(&NewLoopInput {
+                track_id: "tp".into(),
+                stem_type: "vocals".into(),
+                label: "Hook B".into(),
+                start_beat: 32,
+                end_beat: 48,
+                bar_count: 4,
+                pickup_ms: 20.0,
+                lyrics_text: Some("Yeah".into()),
+                active_stems: Some(vec!["vocals".into()]),
+                prep_slot: Some(10),
+                ..Default::default()
+            })
+            .unwrap();
+
+        let detail = store.get_track_detail("tp").unwrap();
+        assert_eq!(
+            detail.loops.iter().find(|l| l.id == id_a).unwrap().prep_slot,
+            Some(3)
+        );
+        assert_eq!(
+            detail.loops.iter().find(|l| l.id == id_b).unwrap().prep_slot,
+            Some(10)
+        );
+
+        // Swap A (3) and B (10)
+        store
+            .set_prep_slots(
+                "tp",
+                &[
+                    PrepSlotAssignment {
+                        id: id_a.clone(),
+                        prep_slot: 10,
+                    },
+                    PrepSlotAssignment {
+                        id: id_b.clone(),
+                        prep_slot: 3,
+                    },
+                ],
+            )
+            .unwrap();
+        let detail2 = store.get_track_detail("tp").unwrap();
+        assert_eq!(
+            detail2.loops.iter().find(|l| l.id == id_a).unwrap().prep_slot,
+            Some(10)
+        );
+        assert_eq!(
+            detail2.loops.iter().find(|l| l.id == id_b).unwrap().prep_slot,
+            Some(3)
+        );
+
+        // Duplicate A into slot 15 and verify full metadata copied
+        let copy_id = store.duplicate_loop_to_slot(&id_a, 15).unwrap();
+        let detail3 = store.get_track_detail("tp").unwrap();
+        let copy = detail3.loops.iter().find(|l| l.id == copy_id).unwrap();
+        assert_eq!(copy.prep_slot, Some(15));
+        assert_eq!(copy.label, "Groove A (Copy)");
+        assert_eq!(copy.play_mode, "one_shot");
+        assert!(!copy.key_sync);
+        assert_eq!(
+            copy.active_stems,
+            vec!["drums".to_string(), "bass".to_string()]
+        );
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }

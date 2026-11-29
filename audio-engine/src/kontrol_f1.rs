@@ -99,7 +99,8 @@ impl KontrolF1UnitState {
 #[derive(Debug, Clone, PartialEq)]
 pub enum F1Event {
     /// 4×4 RGB Pad press: `(lane 0..15, slot 0..7)`.
-    /// When `Shift` is held (`immediate == true`), launches the sample directly without waiting.
+    /// When `Shift` is held (`immediate == true`), loops launch directly without waiting,
+    /// and one-shots stop (or cancel if queued).
     PadPressed {
         lane: usize,
         slot: usize,

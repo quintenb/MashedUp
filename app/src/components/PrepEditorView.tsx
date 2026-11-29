@@ -2,13 +2,15 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import {
   AlertTriangle,
   ArrowLeft,
+  AudioLines,
   Check,
+  ChevronDown,
   Copy,
   Cpu,
   Disc3,
-  Headphones,
   Loader2,
   LocateFixed,
+  Magnet,
   MoreHorizontal,
   Pause,
   Play,
@@ -29,7 +31,7 @@ import { Led } from "@/components/audio-ui/led";
 import { ParameterField } from "@/components/audio-ui/parameter-field";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { Card, CardAction, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { Card } from "@/components/ui/card";
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -43,30 +45,36 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { Input } from "@/components/ui/input";
+import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import {
   Select,
   SelectContent,
-  SelectGroup,
   SelectItem,
-  SelectLabel,
-  SelectSeparator,
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
 import { Toggle } from "@/components/ui/toggle";
 import { liveMeters } from "@/lib/liveMeters";
 import {
+  SELECTION_SNAP_OPTIONS,
   canDoubleBeatgrid,
   canHalveBeatgrid,
+  computeSnappedRange,
   doubleBeatgrid,
+  getSelectionSnapLabel,
+  getSelectionSnapSubdivision,
   halveBeatgrid,
+  isSelectionSnapMode,
   nudgeBeatgrid,
   nudgeSectionsForBeatgrid,
   remapLoopsForBeatgrid,
   remapSectionsForBeatgrid,
   shiftDownbeats,
   shiftSectionsByBeats,
+  snapSelectionEdge,
+  type SelectionSnapMode,
+  type SnappedSelectionRange,
 } from "@/lib/beatgrid";
 import {
   SECTION_COLORS,
@@ -91,13 +99,17 @@ import {
 } from "@/lib/tracks";
 import { cn } from "@/lib/utils";
 import { SlotWaveform } from "./SlotWaveform";
+import { StemBadges } from "./StemBadges";
 import {
+  CAMELOT_COLORS,
   CAMELOT_KEYS,
   STEM_META,
   STEM_TYPES,
+  TRACK_COLOR_PALETTE,
   canonicalizeActiveStems,
   formatActiveStemsShort,
-  isMultiStemSelection,
+  getBlockSlotNumber,
+  resolveSampleAccentColor,
   type IngestJobDto,
   type LoopDto,
   type PrepareProgressEvent,
@@ -112,6 +124,7 @@ import {
 } from "@/types";
 
 interface PrepEditorViewProps {
+  isActive?: boolean;
   tracks: TrackDto[];
   ingestJobs: IngestJobDto[];
   selectedTrackId: string | null;
@@ -196,43 +209,59 @@ function findNearestBeatIndex(beatTimes: number[], sec: number, offsetSec = 0): 
     : nextIdx;
 }
 
+function formatQuarterNumber(n: number): string {
+  const rounded = Math.round(n * 100) / 100;
+  if (Math.abs(rounded - Math.round(rounded)) < 1e-4) {
+    return String(Math.round(rounded));
+  }
+  return String(rounded);
+}
+
+function formatBeatPosLabel(beatPos: number): string {
+  return `b${formatQuarterNumber(beatPos)}`;
+}
+
 function formatLoopBarsShort(beatSpan: number, fallbackBarCount: number): string {
-  if (beatSpan <= 0) return `${fallbackBarCount}b`;
-  if (beatSpan % 4 === 0) return `${beatSpan / 4}b`;
-  return `${beatSpan} bt`;
+  if (!Number.isFinite(beatSpan) || beatSpan <= 0) return `${fallbackBarCount}b`;
+  const rounded = Math.round(beatSpan * 4) / 4;
+  if (rounded >= 4 && Math.abs(rounded % 4) < 1e-4) {
+    return `${Math.round(rounded / 4)}b`;
+  }
+  return `${formatQuarterNumber(rounded)} bt`;
 }
 
 function formatLoopLengthLong(beatSpan: number, fallbackBarCount: number): string {
-  if (beatSpan <= 0) return `${fallbackBarCount} ${fallbackBarCount === 1 ? "bar" : "bars"}`;
-  if (beatSpan % 4 === 0) {
-    const bars = beatSpan / 4;
+  if (!Number.isFinite(beatSpan) || beatSpan <= 0) {
+    return `${fallbackBarCount} ${fallbackBarCount === 1 ? "bar" : "bars"}`;
+  }
+  const rounded = Math.round(beatSpan * 4) / 4;
+  if (rounded >= 4 && Math.abs(rounded % 4) < 1e-4) {
+    const bars = Math.round(rounded / 4);
     return `${bars} ${bars === 1 ? "bar" : "bars"}`;
   }
-  const bars = Number((beatSpan / 4).toFixed(2));
-  return `${beatSpan} ${beatSpan === 1 ? "beat" : "beats"} (${bars}b)`;
+  if (Math.abs(rounded - Math.round(rounded)) < 1e-4) {
+    const intBeats = Math.round(rounded);
+    const bars = Number((intBeats / 4).toFixed(2));
+    return `${intBeats} ${intBeats === 1 ? "beat" : "beats"} (${bars}b)`;
+  }
+  return `${formatQuarterNumber(rounded)} beats`;
 }
+
+type DraftRange = SnappedSelectionRange;
 
 interface LoopEdgeDragState {
   loopId: string;
   edge: "start" | "end";
-  origStartBeat: number;
-  origEndBeat: number;
-  startBeat: number;
-  endBeat: number;
-}
-
-interface DraftRange {
-  startSec: number;
-  endSec: number;
-  startBeat: number;
-  endBeat: number;
+  origRange: SnappedSelectionRange;
+  range: SnappedSelectionRange;
+  snapMode: SelectionSnapMode;
 }
 
 interface DraftEdgeDragState {
   edge: "start" | "end";
   origRange: DraftRange;
   range: DraftRange;
-  freeTime: boolean;
+  snapMode: SelectionSnapMode;
 }
 
 interface SectionDragState {
@@ -272,6 +301,7 @@ const ZOOM_PRESETS = [1, 2, 4, 8, 16, 32] as const;
 const HI_RES_WAVEFORM_BINS = 8192;
 const PREP_CARD_WAVEFORM_BINS = 96;
 const CENTER_PLAYHEAD_STORAGE_KEY = "mashedup.prepCenterPlayhead";
+const SELECTION_SNAP_STORAGE_KEY = "mashedup.prepSelectionSnap";
 
 interface LoopCardVisual {
   peaks?: number[];
@@ -304,36 +334,55 @@ function getLoopTimeBounds(
   beatTimes: number[],
   durationSec: number,
   fallbackBpm = 120,
-  beatOverride?: { startBeat: number; endBeat: number } | null
+  override?: {
+    startBeat: number;
+    endBeat: number;
+    startSec?: number | null;
+    endSec?: number | null;
+  } | null
 ): { startSec: number; endSec: number; isFreeTime: boolean } {
   const pickupSec = (loop.pickup_ms ?? 0) / 1000;
-  const hasFreeBounds =
-    !beatOverride &&
+  const overrideStartSec = override?.startSec;
+  const overrideEndSec = override?.endSec;
+  const hasOverrideExactBounds =
+    override != null &&
+    typeof overrideStartSec === "number" &&
+    Number.isFinite(overrideStartSec) &&
+    typeof overrideEndSec === "number" &&
+    Number.isFinite(overrideEndSec) &&
+    overrideEndSec > overrideStartSec;
+  const hasLoopFreeBounds =
+    !override &&
     typeof loop.start_sec === "number" &&
     Number.isFinite(loop.start_sec) &&
     typeof loop.end_sec === "number" &&
     Number.isFinite(loop.end_sec) &&
     loop.end_sec > loop.start_sec;
-  const rawStartSec = hasFreeBounds
-    ? Math.max(0, loop.start_sec! - pickupSec)
-    : Math.max(
-        0,
-        getBeatTimeSec(
+  const hasFreeBounds = hasOverrideExactBounds || hasLoopFreeBounds;
+  const rawStartSec = hasOverrideExactBounds
+    ? Math.max(0, overrideStartSec - pickupSec)
+    : hasLoopFreeBounds
+      ? Math.max(0, loop.start_sec! - pickupSec)
+      : Math.max(
+          0,
+          getBeatTimeSec(
+            beatTimes,
+            override ? override.startBeat : loop.start_beat,
+            fallbackBpm
+          ) - pickupSec
+        );
+  const rawEndSec = hasOverrideExactBounds
+    ? overrideEndSec
+    : hasLoopFreeBounds
+      ? loop.end_sec!
+      : getBeatTimeSec(
           beatTimes,
-          beatOverride ? beatOverride.startBeat : loop.start_beat,
+          override ? override.endBeat : loop.end_beat,
           fallbackBpm
-        ) - pickupSec
-      );
-  const rawEndSec = hasFreeBounds
-    ? loop.end_sec!
-    : getBeatTimeSec(
-        beatTimes,
-        beatOverride ? beatOverride.endBeat : loop.end_beat,
-        fallbackBpm
-      );
+        );
   const maxDur = Math.max(durationSec, rawEndSec);
   const startSec = Math.max(0, Math.min(maxDur, rawStartSec));
-  const endSec = Math.min(maxDur, Math.max(startSec + 0.05, rawEndSec));
+  const endSec = Math.min(maxDur, Math.max(startSec + 0.01, rawEndSec));
   return { startSec, endSec, isFreeTime: hasFreeBounds };
 }
 
@@ -422,6 +471,15 @@ function readInitialCenterPlayhead(): boolean {
   }
 }
 
+function readInitialSelectionSnap(): SelectionSnapMode {
+  try {
+    const raw = window.localStorage.getItem(SELECTION_SNAP_STORAGE_KEY);
+    return isSelectionSnapMode(raw) ? raw : "1";
+  } catch {
+    return "1";
+  }
+}
+
 function clampZoom(z: number): number {
   if (!Number.isFinite(z)) return MIN_ZOOM;
   return Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, z));
@@ -454,7 +512,7 @@ function computeHandleLayout(
   const leftPx = ((sSec - vStart) / vDur) * width;
   const rightPx = ((eSec - vStart) / vDur) * width;
   const widthPx = Math.max(2, rightPx - leftPx);
-  const innerReach = Math.min(6, Math.floor(widthPx / 2));
+  const innerReach = Math.min(8, Math.floor(widthPx / 2));
   const outerReach = 10;
 
   const showLeftHandle =
@@ -462,16 +520,16 @@ function computeHandleLayout(
   const showRightHandle =
     activeEdge === "end" || (rightPx >= -outerReach && rightPx <= width + outerReach);
 
-  const leftHitStart = Math.max(0, Math.min(width - 8, leftPx - outerReach));
-  const leftHitEnd = Math.min(width, Math.max(leftHitStart + 8, leftPx + innerReach));
-  const leftHandleW = Math.max(8, leftHitEnd - leftHitStart);
+  const leftHitStart = Math.max(0, Math.min(width - 10, leftPx - outerReach));
+  const leftHitEnd = Math.min(width, Math.max(leftHitStart + 10, leftPx + innerReach));
+  const leftHandleW = Math.max(10, leftHitEnd - leftHitStart);
 
-  const rightHitEnd = Math.max(8, Math.min(width, rightPx + outerReach));
+  const rightHitEnd = Math.max(10, Math.min(width, rightPx + outerReach));
   const rightHitStart = Math.max(
     showLeftHandle ? leftHitEnd : 0,
-    Math.min(rightPx - innerReach, rightHitEnd - 8)
+    Math.min(rightPx - innerReach, rightHitEnd - 10)
   );
-  const rightHandleW = Math.max(8, rightHitEnd - rightHitStart);
+  const rightHandleW = Math.max(10, rightHitEnd - rightHitStart);
 
   return {
     leftPx,
@@ -480,10 +538,10 @@ function computeHandleLayout(
     showRightHandle,
     leftHitStart,
     leftHandleW,
-    leftVisualOffset: Math.max(0, Math.min(leftHandleW, leftPx - leftHitStart)),
+    leftVisualOffset: Math.max(1, Math.min(leftHandleW - 1, leftPx - leftHitStart)),
     rightHitStart,
     rightHandleW,
-    rightVisualOffset: Math.max(0, Math.min(rightHandleW, rightPx - rightHitStart)),
+    rightVisualOffset: Math.max(1, Math.min(rightHandleW - 1, rightPx - rightHitStart)),
   };
 }
 
@@ -500,28 +558,149 @@ interface WebKitGestureEvent extends UIEvent {
   clientY: number;
 }
 
+const MAX_PREP_SLOTS = 16;
+const PREP_SLOT_COUNT_STORAGE_KEY = "mashedup.prepVisibleSlotCount";
+type VisiblePrepSlotCount = 8 | 16;
+
+function readInitialVisiblePrepSlotCount(): VisiblePrepSlotCount {
+  try {
+    const raw = window.localStorage.getItem(PREP_SLOT_COUNT_STORAGE_KEY);
+    if (raw === "8") return 8;
+    if (raw === "16") return 16;
+  } catch {
+    // Ignore storage errors
+  }
+  return 16;
+}
+
 interface SlotDragState {
-  stem: StemType;
+  sourceSlot: number;
   loopId: string;
-  overIdx: number;
-  cardLeft: number;
-  startX: number;
+  targetSlot: number | null;
+  isSwap: boolean;
   pointerX: number;
   pointerY: number;
-  offsetY: number;
-  width: number;
 }
 
 const SLOT_DRAG_ACTIVATION_PX = 5;
 
-function moveItem<T>(items: T[], fromIdx: number, toIdx: number): T[] {
-  if (fromIdx === toIdx || fromIdx < 0 || toIdx < 0 || fromIdx >= items.length || toIdx >= items.length) {
-    return items;
+const STEM_SORT_RANK: Record<StemType, number> = {
+  drums: 0,
+  bass: 1,
+  melody: 2,
+  vocals: 3,
+};
+
+function resolveLoopAccent(lp: LoopDto): {
+  activeStems: StemType[];
+  primaryStem: StemType;
+  color: string;
+  bg: string;
+  border: string;
+} {
+  const activeStems = canonicalizeActiveStems(lp.stem_type, lp.active_stems);
+  const primaryStem = activeStems[0] ?? lp.stem_type;
+  const accent = resolveSampleAccentColor(primaryStem, lp.color);
+  return {
+    activeStems,
+    primaryStem,
+    ...accent,
+  };
+}
+
+interface PrepSlotLayout {
+  visibleSlotCount: number;
+  visibleSlots: (LoopDto | null)[];
+  slotByLoopId: Map<string, number>;
+  loopBySlot: Map<number, LoopDto>;
+  hiddenOccupiedCount: number;
+  occupiedCount: number;
+  firstEmptySlot: number | null;
+}
+
+function buildPrepSlotLayout(
+  loops: LoopDto[],
+  requestedCount: VisiblePrepSlotCount
+): PrepSlotLayout {
+  const loopBySlot = new Map<number, LoopDto>();
+  const slotByLoopId = new Map<string, number>();
+  const unassigned: LoopDto[] = [];
+
+  for (const lp of loops) {
+    if (
+      typeof lp.prep_slot === "number" &&
+      Number.isInteger(lp.prep_slot) &&
+      lp.prep_slot >= 0 &&
+      !loopBySlot.has(lp.prep_slot)
+    ) {
+      loopBySlot.set(lp.prep_slot, lp);
+      slotByLoopId.set(lp.id, lp.prep_slot);
+    } else {
+      unassigned.push(lp);
+    }
   }
-  const copy = [...items];
-  const [moved] = copy.splice(fromIdx, 1);
-  copy.splice(toIdx, 0, moved);
-  return copy;
+
+  unassigned.sort((a, b) => {
+    const stemDiff = (STEM_SORT_RANK[a.stem_type] ?? 9) - (STEM_SORT_RANK[b.stem_type] ?? 9);
+    if (stemDiff !== 0) return stemDiff;
+    if (a.slot_order !== b.slot_order) return a.slot_order - b.slot_order;
+    return a.id.localeCompare(b.id);
+  });
+
+  let cursor = 0;
+  for (const lp of unassigned) {
+    while (loopBySlot.has(cursor)) cursor++;
+    loopBySlot.set(cursor, lp);
+    slotByLoopId.set(lp.id, cursor);
+    cursor++;
+  }
+
+  let highestOccupied = -1;
+  for (const slotIdx of loopBySlot.keys()) {
+    if (slotIdx > highestOccupied) highestOccupied = slotIdx;
+  }
+
+  const visibleSlotCount =
+    highestOccupied >= MAX_PREP_SLOTS
+      ? Math.ceil((highestOccupied + 1) / 4) * 4
+      : requestedCount;
+
+  const visibleSlots: (LoopDto | null)[] = Array.from(
+    { length: visibleSlotCount },
+    (_, idx) => loopBySlot.get(idx) ?? null
+  );
+
+  let hiddenOccupiedCount = 0;
+  for (const slotIdx of loopBySlot.keys()) {
+    if (slotIdx >= visibleSlotCount) hiddenOccupiedCount++;
+  }
+
+  let firstEmptySlot: number | null = null;
+  for (let i = 0; i < MAX_PREP_SLOTS; i++) {
+    if (!loopBySlot.has(i)) {
+      firstEmptySlot = i;
+      break;
+    }
+  }
+
+  return {
+    visibleSlotCount,
+    visibleSlots,
+    slotByLoopId,
+    loopBySlot,
+    hiddenOccupiedCount,
+    occupiedCount: loopBySlot.size,
+    firstEmptySlot,
+  };
+}
+
+function positionPrepGhost(el: HTMLDivElement | null, clientX: number, clientY: number) {
+  if (!el) return;
+  const vw = typeof window !== "undefined" ? window.innerWidth : 1200;
+  const vh = typeof window !== "undefined" ? window.innerHeight : 800;
+  const x = Math.min(clientX + 14, Math.max(8, vw - 248));
+  const y = Math.min(clientY + 14, Math.max(8, vh - 110));
+  el.style.transform = `translate3d(${x}px, ${y}px, 0)`;
 }
 
 function findScrollableAncestor(el: HTMLElement | null): HTMLElement | null {
@@ -541,6 +720,7 @@ function findScrollableAncestor(el: HTMLElement | null): HTMLElement | null {
 
 export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
   ({
+    isActive = true,
     tracks,
     ingestJobs,
     selectedTrackId,
@@ -563,6 +743,7 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
       [tracks]
     );
     const [analyzedOnly, setAnalyzedOnly] = useState(false);
+    const [trackPickerOpen, setTrackPickerOpen] = useState(false);
 
     const defaultTrack = analyzedTracks[0] ?? tracks[0];
     const activeTrackId = selectedTrackId ?? defaultTrack?.id ?? null;
@@ -604,7 +785,20 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
     const [sectionContextMenu, setSectionContextMenu] = useState<SectionContextMenuState | null>(
       null
     );
+    const [visiblePrepSlots, setVisiblePrepSlots] = useState<VisiblePrepSlotCount>(
+      readInitialVisiblePrepSlotCount
+    );
+    const setVisiblePrepSlotsPersisted = useCallback((next: VisiblePrepSlotCount) => {
+      setVisiblePrepSlots(next);
+      try {
+        window.localStorage.setItem(PREP_SLOT_COUNT_STORAGE_KEY, String(next));
+      } catch {
+        // Ignore storage errors
+      }
+    }, []);
+    const [creatingSlotIdx, setCreatingSlotIdx] = useState<number | null>(null);
     const [slotDrag, setSlotDrag] = useState<SlotDragState | null>(null);
+    const prepSlotGhostRef = useRef<HTMLDivElement | null>(null);
     const cleanupSlotDragRef = useRef<(() => void) | null>(null);
     const lastSlotDragEndAtRef = useRef(0);
 
@@ -617,9 +811,27 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
     const lastAutoDraftNameRef = useRef<string>("");
     const [draftName, setDraftName] = useState("");
     const [draftPlayMode, setDraftPlayMode] = useState<SamplePlayMode>("loop");
-    const [draftFreeTime, setDraftFreeTime] = useState(false);
+    const [selectionSnap, setSelectionSnap] = useState<SelectionSnapMode>(readInitialSelectionSnap);
+    const selectionSnapRef = useRef<SelectionSnapMode>(selectionSnap);
+    selectionSnapRef.current = selectionSnap;
+    const lastSnappedModeRef = useRef<Exclude<SelectionSnapMode, "off">>(
+      selectionSnap === "off" ? "1" : selectionSnap
+    );
+    const setSelectionSnapPersisted = useCallback((next: SelectionSnapMode) => {
+      selectionSnapRef.current = next;
+      if (next !== "off") {
+        lastSnappedModeRef.current = next;
+      }
+      setSelectionSnap(next);
+      try {
+        window.localStorage.setItem(SELECTION_SNAP_STORAGE_KEY, next);
+      } catch {
+        // Ignore storage errors
+      }
+    }, []);
+    const isFreeTimeSnap = selectionSnap === "off";
     const [draftKeySync, setDraftKeySync] = useState(true);
-    const [draftQuantizeOneshot, setDraftQuantizeOneshot] = useState(false);
+    const [draftQuantizeOneshot, setDraftQuantizeOneshot] = useState(true);
     const [draftWarpEnabled, setDraftWarpEnabled] = useState(true);
     const [creatingSample, setCreatingSample] = useState(false);
     const rangeDragRef = useRef<{
@@ -677,6 +889,8 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
     const waveformReqRef = useRef(0);
     const auditionReqRef = useRef(0);
     const trackReqRef = useRef(0);
+    const isActiveRef = useRef(isActive);
+    const prevActiveTrackIdRef = useRef<string | null>(activeTrackId);
     const labelSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
     const detailRef = useRef<TrackDetailDto | null>(detail);
     detailRef.current = detail;
@@ -984,6 +1198,21 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
       [detail, selectedLoopId]
     );
 
+    const prepSlotLayout = useMemo(
+      () => buildPrepSlotLayout(detail?.loops ?? [], visiblePrepSlots),
+      [detail?.loops, visiblePrepSlots]
+    );
+    const prepSlotLayoutRef = useRef<PrepSlotLayout>(prepSlotLayout);
+    prepSlotLayoutRef.current = prepSlotLayout;
+
+    const selectedLoopSlotIdx = selectedLoop
+      ? (prepSlotLayout.slotByLoopId.get(selectedLoop.id) ?? selectedLoop.slot_order)
+      : null;
+    const selectedLoopAccent = useMemo(
+      () => (selectedLoop ? resolveLoopAccent(selectedLoop) : null),
+      [selectedLoop]
+    );
+
     const activeAuditionLoop = useMemo(
       () =>
         detail && cuePreviewLoopId
@@ -1148,8 +1377,12 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
       }
     }, [activeTrackId, prepareProgress, refreshDetailOnly]);
 
-    // Reset local playhead, zoom viewport, draft range, and stop previous track preview when switching tracks
+    // Reset local playhead, zoom viewport, draft range, and stop previous track/loop preview when switching tracks
     useEffect(() => {
+      const prevTrackId = prevActiveTrackIdRef.current;
+      prevActiveTrackIdRef.current = activeTrackId;
+      const switchedTracks = Boolean(prevTrackId && activeTrackId && prevTrackId !== activeTrackId);
+
       setLocalPlayheadSec(0);
       setScrubSec(null);
       setDraftRange(null);
@@ -1171,11 +1404,17 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
       trackAnchorRef.current = { sec: 0, atMs: performance.now() };
       liveMeters.setTrackPlayheadPosition(0);
       if (
-        activeTrackId &&
-        trackPreviewTrackIdRef.current &&
-        trackPreviewTrackIdRef.current !== activeTrackId
+        switchedTracks ||
+        (activeTrackId &&
+          trackPreviewTrackIdRef.current &&
+          trackPreviewTrackIdRef.current !== activeTrackId)
       ) {
         void api.stopTrackPreview().catch(() => {});
+      }
+      if (switchedTracks) {
+        auditionReqRef.current += 1;
+        setPendingAuditionId(null);
+        void api.stopCuePreview().catch(() => {});
       }
     }, [activeTrackId, setViewport]);
 
@@ -1346,7 +1585,7 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
       };
     }, [hasTimeline, setViewport, zoomAroundFraction, setCenterPlayheadPersisted]);
 
-    // Pause whole-track preview and flush any pending beatgrid edit when leaving the Prep Editor view
+    // Flush any pending timers / beatgrid edit when unmounting the Prep Editor view
     useEffect(() => {
       return () => {
         if (labelSaveTimerRef.current) clearTimeout(labelSaveTimerRef.current);
@@ -1363,9 +1602,24 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
             })
             .catch(() => {});
         }
-        void api.pauseTrackPreview().catch(() => {});
       };
     }, []);
+
+    // Stop all Prep sounds (whole-track preview & sample loop audition) whenever leaving Prep
+    // via unmount (Back to Library / Cancel / Save & Load) or switching away to another tab.
+    useEffect(() => {
+      isActiveRef.current = isActive;
+      if (!isActive) return;
+      return () => {
+        isActiveRef.current = false;
+        trackReqRef.current += 1;
+        auditionReqRef.current += 1;
+        setPendingTrackPlay(false);
+        setPendingAuditionId(null);
+        void api.stopTrackPreview().catch(() => {});
+        void api.stopCuePreview().catch(() => {});
+      };
+    }, [isActive]);
 
     // Keep canvas width crisp across window resizes
     useEffect(() => {
@@ -1626,7 +1880,7 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
 
     const playTrack = useCallback(
       async (startSec?: number) => {
-        if (!detail) return;
+        if (!detail || !isActiveRef.current) return;
         const reqId = ++trackReqRef.current;
         auditionReqRef.current += 1;
         setPendingAuditionId(null);
@@ -1640,11 +1894,13 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
           startSec !== undefined ? startSec : needsDecode ? localPlayheadSec : undefined;
         try {
           await api.playTrackPreview(detail.track.id, targetSec, activeStemsRef.current);
-          if (trackReqRef.current !== reqId) {
+          if (isActiveRef.current && trackReqRef.current !== reqId) {
             void api.pauseTrackPreview().catch(() => {});
           }
         } catch (e) {
-          onNotify(`Track playback failed: ${String(e)}`);
+          if (isActiveRef.current) {
+            onNotify(`Track playback failed: ${String(e)}`);
+          }
         } finally {
           if (trackReqRef.current === reqId) {
             setPendingTrackPlay(false);
@@ -1701,6 +1957,7 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
 
     const startAudition = useCallback(
       async (loopId: string, startSecOverride?: number) => {
+        if (!isActiveRef.current) return;
         const reqId = ++auditionReqRef.current;
         trackReqRef.current += 1;
         setPendingTrackPlay(false);
@@ -1744,7 +2001,7 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
 
         try {
           await api.startCuePreview(loopId, true, false);
-          if (auditionReqRef.current === reqId && startSec !== undefined) {
+          if (isActiveRef.current && auditionReqRef.current === reqId && startSec !== undefined) {
             const now = performance.now();
             loopSeekGuardUntilRef.current = now + 80;
             liveMeters.setCuePlayheadPosition(startSec);
@@ -1755,7 +2012,9 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
             paintReadoutDom(startSec);
           }
         } catch (e) {
-          onNotify(`Audition failed: ${String(e)}`);
+          if (isActiveRef.current) {
+            onNotify(`Audition failed: ${String(e)}`);
+          }
         } finally {
           if (auditionReqRef.current === reqId) {
             setPendingAuditionId(null);
@@ -1801,6 +2060,7 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
     // Escape cancels an active loop-edge, draft-edge, or section drag (or clears an active draft selection);
     // Cmd/Ctrl + (=/-/0) zooms the timeline.
     useEffect(() => {
+      if (!isActive) return;
       const onKeyDown = (e: KeyboardEvent) => {
         if (
           e.key === "Escape" &&
@@ -1875,6 +2135,7 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
       window.addEventListener("keydown", onKeyDown);
       return () => window.removeEventListener("keydown", onKeyDown);
     }, [
+      isActive,
       detail,
       waveforms,
       selectedLoop,
@@ -1969,64 +2230,45 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
     };
 
     const computeDraftRangeFromSecs = useCallback(
-      (secA: number, secB: number, forceFreeTime = false) => {
+      (secA: number, secB: number, forceFreeTime = false): DraftRange | null => {
         if (!detail) return null;
-        const dur = trackDurationSec;
-        const rawStart = Math.max(0, Math.min(dur, Math.min(secA, secB)));
-        const rawEnd = Math.max(rawStart + 0.05, Math.min(dur, Math.max(secA, secB)));
-        const useFree = forceFreeTime || draftFreeTime || detail.beat_times.length < 2;
-
-        if (useFree) {
-          const sb =
-            detail.beat_times.length >= 2
-              ? findNearestBeatIndex(detail.beat_times, rawStart)
-              : 0;
-          const eb =
-            detail.beat_times.length >= 2
-              ? Math.max(sb + 1, findNearestBeatIndex(detail.beat_times, rawEnd))
-              : 4;
-          return {
-            startSec: rawStart,
-            endSec: rawEnd,
-            startBeat: sb,
-            endBeat: eb,
-          };
-        }
-
-        const sb = findNearestBeatIndex(detail.beat_times, rawStart);
-        let eb = findNearestBeatIndex(detail.beat_times, rawEnd);
-        if (eb <= sb) {
-          eb = Math.min(detail.beat_times.length - 1, sb + 1);
-        }
-        const snappedStart = detail.beat_times[sb] ?? rawStart;
-        const snappedEnd = detail.beat_times[eb] ?? rawEnd;
-        return {
-          startSec: snappedStart,
-          endSec: Math.max(snappedStart + 0.05, snappedEnd),
-          startBeat: sb,
-          endBeat: eb,
-        };
+        const effectiveSnap: SelectionSnapMode = forceFreeTime ? "off" : selectionSnapRef.current;
+        return computeSnappedRange(
+          secA,
+          secB,
+          detail.beat_times,
+          detail.downbeat_indices,
+          trackDurationSec,
+          effectiveSnap
+        );
       },
-      [detail, draftFreeTime, trackDurationSec]
+      [detail, trackDurationSec]
     );
 
-    const buildDefaultDraftName = useCallback(
-      (range: DraftRange, forceFreeTime = false): string => {
-        const stems = activeStemsRef.current.length > 0 ? activeStemsRef.current : [...STEM_TYPES];
-        const bars = Math.max(1, Math.round((range.endBeat - range.startBeat) / 4));
-        const useFree =
-          forceFreeTime || draftFreeTime || (detailRef.current?.beat_times.length ?? 0) < 2;
-        const lenTag = useFree ? `${(range.endSec - range.startSec).toFixed(1)}s` : `${bars}b`;
-        const stemTag =
-          stems.length === 4
-            ? "Full Mix"
-            : stems.length === 1
-              ? STEM_META[stems[0]].label
-              : formatActiveStemsShort(stems);
-        return `${stemTag} · ${lenTag}`;
-      },
-      [draftFreeTime]
-    );
+    const buildDefaultDraftName = useCallback((range: DraftRange, forceFreeTime = false): string => {
+      const stems = activeStemsRef.current.length > 0 ? activeStemsRef.current : [...STEM_TYPES];
+      const useFree =
+        forceFreeTime ||
+        selectionSnapRef.current === "off" ||
+        (detailRef.current?.beat_times.length ?? 0) < 2 ||
+        range.startBeatPos === null ||
+        range.endBeatPos === null;
+      const beatSpan =
+        !useFree && range.startBeatPos !== null && range.endBeatPos !== null
+          ? range.endBeatPos - range.startBeatPos
+          : 0;
+      const lenTag =
+        useFree || beatSpan <= 0
+          ? `${(range.endSec - range.startSec).toFixed(1)}s`
+          : formatLoopBarsShort(beatSpan, Math.max(1, Math.round(beatSpan / 4)));
+      const stemTag =
+        stems.length === 4
+          ? "Full Mix"
+          : stems.length === 1
+            ? STEM_META[stems[0]].label
+            : formatActiveStemsShort(stems);
+      return `${stemTag} · ${lenTag}`;
+    }, []);
 
     const handleWaveformPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
       if (
@@ -2105,8 +2347,23 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
       const drag = rangeDragRef.current;
       if (drag && (drag.activated || Math.abs(e.clientX - drag.anchorClientX) >= 6)) {
         drag.activated = true;
-        const range = computeDraftRangeFromSecs(drag.anchorSec, sec, e.altKey);
+        if (zoomLevelRef.current > 1.005 && waveformWrapRef.current) {
+          const rect = waveformWrapRef.current.getBoundingClientRect();
+          if (rect.width > 0) {
+            const visDur = trackDurationRef.current / zoomLevelRef.current;
+            if (e.clientX < rect.left + 8) {
+              if (centerPlayheadRef.current) setCenterPlayheadPersisted(false);
+              setViewport(zoomLevelRef.current, viewStartRef.current - visDur * 0.04, false);
+            } else if (e.clientX > rect.right - 8) {
+              if (centerPlayheadRef.current) setCenterPlayheadPersisted(false);
+              setViewport(zoomLevelRef.current, viewStartRef.current + visDur * 0.04, false);
+            }
+          }
+        }
+        const liveSec = clientXToSec(e.clientX);
+        const range = computeDraftRangeFromSecs(drag.anchorSec, liveSec, e.altKey);
         if (range) {
+          draftRangeRef.current = range;
           setDraftRange(range);
         }
         return;
@@ -2447,7 +2704,12 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
             dur,
             detail.track.avg_bpm ?? 120,
             activeDrag
-              ? { startBeat: activeDrag.startBeat, endBeat: activeDrag.endBeat }
+              ? {
+                  startBeat: activeDrag.range.startBeat,
+                  endBeat: activeDrag.range.endBeat,
+                  startSec: activeDrag.range.usesExactBounds ? activeDrag.range.startSec : null,
+                  endSec: activeDrag.range.usesExactBounds ? activeDrag.range.endSec : null,
+                }
               : null
           );
           const sSec = Math.max(0, Math.min(dur, rawSSec));
@@ -2520,7 +2782,29 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
           }
         }
 
-        // 4. Draw dynamic beatgrid markers in two batched paths (downbeats vs regular beats)
+        // 4. Draw dynamic beatgrid markers (optional subtle sub-beat subdivisions + regular beats + downbeats)
+        const snapSubdiv = getSelectionSnapSubdivision(selectionSnap);
+        if (snapSubdiv && snapSubdiv > 1 && detail.beat_times.length >= 2) {
+          ctx.strokeStyle = "rgba(148, 163, 184, 0.09)";
+          ctx.lineWidth = 0.5;
+          ctx.beginPath();
+          for (let idx = 0; idx < detail.beat_times.length - 1; idx++) {
+            const t0 = detail.beat_times[idx];
+            const t1 = detail.beat_times[idx + 1];
+            if (t1 < vStart || t0 > vEnd) continue;
+            const beatPx = ((t1 - t0) / vDur) * width;
+            if (beatPx / snapSubdiv < 6) continue;
+            for (let s = 1; s < snapSubdiv; s++) {
+              const tSub = t0 + ((t1 - t0) * s) / snapSubdiv;
+              if (tSub < vStart || tSub > vEnd) continue;
+              const x = secToX(tSub);
+              ctx.moveTo(x, CANVAS_HEADER_H);
+              ctx.lineTo(x, height);
+            }
+          }
+          ctx.stroke();
+        }
+
         ctx.strokeStyle = "rgba(148, 163, 184, 0.16)";
         ctx.lineWidth = 0.7;
         ctx.beginPath();
@@ -2593,6 +2877,7 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
       visibleDurationSec,
       activeStems,
       activeStemsKey,
+      selectionSnap,
     ]);
 
     // Helper: optimistically mutate cached & local TrackDetailDto (NEVER clears waveforms!)
@@ -3123,21 +3408,37 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
       minimapDragRef.current = null;
     };
 
-    // Geometry for draggable left/right loop resize handles (snapped to beats)
+    // Geometry for draggable left/right loop resize handles (follows active snap grid)
     const selectionGeometry = useMemo(() => {
-      if (!selectedLoop || !detail || !waveforms || detail.beat_times.length < 2) {
+      if (!selectedLoop || !detail || !waveforms) {
+        return null;
+      }
+      const hasLoopFreeBounds =
+        typeof selectedLoop.start_sec === "number" &&
+        Number.isFinite(selectedLoop.start_sec) &&
+        typeof selectedLoop.end_sec === "number" &&
+        Number.isFinite(selectedLoop.end_sec) &&
+        selectedLoop.end_sec > selectedLoop.start_sec;
+      if (detail.beat_times.length < 2 && !hasLoopFreeBounds) {
         return null;
       }
       const activeDrag =
         edgeDrag && edgeDrag.loopId === selectedLoop.id ? edgeDrag : null;
-      const startBeat = activeDrag ? activeDrag.startBeat : selectedLoop.start_beat;
-      const endBeat = activeDrag ? activeDrag.endBeat : selectedLoop.end_beat;
-      const { startSec: rawSSec, endSec: rawESec } = getLoopTimeBounds(
+      const startBeat = activeDrag ? activeDrag.range.startBeat : selectedLoop.start_beat;
+      const endBeat = activeDrag ? activeDrag.range.endBeat : selectedLoop.end_beat;
+      const { startSec: rawSSec, endSec: rawESec, isFreeTime } = getLoopTimeBounds(
         selectedLoop,
         detail.beat_times,
         trackDurationSec,
         detail.track.avg_bpm ?? 120,
-        activeDrag ? { startBeat, endBeat } : null
+        activeDrag
+          ? {
+              startBeat,
+              endBeat,
+              startSec: activeDrag.range.usesExactBounds ? activeDrag.range.startSec : null,
+              endSec: activeDrag.range.usesExactBounds ? activeDrag.range.endSec : null,
+            }
+          : null
       );
       const sSec = Math.max(0, Math.min(trackDurationSec, rawSSec));
       const eSec = Math.max(sSec, Math.min(trackDurationSec, rawESec));
@@ -3150,13 +3451,31 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
         canvasWidth,
         activeEdge
       );
+      const startBeatPos = activeDrag
+        ? activeDrag.range.startBeatPos
+        : isFreeTime
+          ? null
+          : startBeat;
+      const endBeatPos = activeDrag
+        ? activeDrag.range.endBeatPos
+        : isFreeTime
+          ? null
+          : endBeat;
+      const beatSpan =
+        startBeatPos !== null && endBeatPos !== null && endBeatPos > startBeatPos
+          ? endBeatPos - startBeatPos
+          : Math.max(1, endBeat - startBeat);
 
       return {
         startBeat,
         endBeat,
-        beatSpan: Math.max(1, endBeat - startBeat),
+        startBeatPos,
+        endBeatPos,
+        beatSpan,
         sSec,
         eSec,
+        usesExactBounds: activeDrag ? activeDrag.range.usesExactBounds : isFreeTime,
+        snapMode: activeDrag ? activeDrag.snapMode : selectionSnap,
         ...layout,
         activeEdge,
       };
@@ -3165,6 +3484,7 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
       detail,
       waveforms,
       edgeDrag,
+      selectionSnap,
       trackDurationSec,
       canvasWidth,
       clampedViewStartSec,
@@ -3198,11 +3518,23 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
       );
       const clampedL = Math.max(0, layout.leftPx);
       const clampedR = Math.min(canvasWidth, layout.rightPx);
+      const effectiveSnap = draftEdgeDrag ? draftEdgeDrag.snapMode : selectionSnap;
+      const hasGridPositions =
+        effectiveDraftRange.startBeatPos !== null &&
+        effectiveDraftRange.endBeatPos !== null &&
+        effectiveDraftRange.endBeatPos > effectiveDraftRange.startBeatPos;
+      const beatSpan = hasGridPositions
+        ? effectiveDraftRange.endBeatPos! - effectiveDraftRange.startBeatPos!
+        : Math.max(1, effectiveDraftRange.endBeat - effectiveDraftRange.startBeat);
+      const showFreeTimeReadout =
+        effectiveSnap === "off" || detail.beat_times.length < 2 || !hasGridPositions;
 
       return {
         startBeat: effectiveDraftRange.startBeat,
         endBeat: effectiveDraftRange.endBeat,
-        beatSpan: Math.max(1, effectiveDraftRange.endBeat - effectiveDraftRange.startBeat),
+        startBeatPos: effectiveDraftRange.startBeatPos,
+        endBeatPos: effectiveDraftRange.endBeatPos,
+        beatSpan,
         sSec,
         eSec,
         clampedL,
@@ -3210,12 +3542,13 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
         showBox: clampedR > clampedL,
         ...layout,
         activeEdge,
-        freeTime: draftEdgeDrag ? draftEdgeDrag.freeTime : draftFreeTime || detail.beat_times.length < 2,
+        snapMode: effectiveSnap,
+        freeTime: showFreeTimeReadout,
       };
     }, [
       effectiveDraftRange,
       draftEdgeDrag,
-      draftFreeTime,
+      selectionSnap,
       detail,
       waveforms,
       trackDurationSec,
@@ -3255,7 +3588,7 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
         edge,
         origRange: currentDraft,
         range: currentDraft,
-        freeTime: draftFreeTime || e.altKey || detail.beat_times.length < 2,
+        snapMode: e.altKey ? "off" : selectionSnapRef.current,
       };
       draftEdgeDragRef.current = nextDrag;
       setDraftEdgeDrag(nextDrag);
@@ -3280,82 +3613,29 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
         }
       }
       const sec = clientXToSec(e.clientX);
-      const useFree = draftFreeTime || e.altKey || detail.beat_times.length < 2;
-
-      let nextRange: DraftRange;
-      if (useFree) {
-        if (drag.edge === "start") {
-          const nextStartSec = Math.max(0, Math.min(sec, drag.range.endSec - 0.05));
-          const nextStartBeat =
-            detail.beat_times.length >= 2
-              ? findNearestBeatIndex(detail.beat_times, nextStartSec)
-              : drag.range.startBeat;
-          const nextEndBeat =
-            detail.beat_times.length >= 2
-              ? Math.max(nextStartBeat + 1, findNearestBeatIndex(detail.beat_times, drag.range.endSec))
-              : drag.range.endBeat;
-          nextRange = {
-            startSec: nextStartSec,
-            endSec: drag.range.endSec,
-            startBeat: nextStartBeat,
-            endBeat: nextEndBeat,
-          };
-        } else {
-          const nextEndSec = Math.min(trackDurationSec, Math.max(sec, drag.range.startSec + 0.05));
-          const nextEndBeat =
-            detail.beat_times.length >= 2
-              ? Math.max(drag.range.startBeat + 1, findNearestBeatIndex(detail.beat_times, nextEndSec))
-              : drag.range.endBeat;
-          nextRange = {
-            startSec: drag.range.startSec,
-            endSec: nextEndSec,
-            startBeat: drag.range.startBeat,
-            endBeat: nextEndBeat,
-          };
-        }
-      } else {
-        const snapped = findNearestBeatIndex(detail.beat_times, sec);
-        if (drag.edge === "start") {
-          const nextStartBeat = Math.max(0, Math.min(snapped, drag.range.endBeat - 1));
-          const nextStartSec = Math.max(
-            0,
-            Math.min(drag.range.endSec - 0.05, detail.beat_times[nextStartBeat] ?? sec)
-          );
-          nextRange = {
-            startSec: nextStartSec,
-            endSec: drag.range.endSec,
-            startBeat: nextStartBeat,
-            endBeat: drag.range.endBeat,
-          };
-        } else {
-          const nextEndBeat = Math.min(
-            detail.beat_times.length - 1,
-            Math.max(snapped, drag.range.startBeat + 1)
-          );
-          const nextEndSec = Math.min(
-            trackDurationSec,
-            Math.max(drag.range.startSec + 0.05, detail.beat_times[nextEndBeat] ?? sec)
-          );
-          nextRange = {
-            startSec: drag.range.startSec,
-            endSec: nextEndSec,
-            startBeat: drag.range.startBeat,
-            endBeat: nextEndBeat,
-          };
-        }
-      }
+      const activeSnap: SelectionSnapMode = e.altKey ? "off" : selectionSnapRef.current;
+      const nextRange = snapSelectionEdge(
+        drag.edge,
+        sec,
+        drag.range,
+        detail.beat_times,
+        detail.downbeat_indices,
+        trackDurationSec,
+        activeSnap
+      );
 
       if (
         nextRange.startBeat !== drag.range.startBeat ||
         nextRange.endBeat !== drag.range.endBeat ||
         Math.abs(nextRange.startSec - drag.range.startSec) > 1e-4 ||
         Math.abs(nextRange.endSec - drag.range.endSec) > 1e-4 ||
-        useFree !== drag.freeTime
+        nextRange.usesExactBounds !== drag.range.usesExactBounds ||
+        activeSnap !== drag.snapMode
       ) {
         const updated: DraftEdgeDragState = {
           ...drag,
           range: nextRange,
-          freeTime: useFree,
+          snapMode: activeSnap,
         };
         draftEdgeDragRef.current = updated;
         setDraftEdgeDrag(updated);
@@ -3377,7 +3657,7 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
         setDraftRange(drag.range);
         setDraftName((prev) => {
           if (prev === "" || prev === lastAutoDraftNameRef.current) {
-            const nextAuto = buildDefaultDraftName(drag.range, drag.freeTime);
+            const nextAuto = buildDefaultDraftName(drag.range, drag.snapMode === "off");
             lastAutoDraftNameRef.current = nextAuto;
             return nextAuto;
           }
@@ -3405,7 +3685,16 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
       edge: "start" | "end",
       e: React.PointerEvent<HTMLDivElement>
     ) => {
-      if (!detail || !waveforms || !selectedLoop || detail.beat_times.length < 2 || e.button !== 0) {
+      if (!detail || !waveforms || !selectedLoop || e.button !== 0 || e.ctrlKey || !e.isPrimary) {
+        return;
+      }
+      const hasLoopFreeBounds =
+        typeof selectedLoop.start_sec === "number" &&
+        Number.isFinite(selectedLoop.start_sec) &&
+        typeof selectedLoop.end_sec === "number" &&
+        Number.isFinite(selectedLoop.end_sec) &&
+        selectedLoop.end_sec > selectedLoop.start_sec;
+      if (detail.beat_times.length < 2 && !hasLoopFreeBounds) {
         return;
       }
       e.stopPropagation();
@@ -3416,13 +3705,29 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
       setDraftEdgeDrag(null);
       draftRangeRef.current = null;
       setDraftRange(null);
+
+      const fallbackBpm = detail.track.avg_bpm ?? 120;
+      const origStartSec = hasLoopFreeBounds
+        ? selectedLoop.start_sec!
+        : getBeatTimeSec(detail.beat_times, selectedLoop.start_beat, fallbackBpm);
+      const origEndSec = hasLoopFreeBounds
+        ? selectedLoop.end_sec!
+        : getBeatTimeSec(detail.beat_times, selectedLoop.end_beat, fallbackBpm);
+      const origRange: SnappedSelectionRange = {
+        startSec: Math.max(0, Math.min(trackDurationSec, origStartSec)),
+        endSec: Math.min(trackDurationSec, Math.max(origStartSec + 0.01, origEndSec)),
+        startBeat: selectedLoop.start_beat,
+        endBeat: selectedLoop.end_beat,
+        startBeatPos: hasLoopFreeBounds ? null : selectedLoop.start_beat,
+        endBeatPos: hasLoopFreeBounds ? null : selectedLoop.end_beat,
+        usesExactBounds: hasLoopFreeBounds,
+      };
       const nextDrag: LoopEdgeDragState = {
         loopId: selectedLoop.id,
         edge,
-        origStartBeat: selectedLoop.start_beat,
-        origEndBeat: selectedLoop.end_beat,
-        startBeat: selectedLoop.start_beat,
-        endBeat: selectedLoop.end_beat,
+        origRange,
+        range: origRange,
+        snapMode: e.altKey ? "off" : selectionSnapRef.current,
       };
       edgeDragRef.current = nextDrag;
       setEdgeDrag(nextDrag);
@@ -3448,21 +3753,29 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
       }
       const sec = clientXToSec(e.clientX);
       const pickupSec = drag.edge === "start" ? selectedLoop.pickup_ms / 1000 : 0;
-      const snapped = findNearestBeatIndex(detail.beat_times, sec + pickupSec);
+      const activeSnap: SelectionSnapMode = e.altKey ? "off" : selectionSnapRef.current;
+      const nextRange = snapSelectionEdge(
+        drag.edge,
+        sec + pickupSec,
+        drag.range,
+        detail.beat_times,
+        detail.downbeat_indices,
+        trackDurationSec,
+        activeSnap
+      );
 
-      let nextStart = drag.startBeat;
-      let nextEnd = drag.endBeat;
-      if (drag.edge === "start") {
-        nextStart = Math.max(0, Math.min(snapped, drag.endBeat - 1));
-      } else {
-        nextEnd = Math.min(detail.beat_times.length - 1, Math.max(snapped, drag.startBeat + 1));
-      }
-
-      if (nextStart !== drag.startBeat || nextEnd !== drag.endBeat) {
+      if (
+        nextRange.startBeat !== drag.range.startBeat ||
+        nextRange.endBeat !== drag.range.endBeat ||
+        Math.abs(nextRange.startSec - drag.range.startSec) > 1e-4 ||
+        Math.abs(nextRange.endSec - drag.range.endSec) > 1e-4 ||
+        nextRange.usesExactBounds !== drag.range.usesExactBounds ||
+        activeSnap !== drag.snapMode
+      ) {
         const updated: LoopEdgeDragState = {
           ...drag,
-          startBeat: nextStart,
-          endBeat: nextEnd,
+          range: nextRange,
+          snapMode: activeSnap,
         };
         edgeDragRef.current = updated;
         setEdgeDrag(updated);
@@ -3479,15 +3792,36 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
       edgeDragRef.current = null;
       setEdgeDrag(null);
 
-      if (commit && (drag.startBeat !== drag.origStartBeat || drag.endBeat !== drag.origEndBeat)) {
-        const beatLen = Math.max(1, drag.endBeat - drag.startBeat);
-        const barCount = Math.max(1, Math.round(beatLen / 4));
+      const changed =
+        drag.range.startBeat !== drag.origRange.startBeat ||
+        drag.range.endBeat !== drag.origRange.endBeat ||
+        Math.abs(drag.range.startSec - drag.origRange.startSec) > 1e-4 ||
+        Math.abs(drag.range.endSec - drag.origRange.endSec) > 1e-4 ||
+        drag.range.usesExactBounds !== drag.origRange.usesExactBounds;
+
+      if (commit && changed) {
+        const beatSpan =
+          drag.range.startBeatPos !== null &&
+          drag.range.endBeatPos !== null &&
+          drag.range.endBeatPos > drag.range.startBeatPos
+            ? drag.range.endBeatPos - drag.range.startBeatPos
+            : Math.max(1, drag.range.endBeat - drag.range.startBeat);
+        const barCount = Math.max(1, Math.round(beatSpan / 4));
+        const endBeat = Math.max(drag.range.startBeat + 1, drag.range.endBeat);
         void handleUpdateSelectedLoop(
-          {
-            start_beat: drag.startBeat,
-            end_beat: drag.endBeat,
-            bar_count: barCount,
-          },
+          drag.range.usesExactBounds
+            ? {
+                start_beat: drag.range.startBeat,
+                end_beat: endBeat,
+                bar_count: barCount,
+                start_sec: drag.range.startSec,
+                end_sec: drag.range.endSec,
+              }
+            : {
+                start_beat: drag.range.startBeat,
+                end_beat: endBeat,
+                bar_count: barCount,
+              },
           { playFromStart: true }
         );
       }
@@ -4020,92 +4354,208 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
 
     const computeDefaultNewLoopBounds = useCallback(() => {
       if (!detail) return { startBeat: 0, endBeat: 16, barCount: 4 };
-      const maxBeat = Math.max(1, detail.beat_times.length - 1);
+      const fallbackBeats = Math.max(
+        16,
+        Math.floor((Math.max(trackDurationSec, 30) * (detail.track.avg_bpm ?? 120)) / 60)
+      );
+      const maxBeat =
+        detail.beat_times.length >= 2 ? detail.beat_times.length - 1 : fallbackBeats;
+      const desiredBeats = Math.min(16, maxBeat);
       const refSec = lastTrackSecRef.current;
-      let startBeat = detail.downbeat_indices[0] ?? 0;
+
+      const snapToDownbeat = (rawBeat: number) => {
+        const clamped = Math.max(0, Math.min(Math.max(0, maxBeat - 1), rawBeat));
+        const nearDownbeat = detail.downbeat_indices.find((db) => Math.abs(db - clamped) <= 1);
+        return Math.min(Math.max(0, maxBeat - 1), nearDownbeat ?? clamped);
+      };
+
+      const clampStart = (sb: number) => {
+        const maxStart = Math.max(0, maxBeat - desiredBeats);
+        return Math.max(0, Math.min(maxStart, sb));
+      };
+
+      let candidateStart = clampStart(detail.downbeat_indices[0] ?? 0);
       if (refSec > 0.1 && detail.beat_times.length > 1) {
         const nearest = findNearestBeatIndex(detail.beat_times, refSec);
-        // Snap to nearest downbeat if within 1 beat, else use nearest beat
-        const nearDownbeat = detail.downbeat_indices.find((db) => Math.abs(db - nearest) <= 1);
-        startBeat = Math.min(Math.max(0, maxBeat - 1), nearDownbeat ?? nearest);
+        candidateStart = clampStart(snapToDownbeat(nearest));
       }
-      const endBeat = Math.min(maxBeat, Math.max(startBeat + 1, startBeat + 16));
+
+      const isRangeTaken = (sb: number, eb: number) =>
+        detail.loops.some(
+          (lp) => Math.abs(lp.start_beat - sb) <= 1 && Math.abs(lp.end_beat - eb) <= 1
+        );
+
+      let startBeat = candidateStart;
+      let endBeat = Math.min(maxBeat, Math.max(startBeat + 1, startBeat + desiredBeats));
+
+      if (isRangeTaken(startBeat, endBeat) && maxBeat > desiredBeats) {
+        const step = Math.max(4, desiredBeats);
+        const candidates: number[] = [];
+        for (let b = candidateStart + step; b + desiredBeats <= maxBeat; b += step) {
+          candidates.push(clampStart(snapToDownbeat(b)));
+        }
+        for (let b = detail.downbeat_indices[0] ?? 0; b < candidateStart; b += step) {
+          candidates.push(clampStart(snapToDownbeat(b)));
+        }
+        const freeStart = candidates.find((sb) => {
+          const eb = Math.min(maxBeat, Math.max(sb + 1, sb + desiredBeats));
+          return !isRangeTaken(sb, eb);
+        });
+        if (freeStart !== undefined) {
+          startBeat = freeStart;
+          endBeat = Math.min(maxBeat, Math.max(startBeat + 1, startBeat + desiredBeats));
+        }
+      }
+
       const barCount = Math.max(1, Math.round((endBeat - startBeat) / 4));
       return { startBeat, endBeat, barCount };
-    }, [detail]);
+    }, [detail, trackDurationSec]);
 
-    const handleAddCustomLoop = async (stem: StemType, stemsOverride?: StemType[]) => {
-      if (!detail) return;
-      const { startBeat, endBeat, barCount } = computeDefaultNewLoopBounds();
-      const requestedStems =
-        stemsOverride ??
-        (activeStemsRef.current.length > 1 && activeStemsRef.current.includes(stem)
-          ? activeStemsRef.current
-          : [stem]);
-      const finalStems = canonicalizeActiveStems(stem, requestedStems);
-      const isMulti = isMultiStemSelection(stem, finalStems);
-      const label = isMulti
-        ? `${formatActiveStemsShort(finalStems)} · ${barCount}b`
-        : `Custom ${stem} · ${barCount}b`;
-      try {
-        const id = await api.createCustomLoop({
-          track_id: detail.track.id,
-          stem_type: stem,
-          label,
-          start_beat: startBeat,
-          end_beat: endBeat,
-          bar_count: barCount,
-          pickup_ms: 0,
-          lyrics_text: finalStems.includes("vocals") ? "Custom vocal chop" : null,
-          active_stems: finalStems,
-        });
-        setSelectedLoopId(id);
-        setActiveStems(finalStems);
-        // Fast SQLite metadata refresh ONLY — waveforms stay intact, ZERO decoding!
-        await refreshDetailOnly(detail.track.id);
-        onRefreshLibrary();
-        onNotify(
-          isMulti
-            ? `Added multi-stem loop (${formatActiveStemsShort(finalStems)}) in ${STEM_META[stem].label}`
-            : `Added custom ${stem} loop`
-        );
-      } catch (e) {
-        onNotify(`Failed to add custom loop: ${String(e)}`);
-      }
-    };
+    const handleCreateSampleInSlot = useCallback(
+      async (slotIdx: number, stemsOverride?: StemType[]) => {
+        if (!detail || creatingSlotIdx !== null) return;
+        setCreatingSlotIdx(slotIdx);
+        draftEdgeDragRef.current = null;
+        setDraftEdgeDrag(null);
+        draftRangeRef.current = null;
+        setDraftRange(null);
+
+        const { startBeat, endBeat, barCount } = computeDefaultNewLoopBounds();
+        const checked =
+          stemsOverride && stemsOverride.length > 0
+            ? stemsOverride
+            : activeStemsRef.current.length > 0
+              ? activeStemsRef.current
+              : [...STEM_TYPES];
+        const primaryStem: StemType = checked[0] ?? "drums";
+        const finalStems = canonicalizeActiveStems(primaryStem, checked);
+        const beatSpan = Math.max(1, endBeat - startBeat);
+        const label = `${formatActiveStemsShort(finalStems)} · ${formatLoopBarsShort(
+          beatSpan,
+          barCount
+        )}`;
+
+        try {
+          if (cuePreviewLoopId || pendingAuditionId) {
+            void stopAudition();
+          }
+
+          const id = await api.createCustomLoop({
+            track_id: detail.track.id,
+            stem_type: primaryStem,
+            label,
+            start_beat: startBeat,
+            end_beat: endBeat,
+            bar_count: barCount,
+            pickup_ms: 0,
+            lyrics_text: null,
+            active_stems: finalStems,
+            key_sync: finalStems.every((s) => s === "drums") ? false : true,
+            play_mode: "loop",
+            prep_slot: slotIdx,
+          });
+
+          if (slotIdx >= visiblePrepSlots && visiblePrepSlots < MAX_PREP_SLOTS) {
+            setVisiblePrepSlotsPersisted(16);
+          }
+
+          setSelectedLoopId(id);
+          setActiveStems(finalStems);
+
+          const startSec = getBeatTimeSec(
+            detail.beat_times,
+            startBeat,
+            detail.track.avg_bpm ?? 120
+          );
+          const endSec = getBeatTimeSec(detail.beat_times, endBeat, detail.track.avg_bpm ?? 120);
+          const now = performance.now();
+          seekGuardUntilRef.current = now + 200;
+          liveMeters.setTrackPlayheadPosition(startSec);
+          setLocalPlayheadSec(startSec);
+          trackAnchorRef.current = { sec: startSec, atMs: now };
+          lastTrackSecRef.current = startSec;
+          positionPlayheadEl(trackPlayheadRef.current, startSec);
+          if (minimapPlayheadRef.current && trackDurationSec > 0) {
+            minimapPlayheadRef.current.style.left = `${Math.max(
+              0,
+              Math.min(100, (startSec / trackDurationSec) * 100)
+            )}%`;
+          }
+          paintReadoutDom(startSec);
+
+          // Pan zoomed viewport if the newly created 16-beat selection is off-screen
+          if (zoomLevelRef.current > 1.005 && trackDurationRef.current > 0) {
+            const visDur = trackDurationRef.current / zoomLevelRef.current;
+            const vStart = viewStartRef.current;
+            const vEnd = vStart + visDur;
+            if (startSec < vStart || endSec > vEnd) {
+              const midSec = (startSec + endSec) * 0.5;
+              setViewport(zoomLevelRef.current, midSec - visDur * 0.5, true);
+            }
+          }
+
+          // Fast SQLite metadata refresh ONLY — waveforms stay intact, ZERO decoding!
+          await refreshDetailOnly(detail.track.id);
+          onRefreshLibrary();
+          onNotify(
+            `Started ${beatSpan}-beat sample in Slot #${slotIdx + 1} (b${startBeat}–b${endBeat})`
+          );
+        } catch (e) {
+          onNotify(`Failed to create sample: ${String(e)}`);
+        } finally {
+          setCreatingSlotIdx(null);
+        }
+      },
+      [
+        detail,
+        creatingSlotIdx,
+        computeDefaultNewLoopBounds,
+        cuePreviewLoopId,
+        pendingAuditionId,
+        stopAudition,
+        visiblePrepSlots,
+        setVisiblePrepSlotsPersisted,
+        trackDurationSec,
+        positionPlayheadEl,
+        paintReadoutDom,
+        setViewport,
+        refreshDetailOnly,
+        onRefreshLibrary,
+        onNotify,
+      ]
+    );
 
     const handleCreateLoopFromCheckedStems = async () => {
       if (!detail) return;
-      const checked = activeStemsRef.current.length > 0 ? activeStemsRef.current : [...STEM_TYPES];
-      const countFor = (s: StemType) => detail.loops.filter((l) => l.stem_type === s).length;
-      const targetStem =
-        checked.find((s) => countFor(s) < 8) ??
-        STEM_TYPES.find((s) => countFor(s) < 8) ??
-        null;
-      if (!targetStem) {
-        onNotify("All 4 stem groups are full (8/8 slots). Delete a sample first.");
+      const emptySlot = prepSlotLayoutRef.current.firstEmptySlot;
+      if (emptySlot === null) {
+        onNotify("All 16 sample slots are full. Delete a sample first.");
         return;
       }
-      await handleAddCustomLoop(targetStem, checked);
+      await handleCreateSampleInSlot(emptySlot);
     };
 
     const handleCreateSampleFromDraft = async (loadToTarget = false) => {
       if (!detail || !draftRange || creatingSample) return;
+      const emptySlot = prepSlotLayoutRef.current.firstEmptySlot;
+      if (emptySlot === null) {
+        onNotify("All 16 sample slots are full. Delete a sample first.");
+        return;
+      }
       setCreatingSample(true);
       try {
         const checked =
           activeStemsRef.current.length > 0 ? activeStemsRef.current : [...STEM_TYPES];
-        const countFor = (s: StemType) => detail.loops.filter((l) => l.stem_type === s).length;
-        const primaryStem =
-          checked.find((s) => countFor(s) < 8) ??
-          STEM_TYPES.find((s) => countFor(s) < 8) ??
-          checked[0] ??
-          "melody";
+        const primaryStem: StemType = checked[0] ?? "melody";
         const finalStems = canonicalizeActiveStems(primaryStem, checked);
-        const barCount = Math.max(
-          1,
-          Math.round(Math.max(1, draftRange.endBeat - draftRange.startBeat) / 4)
-        );
+        const hasGridSpan =
+          draftRange.startBeatPos !== null &&
+          draftRange.endBeatPos !== null &&
+          draftRange.endBeatPos > draftRange.startBeatPos;
+        const beatSpan = hasGridSpan
+          ? draftRange.endBeatPos! - draftRange.startBeatPos!
+          : Math.max(1, draftRange.endBeat - draftRange.startBeat);
+        const barCount = Math.max(1, Math.round(beatSpan / 4));
         const label =
           draftName.trim() ||
           `${
@@ -4114,7 +4564,11 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
               : finalStems.length === 1
                 ? STEM_META[finalStems[0]].label
                 : formatActiveStemsShort(finalStems)
-          } · ${draftFreeTime ? `${(draftRange.endSec - draftRange.startSec).toFixed(1)}s` : `${barCount}b`}`;
+          } · ${
+            !hasGridSpan || isFreeTimeSnap
+              ? `${(draftRange.endSec - draftRange.startSec).toFixed(1)}s`
+              : formatLoopBarsShort(beatSpan, barCount)
+          }`;
 
         const id = await api.createCustomLoop({
           track_id: detail.track.id,
@@ -4130,9 +4584,14 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
           play_mode: draftPlayMode,
           quantize_oneshot: draftPlayMode === "one_shot" ? draftQuantizeOneshot : false,
           warp_enabled: draftPlayMode === "one_shot" ? draftWarpEnabled : true,
-          start_sec: draftFreeTime ? draftRange.startSec : null,
-          end_sec: draftFreeTime ? draftRange.endSec : null,
+          start_sec: draftRange.usesExactBounds ? draftRange.startSec : null,
+          end_sec: draftRange.usesExactBounds ? draftRange.endSec : null,
+          prep_slot: emptySlot,
         });
+
+        if (emptySlot >= visiblePrepSlots && visiblePrepSlots < MAX_PREP_SLOTS) {
+          setVisiblePrepSlotsPersisted(16);
+        }
 
         setSelectedLoopId(id);
         setDraftRange(null);
@@ -4143,11 +4602,13 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
         if (loadToTarget && targetSlot) {
           await api.loadSampleToSlot(targetSlot.lane, targetSlot.slot, id);
           onNotify(
-            `Saved "${label}" → Lane ${targetSlot.lane + 1} · Slot ${targetSlot.slot + 1}`
+            `Saved "${label}" → Lane ${targetSlot.lane + 1} · Slot #${getBlockSlotNumber(targetSlot.lane, targetSlot.slot)}`
           );
           onSampleLoadedToTargetSlot?.();
         } else {
-          onNotify(`Added ${draftPlayMode === "one_shot" ? "one-shot" : "loop"} sample "${label}"`);
+          onNotify(
+            `Added ${draftPlayMode === "one_shot" ? "one-shot" : "loop"} sample "${label}" in Slot #${emptySlot + 1}`
+          );
         }
       } catch (e) {
         onNotify(`Failed to create sample: ${String(e)}`);
@@ -4161,7 +4622,7 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
       try {
         await api.loadSampleToSlot(targetSlot.lane, targetSlot.slot, selectedLoop.id);
         onNotify(
-          `Loaded "${selectedLoop.label}" → Lane ${targetSlot.lane + 1} · Slot ${targetSlot.slot + 1}`
+          `Loaded "${selectedLoop.label}" → Lane ${targetSlot.lane + 1} · Slot #${getBlockSlotNumber(targetSlot.lane, targetSlot.slot)}`
         );
         onSampleLoadedToTargetSlot?.();
       } catch (e) {
@@ -4175,46 +4636,55 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
       };
     }, [activeTrackId]);
 
-    const handleReorderSlots = useCallback(
-      async (stem: StemType, loops: LoopDto[], fromIdx: number, toIdx: number) => {
-        if (!detail) return;
-        if (fromIdx === toIdx || fromIdx < 0 || toIdx < 0 || fromIdx >= loops.length || toIdx >= loops.length) {
-          return;
+    const handleMoveOrSwapPrepSlot = useCallback(
+      async (srcSlot: number, dstSlot: number) => {
+        if (!detail || srcSlot === dstSlot || srcSlot < 0 || dstSlot < 0) return;
+        const layout = prepSlotLayoutRef.current;
+        const srcLoop = layout.loopBySlot.get(srcSlot);
+        if (!srcLoop) return;
+        const dstLoop = layout.loopBySlot.get(dstSlot) ?? null;
+
+        const nextSlotById = new Map<string, number>();
+        for (const [id, sIdx] of layout.slotByLoopId.entries()) {
+          nextSlotById.set(id, sIdx);
         }
-        const reordered = moveItem(loops, fromIdx, toIdx);
-        const orderMap = new Map(reordered.map((l, i) => [l.id, i]));
-        // Instant optimistic reorder — ZERO waveform reload!
+        nextSlotById.set(srcLoop.id, dstSlot);
+        if (dstLoop) {
+          nextSlotById.set(dstLoop.id, srcSlot);
+        }
+
+        // Optimistic UI update — instant pad move/swap with ZERO waveform reload!
         mutateDetail((prev) => ({
           ...prev,
           loops: prev.loops.map((lp) => {
-            const newOrder = orderMap.get(lp.id);
-            return newOrder !== undefined ? { ...lp, slot_order: newOrder } : lp;
+            const nextSlot = nextSlotById.get(lp.id);
+            return nextSlot !== undefined ? { ...lp, prep_slot: nextSlot } : lp;
           }),
         }));
+
+        const assignments = Array.from(nextSlotById.entries()).map(([id, prep_slot]) => ({
+          id,
+          prep_slot,
+        }));
+
         try {
-          await api.reorderLoops(
-            detail.track.id,
-            stem,
-            reordered.map((l) => l.id)
+          await api.setPrepSlots(detail.track.id, assignments);
+          onNotify(
+            dstLoop
+              ? `Swapped “${srcLoop.label}” ↔ Slot #${dstSlot + 1}`
+              : `Moved “${srcLoop.label}” → Slot #${dstSlot + 1}`
           );
-          onRefreshLibrary();
         } catch (e) {
-          onNotify(`Failed to reorder loops: ${String(e)}`);
+          onNotify(`Failed to move sample: ${String(e)}`);
           void refreshDetailOnly(detail.track.id);
         }
       },
-      [detail, mutateDetail, onNotify, onRefreshLibrary, refreshDetailOnly]
+      [detail, mutateDetail, onNotify, refreshDetailOnly]
     );
 
     const handleStartSlotDrag = useCallback(
-      (
-        stem: StemType,
-        loops: LoopDto[],
-        fromIdx: number,
-        loopId: string,
-        e: React.PointerEvent<HTMLDivElement>
-      ) => {
-        if (e.button !== 0 || loops.length <= 1) return;
+      (sourceSlot: number, loopId: string, e: React.PointerEvent<HTMLDivElement>) => {
+        if (e.button !== 0) return;
         const targetEl = e.target as HTMLElement | null;
         if (
           targetEl?.closest(
@@ -4227,60 +4697,54 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
         cleanupSlotDragRef.current?.();
 
         const cardEl = e.currentTarget;
-        const listEl = cardEl.closest<HTMLElement>("[data-slot-list]");
-        if (!listEl) return;
-
-        const cardRect = cardEl.getBoundingClientRect();
-        const listRect = listEl.getBoundingClientRect();
-        const itemEls = Array.from(listEl.querySelectorAll<HTMLElement>("[data-slot-card]"));
-        if (itemEls.length <= 1) return;
-
-        const initialMidYs = itemEls.map((el) => {
-          const r = el.getBoundingClientRect();
-          return r.top - listRect.top + r.height / 2;
-        });
-
-        const scrollEl = findScrollableAncestor(listEl);
+        const gridEl = cardEl.closest<HTMLElement>("[data-prep-slot-grid]");
+        const scrollEl = findScrollableAncestor(gridEl ?? cardEl);
         const startX = e.clientX;
         const startY = e.clientY;
-        const offsetY = e.clientY - cardRect.top;
-        const cardHeight = cardRect.height;
-        const cardWidth = cardRect.width;
-        const cardLeft = cardRect.left;
 
         let activated = false;
-        let currentOverIdx = fromIdx;
+        let currentTargetSlot: number | null = null;
+        let currentIsSwap = false;
         let lastClientX = startX;
         let lastClientY = startY;
         let autoScrollRaf: number | null = null;
 
-        const computeOverIdx = (clientY: number) => {
-          const currentListTop = listEl.getBoundingClientRect().top;
-          const draggedCenterY = clientY - offsetY + cardHeight / 2 - currentListTop;
-          let nextIdx = 0;
-          for (let i = 0; i < initialMidYs.length - 1; i++) {
-            const boundary = (initialMidYs[i] + initialMidYs[i + 1]) / 2;
-            if (draggedCenterY >= boundary) {
-              nextIdx = i + 1;
-            }
-          }
-          return nextIdx;
+        const hitTestSlot = (
+          clientX: number,
+          clientY: number
+        ): { slot: number; isSwap: boolean } | null => {
+          const el = document.elementFromPoint(clientX, clientY);
+          const slotEl = el?.closest<HTMLElement>("[data-prep-slot]");
+          if (!slotEl) return null;
+          const rawSlot = Number(slotEl.dataset.prepSlot);
+          if (!Number.isInteger(rawSlot) || rawSlot < 0 || rawSlot === sourceSlot) return null;
+          return {
+            slot: rawSlot,
+            isSwap: prepSlotLayoutRef.current.loopBySlot.has(rawSlot),
+          };
         };
 
         const updateDragVisuals = (clientX: number, clientY: number) => {
-          const nextIdx = computeOverIdx(clientY);
-          currentOverIdx = nextIdx;
-          setSlotDrag({
-            stem,
-            loopId,
-            overIdx: nextIdx,
-            cardLeft,
-            startX,
-            pointerX: clientX,
-            pointerY: clientY,
-            offsetY,
-            width: cardWidth,
-          });
+          positionPrepGhost(prepSlotGhostRef.current, clientX, clientY);
+          const hit = hitTestSlot(clientX, clientY);
+          const nextSlot = hit?.slot ?? null;
+          const nextSwap = hit?.isSwap ?? false;
+          if (
+            nextSlot !== currentTargetSlot ||
+            nextSwap !== currentIsSwap ||
+            !prepSlotGhostRef.current
+          ) {
+            currentTargetSlot = nextSlot;
+            currentIsSwap = nextSwap;
+            setSlotDrag({
+              sourceSlot,
+              loopId,
+              targetSlot: nextSlot,
+              isSwap: nextSwap,
+              pointerX: clientX,
+              pointerY: clientY,
+            });
+          }
         };
 
         const stopAutoScroll = () => {
@@ -4364,6 +4828,18 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
             activated = true;
             document.body.style.cursor = "grabbing";
             document.body.style.userSelect = "none";
+            const hit = hitTestSlot(ev.clientX, ev.clientY);
+            currentTargetSlot = hit?.slot ?? null;
+            currentIsSwap = hit?.isSwap ?? false;
+            setSlotDrag({
+              sourceSlot,
+              loopId,
+              targetSlot: currentTargetSlot,
+              isSwap: currentIsSwap,
+              pointerX: ev.clientX,
+              pointerY: ev.clientY,
+            });
+            return;
           }
           updateDragVisuals(ev.clientX, ev.clientY);
           if (scrollEl && autoScrollRaf === null) {
@@ -4379,12 +4855,12 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
           if (!activated) return;
 
           suppressNextClick();
-          const finalOverIdx = computeOverIdx(ev.clientY);
-          const targetIdx = Number.isInteger(finalOverIdx) ? finalOverIdx : currentOverIdx;
+          const finalHit = hitTestSlot(ev.clientX, ev.clientY);
+          const finalTargetSlot = finalHit?.slot ?? currentTargetSlot;
           setSlotDrag(null);
 
-          if (targetIdx !== fromIdx) {
-            void handleReorderSlots(stem, loops, fromIdx, targetIdx);
+          if (finalTargetSlot !== null && finalTargetSlot !== sourceSlot) {
+            void handleMoveOrSwapPrepSlot(sourceSlot, finalTargetSlot);
           }
         };
 
@@ -4399,20 +4875,30 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
         window.addEventListener("keydown", onKeyDown);
         window.addEventListener("blur", cancelDrag);
       },
-      [handleReorderSlots]
+      [handleMoveOrSwapPrepSlot]
     );
 
     const handleDuplicateLoop = async (targetLoop: LoopDto) => {
       if (!detail) return;
-      const sameStemCount = detail.loops.filter(
-        (lp) => lp.stem_type === targetLoop.stem_type
-      ).length;
-      if (sameStemCount >= 8) {
-        onNotify(`${STEM_META[targetLoop.stem_type].label} column is full (8/8 slots).`);
+      const layout = prepSlotLayoutRef.current;
+      const srcSlot = layout.slotByLoopId.get(targetLoop.id) ?? 0;
+      let targetSlotIdx: number | null = null;
+      for (let offset = 1; offset <= MAX_PREP_SLOTS; offset++) {
+        const candidate = (srcSlot + offset) % MAX_PREP_SLOTS;
+        if (!layout.loopBySlot.has(candidate)) {
+          targetSlotIdx = candidate;
+          break;
+        }
+      }
+      if (targetSlotIdx === null) {
+        onNotify("All 16 sample slots are full.");
         return;
       }
       try {
-        const copiedId = await api.duplicateLoop(targetLoop.id);
+        const copiedId = await api.duplicateLoop(targetLoop.id, targetSlotIdx);
+        if (targetSlotIdx >= visiblePrepSlots && visiblePrepSlots < MAX_PREP_SLOTS) {
+          setVisiblePrepSlotsPersisted(16);
+        }
         const copiedStems = canonicalizeActiveStems(
           targetLoop.stem_type,
           targetLoop.active_stems
@@ -4423,9 +4909,30 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
           setActiveStems(copiedStems);
         }
         onRefreshLibrary();
-        onNotify(`Copied "${targetLoop.label}"`);
+        onNotify(`Copied “${targetLoop.label}” → Slot #${targetSlotIdx + 1}`);
       } catch (e) {
         onNotify(`Failed to copy sample: ${String(e)}`);
+      }
+    };
+
+    const handleSetLoopColor = async (targetLoop: LoopDto, color: string | null) => {
+      if (!detail) return;
+      const targetId = targetLoop.id;
+      const prevColor = targetLoop.color ?? null;
+      mutateDetail((prev) => ({
+        ...prev,
+        loops: prev.loops.map((lp) => (lp.id === targetId ? { ...lp, color } : lp)),
+      }));
+      try {
+        await api.updateLoop(
+          color ? { id: targetId, color } : { id: targetId, clear_color: true }
+        );
+      } catch (e) {
+        mutateDetail((prev) => ({
+          ...prev,
+          loops: prev.loops.map((lp) => (lp.id === targetId ? { ...lp, color: prevColor } : lp)),
+        }));
+        onNotify(`Failed to update sample color: ${String(e)}`);
       }
     };
 
@@ -4435,30 +4942,54 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
       if (cuePreviewLoopId === targetId || pendingAuditionId === targetId) {
         void stopAudition();
       }
-      // Instant optimistic removal + contiguous slot_order compaction — ZERO waveform reload!
       if (selectedLoopId === targetId) {
         setSelectedLoopId(null);
       }
+
+      // Pin remaining loops to their current pad slots so deleting a slot leaves an empty hole
+      // instead of shifting other pads around.
+      const layout = prepSlotLayoutRef.current;
+      const pinnedAssignments: { id: string; prep_slot: number }[] = [];
+      let hadUnpinnedRemaining = false;
+      for (const lp of detail.loops) {
+        if (lp.id === targetId) continue;
+        const resolved = layout.slotByLoopId.get(lp.id);
+        if (resolved !== undefined) {
+          pinnedAssignments.push({ id: lp.id, prep_slot: resolved });
+          if (lp.prep_slot !== resolved) hadUnpinnedRemaining = true;
+        }
+      }
+      const pinnedMap = new Map(pinnedAssignments.map((a) => [a.id, a.prep_slot]));
+
+      // Instant optimistic removal — ZERO waveform reload!
       mutateDetail((prev) => {
         const remainingSameStem = prev.loops
           .filter((lp) => lp.id !== targetId && lp.stem_type === targetLoop.stem_type)
           .sort((a, b) => a.slot_order - b.slot_order);
-        const slotMap = new Map(remainingSameStem.map((lp, i) => [lp.id, i]));
+        const slotOrderMap = new Map(remainingSameStem.map((lp, i) => [lp.id, i]));
         return {
           ...prev,
           loops: prev.loops
             .filter((lp) => lp.id !== targetId)
             .map((lp) => {
-              const nextOrder = slotMap.get(lp.id);
-              return nextOrder !== undefined ? { ...lp, slot_order: nextOrder } : lp;
+              const nextOrder = slotOrderMap.get(lp.id);
+              const nextPrepSlot = pinnedMap.get(lp.id);
+              return {
+                ...lp,
+                ...(nextOrder !== undefined ? { slot_order: nextOrder } : {}),
+                ...(nextPrepSlot !== undefined ? { prep_slot: nextPrepSlot } : {}),
+              };
             }),
         };
       });
       try {
         await api.deleteLoop(targetId);
+        if (hadUnpinnedRemaining && pinnedAssignments.length > 0) {
+          await api.setPrepSlots(detail.track.id, pinnedAssignments);
+        }
         onRefreshLibrary();
       } catch (e) {
-        onNotify(`Failed to delete loop: ${String(e)}`);
+        onNotify(`Failed to delete sample: ${String(e)}`);
         void refreshDetailOnly(detail.track.id);
       }
     };
@@ -4506,11 +5037,6 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
 
     const showToBeAnalyzedInSelect = !analyzedOnly && toBeAnalyzedTracks.length > 0;
 
-    const isAuditioning = selectedLoop ? cuePreviewLoopId === selectedLoop.id : false;
-    const isAuditionLoading = selectedLoop
-      ? pendingAuditionId === selectedLoop.id && !isAuditioning
-      : false;
-
     const initialPlayheadSnap = liveMeters.getPlayheadSnapshot();
     const displayTrackPosSec =
       scrubSec ??
@@ -4547,7 +5073,8 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
               <span>
                 Creating sample for{" "}
                 <span className="font-mono font-bold text-white">
-                  Lane {targetSlot.lane + 1} · Slot {targetSlot.slot + 1}
+                  Lane {targetSlot.lane + 1} · Slot #
+                  {getBlockSlotNumber(targetSlot.lane, targetSlot.slot)}
                 </span>
               </span>
               <span className="text-[11px] text-sky-300/80">
@@ -4566,317 +5093,408 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
           </div>
         )}
 
-        {/* Top Toolbar: Back to Library + Track Selector + Dynamic Beatgrid Nudge + Upgrade Stems */}
+        {/* Top Toolbar: Back to Library + Track Selector (with Analyzed filter) + Beatgrid & Stems Popovers */}
         <div className="audio-body flex flex-wrap items-center gap-2 rounded-xl border border-border px-3 py-2">
           {onBackToLibrary && (
-            <Button
-              size="xs"
-              variant="outline"
-              onClick={onBackToLibrary}
-              className="h-7 gap-1.5 px-2.5 text-xs font-semibold"
-              title="Back to Library (cancels in-flight separation)"
-            >
-              <ArrowLeft className="size-3.5" />
-              Library
-            </Button>
+            <>
+              <Button
+                size="xs"
+                variant="outline"
+                onClick={onBackToLibrary}
+                className="h-7.5 gap-1.5 border-foreground/20 bg-foreground/[0.09] px-2.5 text-xs font-semibold text-foreground hover:border-foreground/30 hover:bg-foreground/[0.15]"
+                title="Close Prepare Editor and return to Library (cancels in-flight separation)"
+              >
+                <ArrowLeft className="size-3.5" />
+                Back to Library
+              </Button>
+              <div className="h-5 w-px shrink-0 bg-border" aria-hidden="true" />
+            </>
           )}
+
           <span className="audio-print font-bold">PREPARE</span>
-          <Select
-            value={activeTrackId ?? ""}
-            onValueChange={(val) => {
-              if (val) onSelectTrack(val);
-            }}
-          >
-            <SelectTrigger size="sm" className="h-7 min-w-[260px] max-w-[420px] bg-background/80 text-xs">
-              <SelectValue>
-                {activeTrackSummary ? (
-                  <span className="flex min-w-0 items-center gap-1.5">
-                    {renderTrackStatusDot(activeTrackSummary)}
-                    <span className="truncate">{activeTrackSummary.title}</span>
-                    <span className="shrink-0 font-mono text-[10px] text-muted-foreground">
-                      — {formatTrackMeta(activeTrackSummary)}
-                    </span>
-                  </span>
-                ) : (
-                  "Select track..."
-                )}
-              </SelectValue>
-            </SelectTrigger>
-            <SelectContent
-              align="start"
-              alignItemWithTrigger={false}
-              className="w-auto min-w-[340px] max-w-[480px]"
+
+          {/* Track Selector Popover (with Analyzed Only filter nested inside) */}
+          <Popover open={trackPickerOpen} onOpenChange={setTrackPickerOpen}>
+            <PopoverTrigger
+              render={
+                <Button
+                  size="xs"
+                  variant="outline"
+                  className="h-7.5 min-w-[240px] max-w-[420px] justify-between gap-2 bg-background/85 px-2.5 text-xs font-normal"
+                  aria-label="Select track"
+                />
+              }
             >
-              {analyzedTracks.length > 0 ? (
-                <SelectGroup>
-                  <SelectLabel className="flex items-center gap-1.5 font-mono text-[10px] font-semibold tracking-wider text-emerald-400 uppercase">
-                    <span className="inline-block size-1.5 rounded-full bg-emerald-400" />
-                    Analyzed ({analyzedTracks.length})
-                  </SelectLabel>
-                  {analyzedTracks.map((t) => (
-                    <SelectItem key={t.id} value={t.id} className="text-xs">
-                      <span className="flex min-w-0 flex-1 items-center justify-between gap-3">
-                        <span className="flex min-w-0 items-center gap-1.5">
-                          {renderTrackStatusDot(t)}
-                          <span className="truncate font-medium text-foreground">{t.title}</span>
-                        </span>
-                        <span className="shrink-0 font-mono text-[10px] text-muted-foreground">
-                          {formatTrackMeta(t)}
-                        </span>
-                      </span>
-                    </SelectItem>
-                  ))}
-                </SelectGroup>
+              {activeTrackSummary ? (
+                <span className="flex min-w-0 items-center gap-1.5">
+                  {renderTrackStatusDot(activeTrackSummary)}
+                  <span className="truncate font-semibold text-foreground">
+                    {activeTrackSummary.title}
+                  </span>
+                  <span className="shrink-0 font-mono text-[10px] text-muted-foreground">
+                    {formatTrackMeta(activeTrackSummary)}
+                  </span>
+                </span>
               ) : (
-                <div className="px-2 py-1.5 text-xs text-muted-foreground">
-                  No analyzed tracks yet
+                <span className="text-muted-foreground">Select track...</span>
+              )}
+              <ChevronDown className="size-3.5 shrink-0 text-muted-foreground" />
+            </PopoverTrigger>
+            <PopoverContent
+              align="start"
+              className="w-[360px] max-w-[460px] p-1.5"
+            >
+              {toBeAnalyzedTracks.length > 0 && (
+                <div className="mb-1.5 flex items-center justify-between gap-2 rounded-md border border-border/80 bg-secondary/50 px-2 py-1.5">
+                  <span className="text-[11px] font-medium text-muted-foreground">
+                    Show tracks
+                  </span>
+                  <button
+                    type="button"
+                    aria-pressed={analyzedOnly}
+                    onClick={() => {
+                      const next = !analyzedOnly;
+                      setAnalyzedOnly(next);
+                      if (
+                        next &&
+                        activeTrackSummary &&
+                        !isTrackAnalyzed(activeTrackSummary) &&
+                        analyzedTracks[0]
+                      ) {
+                        onSelectTrack(analyzedTracks[0].id);
+                      }
+                    }}
+                    className={cn(
+                      "inline-flex cursor-pointer items-center gap-1.5 rounded-full border px-2 py-0.5 font-mono text-[10px] font-semibold transition-colors",
+                      analyzedOnly
+                        ? "border-emerald-500/60 bg-emerald-500/15 text-emerald-300"
+                        : "border-border bg-background/80 text-muted-foreground hover:text-foreground"
+                    )}
+                    title="Show only analyzed tracks in the track selector"
+                  >
+                    <span
+                      className={cn(
+                        "inline-block size-1.5 rounded-full",
+                        analyzedOnly ? "bg-emerald-400" : "bg-muted-foreground/60"
+                      )}
+                    />
+                    Analyzed Only ({analyzedTracks.length}/{tracks.length})
+                  </button>
                 </div>
               )}
 
-              {showToBeAnalyzedInSelect && (
-                <>
-                  {analyzedTracks.length > 0 && <SelectSeparator />}
-                  <SelectGroup>
-                    <SelectLabel className="flex items-center gap-1.5 font-mono text-[10px] font-semibold tracking-wider text-muted-foreground uppercase">
-                      <span className="inline-block size-1.5 rounded-full bg-amber-400/80" />
-                      To Be Analyzed ({toBeAnalyzedTracks.length})
-                    </SelectLabel>
-                    {toBeAnalyzedTracks.map((t) => {
-                      const bucket = getTrackAnalysisBucket(t);
+              <div className="max-h-[340px] space-y-0.5 overflow-y-auto pr-0.5">
+                {analyzedTracks.length > 0 ? (
+                  <div>
+                    <div className="flex items-center gap-1.5 px-2 py-1 font-mono text-[10px] font-semibold tracking-wider text-emerald-400 uppercase select-none">
+                      <span className="inline-block size-1.5 rounded-full bg-emerald-400" />
+                      Analyzed ({analyzedTracks.length})
+                    </div>
+                    {analyzedTracks.map((t) => {
+                      const isActive = t.id === activeTrackId;
                       return (
-                        <SelectItem key={t.id} value={t.id} className="text-xs text-muted-foreground">
-                          <span className="flex min-w-0 flex-1 items-center justify-between gap-3">
+                        <button
+                          key={t.id}
+                          type="button"
+                          onClick={() => {
+                            onSelectTrack(t.id);
+                            setTrackPickerOpen(false);
+                          }}
+                          className={cn(
+                            "flex w-full cursor-pointer items-center justify-between gap-2 rounded-md px-2 py-1.5 text-left text-xs transition-colors",
+                            isActive
+                              ? "bg-accent text-accent-foreground"
+                              : "hover:bg-accent/60"
+                          )}
+                        >
+                          <span className="flex min-w-0 items-center gap-1.5">
+                            {renderTrackStatusDot(t)}
+                            <span className="truncate font-medium text-foreground">
+                              {t.title}
+                            </span>
+                          </span>
+                          <span className="flex shrink-0 items-center gap-1.5">
+                            <span className="font-mono text-[10px] text-muted-foreground">
+                              {formatTrackMeta(t)}
+                            </span>
+                            {isActive && <Check className="size-3 text-emerald-400" />}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                ) : (
+                  <div className="px-2 py-1.5 text-xs text-muted-foreground">
+                    No analyzed tracks yet
+                  </div>
+                )}
+
+                {showToBeAnalyzedInSelect && (
+                  <>
+                    {analyzedTracks.length > 0 && (
+                      <div className="my-1.5 h-px bg-border" />
+                    )}
+                    <div>
+                      <div className="flex items-center gap-1.5 px-2 py-1 font-mono text-[10px] font-semibold tracking-wider text-muted-foreground uppercase select-none">
+                        <span className="inline-block size-1.5 rounded-full bg-amber-400/80" />
+                        To Be Analyzed ({toBeAnalyzedTracks.length})
+                      </div>
+                      {toBeAnalyzedTracks.map((t) => {
+                        const bucket = getTrackAnalysisBucket(t);
+                        const isActive = t.id === activeTrackId;
+                        return (
+                          <button
+                            key={t.id}
+                            type="button"
+                            onClick={() => {
+                              onSelectTrack(t.id);
+                              setTrackPickerOpen(false);
+                            }}
+                            className={cn(
+                              "flex w-full cursor-pointer items-center justify-between gap-2 rounded-md px-2 py-1.5 text-left text-xs text-muted-foreground transition-colors",
+                              isActive
+                                ? "bg-accent text-accent-foreground"
+                                : "hover:bg-accent/60"
+                            )}
+                          >
                             <span className="flex min-w-0 items-center gap-1.5">
                               {renderTrackStatusDot(t)}
                               <span className="truncate">{t.title}</span>
                             </span>
-                            <span
-                              className={cn(
-                                "shrink-0 font-mono text-[10px]",
-                                bucket === "analyzing" ? "text-amber-300" : "text-destructive/80"
-                              )}
-                            >
-                              {formatTrackMeta(t)}
+                            <span className="flex shrink-0 items-center gap-1.5">
+                              <span
+                                className={cn(
+                                  "font-mono text-[10px]",
+                                  bucket === "analyzing"
+                                    ? "text-amber-300"
+                                    : "text-destructive/80"
+                                )}
+                              >
+                                {formatTrackMeta(t)}
+                              </span>
+                              {isActive && <Check className="size-3 text-amber-400" />}
                             </span>
-                          </span>
-                        </SelectItem>
-                      );
-                    })}
-                  </SelectGroup>
-                </>
-              )}
-            </SelectContent>
-          </Select>
-
-          {toBeAnalyzedTracks.length > 0 && (
-            <Toggle
-              size="sm"
-              variant="outline"
-              pressed={analyzedOnly}
-              onPressedChange={(pressed) => {
-                setAnalyzedOnly(pressed);
-                if (
-                  pressed &&
-                  activeTrackSummary &&
-                  !isTrackAnalyzed(activeTrackSummary) &&
-                  analyzedTracks[0]
-                ) {
-                  onSelectTrack(analyzedTracks[0].id);
-                }
-              }}
-              className="h-7 gap-1.5 px-2 font-mono text-[10px] data-pressed:border-emerald-500/60 data-pressed:bg-emerald-500/15 data-pressed:text-emerald-200"
-              title="Show only analyzed tracks in the track selector"
-            >
-              <span
-                className={cn(
-                  "inline-block size-1.5 rounded-full",
-                  analyzedOnly ? "bg-emerald-400" : "bg-muted-foreground/60"
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </>
                 )}
-              />
-              Analyzed Only ({analyzedTracks.length}/{tracks.length})
-            </Toggle>
-          )}
+              </div>
+            </PopoverContent>
+          </Popover>
 
           {detail && (
-            <div className="flex items-center gap-1.5 pl-1">
-              <span className="audio-print">GRID</span>
-              {(() => {
-                const hasGrid = detail.beat_times.length >= 2;
-                const canHalve = canHalveBeatgrid(detail.beat_times, detail.track.avg_bpm);
-                const canDouble = canDoubleBeatgrid(detail.beat_times, detail.track.avg_bpm);
-                const segBtnClass =
-                  "group inline-flex h-full min-w-[34px] cursor-pointer items-center justify-center px-2 text-foreground transition-colors hover:bg-white/[0.08] active:bg-white/[0.15] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-30";
-
-                return (
-                  <div
-                    role="group"
-                    aria-label="Beatgrid controls"
-                    className="inline-flex h-7 items-stretch divide-x divide-black/75 overflow-hidden rounded-md border border-border/90 bg-[#1a1f26] shadow-[inset_0_1px_0_rgba(255,255,255,0.06)]"
-                  >
-                    {/* /2 Halve BPM */}
-                    <button
-                      type="button"
-                      disabled={!canHalve}
-                      onClick={() => handleScaleBeatgrid("halve")}
-                      aria-label="Halve beatgrid BPM"
-                      title="Halve beatgrid BPM (/2)"
-                      className={cn(
-                        segBtnClass,
-                        "font-sans text-[11px] font-bold tracking-tight tabular-nums text-white"
-                      )}
-                    >
-                      /2
-                    </button>
-
-                    {/* ×2 Double BPM */}
-                    <button
-                      type="button"
-                      disabled={!canDouble}
-                      onClick={() => handleScaleBeatgrid("double")}
-                      aria-label="Double beatgrid BPM"
-                      title="Double beatgrid BPM (×2)"
-                      className={cn(
-                        segBtnClass,
-                        "font-sans text-[11px] font-bold tracking-tight tabular-nums text-white"
-                      )}
-                    >
-                      ×2
-                    </button>
-
-                    {/* Move main (yellow) downbeat markers 1 beat left */}
-                    <button
-                      type="button"
-                      disabled={!hasGrid}
-                      onClick={() => handleShiftDownbeats(-1)}
-                      aria-label="Move main yellow markers 1 beat left"
-                      title="Move main yellow markers 1 beat left (-1 beat)"
-                      className={segBtnClass}
-                    >
-                      <svg
-                        viewBox="0 0 16 16"
-                        className="size-3.5 shrink-0"
-                        aria-hidden="true"
-                      >
-                        <path
-                          d="M2.4 8L7.4 4.3V11.7L2.4 8Z"
-                          className="fill-[#6e7785] transition-colors group-hover:fill-[#99a3b3]"
-                        />
-                        <rect x="9.6" y="2.2" width="2.4" height="11.6" rx="1.2" fill="#f2c40c" />
-                      </svg>
-                    </button>
-
-                    {/* Move main (yellow) downbeat markers 1 beat right */}
-                    <button
-                      type="button"
-                      disabled={!hasGrid}
-                      onClick={() => handleShiftDownbeats(1)}
-                      aria-label="Move main yellow markers 1 beat right"
-                      title="Move main yellow markers 1 beat right (+1 beat)"
-                      className={segBtnClass}
-                    >
-                      <svg
-                        viewBox="0 0 16 16"
-                        className="size-3.5 shrink-0"
-                        aria-hidden="true"
-                      >
-                        <rect x="4" y="2.2" width="2.4" height="11.6" rx="1.2" fill="#f2c40c" />
-                        <path
-                          d="M13.6 8L8.6 4.3V11.7L13.6 8Z"
-                          className="fill-[#6e7785] transition-colors group-hover:fill-[#99a3b3]"
-                        />
-                      </svg>
-                    </button>
-
-                    {/* Nudge all markers slightly left (fine tuning) */}
-                    <button
-                      type="button"
-                      disabled={!hasGrid}
-                      onPointerDown={(e) => startNudgeRepeat(-1, e)}
-                      onPointerUp={stopNudgeRepeat}
-                      onPointerCancel={stopNudgeRepeat}
-                      onPointerLeave={stopNudgeRepeat}
-                      onBlur={stopNudgeRepeat}
-                      onKeyDown={(e) => {
-                        if (e.key === "Enter" || e.key === " ") {
-                          e.preventDefault();
-                          const stepMs = e.altKey ? 1 : e.shiftKey ? 20 : 5;
-                          handleNudgeBeatgrid(-stepMs);
-                        }
-                      }}
-                      aria-label="Nudge all grid markers left"
-                      title="Nudge all grid markers left (-5ms · Hold to repeat · Shift: -20ms · Option: -1ms)"
-                      className={segBtnClass}
-                    >
-                      <svg
-                        viewBox="0 0 16 16"
-                        className="size-3.5 shrink-0"
-                        aria-hidden="true"
-                      >
-                        <path
-                          d="M2.4 8L7.4 4.3V11.7L2.4 8Z"
-                          className="fill-[#6e7785] transition-colors group-hover:fill-[#99a3b3]"
-                        />
-                        <rect x="9.8" y="2.2" width="2" height="11.6" rx="1" fill="#f1f5f9" />
-                      </svg>
-                    </button>
-
-                    {/* Nudge all markers slightly right (fine tuning) */}
-                    <button
-                      type="button"
-                      disabled={!hasGrid}
-                      onPointerDown={(e) => startNudgeRepeat(1, e)}
-                      onPointerUp={stopNudgeRepeat}
-                      onPointerCancel={stopNudgeRepeat}
-                      onPointerLeave={stopNudgeRepeat}
-                      onBlur={stopNudgeRepeat}
-                      onKeyDown={(e) => {
-                        if (e.key === "Enter" || e.key === " ") {
-                          e.preventDefault();
-                          const stepMs = e.altKey ? 1 : e.shiftKey ? 20 : 5;
-                          handleNudgeBeatgrid(stepMs);
-                        }
-                      }}
-                      aria-label="Nudge all grid markers right"
-                      title="Nudge all grid markers right (+5ms · Hold to repeat · Shift: +20ms · Option: +1ms)"
-                      className={segBtnClass}
-                    >
-                      <svg
-                        viewBox="0 0 16 16"
-                        className="size-3.5 shrink-0"
-                        aria-hidden="true"
-                      >
-                        <rect x="4.2" y="2.2" width="2" height="11.6" rx="1" fill="#f1f5f9" />
-                        <path
-                          d="M13.6 8L8.6 4.3V11.7L13.6 8Z"
-                          className="fill-[#6e7785] transition-colors group-hover:fill-[#99a3b3]"
-                        />
-                      </svg>
-                    </button>
-                  </div>
-                );
-              })()}
-              {gridNudgeBadgeMs !== null && gridNudgeBadgeMs !== 0 && (
-                <span className="rounded border border-border/80 bg-background/85 px-1.5 py-0.5 font-mono text-[10px] font-semibold tabular-nums text-sky-300">
-                  {gridNudgeBadgeMs > 0 ? `+${gridNudgeBadgeMs}` : gridNudgeBadgeMs}ms
-                </span>
-              )}
-              {!detail.track.id.startsWith("demo_") && (
-                <Button
-                  size="xs"
-                  variant="outline"
-                  onClick={handleSyncDjayGrid}
-                  disabled={syncingDjay}
-                  className="gap-1 text-[11px]"
-                  title="Import beatgrid, manual grid edits, BPM & key for this track from djay Pro"
+            <div className="ml-auto flex items-center gap-1.5">
+              {/* Beatgrid Popover */}
+              <Popover>
+                <PopoverTrigger
+                  render={
+                    <Button
+                      size="xs"
+                      variant="outline"
+                      className="h-7.5 gap-1.5 px-2.5 text-xs font-medium"
+                      title="Adjust beatgrid tempo, downbeats, fine offset, or sync from djay Pro"
+                    />
+                  }
                 >
                   {syncingDjay ? (
-                    <Loader2 className="size-3 animate-spin text-sky-400" />
+                    <Loader2 className="size-3.5 animate-spin text-sky-400" />
                   ) : (
-                    <Disc3 className="size-3 text-sky-400" />
+                    <AudioLines className="size-3.5 text-amber-400" />
                   )}
-                  {syncingDjay ? "Syncing..." : "Sync djay Grid"}
-                </Button>
-              )}
+                  Beatgrid
+                  {gridNudgeBadgeMs !== null && gridNudgeBadgeMs !== 0 && (
+                    <span className="rounded bg-sky-500/15 px-1 py-px font-mono text-[10px] font-semibold tabular-nums text-sky-300">
+                      {gridNudgeBadgeMs > 0 ? `+${gridNudgeBadgeMs}` : gridNudgeBadgeMs}ms
+                    </span>
+                  )}
+                  <ChevronDown className="size-3 text-muted-foreground" />
+                </PopoverTrigger>
+                <PopoverContent align="end" className="w-[264px] space-y-2.5 p-2.5">
+                  {(() => {
+                    const hasGrid = detail.beat_times.length >= 2;
+                    const canHalve = canHalveBeatgrid(detail.beat_times, detail.track.avg_bpm);
+                    const canDouble = canDoubleBeatgrid(detail.beat_times, detail.track.avg_bpm);
+                    const segGroupClass =
+                      "inline-flex h-7 items-stretch divide-x divide-black/75 overflow-hidden rounded-md border border-border/90 bg-[#1a1f26] shadow-[inset_0_1px_0_rgba(255,255,255,0.06)]";
+                    const segBtnClass =
+                      "group inline-flex h-full min-w-[36px] cursor-pointer items-center justify-center px-2 text-foreground transition-colors hover:bg-white/[0.08] active:bg-white/[0.15] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-30";
+
+                    return (
+                      <>
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-[11px] font-semibold text-muted-foreground">
+                            Tempo Scale
+                          </span>
+                          <div role="group" aria-label="Tempo scale" className={segGroupClass}>
+                            <button
+                              type="button"
+                              disabled={!canHalve}
+                              onClick={() => handleScaleBeatgrid("halve")}
+                              aria-label="Halve beatgrid BPM"
+                              title="Halve beatgrid BPM (/2)"
+                              className={cn(
+                                segBtnClass,
+                                "font-sans text-[11px] font-bold tracking-tight tabular-nums text-white"
+                              )}
+                            >
+                              /2
+                            </button>
+                            <button
+                              type="button"
+                              disabled={!canDouble}
+                              onClick={() => handleScaleBeatgrid("double")}
+                              aria-label="Double beatgrid BPM"
+                              title="Double beatgrid BPM (×2)"
+                              className={cn(
+                                segBtnClass,
+                                "font-sans text-[11px] font-bold tracking-tight tabular-nums text-white"
+                              )}
+                            >
+                              ×2
+                            </button>
+                          </div>
+                        </div>
+
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-[11px] font-semibold text-muted-foreground">
+                            Downbeat (±1 beat)
+                          </span>
+                          <div role="group" aria-label="Downbeat shift" className={segGroupClass}>
+                            <button
+                              type="button"
+                              disabled={!hasGrid}
+                              onClick={() => handleShiftDownbeats(-1)}
+                              aria-label="Move main yellow markers 1 beat left"
+                              title="Move main yellow markers 1 beat left (-1 beat)"
+                              className={segBtnClass}
+                            >
+                              <svg viewBox="0 0 16 16" className="size-3.5 shrink-0" aria-hidden="true">
+                                <path
+                                  d="M2.4 8L7.4 4.3V11.7L2.4 8Z"
+                                  className="fill-[#6e7785] transition-colors group-hover:fill-[#99a3b3]"
+                                />
+                                <rect x="9.6" y="2.2" width="2.4" height="11.6" rx="1.2" fill="#f2c40c" />
+                              </svg>
+                            </button>
+                            <button
+                              type="button"
+                              disabled={!hasGrid}
+                              onClick={() => handleShiftDownbeats(1)}
+                              aria-label="Move main yellow markers 1 beat right"
+                              title="Move main yellow markers 1 beat right (+1 beat)"
+                              className={segBtnClass}
+                            >
+                              <svg viewBox="0 0 16 16" className="size-3.5 shrink-0" aria-hidden="true">
+                                <rect x="4" y="2.2" width="2.4" height="11.6" rx="1.2" fill="#f2c40c" />
+                                <path
+                                  d="M13.6 8L8.6 4.3V11.7L13.6 8Z"
+                                  className="fill-[#6e7785] transition-colors group-hover:fill-[#99a3b3]"
+                                />
+                              </svg>
+                            </button>
+                          </div>
+                        </div>
+
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="flex items-center gap-1.5 text-[11px] font-semibold text-muted-foreground">
+                            Fine Nudge
+                            {gridNudgeBadgeMs !== null && gridNudgeBadgeMs !== 0 && (
+                              <span className="rounded border border-sky-500/35 bg-sky-500/15 px-1 py-px font-mono text-[10px] font-semibold tabular-nums text-sky-300">
+                                {gridNudgeBadgeMs > 0 ? `+${gridNudgeBadgeMs}` : gridNudgeBadgeMs}ms
+                              </span>
+                            )}
+                          </span>
+                          <div role="group" aria-label="Fine beatgrid nudge" className={segGroupClass}>
+                            <button
+                              type="button"
+                              disabled={!hasGrid}
+                              onPointerDown={(e) => startNudgeRepeat(-1, e)}
+                              onPointerUp={stopNudgeRepeat}
+                              onPointerCancel={stopNudgeRepeat}
+                              onPointerLeave={stopNudgeRepeat}
+                              onBlur={stopNudgeRepeat}
+                              onKeyDown={(e) => {
+                                if (e.key === "Enter" || e.key === " ") {
+                                  e.preventDefault();
+                                  const stepMs = e.altKey ? 1 : e.shiftKey ? 20 : 5;
+                                  handleNudgeBeatgrid(-stepMs);
+                                }
+                              }}
+                              aria-label="Nudge all grid markers left"
+                              title="Nudge all grid markers left (-5ms · Hold to repeat · Shift: -20ms · Option: -1ms)"
+                              className={segBtnClass}
+                            >
+                              <svg viewBox="0 0 16 16" className="size-3.5 shrink-0" aria-hidden="true">
+                                <path
+                                  d="M2.4 8L7.4 4.3V11.7L2.4 8Z"
+                                  className="fill-[#6e7785] transition-colors group-hover:fill-[#99a3b3]"
+                                />
+                                <rect x="9.8" y="2.2" width="2" height="11.6" rx="1" fill="#f1f5f9" />
+                              </svg>
+                            </button>
+                            <button
+                              type="button"
+                              disabled={!hasGrid}
+                              onPointerDown={(e) => startNudgeRepeat(1, e)}
+                              onPointerUp={stopNudgeRepeat}
+                              onPointerCancel={stopNudgeRepeat}
+                              onPointerLeave={stopNudgeRepeat}
+                              onBlur={stopNudgeRepeat}
+                              onKeyDown={(e) => {
+                                if (e.key === "Enter" || e.key === " ") {
+                                  e.preventDefault();
+                                  const stepMs = e.altKey ? 1 : e.shiftKey ? 20 : 5;
+                                  handleNudgeBeatgrid(stepMs);
+                                }
+                              }}
+                              aria-label="Nudge all grid markers right"
+                              title="Nudge all grid markers right (+5ms · Hold to repeat · Shift: +20ms · Option: +1ms)"
+                              className={segBtnClass}
+                            >
+                              <svg viewBox="0 0 16 16" className="size-3.5 shrink-0" aria-hidden="true">
+                                <rect x="4.2" y="2.2" width="2" height="11.6" rx="1" fill="#f1f5f9" />
+                                <path
+                                  d="M13.6 8L8.6 4.3V11.7L13.6 8Z"
+                                  className="fill-[#6e7785] transition-colors group-hover:fill-[#99a3b3]"
+                                />
+                              </svg>
+                            </button>
+                          </div>
+                        </div>
+
+                        {!detail.track.id.startsWith("demo_") && (
+                          <>
+                            <div className="h-px bg-border" />
+                            <button
+                              type="button"
+                              onClick={handleSyncDjayGrid}
+                              disabled={syncingDjay}
+                              className="flex w-full cursor-pointer items-center justify-between gap-2 rounded-md px-2 py-1.5 text-xs font-medium text-foreground transition-colors hover:bg-accent disabled:cursor-not-allowed disabled:opacity-50"
+                              title="Import beatgrid, manual grid edits, BPM & key for this track from djay Pro"
+                            >
+                              <span className="flex items-center gap-2">
+                                {syncingDjay ? (
+                                  <Loader2 className="size-3.5 animate-spin text-sky-400" />
+                                ) : (
+                                  <Disc3 className="size-3.5 text-sky-400" />
+                                )}
+                                {syncingDjay ? "Syncing djay Grid…" : "Sync djay Grid"}
+                              </span>
+                              <span className="font-mono text-[10px] text-muted-foreground">
+                                Import
+                              </span>
+                            </button>
+                          </>
+                        )}
+                      </>
+                    );
+                  })()}
+                </PopoverContent>
+              </Popover>
+
+              {/* Stems Dropdown */}
               {!detail.track.id.startsWith("demo_") && onUpgradeStems && (
                 <DropdownMenu>
                   <DropdownMenuTrigger
@@ -4885,37 +5503,41 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
                         size="xs"
                         variant="outline"
                         disabled={isPreparingActive}
-                        className="gap-1 text-[11px]"
+                        className="h-7.5 gap-1.5 px-2.5 text-xs font-medium"
                         title="Re-separate stems with a higher-quality model (keeps all your saved samples)"
                       />
                     }
                   >
                     {isPreparingActive ? (
-                      <Loader2 className="size-3 animate-spin text-amber-400" />
+                      <Loader2 className="size-3.5 animate-spin text-amber-400" />
                     ) : (
-                      <Cpu className="size-3 text-amber-400" />
+                      <Cpu className="size-3.5 text-amber-400" />
                     )}
-                    {isPreparingActive ? "Separating…" : "Upgrade Stems"}
+                    {isPreparingActive ? "Separating…" : "Stems"}
+                    <ChevronDown className="size-3 text-muted-foreground" />
                   </DropdownMenuTrigger>
-                  <DropdownMenuContent align="end">
-                    <DropdownMenuLabel>Stem Separation Quality</DropdownMenuLabel>
+                  <DropdownMenuContent align="end" className="min-w-[230px]">
+                    <DropdownMenuLabel>Re-separate Stems</DropdownMenuLabel>
                     <DropdownMenuItem
                       onClick={() => onUpgradeStems(detail.track.file_path, "local_mlx_fast")}
                     >
                       <Zap className="text-emerald-400" />
-                      Fast MLX (htdemucs · ~4s)
+                      <span className="flex-1">Fast MLX</span>
+                      <span className="font-mono text-[10px] text-muted-foreground">~4s</span>
                     </DropdownMenuItem>
                     <DropdownMenuItem
                       onClick={() => onUpgradeStems(detail.track.file_path, "local_mlx_high")}
                     >
                       <Sparkles className="text-sky-400" />
-                      High MLX (htdemucs_ft)
+                      <span className="flex-1">High MLX</span>
+                      <span className="font-mono text-[10px] text-muted-foreground">htdemucs_ft</span>
                     </DropdownMenuItem>
                     <DropdownMenuItem
                       onClick={() => onUpgradeStems(detail.track.file_path, "local")}
                     >
                       <Cpu className="text-amber-400" />
-                      Studio RoFormer (Highest Quality)
+                      <span className="flex-1">Studio RoFormer</span>
+                      <span className="font-mono text-[10px] text-muted-foreground">Best</span>
                     </DropdownMenuItem>
                     <DropdownMenuSeparator />
                     <DropdownMenuItem
@@ -4931,44 +5553,6 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
                   </DropdownMenuContent>
                 </DropdownMenu>
               )}
-            </div>
-          )}
-
-          {selectedLoop && (
-            <div className="ml-auto flex items-center gap-2">
-              <Button
-                size="sm"
-                variant={isAuditioning ? "default" : "secondary"}
-                onClick={() =>
-                  isAuditioning || isAuditionLoading
-                    ? void stopAudition()
-                    : void startAudition(selectedLoop.id)
-                }
-                className="gap-1.5 text-xs"
-              >
-                <Led
-                  size="sm"
-                  label="Audition"
-                  on={isAuditioning}
-                  className={isAuditioning ? "text-emerald-300" : "text-muted-foreground"}
-                />
-                {isAuditionLoading ? (
-                  <>
-                    <Loader2 className="size-3.5 animate-spin" />
-                    Loading…
-                  </>
-                ) : isAuditioning ? (
-                  <>
-                    <Square className="size-3 fill-current" />
-                    Stop Audition
-                  </>
-                ) : (
-                  <>
-                    <Headphones className="size-3.5" />
-                    Audition Selected Loop
-                  </>
-                )}
-              </Button>
             </div>
           )}
         </div>
@@ -5119,25 +5703,79 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
                     )}
 
                     <div className="ml-auto flex items-center gap-2 text-[11px] text-muted-foreground">
-                      {activeAuditionLoop ? (
-                        <span className="flex items-center gap-1.5 font-mono text-emerald-300">
-                          <span className="inline-block size-1.5 rounded-full bg-emerald-400" />
-                          AUDITIONING{" "}
-                          {(() => {
-                            const audStems = canonicalizeActiveStems(
-                              activeAuditionLoop.stem_type,
-                              activeAuditionLoop.active_stems
-                            );
-                            return isMultiStemSelection(activeAuditionLoop.stem_type, audStems)
-                              ? formatActiveStemsShort(audStems).toUpperCase()
-                              : `${activeAuditionLoop.stem_type.toUpperCase()} #${activeAuditionLoop.slot_order + 1}`;
-                          })()}
-                        </span>
-                      ) : (
-                        <span className="hidden xl:inline">
-                          Drag waveform to select timeframe · Click to seek · Alt-click stem to solo · Space to play
-                        </span>
-                      )}
+                      {activeAuditionLoop &&
+                        (() => {
+                          const audSlot =
+                            prepSlotLayout.slotByLoopId.get(activeAuditionLoop.id) ??
+                            activeAuditionLoop.slot_order;
+                          const audStems = canonicalizeActiveStems(
+                            activeAuditionLoop.stem_type,
+                            activeAuditionLoop.active_stems
+                          );
+                          return (
+                            <span className="flex items-center gap-1.5 font-mono text-emerald-300">
+                              <span className="inline-block size-1.5 rounded-full bg-emerald-400" />
+                              <span>AUDITIONING SLOT #{audSlot + 1}</span>
+                              <StemBadges
+                                stems={audStems}
+                                compact
+                                title={`Active stems: ${formatActiveStemsShort(audStems)}`}
+                              />
+                            </span>
+                          );
+                        })()}
+
+                      {/* Selection Snap Grid Dropdown */}
+                      <div className="flex items-center gap-1.5">
+                        <span className="audio-print hidden sm:inline">SNAP</span>
+                        <Select
+                          value={selectionSnap}
+                          onValueChange={(val) => {
+                            if (isSelectionSnapMode(val)) {
+                              setSelectionSnapPersisted(val);
+                            }
+                          }}
+                        >
+                          <SelectTrigger
+                            size="sm"
+                            aria-label="Selection snap grid"
+                            title="Snap timeframe & loop edge selection to beat grid (hold Option while dragging for free-time)"
+                            className={cn(
+                              "h-7 min-w-[94px] bg-background/80 font-mono text-xs text-foreground",
+                              selectionSnap === "off" && "text-muted-foreground"
+                            )}
+                          >
+                            <SelectValue>
+                              <span className="flex items-center gap-1">
+                                <Magnet
+                                  className={cn(
+                                    "size-3",
+                                    selectionSnap === "off"
+                                      ? "text-muted-foreground/50"
+                                      : "text-cyan-400"
+                                  )}
+                                />
+                                <span>{getSelectionSnapLabel(selectionSnap)}</span>
+                              </span>
+                            </SelectValue>
+                          </SelectTrigger>
+                          <SelectContent
+                            align="end"
+                            alignItemWithTrigger={false}
+                            className="min-w-[128px]"
+                          >
+                            {SELECTION_SNAP_OPTIONS.map((opt) => (
+                              <SelectItem
+                                key={opt.value}
+                                value={opt.value}
+                                className="font-mono text-xs"
+                              >
+                                {opt.label}
+                              </SelectItem>
+                            ))}
+                          </SelectContent>
+                        </Select>
+                      </div>
 
                       {(() => {
                         const matchedPreset = ZOOM_PRESETS.find(
@@ -5187,27 +5825,102 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
                     </div>
                   </div>
 
-                  {/* Interactive 4-Stem Waveform Canvas + 60fps Playhead Overlay */}
-                  <div
-                    ref={waveformWrapRef}
-                    onPointerDown={handleWaveformPointerDown}
-                    onPointerMove={handleWaveformPointerMove}
-                    onPointerUp={finishScrub}
-                    onPointerCancel={finishScrub}
-                    onPointerLeave={() => {
-                      if (!isScrubbingRef.current) paintHoverDom(null);
-                    }}
-                    className={cn(
-                      "relative h-[220px] w-full select-none overflow-hidden rounded",
-                      edgeDrag ||
-                        draftEdgeDrag ||
-                        (sectionDrag?.activated && sectionDrag.kind === "boundary")
-                        ? "cursor-ew-resize"
-                        : sectionDrag?.activated && sectionDrag.kind === "move"
-                          ? "cursor-grabbing"
-                          : "cursor-pointer"
-                    )}
-                  >
+                  {/* 4-Stem Lane Headers (left gutter) + Interactive 4-Stem Waveform Canvas */}
+                  <div className="flex items-stretch gap-1.5">
+                    {/* Dedicated Left Stem Toggle Gutter — keeps track start (00:00.0) & left handles 100% unobstructed */}
+                    <div className="flex w-[86px] shrink-0 flex-col select-none">
+                      <div
+                        style={{ height: `${CANVAS_HEADER_H}px` }}
+                        className="flex items-center justify-between px-1"
+                      >
+                        <span className="audio-print text-[9px] text-muted-foreground/80">
+                          STEMS
+                        </span>
+                        {activeStems.length < 4 && (
+                          <button
+                            type="button"
+                            onClick={handleActivateAllStems}
+                            title="Activate all 4 stems"
+                            className="cursor-pointer rounded px-1 py-0.5 font-mono text-[9px] font-bold text-sky-400 transition-colors hover:bg-sky-500/15 hover:text-sky-300"
+                          >
+                            ALL
+                          </button>
+                        )}
+                      </div>
+                      {STEM_TYPES.map((stem) => {
+                        const meta = STEM_META[stem];
+                        const isChecked = activeStems.includes(stem);
+                        return (
+                          <div
+                            key={stem}
+                            style={{ height: `${LANE_HEIGHT}px` }}
+                            className="flex items-center border-t border-[#162033] pr-0.5"
+                          >
+                            <button
+                              type="button"
+                              role="checkbox"
+                              aria-checked={isChecked}
+                              aria-label={`Activate ${meta.label} stem`}
+                              title={`${isChecked ? "Disable" : "Enable"} ${meta.label} stem (Option-click to solo)`}
+                              onClick={(e) => handleToggleStem(stem, e.altKey)}
+                              className={cn(
+                                "flex h-[24px] w-full cursor-pointer items-center gap-1.5 rounded border px-1.5 font-mono text-[10px] font-bold tracking-wider transition-all",
+                                isChecked
+                                  ? "bg-slate-950/90 text-slate-100 shadow-sm"
+                                  : "border-slate-700/70 bg-slate-950/55 text-slate-500 hover:border-slate-500 hover:text-slate-300"
+                              )}
+                              style={
+                                isChecked
+                                  ? { borderColor: meta.border, backgroundColor: meta.bg }
+                                  : undefined
+                              }
+                            >
+                              <span
+                                className="flex size-3 shrink-0 items-center justify-center rounded-[3px] border transition-colors"
+                                style={
+                                  isChecked
+                                    ? {
+                                        backgroundColor: meta.color,
+                                        borderColor: meta.color,
+                                      }
+                                    : {
+                                        backgroundColor: "rgba(15, 23, 42, 0.85)",
+                                        borderColor: "rgba(148, 163, 184, 0.45)",
+                                      }
+                                }
+                              >
+                                {isChecked && (
+                                  <Check className="size-2.5 stroke-[3.2] text-slate-950" />
+                                )}
+                              </span>
+                              <span className="truncate">{meta.label}</span>
+                            </button>
+                          </div>
+                        );
+                      })}
+                    </div>
+
+                    {/* Interactive 4-Stem Waveform Canvas + 60fps Playhead Overlay */}
+                    <div
+                      ref={waveformWrapRef}
+                      onPointerDown={handleWaveformPointerDown}
+                      onPointerMove={handleWaveformPointerMove}
+                      onPointerUp={finishScrub}
+                      onPointerCancel={finishScrub}
+                      onPointerLeave={() => {
+                        if (!isScrubbingRef.current) paintHoverDom(null);
+                      }}
+                      className={cn(
+                        "relative h-[220px] min-w-0 flex-1 select-none overflow-hidden rounded",
+                        edgeDrag ||
+                          draftEdgeDrag ||
+                          (sectionDrag?.activated && sectionDrag.kind === "boundary")
+                          ? "cursor-ew-resize"
+                          : sectionDrag?.activated && sectionDrag.kind === "move"
+                            ? "cursor-grabbing"
+                            : "cursor-pointer"
+                      )}
+                    >
                     <canvas ref={canvasRef} className="block h-[220px] w-full" />
 
                     {/* Draggable Phrase Section Bars & Boundary Handles along the top header strip */}
@@ -5600,95 +6313,38 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
                         );
                       })()}
 
-                    {/* Per-Stem Interactive Checkboxes & Live Separating Lane Shimmer */}
+                    {/* Live Separating Lane Shimmer */}
                     <div
                       className="pointer-events-none absolute inset-x-0 bottom-0 z-[27]"
                       style={{ top: `${CANVAS_HEADER_H}px` }}
                     >
                       {STEM_TYPES.map((stem, laneIdx) => {
                         const meta = STEM_META[stem];
-                        const isChecked = activeStems.includes(stem);
                         const isStemReady = readyStemSet.has(stem);
+                        if (isStemReady) return null;
                         return (
-                          <React.Fragment key={stem}>
-                            {!isStemReady && (
-                              <div
-                                style={{
-                                  top: `${laneIdx * LANE_HEIGHT}px`,
-                                  height: `${LANE_HEIGHT}px`,
-                                }}
-                                className="pointer-events-none absolute inset-x-0 flex items-center justify-center bg-slate-950/35"
-                              >
-                                <span
-                                  className="inline-flex animate-pulse items-center gap-1.5 rounded-full border bg-slate-950/85 px-2.5 py-0.5 font-mono text-[10px] font-semibold tracking-wide"
-                                  style={{
-                                    borderColor: meta.border,
-                                    color: meta.color,
-                                  }}
-                                >
-                                  <Loader2 className="size-2.5 animate-spin" />
-                                  Separating {meta.label}…
-                                </span>
-                              </div>
-                            )}
-                            <div
-                              style={{
-                                top: `${laneIdx * LANE_HEIGHT + 4}px`,
-                                left: "6px",
-                              }}
-                              className="pointer-events-auto absolute"
-                              onPointerDown={(e) => e.stopPropagation()}
-                              onPointerMove={(e) => {
-                                e.stopPropagation();
-                                paintHoverDom(null);
-                              }}
-                              onPointerUp={(e) => e.stopPropagation()}
-                              onClick={(e) => e.stopPropagation()}
+                          <div
+                            key={stem}
+                            style={{
+                              top: `${laneIdx * LANE_HEIGHT}px`,
+                              height: `${LANE_HEIGHT}px`,
+                            }}
+                            className="pointer-events-none absolute inset-x-0 flex items-center justify-center bg-slate-950/35"
+                          >
+                            <span
+                              className="animate-stem-separating inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 font-mono text-[10px] font-semibold tracking-wide"
+                              style={
+                                {
+                                  color: meta.color,
+                                  "--stem-color": meta.color,
+                                  "--stem-delay": `${laneIdx * 160}ms`,
+                                } as React.CSSProperties
+                              }
                             >
-                              <button
-                                type="button"
-                                role="checkbox"
-                                aria-checked={isChecked}
-                                aria-label={`Activate ${meta.label} stem`}
-                                title={`${isChecked ? "Disable" : "Enable"} ${meta.label} stem (Option-click to solo)`}
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  handleToggleStem(stem, e.altKey);
-                                }}
-                                className={cn(
-                                  "flex h-[18px] cursor-pointer items-center gap-1.5 rounded border px-1.5 font-mono text-[10px] font-bold tracking-wider backdrop-blur-[2px] transition-all",
-                                  isChecked
-                                    ? "bg-slate-950/85 text-slate-100 shadow-sm"
-                                    : "border-slate-700/70 bg-slate-950/70 text-slate-500 hover:border-slate-500 hover:text-slate-300"
-                                )}
-                                style={
-                                  isChecked
-                                    ? { borderColor: meta.border }
-                                    : undefined
-                                }
-                              >
-                                <span
-                                  className="flex size-3 shrink-0 items-center justify-center rounded-[3px] border transition-colors"
-                                  style={
-                                    isChecked
-                                      ? {
-                                          backgroundColor: meta.color,
-                                          borderColor: meta.color,
-                                        }
-                                      : {
-                                          backgroundColor: "rgba(15, 23, 42, 0.85)",
-                                          borderColor: "rgba(148, 163, 184, 0.45)",
-                                        }
-                                  }
-                                >
-                                  {isChecked && (
-                                    <Check className="size-2.5 stroke-[3.2] text-slate-950" />
-                                  )}
-                                </span>
-                                <span>{meta.label}</span>
-                              </button>
-                            </div>
-                          </React.Fragment>
+                              <Loader2 className="relative z-10 size-2.5 animate-spin" />
+                              <span className="relative z-10">Separating {meta.label}…</span>
+                            </span>
+                          </div>
                         );
                       })}
                     </div>
@@ -5726,9 +6382,9 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
                           aria-valuemax={Math.max(0, draftSelectionGeometry.endBeat - 1)}
                           aria-valuenow={draftSelectionGeometry.startBeat}
                           title={
-                            draftFreeTime
-                              ? "Drag left edge to resize selection start (free-time)"
-                              : "Drag left edge to resize selection start (snaps to beats · hold Option for free-time)"
+                            isFreeTimeSnap
+                              ? "Drag left edge to resize selection start (Snap: Off)"
+                              : `Drag left edge to resize selection start (Snap: ${getSelectionSnapLabel(selectionSnap)} · hold Option for free-time)`
                           }
                           onPointerEnter={(e) => {
                             e.stopPropagation();
@@ -5768,7 +6424,7 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
                           />
                           <div
                             style={{
-                              left: "var(--handle-offset)",
+                              left: "clamp(3px, var(--handle-offset), calc(100% - 3px))",
                               backgroundColor: "#22d3ee",
                               boxShadow: "0 0 8px rgba(34, 211, 238, 0.85)",
                             }}
@@ -5792,9 +6448,9 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
                           aria-valuemax={Math.max(1, detail.beat_times.length - 1)}
                           aria-valuenow={draftSelectionGeometry.endBeat}
                           title={
-                            draftFreeTime
-                              ? "Drag right edge to resize selection end (free-time)"
-                              : "Drag right edge to resize selection end (snaps to beats · hold Option for free-time)"
+                            isFreeTimeSnap
+                              ? "Drag right edge to resize selection end (Snap: Off)"
+                              : `Drag right edge to resize selection end (Snap: ${getSelectionSnapLabel(selectionSnap)} · hold Option for free-time)`
                           }
                           onPointerEnter={(e) => {
                             e.stopPropagation();
@@ -5834,7 +6490,7 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
                           />
                           <div
                             style={{
-                              left: "var(--handle-offset)",
+                              left: "clamp(3px, var(--handle-offset), calc(100% - 3px))",
                               backgroundColor: "#22d3ee",
                               boxShadow: "0 0 8px rgba(34, 211, 238, 0.85)",
                             }}
@@ -5856,7 +6512,7 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
                               left: `${Math.max(
                                 8,
                                 Math.min(
-                                  canvasWidth - 210,
+                                  canvasWidth - 230,
                                   (draftSelectionGeometry.activeEdge === "start"
                                     ? draftSelectionGeometry.leftPx
                                     : draftSelectionGeometry.rightPx) - 95
@@ -5864,32 +6520,36 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
                               )}px`,
                               top: `${CANVAS_HEADER_H + 5}px`,
                             }}
-                            className="pointer-events-none absolute z-40 rounded border border-cyan-400/70 bg-slate-950/95 px-2 py-0.5 font-mono text-[11px] font-semibold whitespace-nowrap text-slate-100 shadow-lg"
+                            className="pointer-events-none absolute z-40 flex items-center gap-1.5 rounded border border-cyan-400/70 bg-slate-950/95 px-2 py-0.5 font-mono text-[11px] font-semibold whitespace-nowrap text-slate-100 shadow-lg"
                           >
                             <span className="text-cyan-300">
                               {draftSelectionGeometry.activeEdge === "start" ? "START" : "END"}
-                            </span>{" "}
+                            </span>
                             {draftSelectionGeometry.freeTime ? (
-                              <>
+                              <span>
                                 {formatTrackTime(draftSelectionGeometry.sSec, true)}–
                                 {formatTrackTime(draftSelectionGeometry.eSec, true)} ·{" "}
                                 {(draftSelectionGeometry.eSec - draftSelectionGeometry.sSec).toFixed(2)}s
-                              </>
+                              </span>
                             ) : (
-                              <>
-                                b{draftSelectionGeometry.startBeat}–b{draftSelectionGeometry.endBeat} ·{" "}
+                              <span>
+                                {formatBeatPosLabel(draftSelectionGeometry.startBeatPos!)}–
+                                {formatBeatPosLabel(draftSelectionGeometry.endBeatPos!)} ·{" "}
                                 {formatLoopLengthLong(
                                   draftSelectionGeometry.beatSpan,
                                   Math.max(1, Math.round(draftSelectionGeometry.beatSpan / 4))
                                 )}
-                              </>
+                              </span>
                             )}
+                            <span className="rounded bg-white/10 px-1 text-[9px] font-bold tracking-wider text-slate-300 uppercase">
+                              {getSelectionSnapLabel(draftSelectionGeometry.snapMode)}
+                            </span>
                           </div>
                         )}
                       </>
                     )}
 
-                    {/* Draggable Left & Right Selection Resize Handles (snap to beats) */}
+                    {/* Draggable Left & Right Selection Resize Handles (follow active snap grid) */}
                     {selectedLoop && selectionGeometry && (
                       <>
                         {/* Left Edge (Start Beat) Handle */}
@@ -5900,7 +6560,11 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
                           aria-valuemin={0}
                           aria-valuemax={Math.max(0, selectionGeometry.endBeat - 1)}
                           aria-valuenow={selectionGeometry.startBeat}
-                          title="Drag left edge to resize start (snaps to beats)"
+                          title={
+                            isFreeTimeSnap
+                              ? "Drag left edge to resize start (Snap: Off)"
+                              : `Drag left edge to resize start (Snap: ${getSelectionSnapLabel(selectionSnap)} · hold Option for free-time)`
+                          }
                           onPointerEnter={(e) => {
                             e.stopPropagation();
                             paintHoverDom(null);
@@ -5924,10 +6588,11 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
                           <div
                             style={{
                               left: "var(--handle-offset)",
-                              backgroundColor: STEM_META[selectedLoop.stem_type].color,
+                              backgroundColor:
+                                selectedLoopAccent?.color ?? STEM_META[selectedLoop.stem_type].color,
                               boxShadow:
                                 selectionGeometry.activeEdge === "start"
-                                  ? `0 0 10px ${STEM_META[selectedLoop.stem_type].color}`
+                                  ? `0 0 10px ${selectedLoopAccent?.color ?? STEM_META[selectedLoop.stem_type].color}`
                                   : undefined,
                             }}
                             className={cn(
@@ -5939,9 +6604,10 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
                           />
                           <div
                             style={{
-                              left: "var(--handle-offset)",
-                              backgroundColor: STEM_META[selectedLoop.stem_type].color,
-                              boxShadow: `0 0 8px ${STEM_META[selectedLoop.stem_type].color}`,
+                              left: "clamp(3px, var(--handle-offset), calc(100% - 3px))",
+                              backgroundColor:
+                                selectedLoopAccent?.color ?? STEM_META[selectedLoop.stem_type].color,
+                              boxShadow: `0 0 8px ${selectedLoopAccent?.color ?? STEM_META[selectedLoop.stem_type].color}`,
                             }}
                             className={cn(
                               "pointer-events-none absolute top-1/2 flex h-7 w-[6px] -translate-x-1/2 -translate-y-1/2 items-center justify-center rounded-full ring-1 ring-slate-950/80 transition-transform",
@@ -5962,7 +6628,11 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
                           aria-valuemin={selectionGeometry.startBeat + 1}
                           aria-valuemax={Math.max(1, detail.beat_times.length - 1)}
                           aria-valuenow={selectionGeometry.endBeat}
-                          title="Drag right edge to resize end (snaps to beats)"
+                          title={
+                            isFreeTimeSnap
+                              ? "Drag right edge to resize end (Snap: Off)"
+                              : `Drag right edge to resize end (Snap: ${getSelectionSnapLabel(selectionSnap)} · hold Option for free-time)`
+                          }
                           onPointerEnter={(e) => {
                             e.stopPropagation();
                             paintHoverDom(null);
@@ -5986,10 +6656,11 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
                           <div
                             style={{
                               left: "var(--handle-offset)",
-                              backgroundColor: STEM_META[selectedLoop.stem_type].color,
+                              backgroundColor:
+                                selectedLoopAccent?.color ?? STEM_META[selectedLoop.stem_type].color,
                               boxShadow:
                                 selectionGeometry.activeEdge === "end"
-                                  ? `0 0 10px ${STEM_META[selectedLoop.stem_type].color}`
+                                  ? `0 0 10px ${selectedLoopAccent?.color ?? STEM_META[selectedLoop.stem_type].color}`
                                   : undefined,
                             }}
                             className={cn(
@@ -6001,9 +6672,10 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
                           />
                           <div
                             style={{
-                              left: "var(--handle-offset)",
-                              backgroundColor: STEM_META[selectedLoop.stem_type].color,
-                              boxShadow: `0 0 8px ${STEM_META[selectedLoop.stem_type].color}`,
+                              left: "clamp(3px, var(--handle-offset), calc(100% - 3px))",
+                              backgroundColor:
+                                selectedLoopAccent?.color ?? STEM_META[selectedLoop.stem_type].color,
+                              boxShadow: `0 0 8px ${selectedLoopAccent?.color ?? STEM_META[selectedLoop.stem_type].color}`,
                             }}
                             className={cn(
                               "pointer-events-none absolute top-1/2 flex h-7 w-[6px] -translate-x-1/2 -translate-y-1/2 items-center justify-center rounded-full ring-1 ring-slate-950/80 transition-transform",
@@ -6023,22 +6695,48 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
                               left: `${Math.max(
                                 8,
                                 Math.min(
-                                  canvasWidth - 190,
+                                  canvasWidth - 220,
                                   (selectionGeometry.activeEdge === "start"
                                     ? selectionGeometry.leftPx
                                     : selectionGeometry.rightPx) - 85
                                 )
                               )}px`,
                               top: `${CANVAS_HEADER_H + 5}px`,
-                              borderColor: STEM_META[selectedLoop.stem_type].border,
+                              borderColor:
+                                selectedLoopAccent?.border ?? STEM_META[selectedLoop.stem_type].border,
                             }}
-                            className="pointer-events-none absolute z-40 rounded border bg-slate-950/95 px-2 py-0.5 font-mono text-[11px] font-semibold whitespace-nowrap text-slate-100 shadow-lg"
+                            className="pointer-events-none absolute z-40 flex items-center gap-1.5 rounded border bg-slate-950/95 px-2 py-0.5 font-mono text-[11px] font-semibold whitespace-nowrap text-slate-100 shadow-lg"
                           >
-                            <span style={{ color: STEM_META[selectedLoop.stem_type].color }}>
+                            <span
+                              style={{
+                                color:
+                                  selectedLoopAccent?.color ??
+                                  STEM_META[selectedLoop.stem_type].color,
+                              }}
+                            >
                               {selectionGeometry.activeEdge === "start" ? "START" : "END"}
-                            </span>{" "}
-                            b{selectionGeometry.startBeat}–b{selectionGeometry.endBeat} ·{" "}
-                            {formatLoopLengthLong(selectionGeometry.beatSpan, selectedLoop.bar_count)}
+                            </span>
+                            {selectionGeometry.snapMode === "off" ||
+                            selectionGeometry.startBeatPos === null ||
+                            selectionGeometry.endBeatPos === null ? (
+                              <span>
+                                {formatTrackTime(selectionGeometry.sSec, true)}–
+                                {formatTrackTime(selectionGeometry.eSec, true)} ·{" "}
+                                {(selectionGeometry.eSec - selectionGeometry.sSec).toFixed(2)}s
+                              </span>
+                            ) : (
+                              <span>
+                                {formatBeatPosLabel(selectionGeometry.startBeatPos)}–
+                                {formatBeatPosLabel(selectionGeometry.endBeatPos)} ·{" "}
+                                {formatLoopLengthLong(
+                                  selectionGeometry.beatSpan,
+                                  selectedLoop.bar_count
+                                )}
+                              </span>
+                            )}
+                            <span className="rounded bg-white/10 px-1 text-[9px] font-bold tracking-wider text-slate-300 uppercase">
+                              {getSelectionSnapLabel(selectionGeometry.snapMode)}
+                            </span>
                           </div>
                         )}
                       </>
@@ -6093,6 +6791,7 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
                         <div className="mx-auto h-[calc(100%-7px)] w-[2px] bg-emerald-400 shadow-[0_0_10px_rgba(52,211,153,0.95)]" />
                       </div>
                     )}
+                    </div>
                   </div>
 
                   {/* Interactive Overview Scrollbar / Minimap when zoomed in */}
@@ -6146,7 +6845,8 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
                                   trackDurationSec) *
                                   100
                               )}%`,
-                              backgroundColor: STEM_META[selectedLoop.stem_type].color,
+                              backgroundColor:
+                                selectedLoopAccent?.color ?? STEM_META[selectedLoop.stem_type].color,
                             }}
                             className="pointer-events-none absolute inset-y-[2px] rounded-[2px] opacity-80"
                           />
@@ -6241,13 +6941,17 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
             <span className="rounded border border-cyan-500/30 bg-background/70 px-1.5 py-0.5 font-mono text-[10px] tabular-nums text-cyan-200">
               {formatTrackTime(effectiveDraftRange.startSec, true)} –{" "}
               {formatTrackTime(effectiveDraftRange.endSec, true)} (
-              {draftSelectionGeometry?.freeTime ?? draftFreeTime
+              {draftSelectionGeometry?.freeTime ?? isFreeTimeSnap
                 ? `${(effectiveDraftRange.endSec - effectiveDraftRange.startSec).toFixed(2)}s`
                 : formatLoopLengthLong(
-                    Math.max(1, effectiveDraftRange.endBeat - effectiveDraftRange.startBeat),
+                    draftSelectionGeometry?.beatSpan ??
+                      Math.max(1, effectiveDraftRange.endBeat - effectiveDraftRange.startBeat),
                     Math.max(
                       1,
-                      Math.round((effectiveDraftRange.endBeat - effectiveDraftRange.startBeat) / 4)
+                      Math.round(
+                        (draftSelectionGeometry?.beatSpan ??
+                          effectiveDraftRange.endBeat - effectiveDraftRange.startBeat) / 4
+                      )
                     )
                   )}
               )
@@ -6296,10 +7000,12 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
             <Toggle
               size="sm"
               variant="outline"
-              pressed={draftFreeTime}
-              onPressedChange={setDraftFreeTime}
+              pressed={isFreeTimeSnap}
+              onPressedChange={(pressed) =>
+                setSelectionSnapPersisted(pressed ? "off" : lastSnappedModeRef.current)
+              }
               className="h-7 px-2 font-mono text-[10px]"
-              title="Use exact free-time seconds instead of snapping to the beatgrid"
+              title="Toggle free-time selection (Snap: Off) vs beat-grid snapping"
             >
               Free-Time
             </Toggle>
@@ -6363,8 +7069,8 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
                     ) : (
                       <Plus className="size-3.5" />
                     )}
-                    Save &amp; Load → Lane {targetSlot.lane + 1} · S
-                    {targetSlot.slot + 1}
+                    Save &amp; Load → Lane {targetSlot.lane + 1} · #
+                    {getBlockSlotNumber(targetSlot.lane, targetSlot.slot)}
                   </Button>
                 </>
               ) : (
@@ -6407,12 +7113,12 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
               variant="outline"
               className="h-6 px-2 font-mono text-[11px] font-bold"
               style={{
-                background: STEM_META[selectedLoop.stem_type].bg,
-                borderColor: STEM_META[selectedLoop.stem_type].border,
-                color: STEM_META[selectedLoop.stem_type].color,
+                background: selectedLoopAccent?.bg ?? STEM_META[selectedLoop.stem_type].bg,
+                borderColor: selectedLoopAccent?.border ?? STEM_META[selectedLoop.stem_type].border,
+                color: selectedLoopAccent?.color ?? STEM_META[selectedLoop.stem_type].color,
               }}
             >
-              {selectedLoop.stem_type.toUpperCase()} SLOT #{selectedLoop.slot_order + 1}
+              SLOT #{(selectedLoopSlotIdx ?? selectedLoop.slot_order) + 1}
             </Badge>
 
             <Input
@@ -6693,7 +7399,8 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
                   onClick={() => void handleLoadSelectedToTargetSlot()}
                   className="h-7 gap-1.5 bg-sky-500 px-2.5 text-xs font-bold text-slate-950 hover:bg-sky-400"
                 >
-                  Load → Lane {targetSlot.lane + 1} · S{targetSlot.slot + 1}
+                  Load → Lane {targetSlot.lane + 1} · #
+                  {getBlockSlotNumber(targetSlot.lane, targetSlot.slot)}
                 </Button>
               )}
               <Button
@@ -6709,351 +7416,495 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
           </div>
         )}
 
-        {/* Helpful empty prompt when song has 0 samples yet */}
-        {detail && detail.loops.length === 0 && !draftRange && (
-          <div className="flex items-center justify-between gap-3 rounded-xl border border-dashed border-border/90 bg-secondary/15 px-4 py-3 text-xs text-muted-foreground">
-            <div className="flex items-center gap-2.5">
-              <Scissors className="size-4 shrink-0 text-cyan-400" />
-              <div>
-                <div className="font-semibold text-foreground">
-                  No samples created for “{detail.track.title}” yet
-                </div>
-                <div className="text-[11px] text-muted-foreground">
-                  Toggle active stems on the left of the waveform, then drag across any timeframe above to add your first Loop or One-Shot sample.
-                </div>
+        {/* Unified 8–16 Sample Slots Grid (Performance-style pads: click empty slot to start a 16-beat sample, drag to move/swap) */}
+        {detail && (
+          <div className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-xl border border-border bg-card">
+            <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border/80 px-3 py-1.5">
+              <div className="flex items-center gap-2">
+                <span className="audio-print font-bold">SAMPLE SLOTS</span>
+                <span className="rounded border border-border/80 bg-background/70 px-1.5 py-0.5 font-mono text-[10px] font-semibold tabular-nums text-foreground/85">
+                  {prepSlotLayout.occupiedCount}/{prepSlotLayout.visibleSlotCount}
+                </span>
+                <span className="hidden text-[11px] text-muted-foreground lg:inline">
+                  Click any empty slot to start a 16-beat sample · Drag pads to move or swap
+                </span>
+              </div>
+
+              <div className="flex items-center gap-1.5">
+                {prepSlotLayout.hiddenOccupiedCount > 0 && visiblePrepSlots === 8 && (
+                  <button
+                    type="button"
+                    onClick={() => setVisiblePrepSlotsPersisted(16)}
+                    className="inline-flex h-6 cursor-pointer items-center gap-1 rounded border border-sky-400/50 bg-sky-500/15 px-2 font-mono text-[10px] font-bold text-sky-200 transition-colors hover:bg-sky-500/25"
+                    title="Show slots #9–#16"
+                  >
+                    +{prepSlotLayout.hiddenOccupiedCount} in #9–#16
+                  </button>
+                )}
+
+                {prepSlotLayout.visibleSlotCount <= MAX_PREP_SLOTS && (
+                  <div
+                    role="group"
+                    aria-label="Visible sample slot count"
+                    className="inline-flex h-6 overflow-hidden rounded-md border border-border bg-background/70 p-0.5 font-mono text-[10px]"
+                  >
+                    {([8, 16] as const).map((count) => {
+                      const active = visiblePrepSlots === count;
+                      return (
+                        <button
+                          key={count}
+                          type="button"
+                          onClick={() => setVisiblePrepSlotsPersisted(count)}
+                          className={cn(
+                            "cursor-pointer rounded px-2 font-semibold transition-colors",
+                            active
+                              ? "bg-primary text-primary-foreground"
+                              : "text-muted-foreground hover:text-foreground"
+                          )}
+                          title={`Show ${count} sample slots`}
+                        >
+                          {count}
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+
+                <Button
+                  size="xs"
+                  variant="outline"
+                  disabled={prepSlotLayout.firstEmptySlot === null || creatingSlotIdx !== null}
+                  onClick={() => void handleCreateLoopFromCheckedStems()}
+                  className="h-6 gap-1 px-2 text-[11px]"
+                  title="Start a 16-beat sample in the next empty slot"
+                >
+                  <Plus className="size-3" />
+                  Add 16-Beat
+                </Button>
               </div>
             </div>
-            <Button
-              size="xs"
-              variant="outline"
-              onClick={() => void handleCreateLoopFromCheckedStems()}
-              className="shrink-0 gap-1.5"
-            >
-              <Plus className="size-3.5" />
-              Add 4-Bar Sample at Playhead
-            </Button>
-          </div>
-        )}
 
-        {/* 4 Columns × 8 Slots Editor */}
-        {detail && (
-          <div className="grid min-h-0 flex-1 grid-cols-1 gap-2.5 md:grid-cols-2 xl:grid-cols-4">
-            {STEM_TYPES.map((stem) => {
-              const meta = STEM_META[stem];
-              const stemLoops = detail.loops
-                .filter((l) => l.stem_type === stem)
-                .sort((a, b) => a.slot_order - b.slot_order);
-              return (
-                <Card key={stem} size="sm" className="min-h-0 border border-border">
-                  <CardHeader className="border-b border-border pb-2">
-                    <CardTitle
-                      className="text-xs font-extrabold tracking-wider"
-                      style={{ color: meta.color }}
-                    >
-                      {meta.label} ({stemLoops.length}/8)
-                    </CardTitle>
-                    <CardAction>
-                      <Button
-                        size="xs"
-                        variant="outline"
-                        disabled={stemLoops.length >= 8}
-                        onClick={() => void handleAddCustomLoop(stem)}
-                        className="h-6 gap-1 px-1.5 text-[11px]"
+            <ScrollArea className="min-h-0 flex-1">
+              <div
+                data-prep-slot-grid="true"
+                className={cn(
+                  "grid grid-cols-2 gap-2 p-2.5 select-none md:grid-cols-4",
+                  prepSlotLayout.visibleSlotCount <= 8
+                    ? "auto-rows-[minmax(108px,1fr)]"
+                    : "auto-rows-[minmax(88px,1fr)]"
+                )}
+              >
+                {prepSlotLayout.visibleSlots.map((lp, slotIdx) => {
+                  const isEmpty = lp === null;
+                  const isCreatingThis = creatingSlotIdx === slotIdx;
+                  const isDragSource = slotDrag !== null && slotDrag.sourceSlot === slotIdx;
+                  const isDragTarget = slotDrag !== null && slotDrag.targetSlot === slotIdx;
+                  const isSwapTarget = isDragTarget && Boolean(slotDrag?.isSwap);
+                  const isMoveTarget = isDragTarget && !isSwapTarget;
+
+                  if (isEmpty) {
+                    return (
+                      <div
+                        key={`slot-${slotIdx}`}
+                        data-prep-slot={slotIdx}
+                        role="button"
+                        tabIndex={0}
+                        aria-label={`Start new 16-beat sample in Slot #${slotIdx + 1}`}
+                        onClick={() => {
+                          if (performance.now() - lastSlotDragEndAtRef.current < 150) return;
+                          void handleCreateSampleInSlot(slotIdx);
+                        }}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter" || e.key === " ") {
+                            e.preventDefault();
+                            void handleCreateSampleInSlot(slotIdx);
+                          }
+                        }}
+                        className={cn(
+                          "group/slot relative flex min-h-0 cursor-pointer flex-col items-center justify-center gap-1 rounded-lg border border-dashed p-2.5 outline-none transition-colors focus-visible:ring-1 focus-visible:ring-ring",
+                          isMoveTarget
+                            ? "border-solid border-sky-400 bg-sky-500/15 ring-2 ring-sky-400/70"
+                            : "border-border/45 bg-background/20 hover:border-primary/50 hover:bg-primary/[0.06]"
+                        )}
+                        title={`Click to start a new 16-beat sample in Slot #${slotIdx + 1}`}
                       >
-                        <Plus className="size-3" />
-                        Add
-                      </Button>
-                    </CardAction>
-                  </CardHeader>
+                        <div
+                          className={cn(
+                            "flex items-center gap-1.5 font-mono text-xs transition-colors",
+                            isMoveTarget
+                              ? "font-semibold text-sky-300"
+                              : "text-muted-foreground/60 group-hover/slot:text-primary"
+                          )}
+                        >
+                          {isCreatingThis ? (
+                            <>
+                              <Loader2 className="size-3.5 animate-spin text-primary" />
+                              <span>Starting #{slotIdx + 1}…</span>
+                            </>
+                          ) : isMoveTarget ? (
+                            <span>Drop → #{slotIdx + 1}</span>
+                          ) : (
+                            <>
+                              <Plus className="size-3.5 text-muted-foreground/45 transition-colors group-hover/slot:text-primary" />
+                              <span className="font-semibold">#{slotIdx + 1}</span>
+                            </>
+                          )}
+                        </div>
+                        {!isMoveTarget && !isCreatingThis && (
+                          <span className="font-mono text-[10px] text-muted-foreground/70 opacity-0 transition-opacity group-hover/slot:opacity-100">
+                            New 16-beat sample
+                          </span>
+                        )}
+                      </div>
+                    );
+                  }
 
-                  <CardContent className="min-h-0 flex-1">
-                    <ScrollArea className="h-full pr-2">
-                      <div data-slot-list={stem} className="flex flex-col gap-1.5 select-none">
-                        {(() => {
-                          const activeStemDrag =
-                            slotDrag && slotDrag.stem === stem ? slotDrag : null;
-                          const draggedFromIdx = activeStemDrag
-                            ? stemLoops.findIndex((l) => l.id === activeStemDrag.loopId)
-                            : -1;
-                          const displayLoops =
-                            activeStemDrag && draggedFromIdx !== -1
-                              ? moveItem(
-                                  stemLoops,
-                                  draggedFromIdx,
-                                  Math.min(activeStemDrag.overIdx, stemLoops.length - 1)
-                                )
-                              : stemLoops;
+                  const isSelected = lp.id === selectedLoopId;
+                  const isPlaying = cuePreviewLoopId === lp.id;
+                  const isLoading = pendingAuditionId === lp.id && !isPlaying;
+                  const accent = resolveLoopAccent(lp);
+                  const lpStems = accent.activeStems;
+                  const isOneShot = lp.play_mode === "one_shot";
+                  const vis = loopCardVisuals.get(lp.id);
+                  const beatCount = Math.max(
+                    1,
+                    lp.end_beat - lp.start_beat || lp.bar_count * 4
+                  );
+                  const isFreeTimeLoop =
+                    typeof lp.start_sec === "number" &&
+                    Number.isFinite(lp.start_sec) &&
+                    typeof lp.end_sec === "number" &&
+                    Number.isFinite(lp.end_sec) &&
+                    lp.end_sec > lp.start_sec;
+                  const prepMode = isPlaying
+                    ? "loop"
+                    : !cuePreviewLoopId && isTrackPlaying
+                      ? "track"
+                      : null;
 
-                          return displayLoops.map((lp, idx) => {
-                            const isSelected = lp.id === selectedLoopId;
-                            const isPlaying = cuePreviewLoopId === lp.id;
-                            const isLoading = pendingAuditionId === lp.id && !isPlaying;
-                            const isDraggingThis = activeStemDrag?.loopId === lp.id;
-                            const canDrag = stemLoops.length > 1;
-                            const originalIdx = stemLoops.findIndex((item) => item.id === lp.id);
-
-                            return (
-                              <div
-                                key={lp.id}
-                                data-slot-card={lp.id}
-                                role="button"
-                                tabIndex={0}
-                                onPointerDown={(e) =>
-                                  handleStartSlotDrag(stem, stemLoops, originalIdx, lp.id, e)
+                  return (
+                    <div
+                      key={`slot-${slotIdx}`}
+                      data-prep-slot={slotIdx}
+                      data-slot-card={lp.id}
+                      role="button"
+                      tabIndex={0}
+                      onPointerDown={(e) => handleStartSlotDrag(slotIdx, lp.id, e)}
+                      onClick={() => {
+                        if (performance.now() - lastSlotDragEndAtRef.current < 150) {
+                          return;
+                        }
+                        handleSelectLoop(lp.id);
+                      }}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter" || e.key === " ") {
+                          e.preventDefault();
+                          handleSelectLoop(lp.id);
+                        } else if (e.altKey && e.key === "ArrowLeft" && slotIdx > 0) {
+                          e.preventDefault();
+                          void handleMoveOrSwapPrepSlot(slotIdx, slotIdx - 1);
+                        } else if (
+                          e.altKey &&
+                          e.key === "ArrowRight" &&
+                          slotIdx < prepSlotLayout.visibleSlotCount - 1
+                        ) {
+                          e.preventDefault();
+                          void handleMoveOrSwapPrepSlot(slotIdx, slotIdx + 1);
+                        } else if (e.altKey && e.key === "ArrowUp" && slotIdx >= 4) {
+                          e.preventDefault();
+                          void handleMoveOrSwapPrepSlot(slotIdx, slotIdx - 4);
+                        } else if (
+                          e.altKey &&
+                          e.key === "ArrowDown" &&
+                          slotIdx + 4 < prepSlotLayout.visibleSlotCount
+                        ) {
+                          e.preventDefault();
+                          void handleMoveOrSwapPrepSlot(slotIdx, slotIdx + 4);
+                        }
+                      }}
+                      style={
+                        !isPlaying && !isDragSource && !isSwapTarget
+                          ? isSelected
+                            ? {
+                                borderColor: accent.border,
+                                backgroundColor: accent.bg,
+                              }
+                            : lp.color
+                              ? {
+                                  borderColor: `color-mix(in srgb, ${accent.color} 48%, transparent)`,
+                                  backgroundColor: `color-mix(in srgb, ${accent.color} 10%, transparent)`,
                                 }
-                                onClick={() => {
-                                  if (performance.now() - lastSlotDragEndAtRef.current < 150) {
-                                    return;
-                                  }
-                                  handleSelectLoop(lp.id);
-                                }}
-                                onKeyDown={(e) => {
-                                  if (e.key === "Enter" || e.key === " ") {
-                                    e.preventDefault();
-                                    handleSelectLoop(lp.id);
-                                  } else if (e.altKey && e.key === "ArrowUp" && originalIdx > 0) {
-                                    e.preventDefault();
-                                    void handleReorderSlots(
-                                      stem,
-                                      stemLoops,
-                                      originalIdx,
-                                      originalIdx - 1
-                                    );
-                                  } else if (
-                                    e.altKey &&
-                                    e.key === "ArrowDown" &&
-                                    originalIdx < stemLoops.length - 1
-                                  ) {
-                                    e.preventDefault();
-                                    void handleReorderSlots(
-                                      stem,
-                                      stemLoops,
-                                      originalIdx,
-                                      originalIdx + 1
-                                    );
-                                  }
-                                }}
-                                className={cn(
-                                  "group flex flex-col gap-1 rounded-lg border p-2 transition-colors",
-                                  canDrag
-                                    ? "cursor-grab active:cursor-grabbing"
-                                    : "cursor-pointer",
-                                  isDraggingThis
-                                    ? "border-dashed border-primary/50 bg-primary/8"
-                                    : isPlaying
-                                      ? "border-emerald-400/80 bg-emerald-500/12"
-                                      : isSelected
-                                        ? "border-primary bg-primary/12"
-                                        : "border-border bg-background/60 hover:bg-accent/50"
-                                )}
+                              : undefined
+                          : undefined
+                      }
+                      className={cn(
+                        "group relative flex min-h-0 cursor-grab flex-col justify-between gap-1 overflow-hidden rounded-lg border p-2 transition-all outline-none select-none active:cursor-grabbing focus-visible:ring-1 focus-visible:ring-ring",
+                        isDragSource
+                          ? "scale-[0.98] border-dashed border-primary/50 bg-primary/8 opacity-40"
+                          : isSwapTarget
+                            ? "!opacity-100 border-solid border-amber-400 bg-amber-500/15 ring-2 ring-amber-400/70"
+                            : isPlaying
+                              ? "border-emerald-400/80 bg-emerald-500/12 shadow-[0_0_12px_-3px_rgba(52,211,153,0.45)]"
+                              : isSelected
+                                ? "ring-1 ring-white/10"
+                                : "border-border bg-background/65 hover:border-border/90 hover:bg-accent/55"
+                      )}
+                      title={`${lp.label}\nSlot #${slotIdx + 1} · Stems: ${formatActiveStemsShort(lpStems)}\nClick: select & audition · Drag: move or swap slot`}
+                    >
+                      {isSwapTarget && (
+                        <span className="pointer-events-none absolute right-1.5 bottom-1.5 z-10 rounded bg-amber-400 px-1.5 py-0.5 font-mono text-[8.5px] font-extrabold tracking-wider text-slate-950 shadow-sm">
+                          SWAP
+                        </span>
+                      )}
+
+                      {/* Top metadata row: Slot #, Stem badge, 1S, Key, Menu */}
+                      <div className="flex shrink-0 items-center justify-between gap-1">
+                        <div className="flex min-w-0 items-center gap-1 overflow-hidden">
+                          <span className="inline-flex shrink-0 items-center gap-1 font-mono text-[10px] font-bold text-muted-foreground">
+                            {isLoading ? (
+                              <Loader2 className="size-2.5 shrink-0 animate-spin text-emerald-400" />
+                            ) : isPlaying ? (
+                              <Square className="size-2 shrink-0 fill-emerald-400 text-emerald-400" />
+                            ) : (
+                              <Play className="size-2 shrink-0 opacity-60 transition-opacity group-hover:opacity-100" />
+                            )}
+                            #{slotIdx + 1}
+                          </span>
+
+                          <StemBadges
+                            stems={lpStems}
+                            compact
+                            title={`Active stems: ${formatActiveStemsShort(lpStems)}`}
+                          />
+
+                          {isOneShot && (
+                            <span className="inline-flex shrink-0 items-center rounded bg-amber-500/20 px-1 py-[1px] font-mono text-[8.5px] font-bold leading-none text-amber-300">
+                              1S
+                            </span>
+                          )}
+
+                          {lp.camelot_override && (
+                            <span
+                              className="shrink-0 font-mono text-[9.5px] font-bold"
+                              style={{ color: CAMELOT_COLORS[lp.camelot_override] }}
+                            >
+                              {lp.camelot_override}
+                            </span>
+                          )}
+                        </div>
+
+                        <div
+                          className="flex shrink-0 items-center"
+                          onPointerDown={(e) => e.stopPropagation()}
+                          onClick={(e) => e.stopPropagation()}
+                          onKeyDown={(e) => e.stopPropagation()}
+                        >
+                          <DropdownMenu>
+                            <DropdownMenuTrigger
+                              aria-label={`More actions for ${lp.label}`}
+                              title="More actions"
+                              className={cn(
+                                "flex h-5 w-5 shrink-0 cursor-pointer items-center justify-center rounded-md text-muted-foreground opacity-0 transition-opacity duration-150 focus-visible:opacity-100 hover:bg-muted hover:text-foreground data-popup-open:bg-muted data-popup-open:text-foreground data-popup-open:opacity-100",
+                                !slotDrag && "group-hover:opacity-100"
+                              )}
+                            >
+                              <MoreHorizontal className="size-3.5 shrink-0" />
+                            </DropdownMenuTrigger>
+                            <DropdownMenuContent align="end" sideOffset={4} className="min-w-[208px]">
+                              {targetSlot && (
+                                <>
+                                  <DropdownMenuItem
+                                    onClick={async () => {
+                                      try {
+                                        await api.loadSampleToSlot(
+                                          targetSlot.lane,
+                                          targetSlot.slot,
+                                          lp.id
+                                        );
+                                        onNotify(
+                                          `Loaded "${lp.label}" → Lane ${targetSlot.lane + 1} · Slot #${getBlockSlotNumber(targetSlot.lane, targetSlot.slot)}`
+                                        );
+                                        onSampleLoadedToTargetSlot?.();
+                                      } catch (err) {
+                                        onNotify(`Failed to load sample: ${String(err)}`);
+                                      }
+                                    }}
+                                  >
+                                    <Plus />
+                                    Load → L{targetSlot.lane + 1} · #
+                                    {getBlockSlotNumber(targetSlot.lane, targetSlot.slot)}
+                                  </DropdownMenuItem>
+                                  <DropdownMenuSeparator />
+                                </>
+                              )}
+                              <DropdownMenuItem
+                                disabled={prepSlotLayout.firstEmptySlot === null}
+                                onClick={() => void handleDuplicateLoop(lp)}
                               >
-                                <div
-                                  className={cn(
-                                    "flex flex-col gap-1",
-                                    isDraggingThis && "pointer-events-none opacity-0"
-                                  )}
-                                >
-                                  <div className="flex items-center justify-between gap-1">
-                                    <div className="flex min-w-0 items-center gap-1.5">
-                                      {isLoading ? (
-                                        <Loader2 className="size-3 shrink-0 animate-spin text-emerald-400" />
-                                      ) : isPlaying ? (
-                                        <Square className="size-2.5 shrink-0 fill-emerald-400 text-emerald-400" />
-                                      ) : (
-                                        <Play className="size-2.5 shrink-0 text-muted-foreground opacity-60 transition-opacity group-hover:opacity-100" />
-                                      )}
-                                      <span className="truncate text-xs font-semibold text-foreground">
-                                        #{idx + 1} {lp.label}
-                                      </span>
-                                    </div>
-                                    <div
-                                      className="flex shrink-0 items-center"
-                                      onPointerDown={(e) => e.stopPropagation()}
-                                      onClick={(e) => e.stopPropagation()}
-                                      onKeyDown={(e) => e.stopPropagation()}
+                                <Copy />
+                                Copy sample
+                              </DropdownMenuItem>
+                              <DropdownMenuSeparator />
+                              <div className="px-2 py-1.5">
+                                <div className="mb-1.5 flex items-center justify-between">
+                                  <span className="font-mono text-[10px] font-semibold text-muted-foreground">
+                                    Color
+                                  </span>
+                                  {lp.color && (
+                                    <DropdownMenuItem
+                                      onClick={() => void handleSetLoopColor(lp, null)}
+                                      className="h-auto w-auto cursor-pointer rounded px-1 py-0.5 font-mono text-[9.5px] text-muted-foreground"
                                     >
-                                      <DropdownMenu>
-                                        <DropdownMenuTrigger
-                                          aria-label={`More actions for ${lp.label}`}
-                                          title="More actions"
-                                          className={cn(
-                                            "flex h-5 w-5 shrink-0 cursor-pointer items-center justify-center rounded-md text-muted-foreground opacity-0 transition-opacity duration-150 focus-visible:opacity-100 hover:bg-muted hover:text-foreground data-popup-open:bg-muted data-popup-open:text-foreground data-popup-open:opacity-100",
-                                            !slotDrag && "group-hover:opacity-100"
-                                          )}
-                                        >
-                                          <MoreHorizontal className="size-3.5 shrink-0" />
-                                        </DropdownMenuTrigger>
-                                        <DropdownMenuContent
-                                          align="end"
-                                          sideOffset={4}
-                                          className="min-w-36"
-                                        >
-                                          <DropdownMenuItem
-                                            disabled={stemLoops.length >= 8}
-                                            onClick={() => void handleDuplicateLoop(lp)}
-                                          >
-                                            <Copy />
-                                            Copy sample
-                                          </DropdownMenuItem>
-                                          <DropdownMenuSeparator />
-                                          <DropdownMenuItem
-                                            variant="destructive"
-                                            onClick={() => void handleDeleteLoop(lp)}
-                                          >
-                                            <Trash2 />
-                                            Delete
-                                          </DropdownMenuItem>
-                                        </DropdownMenuContent>
-                                      </DropdownMenu>
-                                    </div>
-                                  </div>
-                                  <div className="flex flex-wrap items-center justify-between gap-1 font-mono text-[11px] text-muted-foreground">
-                                    <span>
-                                      b{lp.start_beat}–b{lp.end_beat} (
-                                      {formatLoopBarsShort(lp.end_beat - lp.start_beat, lp.bar_count)}) ·
-                                      E {Math.round(lp.energy_score * 100)}% · Seam{" "}
-                                      {Math.round(lp.seam_score * 100)}%
-                                    </span>
-                                    {(() => {
-                                      const lpStems = canonicalizeActiveStems(
-                                        lp.stem_type,
-                                        lp.active_stems
-                                      );
-                                      if (!isMultiStemSelection(lp.stem_type, lpStems)) return null;
-                                      return (
-                                        <span
-                                          className="inline-flex items-center gap-0.5"
-                                          title={`Active stems: ${formatActiveStemsShort(lpStems)}`}
-                                        >
-                                          {lpStems.map((st) => (
-                                            <span
-                                              key={st}
-                                              className="rounded px-1 py-px text-[9px] font-bold leading-tight"
-                                              style={{
-                                                background: STEM_META[st].bg,
-                                                color: STEM_META[st].color,
-                                              }}
-                                            >
-                                              {STEM_META[st].short}
-                                            </span>
-                                          ))}
-                                        </span>
-                                      );
-                                    })()}
-                                  </div>
-                                  {(() => {
-                                    const vis = loopCardVisuals.get(lp.id);
-                                    const beatCount = Math.max(
-                                      1,
-                                      lp.end_beat - lp.start_beat || lp.bar_count * 4
-                                    );
-                                    const prepMode = isPlaying
-                                      ? "loop"
-                                      : !cuePreviewLoopId && isTrackPlaying
-                                        ? "track"
-                                        : null;
+                                      Auto
+                                    </DropdownMenuItem>
+                                  )}
+                                </div>
+                                <div className="grid grid-cols-8 gap-1.5">
+                                  {TRACK_COLOR_PALETTE.map((c) => {
+                                    const isActive = lp.color === c.id;
                                     return (
-                                      <SlotWaveform
-                                        peaks={vis?.peaks}
-                                        totalBeats={beatCount}
-                                        playing={isPlaying}
-                                        color={meta.color}
-                                        energyScore={lp.energy_score}
-                                        prepPlayheadMode={prepMode}
-                                        prepStartSec={vis?.startSec ?? 0}
-                                        prepEndSec={vis?.endSec ?? trackDurationSec}
-                                        prepOneShot={lp.play_mode === "one_shot"}
-                                        className="mt-0.5"
-                                      />
+                                      <DropdownMenuItem
+                                        key={c.id}
+                                        title={isActive ? `${c.label} (click to reset)` : c.label}
+                                        aria-label={`Set color to ${c.label}`}
+                                        onClick={() =>
+                                          void handleSetLoopColor(lp, isActive ? null : c.id)
+                                        }
+                                        className={cn(
+                                          "flex size-4.5 w-4.5 cursor-pointer items-center justify-center rounded-full p-0 transition-transform hover:scale-115 data-highlighted:scale-115 data-highlighted:ring-2 data-highlighted:ring-white/80",
+                                          isActive &&
+                                            "ring-2 ring-white ring-offset-1 ring-offset-popover"
+                                        )}
+                                        style={{ backgroundColor: c.hex }}
+                                      >
+                                        {isActive && (
+                                          <Check className="size-2.5 stroke-[3] text-slate-950" />
+                                        )}
+                                      </DropdownMenuItem>
                                     );
-                                  })()}
+                                  })}
                                 </div>
                               </div>
-                            );
-                          });
-                        })()}
+                              <DropdownMenuSeparator />
+                              <DropdownMenuItem
+                                variant="destructive"
+                                onClick={() => void handleDeleteLoop(lp)}
+                              >
+                                <Trash2 />
+                                Delete
+                              </DropdownMenuItem>
+                            </DropdownMenuContent>
+                          </DropdownMenu>
+                        </div>
                       </div>
-                    </ScrollArea>
-                  </CardContent>
-                </Card>
-              );
-            })}
+
+                      {/* Title + Timeline span */}
+                      <div className="min-w-0">
+                        <div className="truncate text-xs font-semibold leading-tight text-foreground">
+                          {lp.label}
+                        </div>
+                        <div className="mt-0.5 flex items-center justify-between gap-1 font-mono text-[10px] text-muted-foreground">
+                          <span className="truncate tabular-nums">
+                            {isFreeTimeLoop
+                              ? `${formatTrackTime(lp.start_sec!, true)}–${formatTrackTime(lp.end_sec!, true)} (${(lp.end_sec! - lp.start_sec!).toFixed(1)}s)`
+                              : `b${lp.start_beat}–b${lp.end_beat} (${formatLoopBarsShort(lp.end_beat - lp.start_beat, lp.bar_count)})`}
+                          </span>
+                        </div>
+                      </div>
+
+                      {/* Waveform */}
+                      <SlotWaveform
+                        peaks={vis?.peaks}
+                        totalBeats={beatCount}
+                        playing={isPlaying}
+                        color={accent.color}
+                        energyScore={lp.energy_score}
+                        prepPlayheadMode={prepMode}
+                        prepStartSec={vis?.startSec ?? 0}
+                        prepEndSec={vis?.endSec ?? trackDurationSec}
+                        prepOneShot={isOneShot}
+                        className="mt-0.5"
+                      />
+                    </div>
+                  );
+                })}
+              </div>
+            </ScrollArea>
           </div>
         )}
 
-        {/* Floating drag preview card for pointer-based slot reordering */}
+        {/* Floating drag preview card for pointer-based slot move/swap */}
         {detail &&
           slotDrag &&
           (() => {
             const draggedLoop = detail.loops.find((l) => l.id === slotDrag.loopId);
             if (!draggedLoop) return null;
-            const isSelected = draggedLoop.id === selectedLoopId;
             const isPlaying = cuePreviewLoopId === draggedLoop.id;
-            const isLoading = pendingAuditionId === draggedLoop.id && !isPlaying;
-            const dragMeta = STEM_META[draggedLoop.stem_type];
+            const accent = resolveLoopAccent(draggedLoop);
+            const lpStems = accent.activeStems;
             const dragVis = loopCardVisuals.get(draggedLoop.id);
             const dragBeats = Math.max(
               1,
               draggedLoop.end_beat - draggedLoop.start_beat || draggedLoop.bar_count * 4
             );
-            const x =
-              slotDrag.cardLeft +
-              Math.max(-24, Math.min(24, (slotDrag.pointerX - slotDrag.startX) * 0.25));
-            const y = slotDrag.pointerY - slotDrag.offsetY;
+            const vw = typeof window !== "undefined" ? window.innerWidth : 1200;
+            const vh = typeof window !== "undefined" ? window.innerHeight : 800;
+            const initX = Math.min(slotDrag.pointerX + 14, Math.max(8, vw - 248));
+            const initY = Math.min(slotDrag.pointerY + 14, Math.max(8, vh - 110));
+            const targetText =
+              slotDrag.targetSlot !== null
+                ? `${slotDrag.isSwap ? "Swap ↔" : "Move →"} Slot #${slotDrag.targetSlot + 1}`
+                : "Drop on any slot";
 
             return (
               <div
-                className="pointer-events-none fixed top-0 left-0 z-50 will-change-transform"
+                ref={prepSlotGhostRef}
+                className="pointer-events-none fixed top-0 left-0 z-50 w-[236px] will-change-transform"
                 style={{
-                  width: slotDrag.width,
-                  transform: `translate3d(${x}px, ${y}px, 0) scale(1.02)`,
+                  transform: `translate3d(${initX}px, ${initY}px, 0)`,
                 }}
               >
                 <div
-                  className={cn(
-                    "flex flex-col gap-1 rounded-lg border bg-card/95 p-2 shadow-2xl ring-1 ring-primary/40 backdrop-blur-md",
-                    isPlaying
-                      ? "border-emerald-400/80"
-                      : isSelected
-                        ? "border-primary"
-                        : "border-primary/70"
-                  )}
+                  className="flex flex-col gap-1 rounded-lg border bg-popover/95 p-2 shadow-2xl backdrop-blur-md"
+                  style={{
+                    borderColor: slotDrag.isSwap ? "#fbbf24" : accent.border,
+                    boxShadow: `0 12px 32px -6px rgba(0,0,0,0.65), 0 0 0 1px ${
+                      slotDrag.isSwap ? "rgba(251,191,36,0.45)" : accent.border
+                    }`,
+                  }}
                 >
-                  <div className="flex items-center justify-between gap-1">
-                    <div className="flex min-w-0 items-center gap-1.5">
-                      {isLoading ? (
-                        <Loader2 className="size-3 shrink-0 animate-spin text-emerald-400" />
-                      ) : isPlaying ? (
-                        <Square className="size-2.5 shrink-0 fill-emerald-400 text-emerald-400" />
-                      ) : (
-                        <Play className="size-2.5 shrink-0 text-muted-foreground" />
-                      )}
-                      <span className="truncate text-xs font-semibold text-foreground">
-                        #{slotDrag.overIdx + 1} {draggedLoop.label}
-                      </span>
-                    </div>
+                  <div className="flex items-center gap-1.5 font-mono text-[9.5px]">
+                    <StemBadges stems={lpStems} compact />
+                    <span className="ml-auto text-[9px] text-muted-foreground">
+                      #{slotDrag.sourceSlot + 1}
+                    </span>
                   </div>
-                  <div className="font-mono text-[11px] text-muted-foreground">
-                    b{draggedLoop.start_beat}–b{draggedLoop.end_beat} (
-                    {formatLoopBarsShort(
-                      draggedLoop.end_beat - draggedLoop.start_beat,
-                      draggedLoop.bar_count
-                    )}
-                    ) · E {Math.round(draggedLoop.energy_score * 100)}% · Seam{" "}
-                    {Math.round(draggedLoop.seam_score * 100)}%
+                  <div className="truncate text-xs font-semibold text-foreground">
+                    {draggedLoop.label}
                   </div>
                   <SlotWaveform
                     peaks={dragVis?.peaks}
                     totalBeats={dragBeats}
                     playing={isPlaying}
-                    color={dragMeta.color}
+                    color={accent.color}
                     energyScore={draggedLoop.energy_score}
                     prepPlayheadMode={isPlaying ? "loop" : null}
                     prepStartSec={dragVis?.startSec ?? 0}
                     prepEndSec={dragVis?.endSec ?? trackDurationSec}
                     prepOneShot={draggedLoop.play_mode === "one_shot"}
-                    className="mt-0.5"
                   />
+                  <div
+                    className={cn(
+                      "truncate font-mono text-[10px] font-medium",
+                      slotDrag.targetSlot !== null
+                        ? slotDrag.isSwap
+                          ? "text-amber-300"
+                          : "text-sky-300"
+                        : "text-muted-foreground"
+                    )}
+                  >
+                    {targetText}
+                  </div>
                 </div>
               </div>
             );

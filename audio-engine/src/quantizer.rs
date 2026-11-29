@@ -71,10 +71,10 @@ impl MasterClock {
         if grid <= 0.0 || !self.playing {
             return self.beat_pos;
         }
-        // Small epsilon so pressing right after a beat snaps to the next boundary,
-        // while pressing within 1ms of a boundary doesn't skip a whole bar.
-        let eps = 0.015;
-        let next_step = ((self.beat_pos + eps) / grid).ceil();
+        // Small negative tolerance so pressing right before (or exactly on) a boundary lands ON
+        // that boundary instead of skipping an entire bar, while pressing after snaps to the next step.
+        let eps = 1e-6;
+        let next_step = ((self.beat_pos - eps) / grid).ceil().max(0.0);
         next_step * grid
     }
 }
@@ -89,8 +89,9 @@ pub enum QuantizedAction {
 /// When a pending quantized action should fire.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum TriggerTiming {
-    /// Fire when the Master Clock reaches `target_beat`.
-    AtBeat(f64),
+    /// Fire when the Master Clock reaches `fire_beat`; `downbeat_beat >= fire_beat` is the target
+    /// beat boundary on which Beat 1 of the sample lands (allowing vocal `pickup_ms` pre-roll).
+    AtBeat { fire_beat: f64, downbeat_beat: f64 },
     /// Fire at the exact sample when the currently playing loop in this lane finishes its cycle.
     OnLoopEnd,
 }
@@ -138,12 +139,37 @@ impl QuantizerQueue {
 
     /// Schedule an action for `lane` at `target_beat`, replacing any previously queued action on that lane.
     pub fn schedule(&mut self, target_beat: f64, action: QuantizedAction) {
-        self.schedule_with_timing(TriggerTiming::AtBeat(target_beat), action);
+        self.schedule_with_pickup(target_beat, target_beat, action);
+    }
+
+    /// Schedule an action for `lane` that begins rendering at `fire_beat` so Beat 1 lands exactly on
+    /// `downbeat_beat` (`fire_beat <= downbeat_beat`, supporting vocal `pickup_ms` lead-in).
+    pub fn schedule_with_pickup(
+        &mut self,
+        fire_beat: f64,
+        downbeat_beat: f64,
+        action: QuantizedAction,
+    ) {
+        let downbeat = downbeat_beat.max(fire_beat);
+        self.schedule_with_timing(
+            TriggerTiming::AtBeat {
+                fire_beat,
+                downbeat_beat: downbeat,
+            },
+            action,
+        );
     }
 
     /// Schedule an action for `lane` to fire immediately when the currently playing loop finishes.
     pub fn schedule_on_loop_end(&mut self, action: QuantizedAction) {
         self.schedule_with_timing(TriggerTiming::OnLoopEnd, action);
+    }
+
+    /// Returns `true` if any lane has a beat-quantized event waiting in the queue.
+    pub fn has_pending_beat_events(&self) -> bool {
+        self.events
+            .iter()
+            .any(|ev| matches!(ev.timing, TriggerTiming::AtBeat { .. }))
     }
 
     /// Return the currently queued slot index (if any) for `lane` regardless of trigger timing.
@@ -219,8 +245,8 @@ impl QuantizerQueue {
         out.clear();
         let mut i = 0;
         while i < self.events.len() {
-            if let TriggerTiming::AtBeat(target_beat) = self.events[i].timing {
-                if target_beat <= current_beat + 1e-6 {
+            if let TriggerTiming::AtBeat { fire_beat, .. } = self.events[i].timing {
+                if fire_beat <= current_beat + 1e-6 {
                     out.push(self.events[i].action);
                     self.events.swap_remove(i);
                     continue;
@@ -230,7 +256,7 @@ impl QuantizerQueue {
         }
     }
 
-    /// Pop all due beat-quantized actions along with their scheduled `target_beat` for sample-accurate sub-block launches.
+    /// Pop all due beat-quantized actions along with their scheduled `fire_beat` for sample-accurate sub-block launches.
     pub fn drain_due_with_targets(
         &mut self,
         current_beat: f64,
@@ -239,9 +265,34 @@ impl QuantizerQueue {
         out.clear();
         let mut i = 0;
         while i < self.events.len() {
-            if let TriggerTiming::AtBeat(target_beat) = self.events[i].timing {
-                if target_beat <= current_beat + 1e-6 {
-                    out.push((target_beat, self.events[i].action));
+            if let TriggerTiming::AtBeat { fire_beat, .. } = self.events[i].timing {
+                if fire_beat <= current_beat + 1e-6 {
+                    out.push((fire_beat, self.events[i].action));
+                    self.events.swap_remove(i);
+                    continue;
+                }
+            }
+            i += 1;
+        }
+    }
+
+    /// Pop all due beat-quantized actions with `(fire_beat, downbeat_beat, action)` so sub-block
+    /// launches and vocal `pickup_ms` pre-roll land Beat 1 sample-accurately on `downbeat_beat`.
+    pub fn drain_due_with_downbeats(
+        &mut self,
+        current_beat: f64,
+        out: &mut Vec<(f64, f64, QuantizedAction)>,
+    ) {
+        out.clear();
+        let mut i = 0;
+        while i < self.events.len() {
+            if let TriggerTiming::AtBeat {
+                fire_beat,
+                downbeat_beat,
+            } = self.events[i].timing
+            {
+                if fire_beat <= current_beat + 1e-6 {
+                    out.push((fire_beat, downbeat_beat, self.events[i].action));
                     self.events.swap_remove(i);
                     continue;
                 }
@@ -264,6 +315,14 @@ mod tests {
         assert!((clock.next_quantized_beat(QuantizeMode::Bar1) - 4.0).abs() < 1e-6);
         assert!((clock.next_quantized_beat(QuantizeMode::Bar4) - 16.0).abs() < 1e-6);
         assert!((clock.next_quantized_beat(QuantizeMode::Phrase) - 32.0).abs() < 1e-6);
+
+        // Pressing right before a bar boundary must land ON that boundary instead of skipping a bar
+        clock.beat_pos = 3.99;
+        assert!((clock.next_quantized_beat(QuantizeMode::Bar1) - 4.0).abs() < 1e-6);
+        clock.beat_pos = 4.0;
+        assert!((clock.next_quantized_beat(QuantizeMode::Bar1) - 4.0).abs() < 1e-6);
+        clock.beat_pos = 4.01;
+        assert!((clock.next_quantized_beat(QuantizeMode::Bar1) - 8.0).abs() < 1e-6);
     }
 
     #[test]
