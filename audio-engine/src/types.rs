@@ -550,6 +550,106 @@ impl BeatGridData {
         }
         sample[count / 2]
     }
+
+    /// Continuous piecewise-linear source timestamp (seconds) at any fractional beat coordinate.
+    /// Zero-allocation and strictly monotonic across beat boundaries for closed-loop elastic warping.
+    pub fn time_at_beat(&self, beat: f64) -> f64 {
+        let n = self.beat_times.len();
+        if n == 0 {
+            return (beat * (60.0 / self.avg_bpm.max(1.0))).max(0.0);
+        }
+        if n == 1 {
+            return (self.beat_times[0] + beat * (60.0 / self.avg_bpm.max(1.0))).max(0.0);
+        }
+        if beat <= 0.0 {
+            let step = (self.beat_times[1] - self.beat_times[0]).clamp(0.18, 2.0);
+            return (self.beat_times[0] + beat * step).max(0.0);
+        }
+        let max_idx = (n - 1) as f64;
+        if beat >= max_idx {
+            let step = (self.beat_times[n - 1] - self.beat_times[n - 2]).clamp(0.18, 2.0);
+            return self.beat_times[n - 1] + (beat - max_idx) * step;
+        }
+        let k = beat.floor() as usize;
+        let frac = beat - k as f64;
+        let t0 = self.beat_times[k];
+        let t1 = self.beat_times[k + 1];
+        t0 + (t1 - t0) * frac
+    }
+
+    /// Exact source timestamp (seconds) for a loop-relative fractional beat position under `warp_mode`.
+    /// - `BeatLock`: locks every individual beat `k` to its exact beatgrid timestamp.
+    /// - `BarLock`: locks every 4-beat bar boundary while keeping constant playback speed inside each bar.
+    pub fn time_at_loop_beat(
+        &self,
+        start_beat: usize,
+        end_beat: usize,
+        loop_beat: f64,
+        warp_mode: WarpMode,
+    ) -> f64 {
+        let end = end_beat.max(start_beat + 1);
+        let loop_beats = (end - start_beat) as f64;
+
+        if loop_beat < 0.0 {
+            let start_sec = self.beat_time(start_beat);
+            let step = if start_beat > 0 {
+                (start_sec - self.beat_time(start_beat - 1)).clamp(0.18, 2.0)
+            } else {
+                (self.beat_time(1) - self.beat_time(0)).clamp(0.18, 2.0)
+            };
+            return (start_sec + loop_beat * step).max(0.0);
+        }
+
+        let wrapped = loop_beat.rem_euclid(loop_beats);
+        match warp_mode {
+            WarpMode::BeatLock => self.time_at_beat(start_beat as f64 + wrapped),
+            WarpMode::BarLock => {
+                let bar_offset = (wrapped / 4.0).floor() as usize;
+                let bar_start = start_beat + bar_offset * 4;
+                let bar_end = (bar_start + 4).min(end);
+                let beats_in_bar = (bar_end.saturating_sub(bar_start)).max(1) as f64;
+                let in_bar = (wrapped - (bar_offset * 4) as f64).clamp(0.0, beats_in_bar);
+                let t0 = self.beat_time(bar_start);
+                let t1 = self.beat_time(bar_end);
+                t0 + (t1 - t0) * (in_bar / beats_in_bar)
+            }
+        }
+    }
+
+    /// Average nominal BPM across `[start_beat, end_beat]`, used for half-time / double-time octave matching.
+    pub fn nominal_loop_bpm(&self, start_beat: usize, end_beat: usize) -> f64 {
+        let end = end_beat.max(start_beat + 1);
+        let beats = (end - start_beat) as f64;
+        let span_sec = self.beat_time(end) - self.beat_time(start_beat);
+        if span_sec > 0.05 && span_sec.is_finite() {
+            (60.0 * beats / span_sec).clamp(40.0, 240.0)
+        } else {
+            self.avg_bpm.clamp(40.0, 240.0)
+        }
+    }
+
+    /// Returns `true` if beat-to-beat durations inside `[start_beat, end_beat]` vary by > 0.5%
+    /// (indicating a dynamic/variable-BPM beatgrid segment). Zero-allocation.
+    pub fn is_variable_in_range(&self, start_beat: usize, end_beat: usize) -> bool {
+        let n = self.beat_times.len();
+        if n < 3 || end_beat <= start_beat + 1 {
+            return false;
+        }
+        let hi = end_beat.min(n - 1);
+        if hi <= start_beat + 1 {
+            return false;
+        }
+        let mut min_dt = f64::INFINITY;
+        let mut max_dt = 0.0_f64;
+        for i in start_beat..hi {
+            let dt = self.beat_times[i + 1] - self.beat_times[i];
+            if dt > 0.1 && dt.is_finite() {
+                min_dt = min_dt.min(dt);
+                max_dt = max_dt.max(dt);
+            }
+        }
+        min_dt.is_finite() && min_dt > 0.05 && ((max_dt - min_dt) / min_dt) > 0.005
+    }
 }
 
 /// Target integrated loudness (ITU-R BS.1770 LUFS) for automatic DJ Remix Deck gain matching.

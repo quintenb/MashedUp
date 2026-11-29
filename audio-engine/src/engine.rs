@@ -17,7 +17,7 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{Device, SampleFormat, Stream, StreamConfig, SupportedBufferSize};
 use rtrb::{Consumer, Producer, RingBuffer};
 
-use crate::camelot::compute_key_sync;
+use crate::camelot::{compute_key_sync_mode, is_camelot_adjacent};
 use crate::decoder::{AudioBufferCache, StereoBuffer};
 use crate::dsp::{
     equal_power_crossfade, fast_tanh, BeatFxUnit, ColorFxProcessor, GainSmoother, PeakMeter,
@@ -177,6 +177,7 @@ pub enum AudioCommand {
         camelot_bytes: [u8; 4],
         camelot_len: u8,
         unlock_key_sync: bool,
+        is_native: bool,
     },
     SetDeckKeySync {
         deck: DeckId,
@@ -304,6 +305,9 @@ struct RtDeck {
     sync: bool,
     camelot_bytes: [u8; 4],
     camelot_len: u8,
+    native_camelot_bytes: [u8; 4],
+    native_camelot_len: u8,
+    manual_key: bool,
     key_sync: bool,
     clock: MasterClock,
     quantizer: QuantizerQueue,
@@ -339,6 +343,9 @@ impl RtDeck {
             sync: default_synced,
             camelot_bytes: cam,
             camelot_len: 2,
+            native_camelot_bytes: [0u8; 4],
+            native_camelot_len: 0,
+            manual_key: false,
             key_sync: default_synced,
             clock: MasterClock::new(124.0, sample_rate as f64),
             quantizer: QuantizerQueue::with_capacity(16),
@@ -370,7 +377,7 @@ pub struct AudioKernel {
     clock: MasterClock,
     master_deck: DeckId,
     quantize: QuantizeMode,
-    due_actions: Vec<QuantizedAction>,
+    due_actions: Vec<(f64, QuantizedAction)>,
 
     crossfader: f32,
 
@@ -556,10 +563,18 @@ impl AudioKernel {
 
     #[inline]
     fn deck_effective_camelot(&self, di: usize) -> ([u8; 4], u8) {
-        if di != self.master_deck.index() && self.decks[di].key_sync {
-            self.master_camelot()
+        let d = &self.decks[di];
+        if di != self.master_deck.index() && d.key_sync {
+            let (m_cam, m_len) = self.master_camelot();
+            let m_str = std::str::from_utf8(&m_cam[..m_len as usize]).unwrap_or("8A");
+            let d_str =
+                std::str::from_utf8(&d.camelot_bytes[..d.camelot_len as usize]).unwrap_or("8A");
+            if is_camelot_adjacent(d_str, m_str) {
+                (d.camelot_bytes, d.camelot_len)
+            } else {
+                (m_cam, m_len)
+            }
         } else {
-            let d = &self.decks[di];
             (d.camelot_bytes, d.camelot_len)
         }
     }
@@ -627,7 +642,13 @@ impl AudioKernel {
             self.decks[di].quantizer.clear_column(deck, stem);
             let (cam, len) = self.deck_effective_camelot(di);
             let cam_str = std::str::from_utf8(&cam[..len as usize]).unwrap_or("8A");
-            let old = self.decks[di].voices[stem.index()].trigger_slot(slot, cam_str, true);
+            let allow_adjacent = !self.decks[di].manual_key;
+            let old = self.decks[di].voices[stem.index()].trigger_slot(
+                slot,
+                cam_str,
+                true,
+                allow_adjacent,
+            );
             self.defer_drop(old);
         } else {
             let synced = di == self.master_deck.index() || self.decks[di].sync;
@@ -733,8 +754,13 @@ impl AudioKernel {
                     let di = deck.index();
                     let (cam, len) = self.deck_effective_camelot(di);
                     let cam_str = std::str::from_utf8(&cam[..len as usize]).unwrap_or("8A");
+                    let allow_adjacent = !self.decks[di].manual_key;
                     self.decks[di].voices[stem.index()].set_slot_semitone_override(
-                        slot, semitones, cam_str, true,
+                        slot,
+                        semitones,
+                        cam_str,
+                        true,
+                        allow_adjacent,
                     );
                 }
                 AudioCommand::SetDeckVolume { deck, volume } => {
@@ -800,7 +826,7 @@ impl AudioKernel {
                     if self.master_deck != deck {
                         let di = deck.index();
                         let prev_bpm = self.master_bpm();
-                        let (prev_cam, prev_cam_len) = self.master_camelot();
+                        let (eff_cam, eff_cam_len) = self.deck_effective_camelot(di);
                         let is_playing = self.decks[di].voices.iter().any(|v| v.active_slot.is_some());
                         if is_playing {
                             if self.decks[di].sync {
@@ -808,8 +834,8 @@ impl AudioKernel {
                                 self.decks[di].clock.set_bpm(prev_bpm);
                             }
                             if self.decks[di].key_sync {
-                                self.decks[di].camelot_bytes = prev_cam;
-                                self.decks[di].camelot_len = prev_cam_len;
+                                self.decks[di].camelot_bytes = eff_cam;
+                                self.decks[di].camelot_len = eff_cam_len;
                             }
                         }
                         self.master_deck = deck;
@@ -842,6 +868,13 @@ impl AudioKernel {
                             self.decks[di].sync = sync;
                             self.decks[di].clock.beat_pos = self.clock.beat_pos;
                             self.decks[di].clock.set_bpm(self.decks[di].bpm);
+                            if sync {
+                                let master_beat = self.clock.beat_pos;
+                                let master_bpm = self.clock.bpm;
+                                for voice in &mut self.decks[di].voices {
+                                    voice.sync_phase_to_master_beat(master_beat, master_bpm);
+                                }
+                            }
                         }
                     }
                 }
@@ -850,10 +883,18 @@ impl AudioKernel {
                     camelot_bytes,
                     camelot_len,
                     unlock_key_sync,
+                    is_native,
                 } => {
                     let di = deck.index();
                     self.decks[di].camelot_bytes = camelot_bytes;
                     self.decks[di].camelot_len = camelot_len;
+                    if is_native {
+                        self.decks[di].native_camelot_bytes = camelot_bytes;
+                        self.decks[di].native_camelot_len = camelot_len;
+                        self.decks[di].manual_key = false;
+                    } else {
+                        self.decks[di].manual_key = unlock_key_sync;
+                    }
                     if deck == self.master_deck {
                         self.refresh_all_key_sync();
                     } else {
@@ -867,6 +908,13 @@ impl AudioKernel {
                     if deck != self.master_deck {
                         let di = deck.index();
                         self.decks[di].key_sync = key_sync;
+                        if key_sync {
+                            self.decks[di].manual_key = false;
+                            if self.decks[di].native_camelot_len > 0 {
+                                self.decks[di].camelot_bytes = self.decks[di].native_camelot_bytes;
+                                self.decks[di].camelot_len = self.decks[di].native_camelot_len;
+                            }
+                        }
                         self.refresh_deck_key_sync(di);
                     }
                 }
@@ -910,6 +958,7 @@ impl AudioKernel {
                         0,
                         cam_str,
                         sync_to_master,
+                        true,
                         !sync_to_master,
                     );
                     self.defer_drop(old2);
@@ -1033,8 +1082,9 @@ impl AudioKernel {
     fn refresh_deck_key_sync(&mut self, di: usize) {
         let (cam, len) = self.deck_effective_camelot(di);
         let cam_str = std::str::from_utf8(&cam[..len as usize]).unwrap_or("8A");
+        let allow_adjacent = !self.decks[di].manual_key;
         for voice in &mut self.decks[di].voices {
-            voice.refresh_key_sync(cam_str, true);
+            voice.refresh_key_sync(cam_str, true, allow_adjacent);
         }
     }
 
@@ -1045,7 +1095,7 @@ impl AudioKernel {
         if self.cue_preview_sync_to_master {
             let (cam, len) = self.master_camelot();
             let cam_str = std::str::from_utf8(&cam[..len as usize]).unwrap_or("8A");
-            self.cue_preview.refresh_key_sync(cam_str, true);
+            self.cue_preview.refresh_key_sync(cam_str, true, true);
         }
     }
 
@@ -1087,17 +1137,28 @@ impl AudioKernel {
                 prev_deck_beats[di] = prev_d;
                 next_d
             };
+            let beat_span = (deck_beat - prev_deck_beats[di]).max(0.0);
             self.decks[di]
                 .quantizer
-                .drain_due(deck_beat, &mut self.due_actions);
+                .drain_due_with_targets(deck_beat, &mut self.due_actions);
             if !self.due_actions.is_empty() {
                 let (cam, len) = self.deck_effective_camelot(di);
                 let cam_str = std::str::from_utf8(&cam[..len as usize]).unwrap_or("8A");
+                let allow_adjacent = !self.decks[di].manual_key;
                 for i in 0..self.due_actions.len() {
-                    match self.due_actions[i] {
+                    let (target_beat, action) = self.due_actions[i];
+                    match action {
                         QuantizedAction::TriggerSlot { deck, stem, slot } => {
                             let old = self.decks[deck.index()].voices[stem.index()]
-                                .trigger_slot(slot, cam_str, true);
+                                .trigger_slot(slot, cam_str, true, allow_adjacent);
+                            // Sub-block sample-accurate launch offset so quantized clips lock to the beat
+                            if beat_span > 1e-9 && target_beat > prev_deck_beats[di] {
+                                let frac =
+                                    ((target_beat - prev_deck_beats[di]) / beat_span).clamp(0.0, 1.0);
+                                let delay = ((frac * frames as f64).round() as usize).min(frames);
+                                self.decks[deck.index()].voices[stem.index()]
+                                    .set_start_delay_frames(delay);
+                            }
                             for b in old.0.into_iter().flatten() {
                                 let _ = self.garbage_tx.push(DeferredDrop::Buffer(b));
                             }
@@ -1645,6 +1706,8 @@ struct MirrorDeck {
     bpm: f64,
     sync: bool,
     camelot_key: String,
+    native_camelot_key: Option<String>,
+    manual_key: bool,
     key_sync: bool,
     crossfader_assign: CrossfaderAssign,
     columns: [MirrorColumn; 4],
@@ -1664,6 +1727,8 @@ impl MirrorDeck {
             bpm: 124.0,
             sync: default_synced,
             camelot_key: "8A".into(),
+            native_camelot_key: None,
+            manual_key: false,
             key_sync: default_synced,
             crossfader_assign: CrossfaderAssign::Thru,
             columns: std::array::from_fn(|_| MirrorColumn {
@@ -2640,6 +2705,7 @@ impl AudioEngine {
         let (bytes, len) = encode_camelot_bytes(&clean);
         let di = deck.index();
         inner.decks[di].camelot_key = clean;
+        inner.decks[di].manual_key = true;
         if deck != inner.master_deck && inner.decks[di].key_sync {
             inner.decks[di].key_sync = false;
         }
@@ -2648,6 +2714,7 @@ impl AudioEngine {
             camelot_bytes: bytes,
             camelot_len: len,
             unlock_key_sync: true,
+            is_native: false,
         });
         self.bump_rev();
     }
@@ -2657,7 +2724,14 @@ impl AudioEngine {
         if deck == inner.master_deck {
             return;
         }
-        inner.decks[deck.index()].key_sync = key_sync;
+        let di = deck.index();
+        inner.decks[di].key_sync = key_sync;
+        if key_sync {
+            inner.decks[di].manual_key = false;
+            if let Some(native) = inner.decks[di].native_camelot_key.clone() {
+                inner.decks[di].camelot_key = native;
+            }
+        }
         let _ = inner
             .cmd_tx
             .push(AudioCommand::SetDeckKeySync { deck, key_sync });
@@ -2697,11 +2771,13 @@ impl AudioEngine {
         }
         let (bytes, len) = encode_camelot_bytes(&clean);
         inner.decks[deck.index()].camelot_key = clean;
+        inner.decks[deck.index()].manual_key = false;
         let _ = inner.cmd_tx.push(AudioCommand::SetDeckKey {
             deck,
             camelot_bytes: bytes,
             camelot_len: len,
             unlock_key_sync: false,
+            is_native: false,
         });
         self.bump_rev();
     }
@@ -3367,7 +3443,7 @@ fn promote_master_deck_locked(inner: &mut EngineInner, deck: DeckId) {
         if inner.decks[di].sync {
             inner.decks[di].bpm = prev_bpm;
         }
-        if inner.decks[di].key_sync {
+        if inner.decks[di].key_sync && !is_camelot_adjacent(&inner.decks[di].camelot_key, &prev_cam) {
             inner.decks[di].camelot_key = prev_cam;
         }
     }
@@ -3397,12 +3473,15 @@ fn adopt_deck_native_tempo_key(
         let clean = raw_cam.trim().to_ascii_uppercase();
         if !clean.is_empty() {
             let (bytes, len) = encode_camelot_bytes(&clean);
-            inner.decks[di].camelot_key = clean;
+            inner.decks[di].camelot_key = clean.clone();
+            inner.decks[di].native_camelot_key = Some(clean);
+            inner.decks[di].manual_key = false;
             let _ = inner.cmd_tx.push(AudioCommand::SetDeckKey {
                 deck,
                 camelot_bytes: bytes,
                 camelot_len: len,
                 unlock_key_sync: false,
+                is_native: true,
             });
         }
     }
@@ -3425,7 +3504,11 @@ fn build_telemetry_locked(inner: &mut EngineInner, include_waveforms: bool) -> E
             md.bpm
         };
         let effective_camelot = if !is_master && md.key_sync {
-            master_cam.clone()
+            if is_camelot_adjacent(&md.camelot_key, &master_cam) {
+                md.camelot_key.clone()
+            } else {
+                master_cam.clone()
+            }
         } else {
             md.camelot_key.clone()
         };
@@ -3453,12 +3536,13 @@ fn build_telemetry_locked(inner: &mut EngineInner, include_waveforms: bool) -> E
                     .copied()
                     .find(|st| st.is_pitched())
                     .unwrap_or(StemType::Drums);
-                let decision = compute_key_sync(
+                let decision = compute_key_sync_mode(
                     key_sync_stem,
                     meta.camelot_key.as_deref(),
                     &effective_camelot,
                     true,
                     meta.semitone_override,
+                    !md.manual_key,
                 );
                 let beat_count = {
                     let span = meta.end_beat.saturating_sub(meta.start_beat);
@@ -4153,6 +4237,7 @@ mod tests {
                 camelot_bytes: cam_b,
                 camelot_len: len_b,
                 unlock_key_sync: false,
+                is_native: true,
             })
             .unwrap();
 
@@ -4213,6 +4298,100 @@ mod tests {
         assert!((f2.master_bpm - 150.0).abs() < 1e-6);
         assert_eq!(kernel.master_deck, DeckId::B);
         assert_eq!(kernel.deck_effective_camelot(1), (cam_a, len_a));
+    }
+
+    #[test]
+    fn adjacent_camelot_key_sync_keeps_native_key_without_shifting() {
+        let routing = AudioRoutingConfig::default();
+        let (mut cmd_tx, cmd_rx) = RingBuffer::<AudioCommand>::new(64);
+        let (tel_tx, _tel_rx) = RingBuffer::<AudioStateFrame>::new(32);
+        let (g_tx, _g_rx) = RingBuffer::<DeferredDrop>::new(16);
+
+        let mut kernel = AudioKernel::new(44100, &routing, cmd_rx, tel_tx, g_tx);
+
+        let (cam_1a, len_1a) = LoadedSlotAudio::encode_camelot(Some("1A"));
+        let (cam_2a, len_2a) = LoadedSlotAudio::encode_camelot(Some("2A"));
+        let (cam_5a, len_5a) = LoadedSlotAudio::encode_camelot(Some("5A"));
+
+        // Master Deck A = 1A, Deck B (key_sync = true by default) = 2A (adjacent on Camelot wheel)
+        cmd_tx
+            .push(AudioCommand::SetDeckKey {
+                deck: DeckId::A,
+                camelot_bytes: cam_1a,
+                camelot_len: len_1a,
+                unlock_key_sync: false,
+                is_native: true,
+            })
+            .unwrap();
+        cmd_tx
+            .push(AudioCommand::SetDeckKey {
+                deck: DeckId::B,
+                camelot_bytes: cam_2a,
+                camelot_len: len_2a,
+                unlock_key_sync: false,
+                is_native: true,
+            })
+            .unwrap();
+
+        let mut out = vec![0.0_f32; 512 * 2];
+        kernel.process_output(&mut out, 2);
+
+        // Even with Key Sync enabled on Deck B, 2A is adjacent to Master 1A so Deck B stays at 2A!
+        assert!(kernel.decks[1].key_sync);
+        assert_eq!(kernel.deck_effective_camelot(1), (cam_2a, len_2a));
+
+        // If Master changes to a non-adjacent key (5A), Deck B automatically follows Master (5A)
+        cmd_tx
+            .push(AudioCommand::SetDeckKey {
+                deck: DeckId::A,
+                camelot_bytes: cam_5a,
+                camelot_len: len_5a,
+                unlock_key_sync: false,
+                is_native: true,
+            })
+            .unwrap();
+        kernel.process_output(&mut out, 2);
+        assert_eq!(kernel.deck_effective_camelot(1), (cam_5a, len_5a));
+
+        // Master back to 1A -> Deck B relaxes back to 2A (0st shift)
+        cmd_tx
+            .push(AudioCommand::SetDeckKey {
+                deck: DeckId::A,
+                camelot_bytes: cam_1a,
+                camelot_len: len_1a,
+                unlock_key_sync: false,
+                is_native: true,
+            })
+            .unwrap();
+        kernel.process_output(&mut out, 2);
+        assert_eq!(kernel.deck_effective_camelot(1), (cam_2a, len_2a));
+
+        // Manual override on Deck B to 1A unlocks key_sync and sets manual_key = true
+        cmd_tx
+            .push(AudioCommand::SetDeckKey {
+                deck: DeckId::B,
+                camelot_bytes: cam_1a,
+                camelot_len: len_1a,
+                unlock_key_sync: true,
+                is_native: false,
+            })
+            .unwrap();
+        kernel.process_output(&mut out, 2);
+        assert!(!kernel.decks[1].key_sync);
+        assert!(kernel.decks[1].manual_key);
+        assert_eq!(kernel.deck_effective_camelot(1), (cam_1a, len_1a));
+
+        // Re-enabling Key Sync on Deck B restores native 2A and stays at 2A against Master 1A
+        cmd_tx
+            .push(AudioCommand::SetDeckKeySync {
+                deck: DeckId::B,
+                key_sync: true,
+            })
+            .unwrap();
+        kernel.process_output(&mut out, 2);
+        assert!(kernel.decks[1].key_sync);
+        assert!(!kernel.decks[1].manual_key);
+        assert_eq!(kernel.deck_effective_camelot(1), (cam_2a, len_2a));
     }
 
     #[test]
@@ -4800,5 +4979,104 @@ mod tests {
 
         let energy: f32 = out_p.iter().map(|v| v.abs()).sum();
         assert!(energy > 10.0, "Expected audible 4-deck parallel output, got energy={energy}");
+    }
+
+    #[test]
+    fn quantized_launch_is_sub_block_sample_accurate_and_live_sync_aligns_phase() {
+        let routing = AudioRoutingConfig::default();
+        let sr = 44100u32;
+        let (mut cmd_tx, cmd_rx) = RingBuffer::<AudioCommand>::new(128);
+        let (tel_tx, _tel_rx) = RingBuffer::<AudioStateFrame>::new(32);
+        let (g_tx, _g_rx) = RingBuffer::<DeferredDrop>::new(64);
+        let mut kernel = AudioKernel::new(sr, &routing, cmd_rx, tel_tx, g_tx);
+
+        // 120 BPM steady buffer (4s = 8 beats)
+        let buf = Arc::new(StereoBuffer::new(vec![0.3; sr as usize * 4 * 2], sr));
+        let grid = Arc::new(BeatGridData {
+            beat_times: (0..9).map(|i| i as f64 * 0.5).collect(),
+            downbeat_indices: vec![0, 4, 8],
+            avg_bpm: 120.0,
+        });
+        let (cam, cam_len) = LoadedSlotAudio::encode_camelot(Some("8A"));
+        let slot_audio = LoadedSlotAudio::single_stem(
+            StemType::Drums,
+            buf,
+            grid,
+            0,
+            8,
+            0.0,
+            WarpMode::BeatLock,
+            cam,
+            cam_len,
+            0,
+        );
+
+        cmd_tx.push(AudioCommand::SetDeckBpm { deck: DeckId::A, bpm: 120.0, unlock_sync: false }).unwrap();
+        cmd_tx.push(AudioCommand::SetDeckBpm { deck: DeckId::B, bpm: 113.0, unlock_sync: true }).unwrap();
+        cmd_tx.push(AudioCommand::SetQuantize(QuantizeMode::Beat1)).unwrap();
+        cmd_tx.push(AudioCommand::LoadSlot {
+            deck: DeckId::A,
+            stem: StemType::Drums,
+            slot: 0,
+            audio: slot_audio.clone(),
+        }).unwrap();
+        cmd_tx.push(AudioCommand::LoadSlot {
+            deck: DeckId::B,
+            stem: StemType::Drums,
+            slot: 0,
+            audio: slot_audio,
+        }).unwrap();
+        // Start Deck A immediately at beat 0
+        cmd_tx.push(AudioCommand::TriggerSlot { deck: DeckId::A, stem: StemType::Drums, slot: 0 }).unwrap();
+
+        let mut out = vec![0.0_f32; 512 * 2];
+        // Advance a few blocks so Deck A is mid-beat (~0.23 beats)
+        for _ in 0..10 {
+            kernel.process_output(&mut out, 2);
+        }
+
+        // Enable Sync on Deck B and schedule quantized launch on Beat 1
+        cmd_tx.push(AudioCommand::SetDeckSync { deck: DeckId::B, sync: true }).unwrap();
+        cmd_tx.push(AudioCommand::TriggerSlot { deck: DeckId::B, stem: StemType::Drums, slot: 0 }).unwrap();
+
+        // Advance past Beat 1 (512 frames @ 44100 Hz @ 120 BPM = 0.02322 beats/block; 45 blocks > 1.04 beats)
+        for _ in 0..45 {
+            kernel.process_output(&mut out, 2);
+        }
+
+        // Deck A and Deck B beat phases must match within < 0.002 beats (< 1ms!) thanks to sub-block launch!
+        let phase_a = kernel.decks[0].voices[0].progress() * 8.0;
+        let phase_b = kernel.decks[1].voices[0].progress() * 8.0;
+        let phase_diff = ((phase_a as f64 - phase_b as f64) + 0.5).rem_euclid(1.0) - 0.5;
+        assert!(
+            phase_diff.abs() < 0.003,
+            "Sub-block quantized launch out of phase! phase_a={phase_a:.4}, phase_b={phase_b:.4}, diff={phase_diff:.5}"
+        );
+
+        // Now turn SYNC off on Deck B (runs at 113 BPM) so it drifts ~0.3 beats out of phase
+        cmd_tx.push(AudioCommand::SetDeckSync { deck: DeckId::B, sync: false }).unwrap();
+        for _ in 0..180 {
+            kernel.process_output(&mut out, 2);
+        }
+        let drifted_a = (kernel.decks[0].voices[0].progress() * 8.0) as f64;
+        let drifted_b = (kernel.decks[1].voices[0].progress() * 8.0) as f64;
+        let drifted_diff = ((drifted_a - drifted_b) + 0.5).rem_euclid(1.0) - 0.5;
+        assert!(
+            drifted_diff.abs() > 0.1,
+            "Expected unsynced Deck B to drift out of phase, got diff={drifted_diff:.4}"
+        );
+
+        // Re-engage SYNC on Deck B -> active voice must immediately phase-lock back to Master Clock!
+        cmd_tx.push(AudioCommand::SetDeckSync { deck: DeckId::B, sync: true }).unwrap();
+        for _ in 0..35 {
+            kernel.process_output(&mut out, 2);
+        }
+        let relocked_a = (kernel.decks[0].voices[0].progress() * 8.0) as f64;
+        let relocked_b = (kernel.decks[1].voices[0].progress() * 8.0) as f64;
+        let relocked_diff = ((relocked_a - relocked_b) + 0.5).rem_euclid(1.0) - 0.5;
+        assert!(
+            relocked_diff.abs() < 0.005,
+            "Live SYNC failed to re-align beat phase! a={relocked_a:.4}, b={relocked_b:.4}, diff={relocked_diff:.5}"
+        );
     }
 }

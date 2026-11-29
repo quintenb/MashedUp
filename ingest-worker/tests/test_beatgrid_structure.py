@@ -7,12 +7,16 @@ import numpy as np
 from mashedup_ingest.audio_io import load_audio
 from mashedup_ingest.beatgrid import (
     _build_fixed_bpm_grid,
+    _clean_and_bridge_variable_beats,
     _fit_constant_tempo_grid,
     compute_tempo_stats,
+    decode_dynamic_beats_from_activations,
     decode_metrical_downbeats,
     estimate_drum_phase_offset,
     map_downbeat_times_to_indices,
     refine_beats_with_drums,
+    regularize_fluid_beatgrid,
+    segment_piecewise_tempo_grid,
 )
 from mashedup_ingest.structure import detect_sections_novelty
 from tests.conftest import SyntheticTrackBundle
@@ -146,3 +150,90 @@ def test_novelty_structure_segmentation_finds_phrases(
     labels = {s.label for s in sections}
     assert labels & {"drop", "chorus"}
     assert labels & {"intro", "break", "verse"}
+
+
+def test_fluid_dp_beat_decoder_tracks_tempo_jump_and_bridges_breakdown() -> None:
+    fps = 50.0
+    # 32 beats at 96 BPM followed by 40 beats at 128 BPM
+    step_a = 60.0 / 96.0
+    step_b = 60.0 / 128.0
+    true_beats: list[float] = [0.40 + i * step_a for i in range(32)]
+    t_switch = true_beats[-1] + step_a
+    true_beats.extend(t_switch + i * step_b for i in range(40))
+
+    total_frames = int(np.ceil((true_beats[-1] + 1.5) * fps))
+    probs = np.full(total_frames, 0.01, dtype=np.float64)
+    for idx, t in enumerate(true_beats):
+        # Drop 4 consecutive beats in the middle of section B to simulate a silent breakdown
+        if 48 <= idx < 52:
+            continue
+        f = int(round(t * fps))
+        for df, w in ((-1, 0.4), (0, 0.96), (1, 0.4)):
+            if 0 <= f + df < total_frames:
+                probs[f + df] = max(probs[f + df], w)
+
+    decoded = decode_dynamic_beats_from_activations(probs, fps=fps)
+    assert len(decoded) >= len(true_beats) - 2
+
+    # Check both tempo regimes are accurately tracked AND the breakdown gap is bridged
+    # (Use mean IBI / linear span because 50fps integer-frame median on 128 BPM rounds to 23 frames = 130.43 BPM)
+    decoded_arr = np.asarray(decoded, dtype=np.float64)
+    ibis = np.diff(decoded_arr)
+    early_bpm = 60.0 / float(np.mean(ibis[:24]))
+    late_bpm = 60.0 / float(np.mean(ibis[-30:]))
+    assert abs(early_bpm - 96.0) < 0.8, f"Expected ~96 BPM early, got {early_bpm:.2f}"
+    assert abs(late_bpm - 128.0) < 0.8, f"Expected ~128 BPM late, got {late_bpm:.2f}"
+    # No unbridged multi-beat gap in the breakdown
+    assert float(np.max(ibis)) < 1.35 * step_a
+
+    # Feeding DP beats into the fluid regularizer locks both segments to exact 96.0 & 128.0 BPM!
+    fluid_beats, _, _, is_var, _ = regularize_fluid_beatgrid(decoded)
+    assert is_var is True
+    f_ibis = np.diff(np.asarray(fluid_beats, dtype=np.float64))
+    assert abs(60.0 / float(np.median(f_ibis[:24])) - 96.0) < 0.25
+    assert abs(60.0 / float(np.median(f_ibis[-28:])) - 128.0) < 0.25
+
+
+def test_fluid_piecewise_tempo_locking_and_variable_gap_bridging() -> None:
+    # Multi-BPM transition track (96 BPM -> 128 BPM) quantized at 50fps
+    step_a = 60.0 / 96.0
+    step_b = 60.0 / 128.0
+    seg_a = [round((0.20 + i * step_a) * 50.0) / 50.0 for i in range(32)]
+    t_switch = seg_a[-1] + step_a
+    seg_b = [round((t_switch + i * step_b) * 50.0) / 50.0 for i in range(32)]
+    raw = seg_a + seg_b
+
+    piecewise = segment_piecewise_tempo_grid(raw)
+    assert piecewise is not None
+    ibis = np.diff(np.asarray(piecewise, dtype=np.float64))
+    # Inside each locked segment, jitter must be eliminated (< 1ms variation)
+    assert float(np.max(np.abs(ibis[:26] - step_a))) < 0.002
+    assert float(np.max(np.abs(ibis[-26:] - step_b))) < 0.002
+
+    beats, avg_bpm, bpm_std, is_var, _ = regularize_fluid_beatgrid(raw)
+    assert is_var is True
+    assert len(beats) >= 60
+    assert 100.0 <= avg_bpm <= 125.0
+
+    # Local-IBI variable cleaner must bridge a 3-beat breakdown gap on a drifting 112 -> 132 BPM track
+    bpms = np.linspace(112.0, 132.0, 47)
+    drifting = [0.25]
+    for b in bpms:
+        drifting.append(drifting[-1] + 60.0 / float(b))
+    with_gap = drifting[:20] + drifting[23:]
+    bridged = _clean_and_bridge_variable_beats(with_gap)
+    assert len(bridged) == len(drifting)
+    assert float(np.max(np.abs(np.asarray(bridged) - np.asarray(drifting)))) < 0.03
+
+
+def test_decode_metrical_downbeats_handles_two_beat_turnaround_bar() -> None:
+    # 8 bars of 4/4 on phase 0 (beats 0..31), then a 2-beat 2/4 turnaround bar (beats 32..33),
+    # then 12 bars of 4/4 starting at beat 34 (beats 34, 38, 42, ..., 78)
+    n_beats = 82
+    probs = np.full(n_beats, 0.04, dtype=np.float64)
+    expected_dbs = list(range(0, 32, 4)) + [32] + list(range(34, n_beats, 4))
+    for idx in expected_dbs:
+        probs[idx] = 0.92
+
+    decoded = decode_metrical_downbeats(n_beats, probs)
+    assert decoded == expected_dbs

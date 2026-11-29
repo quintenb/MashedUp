@@ -1,9 +1,10 @@
-"""Beat & downbeat tracking (`beat-this`) with fixed-BPM grid locking, metrical downbeat decoding, and drum-transient alignment."""
+"""Fluid dynamic beat & downbeat tracking (`beat-this` + Viterbi DP, piecewise-tempo locking, drum-transient alignment)."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
 import logging
+import math
 from pathlib import Path
 import tempfile
 import threading
@@ -73,37 +74,62 @@ def analyze_beatgrid(
     drums_path: Path | None = None,
     config: BeatGridConfig | None = None,
 ) -> BeatGrid:
-    """Compute a beatgrid using `beat-this` (with librosa fallback).
+    """Compute a djay-style Fluid Beatgrid using `beat-this` (with librosa fallback).
 
-    - Detects whether the track has a constant (fixed) BPM vs genuinely variable/live tempo
-      using unwrapped robust linear regression and multi-beat windowed tempo stability.
-    - For fixed-BPM tracks, regularizes onto a jitter-free constant-BPM grid and locks its
-      global phase onto the isolated drum kick/transient attack (zero per-beat wobble).
-    - For variable-BPM tracks, preserves dynamic per-beat timestamps with sharp zero-phase
-      drum transient refinement.
-    - Decodes metrically consistent bar downbeats (4/4 or 3/4) from continuous framewise
-      `beat-this` downbeat probabilities, preventing raw peak-picking from emitting
-      spurious 2-beat half-bars in choruses or breakdowns.
+    - Decodes framewise `beat-this` activations with a dynamic-programming (Viterbi) tempo-
+      tracking beat decoder reinforced by the isolated drums stem attack envelope.
+    - For constant-BPM tracks, regularizes onto a jitter-free straight grid locked onto the
+      isolated kick drum transient attack (zero per-beat wobble).
+    - For multi-BPM / transition tracks (e.g. 96 -> 128 BPM), segments into piecewise-constant
+      straight beatgrids aligned per-segment to drum kick attacks.
+    - For live / drifting / rubato tracks, bridges quiet breakdowns with local-tempo
+      interpolation, suppresses frame quantization jitter, and snaps beats to drum transients.
+    - Decodes metrically consistent bar downbeats (4/4 or 3/4) using a Viterbi bar-phase HMM
+      that rejects spurious Beat-3 activations while cleanly handling 2-beat turnaround bars
+      and post-tempo-change Beat-1 resets.
     """
     cfg = config or BeatGridConfig()
     beat_times: list[float] = []
     raw_downbeat_times: list[float] = []
+    beat_probs: np.ndarray | None = None
     downbeat_probs: np.ndarray | None = None
     prob_fps: float = 50.0
     duration_sec: float = _probe_audio_duration(audio_path)
     backend = "beat-this"
+
+    drums_audio: np.ndarray | None = None
+    drums_sr: int = 22050
+    if cfg.refine_with_drums and drums_path is not None and drums_path.is_file():
+        try:
+            drums_audio, drums_sr = load_audio(drums_path, sr=22050, mono=True)
+            if duration_sec <= 0.0 and drums_audio.size > 0:
+                duration_sec = float(drums_audio.size / drums_sr)
+        except Exception as exc:
+            logger.warning("Could not load drums stem for transient refinement: %s", exc)
+            drums_audio = None
 
     if cfg.use_beat_this:
         try:
             (
                 beat_times,
                 raw_downbeat_times,
+                beat_probs,
                 downbeat_probs,
                 prob_fps,
                 bt_dur,
             ) = _run_beat_this_frames(audio_path)
             if bt_dur > 0.0:
                 duration_sec = bt_dur
+            if beat_probs is not None and beat_probs.size >= int(prob_fps * 3.0):
+                dp_beats = decode_dynamic_beats_from_activations(
+                    beat_probs=beat_probs,
+                    fps=prob_fps,
+                    drums_audio=drums_audio,
+                    drums_sr=drums_sr,
+                )
+                if len(dp_beats) >= 4:
+                    beat_times = dp_beats
+                    backend = "beat-this-fluid"
         except Exception as exc:
             logger.warning("beat-this failed (%s); falling back to librosa beat tracker", exc)
             beat_times, fallback_db_idx = _run_librosa_fallback(audio_path)
@@ -125,81 +151,16 @@ def analyze_beatgrid(
             tracker_backend=backend,
         )
 
-    # 1. Analyze tempo linearity on the raw tracker beats BEFORE any per-beat drum snapping
-    fit = _fit_constant_tempo_grid(
+    # 1. Fluid beatgrid regularization: fixed-BPM, piecewise-constant segments, or elastic live grid
+    beat_times, avg_bpm, bpm_std, is_variable, phase_shift_sec = regularize_fluid_beatgrid(
         beat_times=beat_times,
-        std_threshold=cfg.variable_bpm_std_threshold,
-        drift_pct_threshold=cfg.variable_bpm_drift_pct,
-        max_p90_resid_ms=cfg.fixed_bpm_max_p90_residual_ms,
-        max_mad_resid_ms=cfg.fixed_bpm_max_mad_residual_ms,
-        max_chunk_drift_ms=cfg.fixed_bpm_max_chunk_drift_ms,
+        drums_audio=drums_audio,
+        drums_sr=drums_sr,
+        duration_sec=duration_sec,
+        config=cfg,
     )
 
-    drums_audio: np.ndarray | None = None
-    drums_sr: int = 22050
-    if cfg.refine_with_drums and drums_path is not None and drums_path.is_file():
-        try:
-            drums_audio, drums_sr = load_audio(drums_path, sr=22050, mono=True)
-            if duration_sec <= 0.0 and drums_audio.size > 0:
-                duration_sec = float(drums_audio.size / drums_sr)
-        except Exception as exc:
-            logger.warning("Could not load drums stem for transient refinement: %s", exc)
-            drums_audio = None
-
-    # 2. Regularize fixed-BPM tracks onto an exact constant-BPM grid, or refine variable tracks
-    phase_shift_sec = 0.0
-    if cfg.regularize_fixed_bpm and fit.is_fixed_bpm:
-        grid_beats = _build_fixed_bpm_grid(
-            anchor_sec=fit.anchor_sec,
-            period_sec=fit.period_sec,
-            first_detected_sec=beat_times[0],
-            last_detected_sec=beat_times[-1],
-            duration_sec=duration_sec,
-        )
-        if drums_audio is not None and drums_audio.size >= drums_sr // 2:
-            try:
-                phase_shift_sec = estimate_drum_phase_offset(
-                    beat_times=grid_beats,
-                    drums_audio=drums_audio,
-                    sr=drums_sr,
-                    tolerance_ms=cfg.drum_snap_tolerance_ms,
-                )
-                if abs(phase_shift_sec) > 1e-4:
-                    shifted = [round(t + phase_shift_sec, 5) for t in grid_beats]
-                    # Drop any negative leading beat if shifting earlier crossed 0.0
-                    while shifted and shifted[0] < 0.0:
-                        shifted.pop(0)
-                    if shifted:
-                        grid_beats = shifted
-            except Exception as exc:
-                logger.warning("Global drum phase alignment skipped: %s", exc)
-                phase_shift_sec = 0.0
-
-        beat_times = grid_beats
-        avg_bpm = round(fit.avg_bpm, 2)
-        bpm_std = 0.0
-        is_variable = False
-    else:
-        if fit.kept_times.size >= 3:
-            beat_times = [round(float(t), 5) for t in fit.kept_times]
-        if drums_audio is not None and drums_audio.size >= drums_sr // 2:
-            try:
-                beat_times = refine_beats_with_drums(
-                    beat_times=beat_times,
-                    drums_audio=drums_audio,
-                    sr=drums_sr,
-                    tolerance_ms=cfg.drum_snap_tolerance_ms,
-                )
-            except Exception as exc:
-                logger.warning("Drum transient refinement skipped: %s", exc)
-
-        avg_bpm, bpm_std, is_variable = compute_tempo_stats(
-            beat_times=beat_times,
-            std_threshold=cfg.variable_bpm_std_threshold,
-            drift_pct_threshold=cfg.variable_bpm_drift_pct,
-        )
-
-    # 3. Decode metrically consistent downbeats (4/4 or 3/4) on the finalized beatgrid
+    # 2. Decode metrically consistent downbeats (4/4 or 3/4, with Viterbi turnaround-bar support)
     if downbeat_probs is not None and downbeat_probs.size > 0:
         # Compensate for any global phase shift when sampling neural activation peaks
         probe_times = [t - phase_shift_sec for t in beat_times]
@@ -242,7 +203,11 @@ def _probe_audio_duration(audio_path: Path) -> float:
 
 def _run_beat_this(audio_path: Path) -> tuple[list[float], list[int]]:
     """Run `beat-this` and return `(beat_times, metrical_downbeat_indices)`."""
-    beat_times, raw_db_times, db_probs, fps, _ = _run_beat_this_frames(audio_path)
+    beat_times, raw_db_times, beat_probs, db_probs, fps, _ = _run_beat_this_frames(audio_path)
+    if beat_probs is not None and beat_probs.size >= int(fps * 3.0):
+        dp_beats = decode_dynamic_beats_from_activations(beat_probs, fps=fps)
+        if len(dp_beats) >= 4:
+            beat_times = dp_beats
     if not beat_times:
         return [], []
     if db_probs is not None and db_probs.size > 0:
@@ -255,8 +220,8 @@ def _run_beat_this(audio_path: Path) -> tuple[list[float], list[int]]:
 
 def _run_beat_this_frames(
     audio_path: Path,
-) -> tuple[list[float], list[float], np.ndarray | None, float, float]:
-    """Run `beat-this` framewise inference so we retain full downbeat activation probabilities."""
+) -> tuple[list[float], list[float], np.ndarray | None, np.ndarray | None, float, float]:
+    """Run `beat-this` framewise inference so we retain full beat & downbeat activation probabilities."""
     import torch
     from beat_this.model.postprocessor import Postprocessor
     from beat_this.preprocessing import load_audio as bt_load_audio
@@ -284,8 +249,9 @@ def _run_beat_this_frames(
 
     beat_times = sorted(float(t) for t in np.asarray(beats, dtype=np.float64).ravel() if t >= 0.0)
     downbeat_times = sorted(float(t) for t in np.asarray(downbeats, dtype=np.float64).ravel() if t >= 0.0)
+    beat_probs = torch.sigmoid(beat_logits).detach().cpu().numpy().astype(np.float64, copy=False).ravel()
     db_probs = torch.sigmoid(downbeat_logits).detach().cpu().numpy().astype(np.float64, copy=False).ravel()
-    return beat_times, downbeat_times, db_probs, fps, duration_sec
+    return beat_times, downbeat_times, beat_probs, db_probs, fps, duration_sec
 
 
 def _run_librosa_fallback(audio_path: Path) -> tuple[list[float], list[int]]:
@@ -339,13 +305,15 @@ def decode_metrical_downbeats(
     num_beats: int,
     downbeat_probs: np.ndarray | list[float],
     candidate_meters: tuple[int, ...] = (4, 3),
+    allow_phase_resets: bool = True,
+    phase_reset_penalty: float = 3.2,
 ) -> list[int]:
     """Decode metrically consistent downbeat indices (4/4 or 3/4) from per-beat probabilities.
 
-    Raw peak-picking on neural downbeat activations frequently fires on both Beat 1 and
-    Beat 3 in dance/pop choruses & breakdowns, creating alternating 2-beat "bars".
-    Locking to the globally dominant meter and bar phase guarantees consistent bar lengths
-    for structure detection, loop extraction, and audio warping.
+    Uses a Viterbi bar-phase HMM over the dominant meter:
+    - Rejects spurious Beat-3 activations in dance/pop choruses (preventing fake 2-beat half-bars).
+    - Cleanly handles genuine irregular turnaround bars (e.g. a single 2/4 pre-chorus bar or
+      post-tempo-change Beat-1 reset) when the new bar phase is sustained across multiple bars.
     """
     if num_beats <= 0:
         return []
@@ -380,8 +348,54 @@ def decode_metrical_downbeats(
             best_meter = meter
             best_phase = p_best
 
-    indices = list(range(best_phase, num_beats, best_meter))
-    return indices or [0]
+    if not allow_phase_resets or num_beats < best_meter * 4:
+        indices = list(range(best_phase, num_beats, best_meter))
+        return indices or [0]
+
+    # Viterbi HMM over bar states s in {0..best_meter-1} (s == 0 is Beat 1 / Downbeat).
+    # Standardize per-beat downbeat excess around the mean so true Beat 1 scores positive and
+    # non-downbeats score negative without drifting on uniform backgrounds.
+    mean_p = float(np.mean(probs))
+    excess = probs - mean_p
+    m = best_meter
+    non_db_scale = 1.0 / max(1, m - 1)
+
+    dp = np.full((num_beats, m), -1e18, dtype=np.float64)
+    back = np.zeros((num_beats, m), dtype=np.int32)
+
+    # Free starting state at beat 0
+    dp[0, 0] = float(excess[0])
+    for s in range(1, m):
+        dp[0, s] = -float(excess[0]) * non_db_scale
+
+    for i in range(1, num_beats):
+        ei = float(excess[i])
+        # Normal metrical transitions: prev -> (prev + 1) % m with zero penalty
+        for s in range(m):
+            prev_normal = (s - 1) % m
+            emit = ei if s == 0 else -ei * non_db_scale
+            best_val = dp[i - 1, prev_normal] + emit
+            best_prev = prev_normal
+
+            # Allow bar-phase reset onto Beat 1 (s == 0) from beat >= 2 of a bar (prev >= 1,
+            # disallowing 1-beat bars `prev == 0 -> s == 0`), gated by a strong switch penalty.
+            if s == 0:
+                for prev in range(1, m - 1):
+                    cand = dp[i - 1, prev] - phase_reset_penalty + emit
+                    if cand > best_val:
+                        best_val = cand
+                        best_prev = prev
+
+            dp[i, s] = best_val
+            back[i, s] = best_prev
+
+    states = np.zeros(num_beats, dtype=np.int32)
+    states[num_beats - 1] = int(np.argmax(dp[num_beats - 1]))
+    for i in range(num_beats - 1, 0, -1):
+        states[i - 1] = back[i, states[i]]
+
+    indices = [int(i) for i in range(num_beats) if states[i] == 0]
+    return indices or list(range(best_phase, num_beats, best_meter)) or [0]
 
 
 def map_downbeat_times_to_indices(
@@ -858,3 +872,530 @@ def compute_tempo_stats(
         drift_pct_threshold=drift_pct_threshold,
     )
     return round(fit.avg_bpm, 2), round(fit.bpm_std, 3), fit.is_variable_bpm
+
+
+# ---------------------------------------------------------------------------
+# Fluid Dynamic Beatgrid Decoding, Piecewise Tempo Locking & Gap Bridging
+# ---------------------------------------------------------------------------
+
+
+def _drums_envelope_at_fps(
+    drums_audio: np.ndarray,
+    drums_sr: int,
+    n_frames: int,
+    fps: float,
+) -> np.ndarray:
+    """Compute a normalized [0, 1] zero-phase drum attack envelope aligned to `n_frames` at `fps`."""
+    if n_frames <= 0 or drums_audio.size < drums_sr // 2:
+        return np.zeros(n_frames, dtype=np.float64)
+    _, diff_lp, _, diff_bb, env_sr = _compute_drum_attack_envelopes(
+        drums_audio, sr=drums_sr, hop_ms=4.0, win_ms=8.0
+    )
+    if diff_lp.size < 4:
+        return np.zeros(n_frames, dtype=np.float64)
+    lp_scale = float(np.percentile(diff_lp, 95)) + 1e-8
+    bb_scale = float(np.percentile(diff_bb, 95)) + 1e-8
+    comb = np.clip(0.65 * (diff_lp / lp_scale) + 0.35 * (diff_bb / bb_scale), 0.0, 2.0) / 2.0
+    src_times = np.arange(comb.size, dtype=np.float64) / env_sr
+    dst_times = np.arange(n_frames, dtype=np.float64) / fps
+    return np.interp(dst_times, src_times, comb, left=0.0, right=0.0)
+
+
+def _estimate_local_period_curve(
+    obs: np.ndarray,
+    fps: float,
+    min_bpm: float = 55.0,
+    max_bpm: float = 210.0,
+    win_sec: float = 6.0,
+    hop_sec: float = 1.0,
+) -> np.ndarray:
+    """Estimate a smoothly varying local beat period (in frames) via sliding autocorrelation + DJ octave prior."""
+    n = obs.size
+    min_lag = max(4, int(round(fps * 60.0 / max_bpm)))
+    max_lag = max(min_lag + 2, int(round(fps * 60.0 / min_bpm)))
+    default_period = fps * 60.0 / 120.0
+
+    if n < max_lag * 2:
+        return np.full(n, default_period, dtype=np.float64)
+
+    lags = np.arange(min_lag, max_lag + 1, dtype=np.float64)
+    bpms = 60.0 * fps / lags
+    # Gentle log-Gaussian DJ tempo prior centered at 120 BPM (prefers 75..165 BPM on octave ties)
+    prior = np.exp(-0.5 * (np.log2(bpms / 120.0) / 0.72) ** 2)
+
+    win = min(n, max(max_lag * 3, int(round(win_sec * fps))))
+    hop = max(1, int(round(hop_sec * fps)))
+    starts = list(range(0, max(1, n - win + 1), hop))
+    if starts[-1] + win < n:
+        starts.append(max(0, n - win))
+
+    centers: list[float] = []
+    periods: list[float] = []
+    energies: list[float] = []
+
+    for s in starts:
+        seg = obs[s : s + win]
+        e = float(np.mean(seg))
+        energies.append(e)
+        centers.append(s + 0.5 * seg.size)
+        if e < 1e-4 or seg.size <= max_lag + 1:
+            periods.append(np.nan)
+            continue
+
+        seg_c = seg - float(np.mean(seg))
+        # Fast FFT-based autocorrelation over this window
+        fft_len = 1 << (seg_c.size * 2 - 1).bit_length()
+        spec = np.fft.rfft(seg_c, n=fft_len)
+        acf_full = np.fft.irfft(spec * np.conj(spec), n=fft_len)[: max_lag + 1]
+        norm = np.arange(seg_c.size, seg_c.size - max_lag - 1, -1, dtype=np.float64)
+        acf = acf_full[min_lag : max_lag + 1] / np.maximum(norm[min_lag : max_lag + 1], 1.0)
+        scored = np.maximum(0.0, acf) * prior
+        if float(np.max(scored)) <= 1e-9:
+            periods.append(np.nan)
+            continue
+
+        best_k = int(np.argmax(scored))
+        best_lag = float(lags[best_k])
+        # Parabolic sub-frame lag refinement for exact period accuracy
+        if 0 < best_k < scored.size - 1:
+            y0, y1, y2 = float(scored[best_k - 1]), float(scored[best_k]), float(scored[best_k + 1])
+            denom = y0 - 2.0 * y1 + y2
+            if abs(denom) > 1e-12:
+                delta = float(np.clip(0.5 * (y0 - y2) / denom, -0.5, 0.5))
+                best_lag += delta
+        periods.append(best_lag)
+
+    p_arr = np.asarray(periods, dtype=np.float64)
+    e_arr = np.asarray(energies, dtype=np.float64)
+    c_arr = np.asarray(centers, dtype=np.float64)
+
+    # Mask quiet/beatless breakdown windows so they inherit tempo cleanly from active neighbors
+    pos_e = e_arr[e_arr > 1e-4]
+    if pos_e.size > 0:
+        quiet_thresh = float(np.median(pos_e)) * 0.12
+        p_arr[e_arr < quiet_thresh] = np.nan
+
+    valid = np.isfinite(p_arr)
+    if not np.any(valid):
+        return np.full(n, default_period, dtype=np.float64)
+
+    # Interpolate across NaN breakdown windows
+    p_filled = np.interp(c_arr, c_arr[valid], p_arr[valid])
+    # Suppress single-window octave glitches via 3-window median filter
+    if p_filled.size >= 3:
+        p_filled = scipy_signal.medfilt(p_filled, kernel_size=3)
+
+    frame_idx = np.arange(n, dtype=np.float64)
+    return np.interp(frame_idx, c_arr, p_filled)
+
+
+def decode_dynamic_beats_from_activations(
+    beat_probs: np.ndarray,
+    fps: float = 50.0,
+    drums_audio: np.ndarray | None = None,
+    drums_sr: int = 22050,
+    min_bpm: float = 55.0,
+    max_bpm: float = 210.0,
+    tightness: float = 6.5,
+) -> list[float]:
+    """Decode a dynamic beat sequence from framewise neural beat probabilities via adaptive Viterbi DP.
+
+    Unlike raw local-peak picking:
+    - Adapts seamlessly to tempo ramps, live drummers, and multi-BPM transition tracks.
+    - Bridges quiet / beatless breakdowns smoothly without dropping beats.
+    - Rejects spurious sub-beat double-triggers.
+    - Refines beat timestamps to sub-frame precision via parabolic peak interpolation.
+    """
+    probs = np.asarray(beat_probs, dtype=np.float64).ravel()
+    n = probs.size
+    min_lag = max(4, int(round(fps * 60.0 / max_bpm)))
+    max_lag = max(min_lag + 2, int(round(fps * 60.0 / min_bpm)))
+    if n < min_lag * 3 or float(np.max(probs)) <= 0.05:
+        return []
+
+    obs = np.clip(probs, 0.0, 1.0)
+    if drums_audio is not None and drums_audio.size >= drums_sr // 2:
+        try:
+            drum_env = _drums_envelope_at_fps(drums_audio, drums_sr, n, fps)
+            obs = np.clip(0.85 * obs + 0.15 * drum_env, 0.0, 1.0)
+        except Exception:
+            pass
+
+    local_period = _estimate_local_period_curve(
+        obs=obs,
+        fps=fps,
+        min_bpm=min_bpm,
+        max_bpm=max_bpm,
+    )
+
+    max_search = max(max_lag * 2 + 2, int(round(float(np.max(local_period)) * 1.95)) + 2)
+    log_steps = np.log(np.arange(1, max_search + 1, dtype=np.float64))
+
+    dp = np.copy(obs)
+    backptr = np.full(n, -1, dtype=np.int32)
+
+    for t in range(min_lag, n):
+        p = float(np.clip(local_period[t], min_lag, max_lag))
+        d_min = max(min_lag, int(round(0.55 * p)))
+        d_max = min(t, max_search, int(round(1.90 * p)))
+        if d_max < d_min:
+            continue
+        log_p = math.log(p)
+        penalties = tightness * (log_steps[d_min - 1 : d_max] - log_p) ** 2
+        prev_slice = dp[t - d_max : t - d_min + 1][::-1]
+        cand = prev_slice - penalties
+        best_off = int(np.argmax(cand))
+        best_prev_score = float(cand[best_off])
+        if best_prev_score > 0.0:
+            dp[t] = float(obs[t]) + best_prev_score
+            backptr[t] = t - (d_min + best_off)
+
+    # Terminate inside the active end of the track so trailing silence doesn't distort backtracking
+    active_frames = np.flatnonzero(obs >= 0.15)
+    if active_frames.size == 0:
+        return []
+    last_active = int(active_frames[-1])
+    p_end = float(np.clip(local_period[last_active], min_lag, max_lag))
+    tail_end = min(n, last_active + int(round(0.75 * p_end)) + 1)
+    tail_start = max(0, tail_end - int(round(1.6 * p_end)))
+    cur = tail_start + int(np.argmax(dp[tail_start:tail_end]))
+
+    frames: list[int] = []
+    while cur >= 0:
+        frames.append(cur)
+        cur = int(backptr[cur])
+    frames.reverse()
+
+    # Trim leading silent frames before the first real beat activation
+    first_active = int(active_frames[0])
+    min_lead = max(0, first_active - int(round(float(local_period[first_active]) * 1.1)))
+    frames = [f for f in frames if f >= min_lead]
+    if not frames:
+        return []
+
+    # Parabolic sub-frame peak refinement on local peaks of `obs`
+    beat_times: list[float] = []
+    for f in frames:
+        t_frame = float(f)
+        if 0 < f < n - 1 and obs[f] >= 0.15 and obs[f] >= obs[f - 1] and obs[f] >= obs[f + 1]:
+            y0, y1, y2 = float(obs[f - 1]), float(obs[f]), float(obs[f + 1])
+            denom = y0 - 2.0 * y1 + y2
+            if abs(denom) > 1e-12:
+                delta = float(np.clip(0.5 * (y0 - y2) / denom, -0.5, 0.5))
+                t_frame += delta
+        t_sec = max(0.0, t_frame / fps)
+        if beat_times and t_sec <= beat_times[-1] + 0.05:
+            continue
+        beat_times.append(round(t_sec, 5))
+
+    return beat_times
+
+
+def _clean_and_bridge_variable_beats(beat_times: list[float]) -> list[float]:
+    """Remove sub-beat glitches and interpolate dropped beats using a rolling LOCAL median IBI.
+
+    Safe on multi-BPM / transition tracks because each beat is compared against its immediate
+    neighborhood (`±6` beats) rather than a single global track tempo.
+    """
+    bt = np.asarray([float(t) for t in beat_times if np.isfinite(t) and t >= 0.0], dtype=np.float64)
+    if bt.size < 3:
+        return [round(float(t), 5) for t in bt]
+    bt.sort()
+
+    # Pass 1: Deduplicate sub-beat double detections relative to local neighborhood tempo
+    raw_ibis = np.diff(bt)
+    plausible = raw_ibis[(raw_ibis >= 0.22) & (raw_ibis <= 1.5)]
+    global_fallback = float(np.median(plausible)) if plausible.size else 0.5
+
+    def _local_med(ibis_arr: np.ndarray, idx: int) -> float:
+        lo = max(0, idx - 6)
+        hi = min(ibis_arr.size, idx + 7)
+        win = ibis_arr[lo:hi]
+        valid = win[(win >= 0.22) & (win <= 1.5)]
+        return float(np.median(valid)) if valid.size >= 2 else global_fallback
+
+    cleaned: list[float] = [float(bt[0])]
+    for i in range(1, bt.size):
+        dt = float(bt[i] - cleaned[-1])
+        loc = _local_med(raw_ibis, i - 1)
+        if dt < 0.52 * loc:
+            continue
+        cleaned.append(float(bt[i]))
+
+    if len(cleaned) < 3:
+        return [round(t, 5) for t in cleaned]
+
+    # Pass 2: Bridge dropped beats across quiet breakdowns using local tempo interpolation
+    c_arr = np.asarray(cleaned, dtype=np.float64)
+    c_ibis = np.diff(c_arr)
+    bridged: list[float] = [float(c_arr[0])]
+    for i in range(c_ibis.size):
+        dt = float(c_ibis[i])
+        loc = _local_med(c_ibis, i)
+        if 1.65 * loc < dt <= 16.0 * loc:
+            n_steps = max(2, int(round(dt / loc)))
+            step_t = dt / n_steps
+            for s in range(1, n_steps):
+                bridged.append(float(c_arr[i] + s * step_t))
+        bridged.append(float(c_arr[i + 1]))
+
+    return [round(t, 5) for t in bridged]
+
+
+def segment_piecewise_tempo_grid(
+    beat_times: list[float],
+    drums_audio: np.ndarray | None = None,
+    drums_sr: int = 22050,
+    drum_snap_tolerance_ms: float = 25.0,
+    min_segment_beats: int = 12,
+    max_segments: int = 6,
+) -> list[float] | None:
+    """Detect steady-tempo segments in multi-BPM / transition tracks (e.g. 96 -> 128 BPM) and
+    regularize each segment onto a jitter-free straight grid with per-segment drum phase lock.
+
+    Returns the stitched beat list when piecewise-constant locking significantly outperforms a
+    single straight line and every segment is internally steady; returns `None` for live/rubato
+    tracks with continuous tempo drift.
+    """
+    bt = np.asarray(beat_times, dtype=np.float64)
+    n = bt.size
+    if n < min_segment_beats * 2:
+        return None
+
+    ibis = np.diff(bt)
+    half_w = min(8, max(4, min_segment_beats // 2))
+    if ibis.size < half_w * 2 + 2:
+        return None
+
+    # Sliding-window relative tempo jump detector
+    rel_change = np.zeros(ibis.size, dtype=np.float64)
+    for i in range(half_w, ibis.size - half_w):
+        left = ibis[i - half_w : i]
+        right = ibis[i : i + half_w]
+        med_l = float(np.median(left))
+        med_r = float(np.median(right))
+        if med_l > 0.15 and med_r > 0.15:
+            rel_change[i] = abs(med_r - med_l) / min(med_l, med_r)
+
+    # Pick well-separated local peaks exceeding 3.5% tempo change
+    candidates: list[int] = []
+    order = np.argsort(rel_change)[::-1]
+    for idx in order:
+        val = float(rel_change[idx])
+        if val < 0.035:
+            break
+        split_beat = int(idx) + 1
+        if split_beat < min_segment_beats or (n - split_beat) < min_segment_beats:
+            continue
+        if all(abs(split_beat - prev) >= min_segment_beats for prev in candidates):
+            candidates.append(split_beat)
+            if len(candidates) >= max_segments - 1:
+                break
+
+    if not candidates:
+        return None
+    candidates.sort()
+
+    def _seg_linear_sse(seg_t: np.ndarray) -> tuple[float, float, float]:
+        k = np.arange(seg_t.size, dtype=np.float64)
+        period, anchor = np.polyfit(k, seg_t, 1)
+        resid = seg_t - (anchor + period * k)
+        return float(np.sum(resid * resid)), float(period), float(anchor)
+
+    # Refine each split boundary locally (±6 beats) to minimize combined piecewise linear SSE
+    bounds = [0] + candidates + [n]
+    for s_idx in range(1, len(bounds) - 1):
+        left_start = bounds[s_idx - 1]
+        right_end = bounds[s_idx + 1]
+        center = bounds[s_idx]
+        lo = max(left_start + min_segment_beats, center - 6)
+        hi = min(right_end - min_segment_beats, center + 6)
+        best_c = center
+        best_sse = float("inf")
+        for c in range(lo, hi + 1):
+            sse_l, _, _ = _seg_linear_sse(bt[left_start:c])
+            sse_r, _, _ = _seg_linear_sse(bt[c:right_end])
+            tot = sse_l + sse_r
+            if tot < best_sse:
+                best_sse = tot
+                best_c = c
+        bounds[s_idx] = best_c
+
+    # Verify global SSE reduction & per-segment steady-BPM quality
+    global_sse, _, _ = _seg_linear_sse(bt)
+    seg_fits: list[tuple[int, int, _TempoFit]] = []
+    piecewise_sse = 0.0
+    for a, b in zip(bounds[:-1], bounds[1:]):
+        seg_t = bt[a:b]
+        if seg_t.size < 8:
+            return None
+        sse_s, _, _ = _seg_linear_sse(seg_t)
+        piecewise_sse += sse_s
+        fit_s = _fit_constant_tempo_grid(
+            beat_times=seg_t.tolist(),
+            std_threshold=1.8,
+            drift_pct_threshold=2.8,
+            max_p90_resid_ms=35.0,
+            max_mad_resid_ms=18.0,
+            max_chunk_drift_ms=30.0,
+        )
+        if not fit_s.is_fixed_bpm:
+            return None
+        seg_fits.append((a, b, fit_s))
+
+    if global_sse > 1e-6 and (piecewise_sse / global_sse) > 0.45:
+        return None
+
+    # Ensure adjacent segments actually differ meaningfully in tempo (>= 2.2%)
+    has_real_step = any(
+        abs(f2.avg_bpm - f1.avg_bpm) / max(min(f1.avg_bpm, f2.avg_bpm), 1.0) >= 0.022
+        for (_, _, f1), (_, _, f2) in zip(seg_fits[:-1], seg_fits[1:])
+    )
+    if not has_real_step:
+        return None
+
+    # Build jitter-free straight grid per segment + per-segment kick-transient phase lock
+    stitched: list[float] = []
+    for seg_idx, (a, b, fit_s) in enumerate(seg_fits):
+        seg_t = bt[a:b]
+        t_first = float(seg_t[0])
+        t_last = float(seg_t[-1])
+        # Build straight grid anchored to fit_s.anchor_sec covering [t_first, t_last]
+        k0 = int(round((t_first - fit_s.anchor_sec) / fit_s.period_sec))
+        k1 = int(round((t_last - fit_s.anchor_sec) / fit_s.period_sec))
+        seg_grid = [
+            round(fit_s.anchor_sec + k * fit_s.period_sec, 5)
+            for k in range(k0, k1 + 1)
+            if fit_s.anchor_sec + k * fit_s.period_sec >= 0.0
+        ]
+        if not seg_grid:
+            continue
+
+        if drums_audio is not None and drums_audio.size >= drums_sr // 2:
+            try:
+                seg_shift = estimate_drum_phase_offset(
+                    beat_times=seg_grid,
+                    drums_audio=drums_audio,
+                    sr=drums_sr,
+                    tolerance_ms=drum_snap_tolerance_ms,
+                )
+                if abs(seg_shift) > 1e-4:
+                    seg_grid = [round(t + seg_shift, 5) for t in seg_grid if t + seg_shift >= 0.0]
+            except Exception:
+                pass
+
+        if not seg_grid:
+            continue
+
+        # Stitch seamlessly onto previous segment with strictly monotonic beat spacing
+        if stitched:
+            prev_period = seg_fits[seg_idx - 1][2].period_sec
+            min_gap = 0.55 * min(prev_period, fit_s.period_sec)
+            while seg_grid and seg_grid[0] <= stitched[-1] + min_gap:
+                seg_grid.pop(0)
+        stitched.extend(seg_grid)
+
+    return stitched if len(stitched) >= 8 else None
+
+
+def regularize_fluid_beatgrid(
+    beat_times: list[float],
+    drums_audio: np.ndarray | None = None,
+    drums_sr: int = 22050,
+    duration_sec: float = 0.0,
+    config: BeatGridConfig | None = None,
+) -> tuple[list[float], float, float, bool, float]:
+    """Fluid Beatgrid regularizer handling fixed-BPM, multi-BPM piecewise, and live elastic tracks.
+
+    Returns `(final_beats, avg_bpm, bpm_std, is_variable_bpm, global_phase_shift_sec)`.
+    """
+    cfg = config or BeatGridConfig()
+    if len(beat_times) < 3:
+        return [round(float(t), 5) for t in beat_times], 120.0, 0.0, False, 0.0
+
+    fit = _fit_constant_tempo_grid(
+        beat_times=beat_times,
+        std_threshold=cfg.variable_bpm_std_threshold,
+        drift_pct_threshold=cfg.variable_bpm_drift_pct,
+        max_p90_resid_ms=cfg.fixed_bpm_max_p90_residual_ms,
+        max_mad_resid_ms=cfg.fixed_bpm_max_mad_residual_ms,
+        max_chunk_drift_ms=cfg.fixed_bpm_max_chunk_drift_ms,
+    )
+
+    # Path 1: Strict constant-BPM studio track -> single jitter-free straight grid + drum phase lock
+    if cfg.regularize_fixed_bpm and fit.is_fixed_bpm:
+        grid_beats = _build_fixed_bpm_grid(
+            anchor_sec=fit.anchor_sec,
+            period_sec=fit.period_sec,
+            first_detected_sec=beat_times[0],
+            last_detected_sec=beat_times[-1],
+            duration_sec=duration_sec,
+        )
+        phase_shift_sec = 0.0
+        if drums_audio is not None and drums_audio.size >= drums_sr // 2:
+            try:
+                phase_shift_sec = estimate_drum_phase_offset(
+                    beat_times=grid_beats,
+                    drums_audio=drums_audio,
+                    sr=drums_sr,
+                    tolerance_ms=cfg.drum_snap_tolerance_ms,
+                )
+                if abs(phase_shift_sec) > 1e-4:
+                    shifted = [round(t + phase_shift_sec, 5) for t in grid_beats]
+                    while shifted and shifted[0] < 0.0:
+                        shifted.pop(0)
+                    if shifted:
+                        grid_beats = shifted
+            except Exception as exc:
+                logger.warning("Global drum phase alignment skipped: %s", exc)
+                phase_shift_sec = 0.0
+        return grid_beats, round(fit.avg_bpm, 2), 0.0, False, phase_shift_sec
+
+    # Clean sub-beat glitches & bridge quiet breakdown gaps using local rolling tempo
+    cleaned_beats = _clean_and_bridge_variable_beats(beat_times)
+
+    # Path 2: Multi-BPM / transition track -> piecewise-constant straight segments + per-segment lock
+    if cfg.regularize_fixed_bpm:
+        piecewise = segment_piecewise_tempo_grid(
+            beat_times=cleaned_beats,
+            drums_audio=drums_audio,
+            drums_sr=drums_sr,
+            drum_snap_tolerance_ms=cfg.drum_snap_tolerance_ms,
+        )
+        if piecewise is not None:
+            avg_bpm, bpm_std, _ = compute_tempo_stats(
+                beat_times=piecewise,
+                std_threshold=cfg.variable_bpm_std_threshold,
+                drift_pct_threshold=cfg.variable_bpm_drift_pct,
+            )
+            return piecewise, avg_bpm, bpm_std, True, 0.0
+
+    # Path 3: Live / drifting / rubato track -> mild frame-jitter smoothing + sharp drum attack snap
+    elastic = list(cleaned_beats)
+    if len(elastic) >= 5:
+        arr = np.asarray(elastic, dtype=np.float64)
+        smoothed = np.copy(arr)
+        # Mild 3-point residual smoothing (capped at ±10ms) removes 20ms frame jitter while preserving tempo curves
+        for i in range(1, arr.size - 1):
+            mid = 0.5 * (arr[i - 1] + arr[i + 1])
+            delta = float(np.clip(0.35 * (mid - arr[i]), -0.010, 0.010))
+            smoothed[i] = arr[i] + delta
+        elastic = [round(float(t), 5) for t in smoothed]
+
+    if drums_audio is not None and drums_audio.size >= drums_sr // 2:
+        try:
+            elastic = refine_beats_with_drums(
+                beat_times=elastic,
+                drums_audio=drums_audio,
+                sr=drums_sr,
+                tolerance_ms=cfg.drum_snap_tolerance_ms,
+            )
+        except Exception as exc:
+            logger.warning("Drum transient refinement skipped: %s", exc)
+
+    avg_bpm, bpm_std, is_variable = compute_tempo_stats(
+        beat_times=elastic,
+        std_threshold=cfg.variable_bpm_std_threshold,
+        drift_pct_threshold=cfg.variable_bpm_drift_pct,
+    )
+    return elastic, avg_bpm, bpm_std, is_variable, 0.0

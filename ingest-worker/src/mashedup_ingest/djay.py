@@ -537,7 +537,35 @@ def apply_djay_beatgrid_edits(
             applied_edits = True
 
     beats = [round(float(t), 5) for t in beats]
-    downbeat_indices = list(range(downbeat_phase, len(beats), 4))
+
+    # 6. Manual multi-anchor downbeatMarkers (e.g. 2-beat turnaround bars or tempo-change Beat-1 resets)
+    downbeat_indices: list[int] = []
+    if edits is not None and edits.downbeat_markers and beats:
+        arr = np.asarray(beats, dtype=np.float64)
+        marker_times = sorted(
+            float(m) for m in edits.downbeat_markers if np.isfinite(m) and float(m) >= 0.0
+        )
+        anchor_indices: list[int] = []
+        for mt in marker_times:
+            idx = int(np.argmin(np.abs(arr - mt)))
+            if not anchor_indices or idx > anchor_indices[-1]:
+                anchor_indices.append(idx)
+        if anchor_indices:
+            # Backfill 4-beat bars before the first manual anchor
+            pre: list[int] = []
+            cur = anchor_indices[0] - 4
+            while cur >= 0:
+                pre.append(cur)
+                cur -= 4
+            pre.reverse()
+            downbeat_indices.extend(pre)
+            for k, a_idx in enumerate(anchor_indices):
+                stop = anchor_indices[k + 1] if (k + 1) < len(anchor_indices) else len(beats)
+                downbeat_indices.extend(range(a_idx, stop, 4))
+            applied_edits = True
+
+    if not downbeat_indices:
+        downbeat_indices = list(range(downbeat_phase, len(beats), 4))
     if not downbeat_indices and beats:
         downbeat_indices = [0]
 

@@ -321,6 +321,7 @@ export const api = {
     lyrics_text?: string | null;
     active_stems?: StemType[];
   }) => invoke<string>("create_custom_loop", { input }),
+  duplicateLoop: (loopId: string) => invoke<string>("duplicate_loop", { loopId }),
   deleteLoop: (loopId: string) => invoke<void>("delete_loop", { loopId }),
   reorderLoops: (trackId: string, stemType: StemType, orderedIds: string[]) =>
     invoke<void>("reorder_loops", { trackId, stemType, orderedIds }),

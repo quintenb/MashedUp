@@ -58,6 +58,7 @@ import {
   STEM_META,
   canonicalizeActiveStems,
   formatActiveStemsShort,
+  isCamelotAdjacent,
   isMultiStemSelection,
   type ColorFxKind,
   type ColumnSnapshot,
@@ -422,6 +423,10 @@ export const RemixDeck: React.FC<RemixDeckProps> = React.memo(
   const effectiveCamelotColor = CAMELOT_COLORS[deck.effective_camelot];
   const isBpmSynced = !deck.is_master && deck.sync;
   const isKeySynced = !deck.is_master && deck.key_sync;
+  const isAdjacentToMaster =
+    !deck.is_master &&
+    deck.effective_camelot !== masterCamelot &&
+    isCamelotAdjacent(deck.effective_camelot, masterCamelot);
 
   const stemActivity = useMemo(() => {
     const items = deck.columns.map((col) => {
@@ -1005,7 +1010,7 @@ export const RemixDeck: React.FC<RemixDeckProps> = React.memo(
               aria-label={`Deck ${deck.deck_id} Key`}
               title={
                 loadedTrack
-                  ? `Deck ${deck.deck_id} Key: ${deck.effective_camelot}${activeCamelot ? ` (${activeCamelot.name})` : ""} · Track native: ${loadedTrack.camelotKey ?? "?"}${loadedTrack.autoSemitones !== 0 ? ` (${loadedTrack.autoSemitones > 0 ? "+" : ""}${loadedTrack.autoSemitones} st)` : " (In Key)"}`
+                  ? `Deck ${deck.deck_id} Key: ${deck.effective_camelot}${activeCamelot ? ` (${activeCamelot.name})` : ""} · Track native: ${loadedTrack.camelotKey ?? "?"}${loadedTrack.autoSemitones !== 0 ? ` (${loadedTrack.autoSemitones > 0 ? "+" : ""}${loadedTrack.autoSemitones} st)` : isAdjacentToMaster ? ` (Adjacent to Master ${masterCamelot} · 0 st)` : " (In Key)"}`
                   : `Deck ${deck.deck_id} Key: ${deck.effective_camelot}`
               }
             >
@@ -1090,8 +1095,12 @@ export const RemixDeck: React.FC<RemixDeckProps> = React.memo(
               {deck.is_master
                 ? `Deck ${deck.deck_id} is Key Master — other decks sync key to ${deck.effective_camelot}`
                 : isKeySynced
-                  ? `Key synced to Master Deck ${masterDeck} (${masterCamelot}) with relative major/minor & vocal formants — click to unlock`
-                  : `Sync Deck ${deck.deck_id} key to Master Deck ${masterDeck} (${masterCamelot})`}
+                  ? isAdjacentToMaster
+                    ? `Harmonic match with Master Deck ${masterDeck} (${masterCamelot}) — ${deck.effective_camelot} is adjacent on the Camelot wheel (no pitch shift needed) — click to unlock`
+                    : `Key synced to Master Deck ${masterDeck} (${masterCamelot}) with relative major/minor & vocal formants — click to unlock`
+                  : isAdjacentToMaster
+                    ? `${deck.effective_camelot} is already adjacent to Master Deck ${masterDeck} (${masterCamelot}) on the Camelot wheel — no pitch shift needed (click to enable Key Sync)`
+                    : `Sync Deck ${deck.deck_id} key to Master Deck ${masterDeck} (${masterCamelot})`}
             </TooltipContent>
           </Tooltip>
         </div>

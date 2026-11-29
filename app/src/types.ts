@@ -279,6 +279,74 @@ export const CAMELOT_COLORS: Record<string, string> = {
   "12B": "#2dd4bf",
 };
 
+const CAMELOT_PITCH_CLASS: Record<number, number> = {
+  1: 11,
+  2: 6,
+  3: 1,
+  4: 8,
+  5: 3,
+  6: 10,
+  7: 5,
+  8: 0,
+  9: 7,
+  10: 2,
+  11: 9,
+  12: 4,
+};
+
+function parseCamelotHour(code: string | null | undefined): number | null {
+  if (!code) return null;
+  const m = /^(\d{1,2})[AB]$/i.exec(code.trim());
+  if (!m) return null;
+  const h = Number(m[1]);
+  return h >= 1 && h <= 12 ? h : null;
+}
+
+/** Circular distance (0..6) between two Camelot wheel hours (12 wraps to 1). */
+export function camelotHourDistance(
+  src: string | null | undefined,
+  dst: string | null | undefined
+): number | null {
+  const sh = parseCamelotHour(src);
+  const dh = parseCamelotHour(dst);
+  if (sh === null || dh === null) return null;
+  const diff = Math.abs(sh - dh);
+  return Math.min(diff, 12 - diff);
+}
+
+/** True when two Camelot keys are the same, relative major/minor, or ±1 on the wheel (e.g. 1A & 2A). */
+export function isCamelotAdjacent(
+  src: string | null | undefined,
+  dst: string | null | undefined
+): boolean {
+  const d = camelotHourDistance(src, dst);
+  return d !== null && d <= 1;
+}
+
+/** Shortest circular semitone distance (-6..+6) from `src` to `dst` (relative keys return 0). */
+export function camelotSemitoneDistance(
+  src: string | null | undefined,
+  dst: string | null | undefined
+): number | null {
+  const sh = parseCamelotHour(src);
+  const dh = parseCamelotHour(dst);
+  if (sh === null || dh === null) return null;
+  let diff = (CAMELOT_PITCH_CLASS[dh] - CAMELOT_PITCH_CLASS[sh] + 12) % 12;
+  if (diff > 6) diff -= 12;
+  return diff;
+}
+
+/** True when `src` is adjacent on the Camelot wheel (0st needed) or within ±maxSemitones of `dst`. */
+export function isCamelotCompatible(
+  src: string | null | undefined,
+  dst: string | null | undefined,
+  maxSemitones = 2
+): boolean {
+  if (isCamelotAdjacent(src, dst)) return true;
+  const dist = camelotSemitoneDistance(src, dst);
+  return dist !== null && Math.abs(dist) <= maxSemitones;
+}
+
 export const TRACK_COLOR_PALETTE: { id: string; label: string; hex: string }[] = [
   { id: "red", label: "Red", hex: "#ef4444" },
   { id: "orange", label: "Orange", hex: "#f97316" },

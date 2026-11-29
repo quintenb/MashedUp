@@ -6,7 +6,7 @@
 
 use std::sync::Arc;
 
-use crate::camelot::compute_key_sync;
+use crate::camelot::compute_key_sync_mode;
 use crate::decoder::StereoBuffer;
 use crate::dsp::{ColorFxProcessor, GainSmoother, PeakMeter};
 use crate::rt_pool::{mix_add_in_place, mix_add_scaled};
@@ -208,8 +208,15 @@ impl StemVoice {
         slot_idx: usize,
         master_camelot: &str,
         auto_key_sync: bool,
+        allow_adjacent_bypass: bool,
     ) -> DroppedVoiceResources {
-        self.trigger_slot_with_mode(slot_idx, master_camelot, auto_key_sync, false)
+        self.trigger_slot_with_mode(
+            slot_idx,
+            master_camelot,
+            auto_key_sync,
+            allow_adjacent_bypass,
+            false,
+        )
     }
 
     /// Trigger `slot_idx` immediately, optionally bypassing time-stretch & pitch-shift (`native_playback`)
@@ -219,6 +226,7 @@ impl StemVoice {
         slot_idx: usize,
         master_camelot: &str,
         auto_key_sync: bool,
+        allow_adjacent_bypass: bool,
         native_playback: bool,
     ) -> DroppedVoiceResources {
         let mut dropped_bufs: [Option<Arc<StereoBuffer>>; 4] = [None, None, None, None];
@@ -265,12 +273,13 @@ impl StemVoice {
                             slot.pickup_ms,
                         )
                     } else {
-                        let decision = compute_key_sync(
+                        let decision = compute_key_sync_mode(
                             stem,
                             slot.camelot_str(),
                             master_camelot,
                             auto_key_sync,
                             slot.semitone_override,
+                            allow_adjacent_bypass,
                         );
                         self.warpers[si].trigger_loop(
                             buf,
@@ -406,12 +415,37 @@ impl StemVoice {
         }
     }
 
+    /// Apply a sub-block sample-accurate launch delay to all running stem warpers in this voice.
+    pub fn set_start_delay_frames(&mut self, delay_frames: usize) {
+        if self.active_slot.is_none() || delay_frames == 0 {
+            return;
+        }
+        for (si, w) in self.warpers.iter_mut().enumerate() {
+            if (self.running_stem_mask & (1 << si)) != 0 {
+                w.set_start_delay_frames(delay_frames);
+            }
+        }
+    }
+
+    /// Smoothly phase-align all running stem warpers in this voice to `master_beat_pos` (mod 1 beat).
+    pub fn sync_phase_to_master_beat(&mut self, master_beat_pos: f64, master_bpm: f64) {
+        if self.active_slot.is_none() || self.stopping {
+            return;
+        }
+        for (si, w) in self.warpers.iter_mut().enumerate() {
+            if (self.running_stem_mask & (1 << si)) != 0 {
+                w.sync_phase_to_master_beat(master_beat_pos, master_bpm);
+            }
+        }
+    }
+
     pub fn set_slot_semitone_override(
         &mut self,
         slot_idx: usize,
         semitones: i32,
         master_camelot: &str,
         auto_key_sync: bool,
+        allow_adjacent_bypass: bool,
     ) {
         if let Some(slot) = self.slots.get_mut(slot_idx).and_then(|s| s.as_mut()) {
             slot.semitone_override = semitones.clamp(-24, 24);
@@ -421,7 +455,14 @@ impl StemVoice {
                 for stem in StemType::ALL {
                     let si = stem.index();
                     if (self.running_stem_mask & stem.bit()) != 0 {
-                        let d = compute_key_sync(stem, cam, master_camelot, auto_key_sync, ov);
+                        let d = compute_key_sync_mode(
+                            stem,
+                            cam,
+                            master_camelot,
+                            auto_key_sync,
+                            ov,
+                            allow_adjacent_bypass,
+                        );
                         self.warpers[si].set_pitch(d.total_semitones, d.preserve_formants);
                     }
                 }
@@ -429,7 +470,12 @@ impl StemVoice {
         }
     }
 
-    pub fn refresh_key_sync(&mut self, master_camelot: &str, auto_key_sync: bool) {
+    pub fn refresh_key_sync(
+        &mut self,
+        master_camelot: &str,
+        auto_key_sync: bool,
+        allow_adjacent_bypass: bool,
+    ) {
         if let Some(active) = self.active_slot {
             if let Some(slot) = &self.slots[active] {
                 let cam = slot.camelot_str();
@@ -437,7 +483,14 @@ impl StemVoice {
                 for stem in StemType::ALL {
                     let si = stem.index();
                     if (self.running_stem_mask & stem.bit()) != 0 {
-                        let d = compute_key_sync(stem, cam, master_camelot, auto_key_sync, ov);
+                        let d = compute_key_sync_mode(
+                            stem,
+                            cam,
+                            master_camelot,
+                            auto_key_sync,
+                            ov,
+                            allow_adjacent_bypass,
+                        );
                         self.warpers[si].set_pitch(d.total_semitones, d.preserve_formants);
                     }
                 }

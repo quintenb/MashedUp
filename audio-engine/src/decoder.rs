@@ -212,6 +212,49 @@ impl StereoBuffer {
         (l0 + (l1 - l0) * frac, r0 + (r1 - r0) * frac)
     }
 
+    /// 4-point Catmull-Rom cubic Hermite stereo sample lookup at fractional frame position.
+    /// Preserves high-frequency clarity during sample-rate conversion (e.g. 44.1 kHz stems on a
+    /// 48 kHz CoreAudio output) and returns exact samples at integer positions.
+    #[inline]
+    pub fn sample_cubic(&self, pos_frames: f64) -> (f32, f32) {
+        let n = self.num_frames();
+        if n == 0 {
+            return (0.0, 0.0);
+        }
+        let max_i = n - 1;
+        let clamped = pos_frames.clamp(0.0, max_i as f64);
+        let i1 = clamped.floor() as usize;
+        let t = (clamped - i1 as f64) as f32;
+        if t <= 1e-6 {
+            return (self.samples[i1 * 2], self.samples[i1 * 2 + 1]);
+        }
+        let i0 = i1.saturating_sub(1);
+        let i2 = (i1 + 1).min(max_i);
+        let i3 = (i1 + 2).min(max_i);
+
+        let hermite = |y0: f32, y1: f32, y2: f32, y3: f32| -> f32 {
+            let c0 = y1;
+            let c1 = 0.5 * (y2 - y0);
+            let c2 = y0 - 2.5 * y1 + 2.0 * y2 - 0.5 * y3;
+            let c3 = 0.5 * (y3 - y0) + 1.5 * (y1 - y2);
+            ((c3 * t + c2) * t + c1) * t + c0
+        };
+
+        let l = hermite(
+            self.samples[i0 * 2],
+            self.samples[i1 * 2],
+            self.samples[i2 * 2],
+            self.samples[i3 * 2],
+        );
+        let r = hermite(
+            self.samples[i0 * 2 + 1],
+            self.samples[i1 * 2 + 1],
+            self.samples[i2 * 2 + 1],
+            self.samples[i3 * 2 + 1],
+        );
+        (l, r)
+    }
+
     /// Generate `num_bins` normalized peak amplitudes (`0.0..=1.0`) for Canvas waveform rendering.
     pub fn waveform_peaks(&self, num_bins: usize) -> Vec<f32> {
         let frames = self.num_frames();

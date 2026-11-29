@@ -179,6 +179,24 @@ impl QuantizerQueue {
             }
         }
     }
+
+    /// Pop all due actions along with their scheduled `target_beat` for sample-accurate sub-block launches.
+    pub fn drain_due_with_targets(
+        &mut self,
+        current_beat: f64,
+        out: &mut Vec<(f64, QuantizedAction)>,
+    ) {
+        out.clear();
+        let mut i = 0;
+        while i < self.events.len() {
+            if self.events[i].target_beat <= current_beat + 1e-6 {
+                out.push((self.events[i].target_beat, self.events[i].action));
+                self.events.swap_remove(i);
+            } else {
+                i += 1;
+            }
+        }
+    }
 }
 
 #[cfg(test)]

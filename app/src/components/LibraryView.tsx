@@ -68,8 +68,11 @@ import {
   DECK_IDS,
   STEM_META,
   TRACK_COLOR_PALETTE,
+  camelotSemitoneDistance,
   canonicalizeActiveStems,
   formatActiveStemsShort,
+  isCamelotAdjacent,
+  isCamelotCompatible,
   isMultiStemSelection,
   type DeckCount,
   type DeckId,
@@ -282,38 +285,6 @@ function useVirtualRange(
     topSpacerHeight: safeStart * rowHeight,
     bottomSpacerHeight: Math.max(0, (itemCount - safeEnd) * rowHeight),
   };
-}
-
-const CAMELOT_PITCH_CLASS: Record<number, number> = {
-  1: 11,
-  2: 6,
-  3: 1,
-  4: 8,
-  5: 3,
-  6: 10,
-  7: 5,
-  8: 0,
-  9: 7,
-  10: 2,
-  11: 9,
-  12: 4,
-};
-
-function camelotSemitoneDistance(src: string | null, dst: string | null): number | null {
-  if (!src || !dst) return null;
-  const parseHour = (code: string): number | null => {
-    const u = code.trim().toUpperCase();
-    const m = /^(\d{1,2})[AB]$/.exec(u);
-    if (!m) return null;
-    const h = Number(m[1]);
-    return h >= 1 && h <= 12 ? h : null;
-  };
-  const sh = parseHour(src);
-  const dh = parseHour(dst);
-  if (sh === null || dh === null) return null;
-  let diff = (CAMELOT_PITCH_CLASS[dh] - CAMELOT_PITCH_CLASS[sh] + 12) % 12;
-  if (diff > 6) diff -= 12;
-  return diff;
 }
 
 function camelotSortValue(code: string | null): number {
@@ -663,14 +634,19 @@ const TrackTableRow: React.FC<TrackTableRowProps> = React.memo(
     const keyColor = row.camelot_key
       ? CAMELOT_COLORS[row.camelot_key.toUpperCase()] ?? "#d4d4d8"
       : undefined;
-    const semitones = camelotSemitoneDistance(row.camelot_key, masterCamelot);
+    const adjacentToMaster = isCamelotAdjacent(row.camelot_key, masterCamelot);
+    const semitones = adjacentToMaster
+      ? 0
+      : camelotSemitoneDistance(row.camelot_key, masterCamelot);
     const keyTooltip = row.camelot_key
       ? [
           row.camelot_key,
           row.musical_key,
-          semitones !== null
-            ? `${semitones >= 0 ? "+" : ""}${semitones}st vs ${masterCamelot}`
-            : null,
+          adjacentToMaster && row.camelot_key.toUpperCase() !== masterCamelot.toUpperCase()
+            ? `Adjacent to ${masterCamelot} (0st)`
+            : semitones !== null
+              ? `${semitones >= 0 ? "+" : ""}${semitones}st vs ${masterCamelot}`
+              : null,
         ]
           .filter(Boolean)
           .join(" · ")
@@ -1241,7 +1217,7 @@ export const LibraryView: React.FC<LibraryViewProps> = React.memo(
       try {
         const res = await api.reselectTrackLoops(row.track_id, {
           useAi: true,
-          replacePinned: false,
+          replacePinned: true,
         });
         onRefreshLibrary();
         onNotify(
@@ -1456,10 +1432,9 @@ export const LibraryView: React.FC<LibraryViewProps> = React.memo(
       }
 
       if (keyMatchTracksOnly) {
-        list = list.filter((item) => {
-          const dist = camelotSemitoneDistance(item.row.camelot_key, masterCamelot);
-          return dist !== null && Math.abs(dist) <= 2;
-        });
+        list = list.filter((item) =>
+          isCamelotCompatible(item.row.camelot_key, masterCamelot, 2)
+        );
       }
 
       const dir = sortDir === "asc" ? 1 : -1;
@@ -1680,7 +1655,7 @@ export const LibraryView: React.FC<LibraryViewProps> = React.memo(
                 if (source.kind === "loops") setCompatibleOnly((v) => !v);
                 else setKeyMatchTracksOnly((v) => !v);
               }}
-              title={`Filter tracks within ±2 semitones of Master Key (${masterCamelot})`}
+              title={`Filter tracks adjacent on the Camelot wheel or within ±2 semitones of Master Key (${masterCamelot})`}
               className={cn(
                 "hidden h-6.5 shrink-0 rounded-md border px-2 font-mono text-[11px] font-medium transition-colors md:inline-flex md:items-center",
                 activeKeyMatch
@@ -2039,7 +2014,7 @@ export const LibraryView: React.FC<LibraryViewProps> = React.memo(
                 <button
                   type="button"
                   onClick={() => setKeyMatchTracksOnly((v) => !v)}
-                  title={`Show tracks within ±2 semitones of Master Key (${masterCamelot})`}
+                  title={`Show tracks adjacent on the Camelot wheel or within ±2 semitones of Master Key (${masterCamelot})`}
                   className={cn(
                     "h-7 rounded-md border px-2 font-mono text-[11px] font-medium transition-colors",
                     keyMatchTracksOnly

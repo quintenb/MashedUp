@@ -303,6 +303,7 @@ pub fn run() {
             commands::update_sections,
             commands::update_loop,
             commands::create_custom_loop,
+            commands::duplicate_loop,
             commands::delete_loop,
             commands::reorder_loops,
             commands::get_hardware_status,

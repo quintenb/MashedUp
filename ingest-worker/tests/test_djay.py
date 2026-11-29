@@ -318,6 +318,23 @@ def test_apply_beatgrid_edits_double_tempo_and_downbeat_shift() -> None:
     assert abs(bg.beat_times[1] - (0.10 + 0.375 + 0.010)) < 1e-3
 
 
+def test_apply_beatgrid_edits_multi_anchor_downbeat_markers() -> None:
+    # 120 BPM track with a 2-beat turnaround bar at beat 12 -> manual djay anchor placed on beat 14
+    beats = [0.20 + i * 0.50 for i in range(28)]
+    edits = DjayBeatGridEdits(
+        downbeat_markers=[beats[0], beats[14]],
+    )
+    bg, had_edits = apply_djay_beatgrid_edits(
+        beat_times=beats,
+        first_downbeat_index=0,
+        straight_grid=True,
+        analyzed_bpm=120.0,
+        edits=edits,
+    )
+    assert had_edits is True
+    assert bg.downbeat_indices == [0, 4, 8, 12, 14, 18, 22, 26]
+
+
 def test_import_djay_into_library_and_pipeline_integration(
     tmp_path: Path,
     synthetic_track: SyntheticTrackBundle,

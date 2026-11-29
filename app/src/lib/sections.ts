@@ -1,6 +1,33 @@
 import type { SectionDto } from "@/types";
 import { findNearestBeat } from "./beatgrid";
 
+export const SECTION_TYPES = [
+  { value: "intro", label: "Intro", color: "#475569" },
+  { value: "verse", label: "Verse", color: "#2563eb" },
+  { value: "chorus", label: "Chorus", color: "#9333ea" },
+  { value: "drop", label: "Drop", color: "#dc2626" },
+  { value: "break", label: "Break", color: "#0d9488" },
+  { value: "bridge", label: "Bridge", color: "#d97706" },
+  { value: "outro", label: "Outro", color: "#334155" },
+] as const;
+
+export type SectionTypeValue = (typeof SECTION_TYPES)[number]["value"];
+
+export const SECTION_COLORS: Record<string, string> = Object.fromEntries(
+  SECTION_TYPES.map((t) => [t.value, t.color])
+);
+
+export interface SectionInsertPlan {
+  mode: "split" | "gap";
+  splitIdx: number | null;
+  insertIdx: number;
+  startBeat: number;
+  endBeat: number;
+  startSec: number;
+  endSec: number;
+  snapMode: "bar" | "beat";
+}
+
 function round4(n: number): number {
   return Number(n.toFixed(4));
 }
@@ -414,4 +441,193 @@ export function formatSectionDisplayLabels(sections: readonly SectionDto[]): str
     const pretty = titleCaseSectionLabel(base);
     return n === 1 ? pretty : `${pretty} ${n}`;
   });
+}
+
+/**
+ * Compute where a new section will be inserted when the user adds one at `targetSec`.
+ * - If `targetSec` falls inside an existing section, splits that section at the snapped beat/time
+ *   so the new section begins there and extends to the original section's end.
+ * - If `targetSec` falls in empty space (before the first section, in a gap, after the last section,
+ *   or on a track with no sections), creates a section starting at the snapped beat/time and
+ *   extending to the next section's start (or track end).
+ */
+export function computeSectionInsertPlan(
+  origSections: readonly SectionDto[],
+  targetSec: number,
+  beatTimes: readonly number[],
+  downbeatIndices: readonly number[],
+  trackDurationSec: number,
+  snapToDownbeats: boolean
+): SectionInsertPlan | null {
+  const safeDur = Math.max(0, Number.isFinite(trackDurationSec) ? trackDurationSec : 0);
+  if (safeDur < 0.1) return null;
+
+  const clampedTarget = Math.max(0, Math.min(safeDur, Number.isFinite(targetSec) ? targetSec : 0));
+  const bounds = origSections.map((s) => getSectionTimeBounds(s, beatTimes, safeDur));
+  const hasBeats = beatTimes.length >= 2;
+
+  let containingIdx = -1;
+  for (let i = 0; i < origSections.length; i++) {
+    const b = bounds[i];
+    const isLast = i === origSections.length - 1;
+    if (clampedTarget >= b.startSec && (clampedTarget < b.endSec || (isLast && clampedTarget <= b.endSec))) {
+      containingIdx = i;
+      break;
+    }
+  }
+
+  if (containingIdx >= 0) {
+    const sec = origSections[containingIdx];
+    const { startSec, endSec } = bounds[containingIdx];
+    if (hasBeats) {
+      if (sec.end_beat - sec.start_beat < 2) return null;
+      const snapped = findNearestSnappedBeatInRange(
+        beatTimes,
+        downbeatIndices,
+        clampedTarget,
+        sec.start_beat + 1,
+        sec.end_beat - 1,
+        snapToDownbeats
+      );
+      const splitSec = round4(
+        Math.max(0, Math.min(safeDur, beatTimes[snapped.beat] ?? clampedTarget))
+      );
+      return {
+        mode: "split",
+        splitIdx: containingIdx,
+        insertIdx: containingIdx + 1,
+        startBeat: snapped.beat,
+        endBeat: sec.end_beat,
+        startSec: splitSec,
+        endSec: round4(endSec),
+        snapMode: snapped.snapMode,
+      };
+    }
+
+    if (endSec - startSec < 0.2) return null;
+    const splitSec = round4(Math.max(startSec + 0.1, Math.min(endSec - 0.1, clampedTarget)));
+    return {
+      mode: "split",
+      splitIdx: containingIdx,
+      insertIdx: containingIdx + 1,
+      startBeat: sec.start_beat,
+      endBeat: sec.end_beat,
+      startSec: splitSec,
+      endSec: round4(endSec),
+      snapMode: "beat",
+    };
+  }
+
+  let insertIdx = origSections.length;
+  for (let i = 0; i < origSections.length; i++) {
+    if (bounds[i].startSec > clampedTarget) {
+      insertIdx = i;
+      break;
+    }
+  }
+
+  const prev = insertIdx > 0 ? origSections[insertIdx - 1] : null;
+  const next = insertIdx < origSections.length ? origSections[insertIdx] : null;
+
+  if (hasBeats) {
+    const maxBeat = beatTimes.length - 1;
+    const gapStartBeat = prev ? prev.end_beat : 0;
+    const gapEndBeat = next ? next.start_beat : maxBeat;
+    if (gapEndBeat - gapStartBeat < 1) return null;
+
+    const snapped = findNearestSnappedBeatInRange(
+      beatTimes,
+      downbeatIndices,
+      clampedTarget,
+      gapStartBeat,
+      gapEndBeat - 1,
+      snapToDownbeats
+    );
+    const startSec = round4(
+      Math.max(0, Math.min(safeDur, beatTimes[snapped.beat] ?? clampedTarget))
+    );
+    const endSec = next
+      ? round4(bounds[insertIdx].startSec)
+      : round4(Math.max(startSec, safeDur));
+    return {
+      mode: "gap",
+      splitIdx: null,
+      insertIdx,
+      startBeat: snapped.beat,
+      endBeat: gapEndBeat,
+      startSec,
+      endSec,
+      snapMode: snapped.snapMode,
+    };
+  }
+
+  const gapStartSec = prev ? bounds[insertIdx - 1].endSec : 0;
+  const gapEndSec = next ? bounds[insertIdx].startSec : safeDur;
+  if (gapEndSec - gapStartSec < 0.1) return null;
+
+  const startSec = round4(Math.max(gapStartSec, Math.min(gapEndSec - 0.1, clampedTarget)));
+  const endSec = round4(gapEndSec);
+  return {
+    mode: "gap",
+    splitIdx: null,
+    insertIdx,
+    startBeat: 0,
+    endBeat: 0,
+    startSec,
+    endSec,
+    snapMode: "beat",
+  };
+}
+
+export function applySectionInsert(
+  origSections: readonly SectionDto[],
+  plan: SectionInsertPlan,
+  label: string
+): SectionDto[] {
+  const cleanedLabel = label.trim().toLowerCase() || "section";
+  const newSection: SectionDto = {
+    label: cleanedLabel,
+    start_beat: plan.startBeat,
+    end_beat: plan.endBeat,
+    start_sec: plan.startSec,
+    end_sec: plan.endSec,
+  };
+
+  if (plan.mode === "split" && plan.splitIdx !== null && origSections[plan.splitIdx]) {
+    const out: SectionDto[] = [];
+    for (let i = 0; i < origSections.length; i++) {
+      if (i === plan.splitIdx) {
+        const orig = origSections[i];
+        out.push({
+          ...orig,
+          end_beat: plan.startBeat,
+          end_sec: plan.startSec,
+        });
+        out.push(newSection);
+      } else {
+        out.push(origSections[i]);
+      }
+    }
+    return out;
+  }
+
+  const out = [...origSections];
+  out.splice(Math.max(0, Math.min(out.length, plan.insertIdx)), 0, newSection);
+  return out;
+}
+
+export function updateSectionLabel(
+  origSections: readonly SectionDto[],
+  secIdx: number,
+  label: string
+): SectionDto[] {
+  const cleanedLabel = label.trim().toLowerCase() || "section";
+  return origSections.map((s, idx) => (idx === secIdx ? { ...s, label: cleanedLabel } : s));
+}
+
+export function deleteSectionAtIndex(
+  origSections: readonly SectionDto[],
+  secIdx: number
+): SectionDto[] {
+  return origSections.filter((_, idx) => idx !== secIdx);
 }

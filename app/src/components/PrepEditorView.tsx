@@ -2,15 +2,13 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import {
   AlertTriangle,
   Check,
+  Copy,
   Disc3,
-  GripVertical,
   Headphones,
   Loader2,
   LocateFixed,
   MoreHorizontal,
   Pause,
-  Pin,
-  PinOff,
   Play,
   Plus,
   RefreshCw,
@@ -30,8 +28,13 @@ import { Card, CardAction, CardContent, CardHeader, CardTitle } from "@/componen
 import {
   DropdownMenu,
   DropdownMenuContent,
+  DropdownMenuGroup,
   DropdownMenuItem,
+  DropdownMenuLabel,
   DropdownMenuSeparator,
+  DropdownMenuSub,
+  DropdownMenuSubContent,
+  DropdownMenuSubTrigger,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { Input } from "@/components/ui/input";
@@ -61,13 +64,20 @@ import {
   shiftSectionsByBeats,
 } from "@/lib/beatgrid";
 import {
+  SECTION_COLORS,
+  SECTION_TYPES,
   applySectionBoundaryDrag,
+  applySectionInsert,
   applySectionMoveDrag,
   computeSectionBoundaries,
+  computeSectionInsertPlan,
+  deleteSectionAtIndex,
   formatSectionDisplayLabels,
   getSectionTimeBounds,
   sectionsEqual,
+  updateSectionLabel,
   type SectionBoundaryHandle,
+  type SectionInsertPlan,
 } from "@/lib/sections";
 import {
   getTrackAnalysisBucket,
@@ -105,16 +115,6 @@ interface PrepEditorViewProps {
   onRefreshLibrary: () => void;
   onNotify: (msg: string) => void;
 }
-
-const SECTION_COLORS: Record<string, string> = {
-  intro: "#475569",
-  verse: "#2563eb",
-  chorus: "#9333ea",
-  drop: "#dc2626",
-  break: "#0d9488",
-  bridge: "#d97706",
-  outro: "#334155",
-};
 
 /**
  * Module-level client caches so switching Performance <-> Prep or revisiting tracks
@@ -223,6 +223,14 @@ interface SectionDragState {
   activeEndSec?: number;
   snapMode: "bar" | "beat";
   activated: boolean;
+}
+
+interface SectionContextMenuState {
+  clientX: number;
+  clientY: number;
+  clickSec: number;
+  targetSecIdx: number | null;
+  insertPlan: SectionInsertPlan | null;
 }
 
 const SECTION_MOVE_ACTIVATION_PX = 4;
@@ -522,6 +530,9 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
     const [reselectingAi, setReselectingAi] = useState(false);
     const [edgeDrag, setEdgeDrag] = useState<LoopEdgeDragState | null>(null);
     const [sectionDrag, setSectionDrag] = useState<SectionDragState | null>(null);
+    const [sectionContextMenu, setSectionContextMenu] = useState<SectionContextMenuState | null>(
+      null
+    );
     const [slotDrag, setSlotDrag] = useState<SlotDragState | null>(null);
     const cleanupSlotDragRef = useRef<(() => void) | null>(null);
     const lastSlotDragEndAtRef = useRef(0);
@@ -968,6 +979,7 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
       setScrubSec(null);
       sectionDragRef.current = null;
       setSectionDrag(null);
+      setSectionContextMenu(null);
       setViewport(1, 0);
       lastTrackSecRef.current = 0;
       lastLoopSecRef.current = 0;
@@ -1711,12 +1723,14 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
         !detail ||
         !waveforms ||
         e.button !== 0 ||
+        e.ctrlKey ||
         !e.isPrimary ||
         edgeDragRef.current ||
         sectionDragRef.current
       ) {
         return;
       }
+      setSectionContextMenu(null);
       lastPointerClientXRef.current = e.clientX;
       e.currentTarget.setPointerCapture(e.pointerId);
       if (cuePreviewLoopId || pendingAuditionId) {
@@ -2001,6 +2015,13 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
         // 2. Phrase sections bar along top (using live draft sections during section drag)
         const activeSections = sectionDrag?.activated ? sectionDrag.draftSections : detail.sections;
         const activeSectionLabels = formatSectionDisplayLabels(activeSections);
+        if (activeSections.length === 0) {
+          ctx.fillStyle = "rgba(148, 163, 184, 0.08)";
+          ctx.fillRect(0, 0, width, CANVAS_HEADER_H - 2);
+          ctx.fillStyle = "rgba(148, 163, 184, 0.5)";
+          ctx.font = "600 10px -apple-system, 'SF Pro Text', sans-serif";
+          ctx.fillText("RIGHT-CLICK TO ADD SECTION", 8, 15);
+        }
         activeSections.forEach((sec, secIdx) => {
           const { startSec: sSec, endSec: eSec } = getSectionTimeBounds(
             sec,
@@ -2524,7 +2545,7 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
       try {
         const res = await api.reselectTrackLoops(detail.track.id, {
           useAi: true,
-          replacePinned: false,
+          replacePinned: true,
         });
         await refreshDetailOnly(detail.track.id);
         onRefreshLibrary();
@@ -2908,17 +2929,20 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
         mutateDetail((prev) => ({
           ...prev,
           sections: nextSections,
-          loops: prev.loops.map((lp) => {
-            if (lp.section_index === undefined || lp.section_index === null) return lp;
-            const sec = nextSections[lp.section_index];
-            if (!sec || sec.end_beat <= sec.start_beat) return lp;
-            return {
-              ...lp,
-              start_beat: sec.start_beat,
-              end_beat: sec.end_beat,
-              bar_count: Math.max(1, Math.round((sec.end_beat - sec.start_beat) / 4)),
-            };
-          }),
+          loops:
+            nextSections.length === prev.sections.length
+              ? prev.loops.map((lp) => {
+                  if (lp.section_index === undefined || lp.section_index === null) return lp;
+                  const sec = nextSections[lp.section_index];
+                  if (!sec || sec.end_beat <= sec.start_beat) return lp;
+                  return {
+                    ...lp,
+                    start_beat: sec.start_beat,
+                    end_beat: sec.end_beat,
+                    bar_count: Math.max(1, Math.round((sec.end_beat - sec.start_beat) / 4)),
+                  };
+                })
+              : prev.loops,
         }));
 
         try {
@@ -3054,9 +3078,17 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
       handle: SectionBoundaryHandle,
       e: React.PointerEvent<HTMLDivElement>
     ) => {
-      if (!detail || !waveforms || detail.sections.length === 0 || e.button !== 0 || !e.isPrimary) {
+      if (
+        !detail ||
+        !waveforms ||
+        detail.sections.length === 0 ||
+        e.button !== 0 ||
+        e.ctrlKey ||
+        !e.isPrimary
+      ) {
         return;
       }
+      setSectionContextMenu(null);
       e.stopPropagation();
       e.preventDefault();
       e.currentTarget.setPointerCapture(e.pointerId);
@@ -3137,9 +3169,17 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
       secIdx: number,
       e: React.PointerEvent<HTMLDivElement>
     ) => {
-      if (!detail || !waveforms || !detail.sections[secIdx] || e.button !== 0 || !e.isPrimary) {
+      if (
+        !detail ||
+        !waveforms ||
+        !detail.sections[secIdx] ||
+        e.button !== 0 ||
+        e.ctrlKey ||
+        !e.isPrimary
+      ) {
         return;
       }
+      setSectionContextMenu(null);
       e.stopPropagation();
       e.preventDefault();
       e.currentTarget.setPointerCapture(e.pointerId);
@@ -3233,6 +3273,105 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
         void handleSaveSections(drag.draftSections);
       }
     };
+
+    const handleSectionBarContextMenu = (e: React.MouseEvent<HTMLDivElement>) => {
+      if (!detail || !waveforms) return;
+      e.preventDefault();
+      e.stopPropagation();
+      paintHoverDom(null);
+      const clickSec = clientXToSec(e.clientX);
+
+      let targetSecIdx: number | null = null;
+      const barEl = (e.target as HTMLElement | null)?.closest<HTMLElement>("[data-section-bar]");
+      if (barEl && barEl.dataset.sectionBar !== undefined) {
+        const parsed = Number(barEl.dataset.sectionBar);
+        if (Number.isInteger(parsed) && parsed >= 0 && parsed < detail.sections.length) {
+          targetSecIdx = parsed;
+        }
+      }
+      if (targetSecIdx === null) {
+        const foundIdx = detail.sections.findIndex((sec, i) => {
+          const { startSec, endSec } = getSectionTimeBounds(
+            sec,
+            detail.beat_times,
+            trackDurationSec
+          );
+          const isLast = i === detail.sections.length - 1;
+          return clickSec >= startSec && (clickSec < endSec || (isLast && clickSec <= endSec));
+        });
+        if (foundIdx >= 0) targetSecIdx = foundIdx;
+      }
+
+      const insertPlan = computeSectionInsertPlan(
+        detail.sections,
+        clickSec,
+        detail.beat_times,
+        detail.downbeat_indices,
+        trackDurationSec,
+        e.shiftKey
+      );
+
+      setSectionContextMenu({
+        clientX: e.clientX,
+        clientY: e.clientY,
+        clickSec,
+        targetSecIdx,
+        insertPlan,
+      });
+    };
+
+    const sectionContextMenuAnchor = useMemo(() => {
+      if (!sectionContextMenu) return null;
+      const { clientX, clientY } = sectionContextMenu;
+      return {
+        getBoundingClientRect: () => ({
+          x: clientX,
+          y: clientY,
+          top: clientY,
+          left: clientX,
+          right: clientX,
+          bottom: clientY,
+          width: 0,
+          height: 0,
+          toJSON: () => ({}),
+        }),
+      };
+    }, [sectionContextMenu]);
+
+    const handleAddSectionFromMenu = useCallback(
+      (sectionType: string) => {
+        const cur = detailRef.current;
+        const menu = sectionContextMenu;
+        setSectionContextMenu(null);
+        if (!cur || !menu?.insertPlan) return;
+        const nextSections = applySectionInsert(cur.sections, menu.insertPlan, sectionType);
+        void handleSaveSections(nextSections);
+      },
+      [handleSaveSections, sectionContextMenu]
+    );
+
+    const handleChangeSectionTypeFromMenu = useCallback(
+      (secIdx: number, sectionType: string) => {
+        const cur = detailRef.current;
+        setSectionContextMenu(null);
+        if (!cur || !cur.sections[secIdx]) return;
+        if (cur.sections[secIdx].label.toLowerCase() === sectionType.toLowerCase()) return;
+        const nextSections = updateSectionLabel(cur.sections, secIdx, sectionType);
+        void handleSaveSections(nextSections);
+      },
+      [handleSaveSections]
+    );
+
+    const handleDeleteSectionFromMenu = useCallback(
+      (secIdx: number) => {
+        const cur = detailRef.current;
+        setSectionContextMenu(null);
+        if (!cur || !cur.sections[secIdx]) return;
+        const nextSections = deleteSectionAtIndex(cur.sections, secIdx);
+        void handleSaveSections(nextSections);
+      },
+      [handleSaveSections]
+    );
 
     const handleLabelInputChange = (val: string) => {
       setLabelDraft(val);
@@ -3378,7 +3517,7 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
         onNotify(
           isMulti
             ? `Added multi-stem loop (${formatActiveStemsShort(finalStems)}) in ${STEM_META[stem].label}`
-            : `Added custom pinned ${stem} loop`
+            : `Added custom ${stem} loop`
         );
       } catch (e) {
         onNotify(`Failed to add custom loop: ${String(e)}`);
@@ -3419,7 +3558,7 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
           ...prev,
           loops: prev.loops.map((lp) => {
             const newOrder = orderMap.get(lp.id);
-            return newOrder !== undefined ? { ...lp, slot_order: newOrder, is_pinned: true } : lp;
+            return newOrder !== undefined ? { ...lp, slot_order: newOrder } : lp;
           }),
         }));
         try {
@@ -3428,12 +3567,13 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
             stem,
             reordered.map((l) => l.id)
           );
+          onRefreshLibrary();
         } catch (e) {
           onNotify(`Failed to reorder loops: ${String(e)}`);
           void refreshDetailOnly(detail.track.id);
         }
       },
-      [detail, mutateDetail, onNotify, refreshDetailOnly]
+      [detail, mutateDetail, onNotify, onRefreshLibrary, refreshDetailOnly]
     );
 
     const handleStartSlotDrag = useCallback(
@@ -3632,20 +3772,30 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
       [handleReorderSlots]
     );
 
-    const handleTogglePinLoop = async (targetLoop: LoopDto) => {
+    const handleDuplicateLoop = async (targetLoop: LoopDto) => {
       if (!detail) return;
-      const nextPinned = !targetLoop.is_pinned;
-      mutateDetail((prev) => ({
-        ...prev,
-        loops: prev.loops.map((lp) =>
-          lp.id === targetLoop.id ? { ...lp, is_pinned: nextPinned } : lp
-        ),
-      }));
+      const sameStemCount = detail.loops.filter(
+        (lp) => lp.stem_type === targetLoop.stem_type
+      ).length;
+      if (sameStemCount >= 8) {
+        onNotify(`${STEM_META[targetLoop.stem_type].label} column is full (8/8 slots).`);
+        return;
+      }
       try {
-        await api.updateLoop({ id: targetLoop.id, is_pinned: nextPinned });
+        const copiedId = await api.duplicateLoop(targetLoop.id);
+        const copiedStems = canonicalizeActiveStems(
+          targetLoop.stem_type,
+          targetLoop.active_stems
+        );
+        const refreshed = await refreshDetailOnly(detail.track.id);
+        if (refreshed) {
+          setSelectedLoopId(copiedId);
+          setActiveStems(copiedStems);
+        }
+        onRefreshLibrary();
+        onNotify(`Copied "${targetLoop.label}"`);
       } catch (e) {
-        onNotify(`Failed to update loop: ${String(e)}`);
-        void refreshDetailOnly(detail.track.id);
+        onNotify(`Failed to copy sample: ${String(e)}`);
       }
     };
 
@@ -4044,7 +4194,7 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
                   onClick={handleAiReselectLoops}
                   disabled={reselectingAi}
                   className="gap-1 text-[11px]"
-                  title="Use OpenRouter multimodal AI to listen to this track and re-select the best loops (keeps pinned loops, skips stem separation)"
+                  title="Use OpenRouter multimodal AI to listen to this track and re-select the best loops (skips stem separation)"
                 >
                   {reselectingAi ? (
                     <Loader2 className="size-3 animate-spin text-amber-400" />
@@ -4322,126 +4472,279 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
                     <canvas ref={canvasRef} className="block h-[220px] w-full" />
 
                     {/* Draggable Phrase Section Bars & Boundary Handles along the top header strip */}
-                    {displaySections.length > 0 && (
-                      <div
-                        ref={sectionOverlayRef}
-                        className="pointer-events-none absolute inset-x-0 top-0 z-[18]"
-                        style={{ height: `${CANVAS_HEADER_H}px` }}
-                      >
-                        {/* Section Bodies (drag horizontally to move a section, or click to seek) */}
-                        {sectionOverlayLayout.bars.map((bar) => {
-                          const isMovingThis = Boolean(
-                            sectionDrag?.activated &&
-                              sectionDrag.kind === "move" &&
-                              sectionDrag.moveIdx === bar.idx
-                          );
-                          return (
-                            <div
-                              key={`sec-bar-${bar.idx}-${bar.sec.label}`}
-                              data-section-bar={bar.idx}
-                              data-start-sec={bar.startSec}
-                              data-end-sec={bar.endSec}
-                              title={`${(displaySectionLabels[bar.idx] ?? bar.sec.label).toUpperCase()} · Drag edges to adjust boundary or drag bar to move (snaps to beats · Shift for bars)`}
-                              onPointerDown={(e) => handleSectionBodyPointerDown(bar.idx, e)}
-                              onPointerMove={handleSectionBodyPointerMove}
-                              onPointerUp={(e) => finishSectionBodyDrag(e, true)}
-                              onPointerCancel={(e) => finishSectionBodyDrag(e, false)}
-                              style={{
-                                display: bar.visible ? undefined : "none",
-                                left: `${bar.leftPx}px`,
-                                width: `${bar.widthPx}px`,
+                    <div
+                      ref={sectionOverlayRef}
+                      onContextMenu={handleSectionBarContextMenu}
+                      title="Right-click to add a section"
+                      className="pointer-events-auto absolute inset-x-0 top-0 z-[18]"
+                      style={{ height: `${CANVAS_HEADER_H}px` }}
+                    >
+                      {/* Section Bodies (drag horizontally to move a section, click to seek, right-click to add/edit) */}
+                      {sectionOverlayLayout.bars.map((bar) => {
+                        const isMovingThis = Boolean(
+                          sectionDrag?.activated &&
+                            sectionDrag.kind === "move" &&
+                            sectionDrag.moveIdx === bar.idx
+                        );
+                        return (
+                          <div
+                            key={`sec-bar-${bar.idx}-${bar.sec.label}`}
+                            data-section-bar={bar.idx}
+                            data-start-sec={bar.startSec}
+                            data-end-sec={bar.endSec}
+                            title={`${(displaySectionLabels[bar.idx] ?? bar.sec.label).toUpperCase()} · Drag edges to adjust boundary or drag bar to move (snaps to beats · Shift for bars) · Right-click to add or edit section`}
+                            onPointerDown={(e) => handleSectionBodyPointerDown(bar.idx, e)}
+                            onPointerMove={handleSectionBodyPointerMove}
+                            onPointerUp={(e) => finishSectionBodyDrag(e, true)}
+                            onPointerCancel={(e) => finishSectionBodyDrag(e, false)}
+                            style={{
+                              display: bar.visible ? undefined : "none",
+                              left: `${bar.leftPx}px`,
+                              width: `${bar.widthPx}px`,
+                              height: `${CANVAS_HEADER_H - 2}px`,
+                            }}
+                            className={cn(
+                              "pointer-events-auto absolute top-0 z-[1] touch-none transition-colors",
+                              isMovingThis
+                                ? "cursor-grabbing ring-1 ring-inset ring-white/80"
+                                : "cursor-grab hover:bg-white/[0.08]"
+                            )}
+                          />
+                        );
+                      })}
+
+                      {/* Section Boundary / Seam Handles (drag to resize adjacent sections) */}
+                      {sectionOverlayLayout.boundaries.map((b) => {
+                        const leftLabel =
+                          b.handle.leftIdx !== null
+                            ? (
+                                displaySectionLabels[b.handle.leftIdx] ??
+                                displaySections[b.handle.leftIdx]?.label ??
+                                ""
+                              ).toUpperCase()
+                            : null;
+                        const rightLabel =
+                          b.handle.rightIdx !== null
+                            ? (
+                                displaySectionLabels[b.handle.rightIdx] ??
+                                displaySections[b.handle.rightIdx]?.label ??
+                                ""
+                              ).toUpperCase()
+                            : null;
+                        const boundaryTitle =
+                          leftLabel && rightLabel
+                            ? `Drag to adjust ${leftLabel} / ${rightLabel} boundary (snaps to beats · Shift for bars)`
+                            : rightLabel
+                              ? `Drag to adjust ${rightLabel} start (snaps to beats · Shift for bars)`
+                              : `Drag to adjust ${leftLabel ?? "section"} end (snaps to beats · Shift for bars)`;
+                        return (
+                          <div
+                            key={b.handle.key}
+                            data-section-boundary={b.handle.key}
+                            data-boundary-sec={b.handle.sec}
+                            data-hit-width={b.hitW}
+                            role="slider"
+                            aria-label={boundaryTitle}
+                            aria-valuemin={0}
+                            aria-valuemax={Math.max(1, detail.beat_times.length - 1)}
+                            aria-valuenow={b.handle.beat}
+                            title={boundaryTitle}
+                            onPointerEnter={(e) => {
+                              e.stopPropagation();
+                              paintHoverDom(null);
+                            }}
+                            onPointerDown={(e) =>
+                              handleSectionBoundaryPointerDown(b.handle, e)
+                            }
+                            onPointerMove={handleSectionBoundaryPointerMove}
+                            onPointerUp={(e) => finishSectionBoundaryDrag(e, true)}
+                            onPointerCancel={(e) => finishSectionBoundaryDrag(e, false)}
+                            style={
+                              {
+                                display: b.visible ? undefined : "none",
+                                left: `${b.leftPx}px`,
+                                width: `${b.hitW}px`,
                                 height: `${CANVAS_HEADER_H - 2}px`,
-                              }}
+                                "--handle-offset": `${b.visualOffset}px`,
+                              } as React.CSSProperties
+                            }
+                            className="group/sec-handle pointer-events-auto absolute top-0 z-[2] cursor-ew-resize touch-none"
+                          >
+                            <div
+                              style={{ left: "var(--handle-offset)" }}
                               className={cn(
-                                "pointer-events-auto absolute top-0 z-[1] touch-none transition-colors",
-                                isMovingThis
-                                  ? "cursor-grabbing ring-1 ring-inset ring-white/80"
-                                  : "cursor-grab hover:bg-white/[0.08]"
+                                "pointer-events-none absolute inset-y-0 -translate-x-1/2 transition-all",
+                                b.isActive
+                                  ? "w-[3px] bg-white opacity-100 shadow-[0_0_8px_rgba(255,255,255,0.9)]"
+                                  : "w-[2px] bg-white/80 opacity-0 group-hover/sec-handle:opacity-100"
                               )}
                             />
-                          );
-                        })}
-
-                        {/* Section Boundary / Seam Handles (drag to resize adjacent sections) */}
-                        {sectionOverlayLayout.boundaries.map((b) => {
-                          const leftLabel =
-                            b.handle.leftIdx !== null
-                              ? (
-                                  displaySectionLabels[b.handle.leftIdx] ??
-                                  displaySections[b.handle.leftIdx]?.label ??
-                                  ""
-                                ).toUpperCase()
-                              : null;
-                          const rightLabel =
-                            b.handle.rightIdx !== null
-                              ? (
-                                  displaySectionLabels[b.handle.rightIdx] ??
-                                  displaySections[b.handle.rightIdx]?.label ??
-                                  ""
-                                ).toUpperCase()
-                              : null;
-                          const boundaryTitle =
-                            leftLabel && rightLabel
-                              ? `Drag to adjust ${leftLabel} / ${rightLabel} boundary (snaps to beats · Shift for bars)`
-                              : rightLabel
-                                ? `Drag to adjust ${rightLabel} start (snaps to beats · Shift for bars)`
-                                : `Drag to adjust ${leftLabel ?? "section"} end (snaps to beats · Shift for bars)`;
-                          return (
                             <div
-                              key={b.handle.key}
-                              data-section-boundary={b.handle.key}
-                              data-boundary-sec={b.handle.sec}
-                              data-hit-width={b.hitW}
-                              role="slider"
-                              aria-label={boundaryTitle}
-                              aria-valuemin={0}
-                              aria-valuemax={Math.max(1, detail.beat_times.length - 1)}
-                              aria-valuenow={b.handle.beat}
-                              title={boundaryTitle}
-                              onPointerEnter={(e) => {
-                                e.stopPropagation();
-                                paintHoverDom(null);
-                              }}
-                              onPointerDown={(e) =>
-                                handleSectionBoundaryPointerDown(b.handle, e)
-                              }
-                              onPointerMove={handleSectionBoundaryPointerMove}
-                              onPointerUp={(e) => finishSectionBoundaryDrag(e, true)}
-                              onPointerCancel={(e) => finishSectionBoundaryDrag(e, false)}
-                              style={
-                                {
-                                  display: b.visible ? undefined : "none",
-                                  left: `${b.leftPx}px`,
-                                  width: `${b.hitW}px`,
-                                  height: `${CANVAS_HEADER_H - 2}px`,
-                                  "--handle-offset": `${b.visualOffset}px`,
-                                } as React.CSSProperties
-                              }
-                              className="group/sec-handle pointer-events-auto absolute top-0 z-[2] cursor-ew-resize touch-none"
-                            >
-                              <div
-                                style={{ left: "var(--handle-offset)" }}
-                                className={cn(
-                                  "pointer-events-none absolute inset-y-0 -translate-x-1/2 transition-all",
-                                  b.isActive
-                                    ? "w-[3px] bg-white opacity-100 shadow-[0_0_8px_rgba(255,255,255,0.9)]"
-                                    : "w-[2px] bg-white/80 opacity-0 group-hover/sec-handle:opacity-100"
+                              style={{ left: "var(--handle-offset)" }}
+                              className={cn(
+                                "pointer-events-none absolute top-1/2 flex h-3.5 w-[5px] -translate-x-1/2 -translate-y-1/2 items-center justify-center rounded-full bg-white ring-1 ring-slate-950/80 transition-all",
+                                b.isActive
+                                  ? "scale-110 opacity-100 shadow-[0_0_8px_rgba(255,255,255,0.9)]"
+                                  : "opacity-30 group-hover/sec-handle:scale-110 group-hover/sec-handle:opacity-100"
+                              )}
+                            />
+                          </div>
+                        );
+                      })}
+                    </div>
+
+                    {/* Visual guide line at the exact snapped insertion point while the section context menu is open */}
+                    {sectionContextMenu?.insertPlan &&
+                      (() => {
+                        const markerX =
+                          ((sectionContextMenu.insertPlan.startSec - clampedViewStartSec) /
+                            visibleDurationSec) *
+                          canvasWidth;
+                        if (markerX < -2 || markerX > canvasWidth + 2) return null;
+                        return (
+                          <div
+                            style={{ left: `${markerX}px` }}
+                            className="pointer-events-none absolute inset-y-0 z-[29] -translate-x-1/2"
+                          >
+                            <div
+                              style={{ height: `${CANVAS_HEADER_H - 2}px` }}
+                              className="mx-auto w-[3px] rounded-full bg-white shadow-[0_0_8px_rgba(255,255,255,0.95)]"
+                            />
+                            <div
+                              style={{ height: `calc(100% - ${CANVAS_HEADER_H - 2}px)` }}
+                              className="mx-auto w-px bg-white/65"
+                            />
+                          </div>
+                        );
+                      })()}
+
+                    {/* Right-click Section Bar Context Menu (Add / Change Type / Delete Section) */}
+                    <DropdownMenu
+                      open={sectionContextMenu !== null}
+                      onOpenChange={(open) => {
+                        if (!open) setSectionContextMenu(null);
+                      }}
+                    >
+                      {sectionContextMenu && sectionContextMenuAnchor && (
+                        <DropdownMenuContent
+                          anchor={sectionContextMenuAnchor}
+                          side="bottom"
+                          align="start"
+                          sideOffset={4}
+                          className="min-w-[210px]"
+                          onContextMenu={(e) => e.preventDefault()}
+                        >
+                          {(() => {
+                            const { insertPlan, targetSecIdx } = sectionContextMenu;
+                            const targetSec =
+                              targetSecIdx !== null ? detail.sections[targetSecIdx] ?? null : null;
+                            const targetDisplayLabel =
+                              targetSecIdx !== null
+                                ? (displaySectionLabels[targetSecIdx] ?? targetSec?.label ?? "Section")
+                                : null;
+                            const posLabel = insertPlan
+                              ? `${formatTrackTime(insertPlan.startSec, true)}${
+                                  detail.beat_times.length >= 2 ? ` · b${insertPlan.startBeat}` : ""
+                                }`
+                              : null;
+
+                            return (
+                              <>
+                                <DropdownMenuGroup>
+                                  <DropdownMenuLabel className="flex items-center justify-between gap-2">
+                                    <span>
+                                      {insertPlan?.mode === "split"
+                                        ? "Add Section Here"
+                                        : "Add Section"}
+                                    </span>
+                                    {posLabel && (
+                                      <span className="font-mono text-[10px] font-normal tracking-normal text-amber-300/90 normal-case">
+                                        {posLabel}
+                                      </span>
+                                    )}
+                                  </DropdownMenuLabel>
+                                  {insertPlan ? (
+                                    SECTION_TYPES.map((secType) => (
+                                      <DropdownMenuItem
+                                        key={`add-${secType.value}`}
+                                        onClick={() => handleAddSectionFromMenu(secType.value)}
+                                      >
+                                        <span
+                                          className="size-2.5 shrink-0 rounded-full ring-1 ring-white/25"
+                                          style={{ backgroundColor: secType.color }}
+                                        />
+                                        <span className="font-medium">{secType.label}</span>
+                                      </DropdownMenuItem>
+                                    ))
+                                  ) : (
+                                    <DropdownMenuItem disabled>
+                                      Section too short to split here
+                                    </DropdownMenuItem>
+                                  )}
+                                </DropdownMenuGroup>
+
+                                {targetSec && targetSecIdx !== null && targetDisplayLabel && (
+                                  <>
+                                    <DropdownMenuSeparator />
+                                    <DropdownMenuSub>
+                                      <DropdownMenuSubTrigger>
+                                        <span
+                                          className="size-2.5 shrink-0 rounded-full ring-1 ring-white/25"
+                                          style={{
+                                            backgroundColor:
+                                              SECTION_COLORS[targetSec.label.toLowerCase()] ??
+                                              "#334155",
+                                          }}
+                                        />
+                                        <span className="truncate">
+                                          Change “{targetDisplayLabel}” Type
+                                        </span>
+                                      </DropdownMenuSubTrigger>
+                                      <DropdownMenuSubContent>
+                                        {SECTION_TYPES.map((secType) => {
+                                          const isCurrent =
+                                            targetSec.label.toLowerCase() === secType.value;
+                                          return (
+                                            <DropdownMenuItem
+                                              key={`change-${secType.value}`}
+                                              onClick={() =>
+                                                handleChangeSectionTypeFromMenu(
+                                                  targetSecIdx,
+                                                  secType.value
+                                                )
+                                              }
+                                            >
+                                              <span
+                                                className="size-2.5 shrink-0 rounded-full ring-1 ring-white/25"
+                                                style={{ backgroundColor: secType.color }}
+                                              />
+                                              <span className="font-medium">{secType.label}</span>
+                                              {isCurrent && (
+                                                <Check className="ml-auto size-3.5 text-primary" />
+                                              )}
+                                            </DropdownMenuItem>
+                                          );
+                                        })}
+                                      </DropdownMenuSubContent>
+                                    </DropdownMenuSub>
+
+                                    <DropdownMenuItem
+                                      variant="destructive"
+                                      onClick={() => handleDeleteSectionFromMenu(targetSecIdx)}
+                                    >
+                                      <Trash2 className="size-3.5" />
+                                      <span className="truncate">
+                                        Delete “{targetDisplayLabel}”
+                                      </span>
+                                    </DropdownMenuItem>
+                                  </>
                                 )}
-                              />
-                              <div
-                                style={{ left: "var(--handle-offset)" }}
-                                className={cn(
-                                  "pointer-events-none absolute top-1/2 flex h-3.5 w-[5px] -translate-x-1/2 -translate-y-1/2 items-center justify-center rounded-full bg-white ring-1 ring-slate-950/80 transition-all",
-                                  b.isActive
-                                    ? "scale-110 opacity-100 shadow-[0_0_8px_rgba(255,255,255,0.9)]"
-                                    : "opacity-30 group-hover/sec-handle:scale-110 group-hover/sec-handle:opacity-100"
-                                )}
-                              />
-                            </div>
-                          );
-                        })}
-                      </div>
-                    )}
+                              </>
+                            );
+                          })()}
+                        </DropdownMenuContent>
+                      )}
+                    </DropdownMenu>
 
                     {/* Live Snapped Section HUD while dragging a section boundary or bar */}
                     {sectionDrag?.activated &&
@@ -5141,18 +5444,6 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
               Warp: {selectedLoop.warp_mode === "beat_lock" ? "Beat-Lock" : "Bar-Lock"}
             </Toggle>
 
-            <Toggle
-              size="sm"
-              variant="outline"
-              pressed={selectedLoop.is_pinned}
-              onPressedChange={(pinned) => void handleUpdateSelectedLoop({ is_pinned: pinned })}
-              className="h-7 gap-1 px-2.5 text-xs data-pressed:bg-primary data-pressed:text-primary-foreground"
-              title="Pin loop so future AI re-analysis preserves your manual edits"
-            >
-              <Pin className="size-3" />
-              {selectedLoop.is_pinned ? "Pinned" : "Pin"}
-            </Toggle>
-
             <Button
               size="icon-sm"
               variant="destructive"
@@ -5296,58 +5587,45 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
                                         #{idx + 1} {lp.label}
                                       </span>
                                     </div>
-                                    <div className="flex shrink-0 items-center">
-                                      {lp.is_pinned && <Pin className="mr-1 size-3 text-sky-400" />}
-                                      {canDrag && (
-                                        <GripVertical
-                                          aria-hidden="true"
-                                          className="size-3.5 text-muted-foreground/45 transition-colors group-hover:text-muted-foreground"
-                                        />
-                                      )}
-                                      <div
-                                        className="flex items-center"
-                                        onPointerDown={(e) => e.stopPropagation()}
-                                        onClick={(e) => e.stopPropagation()}
-                                        onKeyDown={(e) => e.stopPropagation()}
-                                      >
-                                        <DropdownMenu>
-                                          <DropdownMenuTrigger
-                                            aria-label={`More actions for ${lp.label}`}
-                                            title="More actions"
-                                            className={cn(
-                                              "flex h-5 w-0 shrink-0 cursor-pointer items-center justify-center overflow-hidden rounded-md text-muted-foreground opacity-0 transition-all duration-150 focus-visible:ml-0.5 focus-visible:w-5 focus-visible:opacity-100 hover:bg-muted hover:text-foreground data-popup-open:ml-0.5 data-popup-open:w-5 data-popup-open:bg-muted data-popup-open:text-foreground data-popup-open:opacity-100",
-                                              !slotDrag &&
-                                                "group-hover:ml-0.5 group-hover:w-5 group-hover:opacity-100"
-                                            )}
+                                    <div
+                                      className="flex shrink-0 items-center"
+                                      onPointerDown={(e) => e.stopPropagation()}
+                                      onClick={(e) => e.stopPropagation()}
+                                      onKeyDown={(e) => e.stopPropagation()}
+                                    >
+                                      <DropdownMenu>
+                                        <DropdownMenuTrigger
+                                          aria-label={`More actions for ${lp.label}`}
+                                          title="More actions"
+                                          className={cn(
+                                            "flex h-5 w-5 shrink-0 cursor-pointer items-center justify-center rounded-md text-muted-foreground opacity-0 transition-opacity duration-150 focus-visible:opacity-100 hover:bg-muted hover:text-foreground data-popup-open:bg-muted data-popup-open:text-foreground data-popup-open:opacity-100",
+                                            !slotDrag && "group-hover:opacity-100"
+                                          )}
+                                        >
+                                          <MoreHorizontal className="size-3.5 shrink-0" />
+                                        </DropdownMenuTrigger>
+                                        <DropdownMenuContent
+                                          align="end"
+                                          sideOffset={4}
+                                          className="min-w-36"
+                                        >
+                                          <DropdownMenuItem
+                                            disabled={stemLoops.length >= 8}
+                                            onClick={() => void handleDuplicateLoop(lp)}
                                           >
-                                            <MoreHorizontal className="size-3.5 shrink-0" />
-                                          </DropdownMenuTrigger>
-                                          <DropdownMenuContent
-                                            align="end"
-                                            sideOffset={4}
-                                            className="min-w-36"
+                                            <Copy />
+                                            Copy sample
+                                          </DropdownMenuItem>
+                                          <DropdownMenuSeparator />
+                                          <DropdownMenuItem
+                                            variant="destructive"
+                                            onClick={() => void handleDeleteLoop(lp)}
                                           >
-                                            <DropdownMenuItem
-                                              onClick={() => void handleTogglePinLoop(lp)}
-                                            >
-                                              {lp.is_pinned ? (
-                                                <PinOff className="text-muted-foreground" />
-                                              ) : (
-                                                <Pin className="text-sky-400" />
-                                              )}
-                                              {lp.is_pinned ? "Unpin" : "Pin"}
-                                            </DropdownMenuItem>
-                                            <DropdownMenuSeparator />
-                                            <DropdownMenuItem
-                                              variant="destructive"
-                                              onClick={() => void handleDeleteLoop(lp)}
-                                            >
-                                              <Trash2 />
-                                              Delete
-                                            </DropdownMenuItem>
-                                          </DropdownMenuContent>
-                                        </DropdownMenu>
-                                      </div>
+                                            <Trash2 />
+                                            Delete
+                                          </DropdownMenuItem>
+                                        </DropdownMenuContent>
+                                      </DropdownMenu>
                                     </div>
                                   </div>
                                   <div className="flex flex-wrap items-center justify-between gap-1 font-mono text-[11px] text-muted-foreground">
@@ -5473,13 +5751,6 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
                       <span className="truncate text-xs font-semibold text-foreground">
                         #{slotDrag.overIdx + 1} {draggedLoop.label}
                       </span>
-                    </div>
-                    <div className="flex shrink-0 items-center gap-1">
-                      {draggedLoop.is_pinned && <Pin className="size-3 text-sky-400" />}
-                      <GripVertical
-                        aria-hidden="true"
-                        className="size-3.5 text-foreground"
-                      />
                     </div>
                   </div>
                   <div className="font-mono text-[11px] text-muted-foreground">

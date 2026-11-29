@@ -1437,7 +1437,7 @@ fn compute_sections_stem_activity(
     cache: &mashedup_audio_engine::decoder::AudioBufferCache,
 ) -> Option<Vec<std::collections::HashMap<String, SectionStemStats>>> {
     if sections.is_empty() {
-        return None;
+        return Some(Vec::new());
     }
 
     let mut stem_buffers: [Option<Arc<mashedup_audio_engine::decoder::StereoBuffer>>; 4] =
@@ -1661,6 +1661,12 @@ pub async fn create_custom_loop(
 ) -> Result<String, String> {
     let store = Arc::clone(&state.store);
     blocking(move || store.create_custom_loop(&input).map_err(err_str)).await
+}
+
+#[tauri::command]
+pub async fn duplicate_loop(state: State<'_, AppState>, loop_id: String) -> Result<String, String> {
+    let store = Arc::clone(&state.store);
+    blocking(move || store.duplicate_loop(&loop_id).map_err(err_str)).await
 }
 
 #[tauri::command]
