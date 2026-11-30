@@ -1,4 +1,5 @@
 import React, { useEffect, useRef, useState } from "react";
+import { toast } from "sonner";
 import {
   Headphones,
   Library,
@@ -41,6 +42,7 @@ interface MasterHeaderProps {
   view: AppView;
   onChangeView: (v: AppView) => void;
   onOpenHardwareSettings?: () => void;
+  onOpenRecordings?: () => void;
   playing: boolean;
   masterBpm: number;
   masterCamelot: string;
@@ -127,11 +129,62 @@ const RecTimerLabel: React.FC<{ recording: boolean }> = React.memo(({ recording 
   return <>{recording ? `REC ${fmtTime(sec)}` : "REC"}</>;
 });
 
+/** Isolated Master Lookahead Limiter gain-reduction indicator (zero MasterHeader re-renders!). */
+const MasterLimiterBadge: React.FC<{ onClick?: () => void }> = React.memo(({ onClick }) => {
+  const [grDb, setGrDb] = useState(() => liveMeters.getLimiterGrDb());
+
+  useEffect(() => {
+    return liveMeters.subscribeLimiterGr((next) => {
+      setGrDb((prev) => (prev === next ? prev : next));
+    });
+  }, []);
+
+  const active = grDb >= 0.1;
+  const heavy = grDb >= 4.0;
+
+  return (
+    <Tooltip>
+      <TooltipTrigger
+        render={
+          <button
+            type="button"
+            onClick={onClick}
+            aria-label="Master Limiter Gain Reduction"
+            className={cn(
+              "audio-screen flex h-7 items-center gap-1 rounded-md px-1.5 font-mono text-[10px] font-semibold ring-1 transition-colors",
+              heavy
+                ? "text-destructive ring-destructive/60"
+                : active
+                  ? "text-amber-400 ring-amber-400/50"
+                  : "text-muted-foreground ring-border/70 hover:text-foreground"
+            )}
+          />
+        }
+      >
+        <Led
+          size="sm"
+          label="Master Limiter"
+          tone={heavy ? "destructive" : "primary"}
+          on={active}
+          className={active && !heavy ? "text-amber-400" : undefined}
+        />
+        <span className="tabular-nums">{active ? `-${grDb.toFixed(1)}` : "LIM"}</span>
+      </TooltipTrigger>
+      <TooltipContent>
+        {active
+          ? `Master Limiter active: -${grDb.toFixed(1)} dB gain reduction (click for Headroom & Limiter settings)`
+          : "Master Lookahead Limiter armed — prevents clipping when stacking beats (click for settings)"}
+      </TooltipContent>
+    </Tooltip>
+  );
+});
+
 export const MasterHeader: React.FC<MasterHeaderProps> = React.memo(
   ({
     view,
     onChangeView,
     onOpenHardwareSettings,
+    onOpenRecordings,
     playing,
     masterBpm,
     masterCamelot,
@@ -167,10 +220,24 @@ export const MasterHeader: React.FC<MasterHeaderProps> = React.memo(
       try {
         if (recording) {
           const saved = await api.stopRecording();
-          onNotify(saved ? `Saved recording: ${saved}` : "Recording stopped");
+          if (saved) {
+            const fileName = saved.split(/[\\/]/).pop() ?? saved;
+            toast.success("Saved recording", {
+              description: fileName,
+              action: onOpenRecordings
+                ? {
+                    label: "View",
+                    onClick: onOpenRecordings,
+                  }
+                : undefined,
+            });
+          } else {
+            onNotify("Recording stopped");
+          }
         } else {
           const path = await api.startRecording(recFormat);
-          onNotify(`Recording ${recFormat.toUpperCase()} to ${path}`);
+          const fileName = path.split(/[\\/]/).pop() ?? path;
+          onNotify(`Recording ${recFormat.toUpperCase()}: ${fileName}`);
         }
       } catch (e) {
         onNotify(`Recorder error: ${String(e)}`);
@@ -367,6 +434,12 @@ export const MasterHeader: React.FC<MasterHeaderProps> = React.memo(
             />
           </div>
 
+          <MasterLimiterBadge
+            onClick={() =>
+              onOpenHardwareSettings ? onOpenHardwareSettings() : onChangeView("hardware")
+            }
+          />
+
           <Select
             value={recFormat}
             disabled={recording}
@@ -432,7 +505,11 @@ export const MasterHeader: React.FC<MasterHeaderProps> = React.memo(
               />
               <Headphones className="size-3" />
               F1:{f1Count}
-              {hardware?.connected_midi_port ? " · MIDI" : ""}
+              {hardware?.connected_midi_port
+                ? hardware.connected_midi_port.toLowerCase().includes("flx10")
+                  ? " · FLX10"
+                  : " · MIDI"
+                : ""}
             </TooltipTrigger>
             <TooltipContent>Open Controllers &amp; MIDI Settings</TooltipContent>
           </Tooltip>

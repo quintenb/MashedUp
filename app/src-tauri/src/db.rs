@@ -9,9 +9,10 @@ use std::sync::Mutex;
 
 use anyhow::{anyhow, Context, Result};
 use chrono::Utc;
-use mashedup_audio_engine::camelot::{is_camelot_adjacent, is_compatible, semitone_distance};
+use mashedup_audio_engine::camelot::{is_camelot_adjacent, semitone_distance};
 use mashedup_audio_engine::types::{
-    canonicalize_active_stems, BeatGridData, LoopSlotMeta, SamplePlayMode, StemType, WarpMode,
+    canonicalize_active_stems, default_stop_fx_beats, default_stop_fx_decay, BeatGridData,
+    LoopSlotMeta, SamplePlayMode, StemType, StopFxKind, WarpMode,
 };
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
@@ -36,7 +37,8 @@ CREATE TABLE IF NOT EXISTS tracks (
     integrated_lufs REAL,
     stems_dir TEXT,
     analysis_status TEXT DEFAULT 'pending',
-    created_at TEXT
+    created_at TEXT,
+    last_touched_at TEXT
 );
 
 CREATE TABLE IF NOT EXISTS beatgrids (
@@ -75,7 +77,12 @@ CREATE TABLE IF NOT EXISTS loops (
     end_sec REAL,
     color TEXT,
     audio_file_path TEXT,
-    prep_slot INTEGER
+    prep_slot INTEGER,
+    stop_fx TEXT DEFAULT 'none',
+    stop_fx_beats REAL DEFAULT 0.75,
+    stop_fx_decay REAL DEFAULT 0.62,
+    intro_beats REAL DEFAULT 0.0,
+    outro_beats REAL DEFAULT 0.0
 );
 
 CREATE INDEX IF NOT EXISTS idx_loops_track_stem_slot
@@ -239,6 +246,8 @@ pub struct TrackDto {
     pub stems_dir: Option<String>,
     pub analysis_status: String,
     pub created_at: Option<String>,
+    #[serde(default)]
+    pub last_touched_at: Option<String>,
     pub loop_count: usize,
     pub artwork_key: Option<String>,
 }
@@ -260,6 +269,10 @@ fn default_true_field() -> bool {
 
 fn default_loop_play_mode() -> String {
     "loop".to_string()
+}
+
+fn default_stop_fx_str() -> String {
+    "none".to_string()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -298,6 +311,12 @@ pub struct LoopDto {
     pub end_sec: Option<f64>,
     #[serde(default)]
     pub color: Option<String>,
+    #[serde(default = "default_stop_fx_str")]
+    pub stop_fx: String,
+    #[serde(default = "default_stop_fx_beats")]
+    pub stop_fx_beats: f32,
+    #[serde(default = "default_stop_fx_decay")]
+    pub stop_fx_decay: f32,
     pub stem_type: String,
     pub active_stems: Vec<String>,
     pub slot_order: usize,
@@ -309,6 +328,10 @@ pub struct LoopDto {
     pub end_beat: usize,
     pub bar_count: usize,
     pub pickup_ms: f64,
+    #[serde(default)]
+    pub intro_beats: f64,
+    #[serde(default)]
+    pub outro_beats: f64,
     pub energy_score: f32,
     pub seam_score: f32,
     pub warp_mode: String,
@@ -380,6 +403,16 @@ pub struct LoopUpdateInput {
     pub color: Option<String>,
     #[serde(default)]
     pub clear_color: Option<bool>,
+    #[serde(default)]
+    pub stop_fx: Option<String>,
+    #[serde(default)]
+    pub stop_fx_beats: Option<f32>,
+    #[serde(default)]
+    pub stop_fx_decay: Option<f32>,
+    #[serde(default)]
+    pub intro_beats: Option<f64>,
+    #[serde(default)]
+    pub outro_beats: Option<f64>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -413,6 +446,16 @@ pub struct NewLoopInput {
     pub color: Option<String>,
     #[serde(default)]
     pub prep_slot: Option<usize>,
+    #[serde(default)]
+    pub stop_fx: Option<String>,
+    #[serde(default)]
+    pub stop_fx_beats: Option<f32>,
+    #[serde(default)]
+    pub stop_fx_decay: Option<f32>,
+    #[serde(default)]
+    pub intro_beats: Option<f64>,
+    #[serde(default)]
+    pub outro_beats: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -560,36 +603,50 @@ impl LibraryStore {
                     t.analysis_status, t.created_at,
                     (SELECT COUNT(*) FROM loops l WHERE l.track_id = t.id AND l.is_hidden = 0) AS loop_count,
                     CASE WHEN f.has_artwork = 1 THEN f.artwork_key ELSE NULL END AS artwork_key,
-                    t.integrated_lufs
+                    t.integrated_lufs,
+                    COALESCE(t.last_touched_at, t.created_at) AS last_touched_at
              FROM tracks t
              LEFT JOIN file_meta_cache f ON f.file_path = t.file_path
              ORDER BY t.created_at DESC, t.title ASC",
         )?;
-        let rows = stmt.query_map([], |r| {
-            let file_path: String = r.get(1)?;
-            let fallback_title = Path::new(&file_path)
-                .file_stem()
-                .map(|s| s.to_string_lossy().to_string())
-                .unwrap_or_else(|| "Untitled".into());
-            Ok(TrackDto {
-                id: r.get(0)?,
-                file_path,
-                title: r.get::<_, Option<String>>(2)?.unwrap_or(fallback_title),
-                artist: r.get(3)?,
-                duration_sec: r.get::<_, Option<f64>>(4)?.unwrap_or(0.0),
-                avg_bpm: r.get(5)?,
-                musical_key: r.get(6)?,
-                camelot_key: r.get(7)?,
-                is_variable_bpm: r.get::<_, Option<i32>>(8)?.unwrap_or(0) != 0,
-                integrated_lufs: r.get(14)?,
-                stems_dir: r.get(9)?,
-                analysis_status: r.get::<_, Option<String>>(10)?.unwrap_or_else(|| "ready".into()),
-                created_at: r.get(11)?,
-                loop_count: r.get::<_, i64>(12)?.max(0) as usize,
-                artwork_key: r.get(13)?,
-            })
-        })?;
+        let rows = stmt.query_map([], row_to_track_dto)?;
         Ok(rows.filter_map(Result::ok).collect())
+    }
+
+    /// Return up to `limit` most recently touched tracks (falling back to `created_at` for
+    /// tracks created before `last_touched_at` existed), newest first.
+    pub fn list_recent_tracks(&self, limit: usize) -> Result<Vec<TrackDto>> {
+        let conn = self.conn.lock().unwrap();
+        let cap = limit.clamp(1, 200) as i64;
+        let mut stmt = conn.prepare(
+            "SELECT t.id, t.file_path, t.title,
+                    COALESCE(NULLIF(TRIM(t.artist), ''), f.artist) AS artist,
+                    t.duration_sec, t.avg_bpm,
+                    t.musical_key, t.camelot_key, t.is_variable_bpm, t.stems_dir,
+                    t.analysis_status, t.created_at,
+                    (SELECT COUNT(*) FROM loops l WHERE l.track_id = t.id AND l.is_hidden = 0) AS loop_count,
+                    CASE WHEN f.has_artwork = 1 THEN f.artwork_key ELSE NULL END AS artwork_key,
+                    t.integrated_lufs,
+                    COALESCE(t.last_touched_at, t.created_at) AS last_touched_at
+             FROM tracks t
+             LEFT JOIN file_meta_cache f ON f.file_path = t.file_path
+             ORDER BY COALESCE(t.last_touched_at, t.created_at) DESC,
+                      CASE WHEN loop_count > 0 THEN 0 ELSE 1 END ASC,
+                      t.title ASC
+             LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![cap], row_to_track_dto)?;
+        Ok(rows.filter_map(Result::ok).collect())
+    }
+
+    pub fn touch_track(&self, track_id: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        touch_track_conn(&conn, track_id)
+    }
+
+    pub fn touch_track_by_loop_id(&self, loop_id: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        touch_track_by_loop_conn(&conn, loop_id)
     }
 
     pub fn get_track_detail(&self, track_id: &str) -> Result<TrackDetailDto> {
@@ -603,35 +660,13 @@ impl LibraryStore {
                         t.analysis_status, t.created_at,
                         (SELECT COUNT(*) FROM loops l WHERE l.track_id = t.id AND l.is_hidden = 0) AS loop_count,
                         CASE WHEN f.has_artwork = 1 THEN f.artwork_key ELSE NULL END AS artwork_key,
-                        t.integrated_lufs
+                        t.integrated_lufs,
+                        COALESCE(t.last_touched_at, t.created_at) AS last_touched_at
                  FROM tracks t
                  LEFT JOIN file_meta_cache f ON f.file_path = t.file_path
                  WHERE t.id = ?1",
                 params![track_id],
-                |r| {
-                    let file_path: String = r.get(1)?;
-                    let fallback_title = Path::new(&file_path)
-                        .file_stem()
-                        .map(|s| s.to_string_lossy().to_string())
-                        .unwrap_or_else(|| "Untitled".into());
-                    Ok(TrackDto {
-                        id: r.get(0)?,
-                        file_path,
-                        title: r.get::<_, Option<String>>(2)?.unwrap_or(fallback_title),
-                        artist: r.get(3)?,
-                        duration_sec: r.get::<_, Option<f64>>(4)?.unwrap_or(0.0),
-                        avg_bpm: r.get(5)?,
-                        musical_key: r.get(6)?,
-                        camelot_key: r.get(7)?,
-                        is_variable_bpm: r.get::<_, Option<i32>>(8)?.unwrap_or(0) != 0,
-                        integrated_lufs: r.get(14)?,
-                        stems_dir: r.get(9)?,
-                        analysis_status: r.get::<_, Option<String>>(10)?.unwrap_or_else(|| "ready".into()),
-                        created_at: r.get(11)?,
-                        loop_count: r.get::<_, i64>(12)?.max(0) as usize,
-                        artwork_key: r.get(13)?,
-                    })
-                },
+                row_to_track_dto,
             )
             .optional()?
             .ok_or_else(|| anyhow!("Track not found: {track_id}"))?;
@@ -660,7 +695,8 @@ impl LibraryStore {
                     is_pinned, is_hidden, active_stems_json, section_index,
                     bpm_override, camelot_override, musical_key_override, key_sync,
                     play_mode, quantize_oneshot, warp_enabled, start_sec, end_sec, color,
-                    prep_slot
+                    prep_slot, stop_fx, stop_fx_beats, stop_fx_decay,
+                    intro_beats, outro_beats
              FROM loops
              WHERE track_id = ?1
              ORDER BY stem_type ASC, slot_order ASC",
@@ -688,6 +724,19 @@ impl LibraryStore {
                 let prep_slot = r
                     .get::<_, Option<i64>>(27)?
                     .and_then(|v| usize::try_from(v).ok());
+                let stop_fx: String = r
+                    .get::<_, Option<String>>(28)?
+                    .unwrap_or_else(|| "none".into());
+                let stop_fx_beats: f32 = r
+                    .get::<_, Option<f64>>(29)?
+                    .map(|v| v as f32)
+                    .unwrap_or_else(default_stop_fx_beats);
+                let stop_fx_decay: f32 = r
+                    .get::<_, Option<f64>>(30)?
+                    .map(|v| v as f32)
+                    .unwrap_or_else(default_stop_fx_decay);
+                let intro_beats: f64 = r.get::<_, Option<f64>>(31)?.unwrap_or(0.0).max(0.0);
+                let outro_beats: f64 = r.get::<_, Option<f64>>(32)?.unwrap_or(0.0).max(0.0);
                 Ok(LoopDto {
                     id: r.get(0)?,
                     track_id: r.get(1)?,
@@ -708,6 +757,9 @@ impl LibraryStore {
                     start_sec,
                     end_sec,
                     color,
+                    stop_fx,
+                    stop_fx_beats,
+                    stop_fx_decay,
                     stem_type,
                     active_stems,
                     slot_order: r.get::<_, i64>(3)?.max(0) as usize,
@@ -718,6 +770,8 @@ impl LibraryStore {
                     end_beat: r.get::<_, i64>(7)?.max(0) as usize,
                     bar_count: r.get::<_, i64>(8)?.max(1) as usize,
                     pickup_ms: r.get::<_, Option<f64>>(9)?.unwrap_or(0.0),
+                    intro_beats,
+                    outro_beats,
                     energy_score: r.get::<_, f64>(10)? as f32,
                     seam_score: r.get::<_, f64>(11)? as f32,
                     warp_mode: r.get::<_, Option<String>>(12)?.unwrap_or_else(|| "beat_lock".into()),
@@ -789,6 +843,8 @@ impl LibraryStore {
         };
 
         let (track_id, stems_dir_opt) = if let Some((id, sdir)) = existing {
+            let conn = self.conn.lock().unwrap();
+            let _ = touch_track_conn(&conn, &id);
             (id, sdir)
         } else {
             let id = compute_file_sha256_16(&canonical)?;
@@ -850,12 +906,13 @@ impl LibraryStore {
             let camelot_key = djay_meta.as_ref().and_then(|d| d.3.clone());
             let status = if stems_exist { "ready" } else { "processing" };
 
+            let now = Utc::now().to_rfc3339();
             conn.execute(
                 "INSERT OR IGNORE INTO tracks (
                     id, file_path, title, artist, duration_sec, avg_bpm,
                     musical_key, camelot_key, is_variable_bpm, stems_dir,
-                    analysis_status, created_at
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                    analysis_status, created_at, last_touched_at
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
                 params![
                     id,
                     path_str,
@@ -868,7 +925,8 @@ impl LibraryStore {
                     is_var,
                     stems_dir_str,
                     status,
-                    Utc::now().to_rfc3339(),
+                    now,
+                    now,
                 ],
             )?;
 
@@ -922,10 +980,15 @@ impl LibraryStore {
             }
         }
 
+        let track_avg_bpm = detail
+            .track
+            .avg_bpm
+            .or_else(|| fallback_grid_bpm(&detail.beat_times))
+            .unwrap_or(120.0);
         let beatgrid = BeatGridData {
             beat_times: detail.beat_times,
             downbeat_indices: detail.downbeat_indices,
-            avg_bpm: detail.track.avg_bpm.unwrap_or(120.0),
+            avg_bpm: track_avg_bpm,
         };
 
         let mut out = Vec::with_capacity(detail.loops.len());
@@ -965,10 +1028,13 @@ impl LibraryStore {
                 end_beat: lp.end_beat,
                 bar_count: lp.bar_count,
                 pickup_ms: lp.pickup_ms,
+                intro_beats: lp.intro_beats,
+                outro_beats: lp.outro_beats,
                 energy_score: lp.energy_score,
                 seam_score: lp.seam_score,
                 warp_mode: WarpMode::from_str_name(&lp.warp_mode),
                 bpm: lp.bpm_override,
+                is_variable_bpm: detail.track.is_variable_bpm,
                 camelot_key: lp.camelot_key.or(lp.track_camelot),
                 musical_key: lp.musical_key.or(lp.track_musical_key),
                 semitone_override: 0,
@@ -979,6 +1045,9 @@ impl LibraryStore {
                 start_sec: lp.start_sec,
                 end_sec: lp.end_sec,
                 color: lp.color,
+                stop_fx: StopFxKind::from_str_name(&lp.stop_fx),
+                stop_fx_beats: lp.stop_fx_beats,
+                stop_fx_decay: lp.stop_fx_decay,
                 integrated_lufs: detail.track.integrated_lufs.map(|v| v as f32),
                 stem_file_path,
                 stem_file_paths: stem_paths.clone(),
@@ -1072,7 +1141,9 @@ impl LibraryStore {
                             l.seam_score, l.warp_mode, l.is_pinned, l.is_hidden, l.active_stems_json,
                             l.section_index, l.bpm_override, l.camelot_override, l.musical_key_override,
                             l.key_sync, l.play_mode, l.quantize_oneshot, l.warp_enabled,
-                            l.start_sec, l.end_sec, l.color, l.prep_slot
+                            l.start_sec, l.end_sec, l.color, l.prep_slot,
+                            l.stop_fx, l.stop_fx_beats, l.stop_fx_decay,
+                            l.intro_beats, l.outro_beats
                      FROM loops_fts
                      JOIN loops l ON l.rowid = loops_fts.rowid
                      JOIN tracks t ON t.id = l.track_id
@@ -1096,7 +1167,9 @@ impl LibraryStore {
                                 l.seam_score, l.warp_mode, l.is_pinned, l.is_hidden, l.active_stems_json,
                                 l.section_index, l.bpm_override, l.camelot_override, l.musical_key_override,
                                 l.key_sync, l.play_mode, l.quantize_oneshot, l.warp_enabled,
-                                l.start_sec, l.end_sec, l.color, l.prep_slot
+                                l.start_sec, l.end_sec, l.color, l.prep_slot,
+                                l.stop_fx, l.stop_fx_beats, l.stop_fx_decay,
+                                l.intro_beats, l.outro_beats
                          FROM loops l
                          JOIN tracks t ON t.id = l.track_id
                          WHERE l.is_hidden = 0
@@ -1119,7 +1192,9 @@ impl LibraryStore {
                         l.seam_score, l.warp_mode, l.is_pinned, l.is_hidden, l.active_stems_json,
                         l.section_index, l.bpm_override, l.camelot_override, l.musical_key_override,
                         l.key_sync, l.play_mode, l.quantize_oneshot, l.warp_enabled,
-                        l.start_sec, l.end_sec, l.color, l.prep_slot
+                        l.start_sec, l.end_sec, l.color, l.prep_slot,
+                        l.stop_fx, l.stop_fx_beats, l.stop_fx_decay,
+                        l.intro_beats, l.outro_beats
                  FROM loops l
                  JOIN tracks t ON t.id = l.track_id
                  WHERE l.is_hidden = 0
@@ -1139,13 +1214,13 @@ impl LibraryStore {
                 lp.semitone_distance = Some(0);
                 lp.key_compatible = true;
             } else if let (Some(src), Some(dst)) = (effective_cam, master_cam) {
-                let d = if is_camelot_adjacent(src, dst) {
+                let adjacent = is_camelot_adjacent(src, dst);
+                lp.semitone_distance = if adjacent {
                     Some(0)
                 } else {
                     semitone_distance(src, dst)
                 };
-                lp.semitone_distance = d;
-                lp.key_compatible = is_compatible(src, dst, 2);
+                lp.key_compatible = adjacent;
             }
         }
 
@@ -1205,7 +1280,8 @@ impl LibraryStore {
             camelot_key: Option<String>,
             musical_key: Option<String>,
             stems_dir: Option<String>,
-            avg_bpm: f64,
+            avg_bpm: Option<f64>,
+            is_variable_bpm: bool,
             bt_json: Option<String>,
             db_json: Option<String>,
             active_json: Option<String>,
@@ -1221,6 +1297,11 @@ impl LibraryStore {
             end_sec: Option<f64>,
             color: Option<String>,
             audio_file_path: Option<String>,
+            stop_fx: String,
+            stop_fx_beats: f32,
+            stop_fx_decay: f32,
+            intro_beats: f64,
+            outro_beats: f64,
         }
         let row = conn.query_row(
             "SELECT l.id, l.track_id, COALESCE(t.title, t.file_path), l.stem_type, l.slot_order,
@@ -1230,7 +1311,8 @@ impl LibraryStore {
                     l.active_stems_json, t.integrated_lufs,
                     l.bpm_override, l.camelot_override, l.musical_key_override, l.key_sync,
                     l.play_mode, l.quantize_oneshot, l.warp_enabled, l.start_sec, l.end_sec,
-                    l.color, l.audio_file_path
+                    l.color, l.audio_file_path, l.stop_fx, l.stop_fx_beats, l.stop_fx_decay,
+                    l.intro_beats, l.outro_beats, t.is_variable_bpm
              FROM loops l
              JOIN tracks t ON t.id = l.track_id
              LEFT JOIN beatgrids b ON b.track_id = t.id
@@ -1255,7 +1337,8 @@ impl LibraryStore {
                     camelot_key: r.get(14)?,
                     musical_key: r.get(15)?,
                     stems_dir: r.get(16)?,
-                    avg_bpm: r.get::<_, Option<f64>>(17)?.unwrap_or(120.0),
+                    avg_bpm: r.get(17)?,
+                    is_variable_bpm: r.get::<_, Option<i32>>(38)?.unwrap_or(0) != 0,
                     bt_json: r.get(18)?,
                     db_json: r.get(19)?,
                     active_json: r.get(20)?,
@@ -1273,6 +1356,19 @@ impl LibraryStore {
                     end_sec: r.get(30)?,
                     color: r.get(31)?,
                     audio_file_path: r.get(32)?,
+                    stop_fx: r
+                        .get::<_, Option<String>>(33)?
+                        .unwrap_or_else(|| "none".into()),
+                    stop_fx_beats: r
+                        .get::<_, Option<f64>>(34)?
+                        .map(|v| v as f32)
+                        .unwrap_or_else(default_stop_fx_beats),
+                    stop_fx_decay: r
+                        .get::<_, Option<f64>>(35)?
+                        .map(|v| v as f32)
+                        .unwrap_or_else(default_stop_fx_decay),
+                    intro_beats: r.get::<_, Option<f64>>(36)?.unwrap_or(0.0).max(0.0),
+                    outro_beats: r.get::<_, Option<f64>>(37)?.unwrap_or(0.0).max(0.0),
                 })
             },
         )?;
@@ -1318,6 +1414,11 @@ impl LibraryStore {
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_default();
 
+        let track_avg_bpm = row
+            .avg_bpm
+            .or_else(|| fallback_grid_bpm(&beat_times))
+            .unwrap_or(120.0);
+
         Ok(LoopSlotMeta {
             loop_id: row.id,
             track_id: row.track_id,
@@ -1331,10 +1432,13 @@ impl LibraryStore {
             end_beat: row.end_beat,
             bar_count: row.bar_count,
             pickup_ms: row.pickup_ms,
+            intro_beats: row.intro_beats,
+            outro_beats: row.outro_beats,
             energy_score: row.energy_score,
             seam_score: row.seam_score,
             warp_mode: WarpMode::from_str_name(&row.warp_mode),
             bpm: row.bpm_override,
+            is_variable_bpm: row.is_variable_bpm,
             camelot_key: row.camelot_override.or(row.camelot_key),
             musical_key: row.musical_key_override.or(row.musical_key),
             semitone_override: 0,
@@ -1345,13 +1449,16 @@ impl LibraryStore {
             start_sec: row.start_sec,
             end_sec: row.end_sec,
             color: row.color,
+            stop_fx: StopFxKind::from_str_name(&row.stop_fx),
+            stop_fx_beats: row.stop_fx_beats,
+            stop_fx_decay: row.stop_fx_decay,
             integrated_lufs: row.integrated_lufs.map(|v| v as f32),
             stem_file_path,
             stem_file_paths,
             beatgrid: BeatGridData {
                 beat_times,
                 downbeat_indices,
-                avg_bpm: row.bpm_override.unwrap_or(row.avg_bpm),
+                avg_bpm: row.bpm_override.unwrap_or(track_avg_bpm),
             },
         })
     }
@@ -1391,21 +1498,23 @@ impl LibraryStore {
 
         if remap_loops && !old_beats.is_empty() && beat_times.len() >= 2 {
             let max_new = beat_times.len() - 1;
-            let loop_rows: Vec<(String, usize, usize)> = {
+            let loop_rows: Vec<(String, usize, usize, f64, f64)> = {
                 let mut stmt = tx.prepare(
-                    "SELECT id, start_beat, end_beat FROM loops WHERE track_id = ?1",
+                    "SELECT id, start_beat, end_beat, COALESCE(intro_beats, 0.0), COALESCE(outro_beats, 0.0) FROM loops WHERE track_id = ?1",
                 )?;
                 let rows = stmt.query_map(params![track_id], |r| {
                     Ok((
                         r.get::<_, String>(0)?,
                         r.get::<_, i64>(1)?.max(0) as usize,
                         r.get::<_, i64>(2)?.max(1) as usize,
+                        r.get::<_, f64>(3)?.max(0.0),
+                        r.get::<_, f64>(4)?.max(0.0),
                     ))
                 })?;
                 rows.filter_map(Result::ok).collect()
             };
 
-            for (loop_id, old_sb, old_eb) in loop_rows {
+            for (loop_id, old_sb, old_eb, old_intro, old_outro) in loop_rows {
                 let start_sec = old_beats
                     .get(old_sb.min(old_beats.len() - 1))
                     .copied()
@@ -1419,9 +1528,13 @@ impl LibraryStore {
                     .max(new_sb + 1)
                     .min(max_new);
                 let new_bars = (((new_eb - new_sb) as f64) / 4.0).round().max(1.0) as i64;
+                let old_span = old_eb.saturating_sub(old_sb).max(1) as f64;
+                let beat_ratio = ((new_eb - new_sb) as f64 / old_span).clamp(0.25, 4.0);
+                let new_intro = ((old_intro * beat_ratio) * 1000.0).round() / 1000.0;
+                let new_outro = ((old_outro * beat_ratio) * 1000.0).round() / 1000.0;
                 tx.execute(
-                    "UPDATE loops SET start_beat = ?2, end_beat = ?3, bar_count = ?4 WHERE id = ?1",
-                    params![loop_id, new_sb as i64, new_eb as i64, new_bars],
+                    "UPDATE loops SET start_beat = ?2, end_beat = ?3, bar_count = ?4, intro_beats = ?5, outro_beats = ?6 WHERE id = ?1",
+                    params![loop_id, new_sb as i64, new_eb as i64, new_bars, new_intro, new_outro],
                 )?;
             }
 
@@ -1486,6 +1599,7 @@ impl LibraryStore {
             )?;
         }
 
+        touch_track_conn(&tx, track_id)?;
         tx.commit()?;
         Ok(())
     }
@@ -1536,6 +1650,7 @@ impl LibraryStore {
             )?;
         }
 
+        touch_track_conn(&tx, track_id)?;
         tx.commit()?;
         Ok(())
     }
@@ -1682,6 +1797,50 @@ impl LibraryStore {
                 params![input.id, val],
             )?;
         }
+        if let Some(sf) = &input.stop_fx {
+            let clean = StopFxKind::from_str_name(sf).as_str();
+            conn.execute(
+                "UPDATE loops SET stop_fx = ?2 WHERE id = ?1",
+                params![input.id, clean],
+            )?;
+        }
+        if let Some(sb) = input.stop_fx_beats {
+            let clamped = if sb.is_finite() {
+                sb.clamp(0.25, 8.0) as f64
+            } else {
+                default_stop_fx_beats() as f64
+            };
+            conn.execute(
+                "UPDATE loops SET stop_fx_beats = ?2 WHERE id = ?1",
+                params![input.id, clamped],
+            )?;
+        }
+        if let Some(sd) = input.stop_fx_decay {
+            let clamped = if sd.is_finite() {
+                sd.clamp(0.0, 1.0) as f64
+            } else {
+                default_stop_fx_decay() as f64
+            };
+            conn.execute(
+                "UPDATE loops SET stop_fx_decay = ?2 WHERE id = ?1",
+                params![input.id, clamped],
+            )?;
+        }
+        if let Some(ib) = input.intro_beats {
+            let clamped = if ib.is_finite() { ib.clamp(0.0, 64.0) } else { 0.0 };
+            conn.execute(
+                "UPDATE loops SET intro_beats = ?2 WHERE id = ?1",
+                params![input.id, clamped],
+            )?;
+        }
+        if let Some(ob) = input.outro_beats {
+            let clamped = if ob.is_finite() { ob.clamp(0.0, 64.0) } else { 0.0 };
+            conn.execute(
+                "UPDATE loops SET outro_beats = ?2 WHERE id = ?1",
+                params![input.id, clamped],
+            )?;
+        }
+        let _ = touch_track_by_loop_conn(&conn, &input.id);
         Ok(())
     }
 
@@ -1724,16 +1883,42 @@ impl LibraryStore {
             .map(str::trim)
             .filter(|s| !s.is_empty());
         let prep_slot = input.prep_slot.map(|v| v as i64);
+        let stop_fx = input
+            .stop_fx
+            .as_deref()
+            .map(|s| StopFxKind::from_str_name(s).as_str())
+            .unwrap_or("none");
+        let stop_fx_beats = input
+            .stop_fx_beats
+            .filter(|v| v.is_finite())
+            .map(|v| v.clamp(0.25, 8.0))
+            .unwrap_or_else(default_stop_fx_beats) as f64;
+        let stop_fx_decay = input
+            .stop_fx_decay
+            .filter(|v| v.is_finite())
+            .map(|v| v.clamp(0.0, 1.0))
+            .unwrap_or_else(default_stop_fx_decay) as f64;
+        let intro_beats = input
+            .intro_beats
+            .filter(|v| v.is_finite())
+            .map(|v| v.clamp(0.0, 64.0))
+            .unwrap_or(0.0);
+        let outro_beats = input
+            .outro_beats
+            .filter(|v| v.is_finite())
+            .map(|v| v.clamp(0.0, 64.0))
+            .unwrap_or(0.0);
         conn.execute(
             "INSERT INTO loops (
                 id, track_id, stem_type, slot_order, label, lyrics_text,
                 start_beat, end_beat, bar_count, pickup_ms, energy_score,
                 seam_score, warp_mode, is_pinned, is_hidden, active_stems_json,
                 bpm_override, camelot_override, key_sync, play_mode,
-                quantize_oneshot, warp_enabled, start_sec, end_sec, color, prep_slot
+                quantize_oneshot, warp_enabled, start_sec, end_sec, color, prep_slot,
+                stop_fx, stop_fx_beats, stop_fx_decay, intro_beats, outro_beats
             ) VALUES (
                 ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 0.5, 0.9, 'beat_lock', 1, 0, ?11,
-                ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21
+                ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26
             )",
             params![
                 id,
@@ -1757,8 +1942,14 @@ impl LibraryStore {
                 input.end_sec,
                 color,
                 prep_slot,
+                stop_fx,
+                stop_fx_beats,
+                stop_fx_decay,
+                intro_beats,
+                outro_beats,
             ],
         )?;
+        let _ = touch_track_conn(&conn, &input.track_id);
         Ok(id)
     }
 
@@ -1779,13 +1970,16 @@ impl LibraryStore {
             seam_score: f64,
             warp_mode: String,
             active_stems_json: Option<String>,
+            intro_beats: f64,
+            outro_beats: f64,
         }
 
         let source = tx
             .query_row(
                 "SELECT track_id, stem_type, label, lyrics_text,
                         start_beat, end_beat, bar_count, pickup_ms,
-                        energy_score, seam_score, warp_mode, active_stems_json
+                        energy_score, seam_score, warp_mode, active_stems_json,
+                        COALESCE(intro_beats, 0.0), COALESCE(outro_beats, 0.0)
                  FROM loops WHERE id = ?1",
                 params![loop_id],
                 |r| {
@@ -1802,6 +1996,8 @@ impl LibraryStore {
                         seam_score: r.get(9)?,
                         warp_mode: r.get(10)?,
                         active_stems_json: r.get(11)?,
+                        intro_beats: r.get(12)?,
+                        outro_beats: r.get(13)?,
                     })
                 },
             )
@@ -1844,8 +2040,9 @@ impl LibraryStore {
             "INSERT INTO loops (
                 id, track_id, stem_type, slot_order, label, lyrics_text,
                 start_beat, end_beat, bar_count, pickup_ms, energy_score,
-                seam_score, warp_mode, is_pinned, is_hidden, section_index, active_stems_json
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, 1, 0, NULL, ?14)",
+                seam_score, warp_mode, is_pinned, is_hidden, section_index, active_stems_json,
+                intro_beats, outro_beats
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, 1, 0, NULL, ?14, ?15, ?16)",
             params![
                 new_id,
                 source.track_id,
@@ -1861,6 +2058,8 @@ impl LibraryStore {
                 source.seam_score,
                 source.warp_mode,
                 source.active_stems_json,
+                source.intro_beats,
+                source.outro_beats,
             ],
         )?;
 
@@ -1873,6 +2072,7 @@ impl LibraryStore {
             )?;
         }
 
+        touch_track_conn(&tx, &source.track_id)?;
         tx.commit()?;
         Ok(new_id)
     }
@@ -1904,6 +2104,7 @@ impl LibraryStore {
                     params![idx as i64, lid],
                 )?;
             }
+            touch_track_conn(&tx, &track_id)?;
         }
         tx.commit()?;
         Ok(())
@@ -1918,6 +2119,7 @@ impl LibraryStore {
                 params![idx as i64, lid, track_id, stem_type],
             )?;
         }
+        touch_track_conn(&tx, track_id)?;
         tx.commit()?;
         Ok(())
     }
@@ -1932,6 +2134,7 @@ impl LibraryStore {
                 params![item.prep_slot as i64, item.id, track_id],
             )?;
         }
+        touch_track_conn(&tx, track_id)?;
         tx.commit()?;
         Ok(())
     }
@@ -1964,6 +2167,11 @@ impl LibraryStore {
             start_sec: Option<f64>,
             end_sec: Option<f64>,
             color: Option<String>,
+            stop_fx: String,
+            stop_fx_beats: f64,
+            stop_fx_decay: f64,
+            intro_beats: f64,
+            outro_beats: f64,
         }
 
         let source = tx
@@ -1974,7 +2182,9 @@ impl LibraryStore {
                         bpm_override, camelot_override, musical_key_override,
                         COALESCE(key_sync, 1), COALESCE(play_mode, 'loop'),
                         COALESCE(quantize_oneshot, 0), COALESCE(warp_enabled, 1),
-                        start_sec, end_sec, color
+                        start_sec, end_sec, color,
+                        COALESCE(stop_fx, 'none'), COALESCE(stop_fx_beats, 0.75), COALESCE(stop_fx_decay, 0.62),
+                        COALESCE(intro_beats, 0.0), COALESCE(outro_beats, 0.0)
                  FROM loops WHERE id = ?1",
                 params![loop_id],
                 |r| {
@@ -2001,6 +2211,11 @@ impl LibraryStore {
                         start_sec: r.get(19)?,
                         end_sec: r.get(20)?,
                         color: r.get(21)?,
+                        stop_fx: r.get(22)?,
+                        stop_fx_beats: r.get(23)?,
+                        stop_fx_decay: r.get(24)?,
+                        intro_beats: r.get(25)?,
+                        outro_beats: r.get(26)?,
                     })
                 },
             )
@@ -2035,10 +2250,11 @@ impl LibraryStore {
                 start_beat, end_beat, bar_count, pickup_ms, energy_score,
                 seam_score, warp_mode, is_pinned, is_hidden, section_index, active_stems_json,
                 bpm_override, camelot_override, musical_key_override, key_sync,
-                play_mode, quantize_oneshot, warp_enabled, start_sec, end_sec, color, prep_slot
+                play_mode, quantize_oneshot, warp_enabled, start_sec, end_sec, color, prep_slot,
+                stop_fx, stop_fx_beats, stop_fx_decay, intro_beats, outro_beats
             ) VALUES (
                 ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, 1, 0, NULL, ?14,
-                ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25
+                ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30
             )",
             params![
                 new_id,
@@ -2066,9 +2282,15 @@ impl LibraryStore {
                 source.end_sec,
                 source.color,
                 prep_slot as i64,
+                source.stop_fx,
+                source.stop_fx_beats,
+                source.stop_fx_decay,
+                source.intro_beats,
+                source.outro_beats,
             ],
         )?;
 
+        touch_track_conn(&tx, &source.track_id)?;
         tx.commit()?;
         Ok(new_id)
     }
@@ -2076,6 +2298,46 @@ impl LibraryStore {
     pub fn delete_track(&self, track_id: &str) -> Result<()> {
         let conn = self.conn.lock().unwrap();
         conn.execute("DELETE FROM tracks WHERE id = ?1", params![track_id])?;
+        Ok(())
+    }
+
+    pub fn rename_file_path_records(
+        &self,
+        old_path: &str,
+        new_path: &str,
+        new_title: &str,
+    ) -> Result<()> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        tx.execute(
+            "UPDATE tracks SET file_path = ?1, title = ?2 WHERE file_path = ?3",
+            params![new_path, new_title, old_path],
+        )?;
+        tx.execute(
+            "UPDATE file_meta_cache SET file_path = ?1 WHERE file_path = ?2",
+            params![new_path, old_path],
+        )?;
+        tx.execute(
+            "UPDATE track_colors SET file_path = ?1 WHERE file_path = ?2",
+            params![new_path, old_path],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn delete_file_path_records(&self, file_path: &str) -> Result<()> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        tx.execute("DELETE FROM tracks WHERE file_path = ?1", params![file_path])?;
+        tx.execute(
+            "DELETE FROM file_meta_cache WHERE file_path = ?1",
+            params![file_path],
+        )?;
+        tx.execute(
+            "DELETE FROM track_colors WHERE file_path = ?1",
+            params![file_path],
+        )?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -2354,8 +2616,8 @@ impl LibraryStore {
                     id, track_id, stem_type, slot_order, label, lyrics_text,
                     start_beat, end_beat, bar_count, pickup_ms, energy_score,
                     seam_score, warp_mode, is_pinned, is_hidden, active_stems_json,
-                    section_index
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+                    section_index, stop_fx, stop_fx_beats, stop_fx_decay, intro_beats, outro_beats
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)",
                 params![
                     lp.id,
                     id,
@@ -2374,6 +2636,11 @@ impl LibraryStore {
                     if lp.is_hidden { 1 } else { 0 },
                     active_json,
                     lp.section_index.map(|v| v as i64),
+                    StopFxKind::from_str_name(&lp.stop_fx).as_str(),
+                    lp.stop_fx_beats.clamp(0.25, 8.0) as f64,
+                    lp.stop_fx_decay.clamp(0.0, 1.0) as f64,
+                    lp.intro_beats.clamp(0.0, 64.0),
+                    lp.outro_beats.clamp(0.0, 64.0),
                 ],
             )?;
         }
@@ -2936,6 +3203,20 @@ impl LibraryStore {
     }
 }
 
+fn fallback_grid_bpm(beat_times: &[f64]) -> Option<f64> {
+    if beat_times.len() < 2 {
+        return None;
+    }
+    let span = beat_times[beat_times.len() - 1] - beat_times[0];
+    if span > 0.05 && span.is_finite() {
+        let bpm = 60.0 * (beat_times.len() - 1) as f64 / span;
+        if bpm.is_finite() && (40.0..=240.0).contains(&bpm) {
+            return Some((bpm * 100.0).round() / 100.0);
+        }
+    }
+    None
+}
+
 fn nearest_beat_index_f64(beat_times: &[f64], target_sec: f64) -> usize {
     let n = beat_times.len();
     if n <= 1 {
@@ -3018,7 +3299,7 @@ fn ensure_loops_active_stems_column(conn: &Connection) -> Result<()> {
         .query_map([], |r| r.get::<_, String>(1))?
         .filter_map(Result::ok)
         .collect();
-    let migrations: [(&str, &str); 14] = [
+    let migrations: [(&str, &str); 19] = [
         ("active_stems_json", "ALTER TABLE loops ADD COLUMN active_stems_json TEXT"),
         ("section_index", "ALTER TABLE loops ADD COLUMN section_index INTEGER"),
         ("bpm_override", "ALTER TABLE loops ADD COLUMN bpm_override REAL"),
@@ -3033,6 +3314,11 @@ fn ensure_loops_active_stems_column(conn: &Connection) -> Result<()> {
         ("color", "ALTER TABLE loops ADD COLUMN color TEXT"),
         ("audio_file_path", "ALTER TABLE loops ADD COLUMN audio_file_path TEXT"),
         ("prep_slot", "ALTER TABLE loops ADD COLUMN prep_slot INTEGER"),
+        ("stop_fx", "ALTER TABLE loops ADD COLUMN stop_fx TEXT DEFAULT 'none'"),
+        ("stop_fx_beats", "ALTER TABLE loops ADD COLUMN stop_fx_beats REAL DEFAULT 0.75"),
+        ("stop_fx_decay", "ALTER TABLE loops ADD COLUMN stop_fx_decay REAL DEFAULT 0.62"),
+        ("intro_beats", "ALTER TABLE loops ADD COLUMN intro_beats REAL DEFAULT 0.0"),
+        ("outro_beats", "ALTER TABLE loops ADD COLUMN outro_beats REAL DEFAULT 0.0"),
     ];
     for (col_name, sql) in migrations {
         if !cols.iter().any(|c| c == col_name) {
@@ -3047,6 +3333,54 @@ fn ensure_loops_active_stems_column(conn: &Connection) -> Result<()> {
     if !tcols.iter().any(|c| c == "integrated_lufs") {
         conn.execute("ALTER TABLE tracks ADD COLUMN integrated_lufs REAL", [])?;
     }
+    if !tcols.iter().any(|c| c == "last_touched_at") {
+        conn.execute("ALTER TABLE tracks ADD COLUMN last_touched_at TEXT", [])?;
+    }
+    Ok(())
+}
+
+fn row_to_track_dto(r: &rusqlite::Row<'_>) -> rusqlite::Result<TrackDto> {
+    let file_path: String = r.get(1)?;
+    let fallback_title = Path::new(&file_path)
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| "Untitled".into());
+    Ok(TrackDto {
+        id: r.get(0)?,
+        file_path,
+        title: r.get::<_, Option<String>>(2)?.unwrap_or(fallback_title),
+        artist: r.get(3)?,
+        duration_sec: r.get::<_, Option<f64>>(4)?.unwrap_or(0.0),
+        avg_bpm: r.get(5)?,
+        musical_key: r.get(6)?,
+        camelot_key: r.get(7)?,
+        is_variable_bpm: r.get::<_, Option<i32>>(8)?.unwrap_or(0) != 0,
+        integrated_lufs: r.get(14)?,
+        stems_dir: r.get(9)?,
+        analysis_status: r.get::<_, Option<String>>(10)?.unwrap_or_else(|| "ready".into()),
+        created_at: r.get(11)?,
+        last_touched_at: r.get(15)?,
+        loop_count: r.get::<_, i64>(12)?.max(0) as usize,
+        artwork_key: r.get(13)?,
+    })
+}
+
+fn touch_track_conn(conn: &Connection, track_id: &str) -> Result<()> {
+    let now = Utc::now().to_rfc3339();
+    conn.execute(
+        "UPDATE tracks SET last_touched_at = ?2 WHERE id = ?1",
+        params![track_id, now],
+    )?;
+    Ok(())
+}
+
+fn touch_track_by_loop_conn(conn: &Connection, loop_id: &str) -> Result<()> {
+    let now = Utc::now().to_rfc3339();
+    conn.execute(
+        "UPDATE tracks SET last_touched_at = ?2
+         WHERE id = (SELECT track_id FROM loops WHERE id = ?1)",
+        params![loop_id, now],
+    )?;
     Ok(())
 }
 
@@ -3142,6 +3476,25 @@ fn map_loop_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<LoopDto> {
         .ok()
         .flatten()
         .and_then(|v| usize::try_from(v).ok());
+    let stop_fx: String = r
+        .get::<_, Option<String>>(33)
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| "none".into());
+    let stop_fx_beats: f32 = r
+        .get::<_, Option<f64>>(34)
+        .ok()
+        .flatten()
+        .map(|v| v as f32)
+        .unwrap_or_else(default_stop_fx_beats);
+    let stop_fx_decay: f32 = r
+        .get::<_, Option<f64>>(35)
+        .ok()
+        .flatten()
+        .map(|v| v as f32)
+        .unwrap_or_else(default_stop_fx_decay);
+    let intro_beats: f64 = r.get::<_, Option<f64>>(36).ok().flatten().unwrap_or(0.0).max(0.0);
+    let outro_beats: f64 = r.get::<_, Option<f64>>(37).ok().flatten().unwrap_or(0.0).max(0.0);
     Ok(LoopDto {
         id: r.get(0)?,
         track_id: r.get(1)?,
@@ -3162,6 +3515,9 @@ fn map_loop_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<LoopDto> {
         start_sec,
         end_sec,
         color,
+        stop_fx,
+        stop_fx_beats,
+        stop_fx_decay,
         stem_type,
         active_stems,
         slot_order: r.get::<_, i64>(8)?.max(0) as usize,
@@ -3172,6 +3528,8 @@ fn map_loop_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<LoopDto> {
         end_beat: r.get::<_, i64>(12)?.max(0) as usize,
         bar_count: r.get::<_, i64>(13)?.max(1) as usize,
         pickup_ms: r.get::<_, Option<f64>>(14)?.unwrap_or(0.0),
+        intro_beats,
+        outro_beats,
         energy_score: r.get::<_, f64>(15)? as f32,
         seam_score: r.get::<_, f64>(16)? as f32,
         warp_mode: r.get::<_, Option<String>>(17)?.unwrap_or_else(|| "beat_lock".into()),
@@ -3424,6 +3782,24 @@ mod tests {
         let multi_adj = queried_adj.iter().find(|l| l.id == new_id).unwrap();
         assert_eq!(multi_adj.semitone_distance, Some(0));
         assert!(multi_adj.key_compatible);
+
+        // Non-adjacent ±1st (3A) and ±2st (10A) keys are NOT Camelot neighbours -> key_compatible = false
+        for non_adj_key in ["3A", "10A"] {
+            let queried_non_adj = store
+                .query_loops(&LoopFilterQuery {
+                    stem_type: None,
+                    master_camelot: Some(non_adj_key.into()),
+                    compatible_only: Some(false),
+                    min_bpm: None,
+                    max_bpm: None,
+                    min_energy: None,
+                    max_energy: None,
+                    search_text: None,
+                })
+                .unwrap();
+            let lp = queried_non_adj.iter().find(|l| l.id == new_id).unwrap();
+            assert!(!lp.key_compatible, "{non_adj_key} should not be Camelot-adjacent to 8A");
+        }
 
         // Query loops with a distant master key (4A is -4st from 8A and not adjacent):
         // - legacy drums-only loop stays key_compatible = true (0st)
@@ -3919,6 +4295,77 @@ mod tests {
             copy.active_stems,
             vec!["drums".to_string(), "bass".to_string()]
         );
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn list_recent_tracks_limits_to_30_and_tracks_touches() {
+        let tmp_dir =
+            std::env::temp_dir().join(format!("mashedup_recent_test_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let db_path = tmp_dir.join("recent.db");
+        let store = LibraryStore::open(db_path).unwrap();
+
+        {
+            let conn = store.conn.lock().unwrap();
+            for i in 0..35usize {
+                let id = format!("t_{i:02}");
+                let path = format!("/tmp/track_{i:02}.wav");
+                let title = format!("Song {i:02}");
+                let created = format!("2026-01-{:02}T00:00:00+00:00", (i % 28) + 1);
+                let created = if i >= 28 {
+                    format!("2026-02-{:02}T00:00:00+00:00", i - 27)
+                } else {
+                    created
+                };
+                conn.execute(
+                    "INSERT INTO tracks (id, file_path, title, avg_bpm, camelot_key, analysis_status, created_at)
+                     VALUES (?1, ?2, ?3, 124.0, '8A', 'ready', ?4)",
+                    params![id, path, title, created],
+                )
+                .unwrap();
+            }
+        }
+
+        // Fallback to created_at DESC and limit to 30
+        let recent = store.list_recent_tracks(30).unwrap();
+        assert_eq!(recent.len(), 30);
+        assert_eq!(recent[0].id, "t_34");
+        assert_eq!(recent[29].id, "t_05");
+
+        // Touching the oldest track via direct touch promotes it to #1
+        store.touch_track("t_00").unwrap();
+        let recent2 = store.list_recent_tracks(30).unwrap();
+        assert_eq!(recent2.len(), 30);
+        assert_eq!(recent2[0].id, "t_00");
+
+        // Creating a sample on another old track promotes it to #1
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let loop_id = store
+            .create_custom_loop(&NewLoopInput {
+                track_id: "t_01".into(),
+                stem_type: "drums".into(),
+                label: "Kick".into(),
+                start_beat: 0,
+                end_beat: 16,
+                bar_count: 4,
+                pickup_ms: 0.0,
+                ..Default::default()
+            })
+            .unwrap();
+        let recent3 = store.list_recent_tracks(30).unwrap();
+        assert_eq!(recent3[0].id, "t_01");
+        assert_eq!(recent3[1].id, "t_00");
+
+        // Updating a sample on t_02 after creating one, or touching by loop_id promotes that track
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        store.touch_track("t_02").unwrap();
+        assert_eq!(store.list_recent_tracks(30).unwrap()[0].id, "t_02");
+
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        store.touch_track_by_loop_id(&loop_id).unwrap();
+        assert_eq!(store.list_recent_tracks(30).unwrap()[0].id, "t_01");
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }

@@ -10,7 +10,6 @@ import { Toaster } from "./components/ui/sonner";
 import { TooltipProvider } from "./components/ui/tooltip";
 import { pushLiveMeterFrame, syncMetersFromTelemetry } from "./lib/liveMeters";
 import {
-  FX_FIRST_8_LANES_MASK,
   NUM_LANES,
   SLOTS_PER_LANE,
   isVisibleLaneCount,
@@ -22,6 +21,7 @@ import {
   type MashupSceneDto,
   type MashupSetDto,
   type PrepareProgressEvent,
+  type RecordingDto,
   type SamplePackDto,
   type SlotPickerTarget,
   type StemSeparatorBackend,
@@ -56,6 +56,7 @@ function createInitialTelemetry(): EngineTelemetry {
     bar_count: 0,
     master_peak_l: 0,
     master_peak_r: 0,
+    master_limiter_gr_db: 0,
     cue_peak_l: 0,
     cue_peak_r: 0,
     cue_mix: 0.25,
@@ -65,6 +66,7 @@ function createInitialTelemetry(): EngineTelemetry {
     recording_path: null,
     cue_preview_loop_id: null,
     cue_preview_position_sec: 0,
+    cue_preview_exiting: false,
     track_preview_track_id: null,
     track_preview_playing: false,
     track_preview_position_sec: 0,
@@ -81,6 +83,7 @@ function createInitialTelemetry(): EngineTelemetry {
       cue: false,
       active_slot: null,
       queued_slot: null,
+      exiting_slot: null,
       progress: 0,
       peak_level: 0,
       slots: Array.from({ length: SLOTS_PER_LANE }, (_, slot_order) => ({
@@ -92,9 +95,12 @@ function createInitialTelemetry(): EngineTelemetry {
         label: null,
         lyrics_text: null,
         active_stems: [],
+        available_stems: [],
         bar_count: 0,
         beat_count: 0,
         pickup_ms: 0,
+        intro_beats: 0,
+        outro_beats: 0,
         energy_score: 0,
         seam_score: 0,
         warp_mode: "beat_lock",
@@ -114,7 +120,7 @@ function createInitialTelemetry(): EngineTelemetry {
         wet: 0.55,
         param: 0.58,
         beat_div: "beat3_4",
-        lane_mask: FX_FIRST_8_LANES_MASK,
+        lane_mask: 0,
         master: false,
       },
       {
@@ -124,7 +130,7 @@ function createInitialTelemetry(): EngineTelemetry {
         wet: 1.0,
         param: 0.75,
         beat_div: "beat1_4",
-        lane_mask: FX_FIRST_8_LANES_MASK,
+        lane_mask: 0,
         master: false,
       },
       {
@@ -134,8 +140,8 @@ function createInitialTelemetry(): EngineTelemetry {
         wet: 0.55,
         param: 0.62,
         beat_div: "beat1_2",
-        lane_mask: FX_FIRST_8_LANES_MASK,
-        master: true,
+        lane_mask: 0,
+        master: false,
       },
       {
         unit: 3,
@@ -144,7 +150,7 @@ function createInitialTelemetry(): EngineTelemetry {
         wet: 0.85,
         param: 0.5,
         beat_div: "beat1_8",
-        lane_mask: FX_FIRST_8_LANES_MASK,
+        lane_mask: 0,
         master: false,
       },
     ],
@@ -183,7 +189,7 @@ function mergeFxUnitsStable(
   return { units: changed ? merged : prev, changed };
 }
 
-/** Carry forward cached `waveform_peaks` when incremental Rust telemetry omits unchanged waveforms. */
+/** Carry forward cached `waveform_peaks` & `stem_waveform_peaks` when incremental Rust telemetry omits unchanged waveforms. */
 function carryForwardLaneWaveforms(
   prevLane: LaneSnapshot | undefined,
   nextLane: LaneSnapshot
@@ -196,10 +202,23 @@ function carryForwardLaneWaveforms(
     if (nextSlot.waveform_peaks === undefined) {
       if (nextSlot.state !== "empty" && nextSlot.loop_id === prevSlot.loop_id) {
         nextSlot.waveform_peaks = prevSlot.waveform_peaks;
+        if (nextSlot.stem_waveform_peaks === undefined) {
+          nextSlot.stem_waveform_peaks = prevSlot.stem_waveform_peaks;
+        }
       }
     }
   }
   return nextLane;
+}
+
+function numberArraysEqual(a: number[] | undefined, b: number[] | undefined): boolean {
+  if (a === b) return true;
+  if ((a?.length ?? 0) !== (b?.length ?? 0)) return false;
+  if (!a || !b) return true;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
 }
 
 /** Structural comparison of one LaneSnapshot (ignoring high-frequency peak/progress fields driven by liveMeters). */
@@ -212,7 +231,9 @@ function laneStructurallyEqual(a: LaneSnapshot, b: LaneSnapshot): boolean {
     a.muted !== b.muted ||
     a.cue !== b.cue ||
     a.active_slot !== b.active_slot ||
-    a.queued_slot !== b.queued_slot
+    a.queued_slot !== b.queued_slot ||
+    (a.exiting_slot ?? null) !== (b.exiting_slot ?? null) ||
+    (a.tailing_slot ?? null) !== (b.tailing_slot ?? null)
   ) {
     return false;
   }
@@ -238,21 +259,28 @@ function laneStructurallyEqual(a: LaneSnapshot, b: LaneSnapshot): boolean {
       sa.quantize_oneshot !== sb.quantize_oneshot ||
       sa.warp_enabled !== sb.warp_enabled ||
       sa.color !== sb.color ||
+      sa.stop_fx !== sb.stop_fx ||
+      sa.stop_fx_beats !== sb.stop_fx_beats ||
+      sa.stop_fx_decay !== sb.stop_fx_decay ||
       sa.bar_count !== sb.bar_count ||
       sa.beat_count !== sb.beat_count ||
       sa.pickup_ms !== sb.pickup_ms ||
-      (sa.active_stems?.join(",") ?? "") !== (sb.active_stems?.join(",") ?? "")
+      (sa.intro_beats ?? 0) !== (sb.intro_beats ?? 0) ||
+      (sa.outro_beats ?? 0) !== (sb.outro_beats ?? 0) ||
+      (sa.active_stems?.join(",") ?? "") !== (sb.active_stems?.join(",") ?? "") ||
+      (sa.available_stems?.join(",") ?? "") !== (sb.available_stems?.join(",") ?? "")
     ) {
       return false;
     }
-    if (sa.waveform_peaks !== sb.waveform_peaks) {
+    if (!numberArraysEqual(sa.waveform_peaks, sb.waveform_peaks)) {
+      return false;
+    }
+    if (sa.stem_waveform_peaks !== sb.stem_waveform_peaks) {
       if (
-        (sa.waveform_peaks?.length ?? 0) !== (sb.waveform_peaks?.length ?? 0) ||
-        Boolean(
-          sa.waveform_peaks &&
-            sb.waveform_peaks &&
-            sa.waveform_peaks.some((v, idx) => v !== sb.waveform_peaks![idx])
-        )
+        !numberArraysEqual(sa.stem_waveform_peaks?.drums, sb.stem_waveform_peaks?.drums) ||
+        !numberArraysEqual(sa.stem_waveform_peaks?.bass, sb.stem_waveform_peaks?.bass) ||
+        !numberArraysEqual(sa.stem_waveform_peaks?.melody, sb.stem_waveform_peaks?.melody) ||
+        !numberArraysEqual(sa.stem_waveform_peaks?.vocals, sb.stem_waveform_peaks?.vocals)
       ) {
         return false;
       }
@@ -291,6 +319,7 @@ function mergeTelemetryStable(prev: EngineTelemetry, next: EngineTelemetry): Eng
     prev.recording === next.recording &&
     prev.recording_path === next.recording_path &&
     prev.cue_preview_loop_id === next.cue_preview_loop_id &&
+    Boolean(prev.cue_preview_exiting) === Boolean(next.cue_preview_exiting) &&
     prev.track_preview_track_id === next.track_preview_track_id &&
     prev.track_preview_playing === next.track_preview_playing &&
     prev.track_preview_duration_sec === next.track_preview_duration_sec &&
@@ -317,6 +346,12 @@ export default function App() {
   const [telemetry, setTelemetry] = useState<EngineTelemetry>(createInitialTelemetry);
   const [tracks, setTracks] = useState<TrackDto[]>([]);
   const [samplePacks, setSamplePacks] = useState<SamplePackDto[]>([]);
+  const [recordings, setRecordings] = useState<RecordingDto[]>([]);
+  const [requestedLibrarySource, setRequestedLibrarySource] = useState<{
+    kind: "recordings";
+    seq: number;
+  } | null>(null);
+  const [dismissPickerSeq, setDismissPickerSeq] = useState(0);
   const [scenes, setScenes] = useState<MashupSceneDto[]>([]);
   const [sets, setSets] = useState<MashupSetDto[]>([]);
   const [ingestJobs, setIngestJobs] = useState<IngestJobDto[]>([]);
@@ -338,12 +373,23 @@ export default function App() {
     toast(msg);
   }, []);
 
+  const refreshRecordings = useCallback(async () => {
+    if (!isTauri()) return;
+    try {
+      const recs = await api.listRecordings();
+      setRecordings(recs);
+    } catch (e) {
+      console.error("Recordings refresh failed:", e);
+    }
+  }, []);
+
   const refreshLibrary = useCallback(async () => {
     if (!isTauri()) return;
     try {
-      const [trk, pks, sc, st, jobs, hw] = await Promise.all([
+      const [trk, pks, recs, sc, st, jobs, hw] = await Promise.all([
         api.listTracks(),
         api.listSamplePacks(),
+        api.listRecordings(),
         api.getScenes(),
         api.listMashupSets(),
         api.getIngestJobs(),
@@ -351,6 +397,7 @@ export default function App() {
       ]);
       setTracks(trk);
       setSamplePacks(pks);
+      setRecordings(recs);
       setScenes(sc);
       setSets(st);
       setIngestJobs(jobs);
@@ -363,6 +410,8 @@ export default function App() {
   const handleChangeView = useCallback((next: AppView) => {
     if (next === "library") {
       setLibraryMounted(true);
+    } else if (next === "performance") {
+      setDismissPickerSeq((s) => s + 1);
     }
     setView(next);
   }, []);
@@ -429,10 +478,23 @@ export default function App() {
     setView("performance");
   }, []);
 
+  const handleEnsurePerformanceView = useCallback(() => {
+    setView("performance");
+  }, []);
+
   const handleOpenHardwareSettings = useCallback(() => {
     setSettingsSection("controllers");
     setView("hardware");
   }, []);
+
+  const handleOpenRecordings = useCallback(() => {
+    setLibraryMounted(true);
+    setPrepTrackId(null);
+    setPrepareTargetSlot(null);
+    setRequestedLibrarySource((prev) => ({ kind: "recordings", seq: (prev?.seq ?? 0) + 1 }));
+    setView("library");
+    void refreshRecordings();
+  }, [refreshRecordings]);
 
   useEffect(() => {
     if (!isTauri()) return;
@@ -468,6 +530,7 @@ export default function App() {
         setIngestJobs(jobs);
       }),
       api.onLibraryUpdated(() => refreshLibrary()),
+      api.onRecordingsUpdated(() => refreshRecordings()),
       api.onScenesUpdated(setScenes),
       api.onMidiLearned((binding) => {
         notify(`MIDI Learned: ${binding.label} (Ch ${binding.channel + 1} #${binding.number})`);
@@ -481,7 +544,7 @@ export default function App() {
     return () => {
       unlisteners.forEach((p) => p.then((u) => u()).catch(() => {}));
     };
-  }, [refreshLibrary, notify]);
+  }, [refreshLibrary, refreshRecordings, notify]);
 
   const trackArtworkById = useMemo(
     () => new Map<string, string | null>(tracks.map((t) => [t.id, t.artwork_key])),
@@ -499,6 +562,7 @@ export default function App() {
           view={view}
           onChangeView={handleChangeView}
           onOpenHardwareSettings={handleOpenHardwareSettings}
+          onOpenRecordings={handleOpenRecordings}
           playing={telemetry.playing}
           masterBpm={telemetry.master_bpm}
           masterCamelot={telemetry.master_camelot}
@@ -525,12 +589,15 @@ export default function App() {
               trackArtworkById={trackArtworkById}
               scenes={scenes}
               sets={sets}
+              samplePacks={samplePacks}
+              dismissPickerSeq={dismissPickerSeq}
               onScenesChanged={setScenes}
               onSetsChanged={refreshLibrary}
               onOpenPrep={handleOpenPrep}
               onPrepareSongForSlot={(filePath, target) =>
                 handleOpenSongForPrepare(filePath, target)
               }
+              onEnsurePerformanceView={handleEnsurePerformanceView}
               onNotify={notify}
             />
           </div>
@@ -542,13 +609,19 @@ export default function App() {
                 <LibraryView
                   tracks={tracks}
                   samplePacks={samplePacks}
+                  recordings={recordings}
+                  recording={telemetry.recording}
                   ingestJobs={ingestJobs}
                   visibleLaneCount={visibleLaneCount}
+                  masterBpm={telemetry.master_bpm}
                   masterCamelot={telemetry.master_camelot}
                   cuePreviewLoopId={telemetry.cue_preview_loop_id}
                   trackPreviewTrackId={telemetry.track_preview_track_id}
                   trackPreviewPlaying={telemetry.track_preview_playing}
+                  trackPreviewDurationSec={telemetry.track_preview_duration_sec}
+                  requestedSource={requestedLibrarySource}
                   onRefreshLibrary={refreshLibrary}
+                  onRefreshRecordings={refreshRecordings}
                   onOpenPrep={handleOpenPrep}
                   onOpenSongForPrepare={(filePath) => handleOpenSongForPrepare(filePath, null)}
                   onNotify={notify}
@@ -562,6 +635,7 @@ export default function App() {
                   selectedTrackId={prepTrackId}
                   masterBpm={telemetry.master_bpm}
                   cuePreviewLoopId={telemetry.cue_preview_loop_id}
+                  cuePreviewExiting={Boolean(telemetry.cue_preview_exiting)}
                   trackPreviewTrackId={telemetry.track_preview_track_id}
                   trackPreviewPlaying={telemetry.track_preview_playing}
                   trackPreviewDurationSec={telemetry.track_preview_duration_sec}

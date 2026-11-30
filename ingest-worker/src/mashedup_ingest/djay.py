@@ -1102,6 +1102,11 @@ class DjayLibraryIndex:
 _INDEX_CACHE: dict[tuple[str, str], DjayLibraryIndex] = {}
 
 
+def clear_djay_index_cache() -> None:
+    """Release any cached `DjayLibraryIndex` from memory."""
+    _INDEX_CACHE.clear()
+
+
 def get_djay_index(
     djay_db_path: Path | None = None,
     metadata_dir: Path | None = None,

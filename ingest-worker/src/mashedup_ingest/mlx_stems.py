@@ -39,6 +39,50 @@ logger = logging.getLogger(__name__)
 
 _MLX_SEP_LOCK = threading.Lock()
 _MLX_SEP_CACHE: dict[tuple[str, int, float], Any] = {}
+_MLX_LIMITS_CONFIGURED = False
+
+# Cap MLX's Metal allocator free-list cache so back-to-back tracks of different lengths
+# cannot hoard 10+ GB of inactive GPU buffers in a persistent worker process.
+DEFAULT_MLX_CACHE_LIMIT_MB = 256
+
+
+def _configure_mlx_memory_limits() -> None:
+    """Cap Apple Silicon MLX Metal buffer cache to a bounded size (default 256 MB)."""
+    global _MLX_LIMITS_CONFIGURED
+    if _MLX_LIMITS_CONFIGURED:
+        return
+    try:
+        import mlx.core as mx
+
+        raw_mb = os.environ.get("MASHEDUP_MLX_CACHE_LIMIT_MB", "").strip()
+        try:
+            limit_mb = max(0, int(raw_mb)) if raw_mb else DEFAULT_MLX_CACHE_LIMIT_MB
+        except ValueError:
+            limit_mb = DEFAULT_MLX_CACHE_LIMIT_MB
+        limit_bytes = limit_mb * 1024 * 1024
+        if hasattr(mx, "set_cache_limit"):
+            mx.set_cache_limit(limit_bytes)
+        elif hasattr(mx, "metal") and hasattr(mx.metal, "set_cache_limit"):
+            mx.metal.set_cache_limit(limit_bytes)
+        _MLX_LIMITS_CONFIGURED = True
+    except Exception:
+        pass
+
+
+def release_mlx_cache() -> None:
+    """Reclaim inactive MLX Metal cache buffers without unloading warm models."""
+    try:
+        import sys
+
+        mx = sys.modules.get("mlx.core")
+        if mx is None:
+            return
+        if hasattr(mx, "clear_cache"):
+            mx.clear_cache()
+        elif hasattr(mx, "metal") and hasattr(mx.metal, "clear_cache"):
+            mx.metal.clear_cache()
+    except Exception:
+        pass
 
 
 def unload_mlx_stem_models() -> None:
@@ -46,15 +90,7 @@ def unload_mlx_stem_models() -> None:
     with _MLX_SEP_LOCK:
         _MLX_SEP_CACHE.clear()
     gc.collect()
-    try:
-        import mlx.core as mx
-
-        if hasattr(mx, "clear_cache"):
-            mx.clear_cache()
-        elif hasattr(mx, "metal") and hasattr(mx.metal, "clear_cache"):
-            mx.metal.clear_cache()
-    except Exception:
-        pass
+    release_mlx_cache()
 
 
 def resolve_mlx_model_name(backend: str) -> str:
@@ -84,6 +120,8 @@ def _get_mlx_separator(model_name: str, shifts: int, overlap: float) -> Any:
     with _MLX_SEP_LOCK:
         _MLX_SEP_CACHE.clear()
     gc.collect()
+    release_mlx_cache()
+    _configure_mlx_memory_limits()
 
     sep = DemucsMLXSeparator(
         model=model_name,
@@ -120,6 +158,7 @@ def _write_unified_flacs_from_arrays(
     sample_rate: int = 44100,
     max_peak: float = 0.99,
     on_stem_written: Callable[[str], None] | None = None,
+    inplace: bool = False,
 ) -> None:
     """Apply shared peak limiting across all 4 stems and write 24-bit FLACs atomically."""
     required = ("drums", "bass", "melody", "vocals")
@@ -148,7 +187,13 @@ def _write_unified_flacs_from_arrays(
     try:
         def _write_one(name: str) -> tuple[str, Path, Path]:
             arr = trimmed[name]
-            out_arr = arr if shared_scale == 1.0 else (arr * np.float32(shared_scale))
+            if shared_scale == 1.0:
+                out_arr = arr
+            elif inplace and arr.flags.writeable:
+                arr *= np.float32(shared_scale)
+                out_arr = arr
+            else:
+                out_arr = arr * np.float32(shared_scale)
             tmp_file = work_dir / f"{name}.flac"
             sf.write(str(tmp_file), out_arr, sample_rate, format="FLAC", subtype="PCM_24")
             return name, tmp_file, paths.path_for(name)
@@ -161,6 +206,7 @@ def _write_unified_flacs_from_arrays(
             if on_stem_written is not None:
                 on_stem_written(name)
     finally:
+        trimmed.clear()
         shutil.rmtree(work_dir, ignore_errors=True)
 
 
@@ -192,41 +238,60 @@ def separate_stems_mlx(
     if progress_cb:
         progress_cb(f"Loading {friendly} on Apple Silicon MLX...")
 
+    _configure_mlx_memory_limits()
     sep = _get_mlx_separator(model_name=model_name, shifts=shifts, overlap=overlap)
 
-    with tempfile.TemporaryDirectory(prefix=f"mashedup_mlx_{track_id}_") as tmp_root:
-        readable_audio = ensure_soundfile_readable(
-            audio_path,
-            Path(tmp_root) / "input",
-            sample_rate=cfg.sample_rate,
-        )
-        if progress_cb:
-            progress_cb(f"Separating 4 stems with {friendly}...")
+    raw_mix: Any = None
+    raw_stems: dict[str, Any] | None = None
+    stem_arrays: dict[str, np.ndarray] = {}
+    try:
+        with tempfile.TemporaryDirectory(prefix=f"mashedup_mlx_{track_id}_") as tmp_root:
+            readable_audio = ensure_soundfile_readable(
+                audio_path,
+                Path(tmp_root) / "input",
+                sample_rate=cfg.sample_rate,
+            )
+            if progress_cb:
+                progress_cb(f"Separating 4 stems with {friendly}...")
 
-        _, raw_stems = sep.separate_audio_file(readable_audio)
-        try:
-            import mlx.core as mx
+            raw_mix, raw_stems = sep.separate_audio_file(readable_audio)
+            del raw_mix
+            raw_mix = None
+            try:
+                import mlx.core as mx
 
-            mx.eval()
-        except Exception:
-            pass
+                mx.eval()
+            except Exception:
+                pass
 
-        stem_arrays: dict[str, np.ndarray] = {}
-        for raw_key, raw_val in raw_stems.items():
-            key_l = str(raw_key).strip().lower()
-            mapped = "melody" if key_l == "other" else key_l
-            if mapped in ("drums", "bass", "melody", "vocals"):
-                stem_arrays[mapped] = _to_stereo_float32(raw_val)
+            if isinstance(raw_stems, dict):
+                while raw_stems:
+                    raw_key, raw_val = raw_stems.popitem()
+                    key_l = str(raw_key).strip().lower()
+                    mapped = "melody" if key_l == "other" else key_l
+                    if mapped in ("drums", "bass", "melody", "vocals"):
+                        stem_arrays[mapped] = _to_stereo_float32(raw_val)
+                    del raw_val
+            raw_stems = None
 
-        if progress_cb:
-            progress_cb("Writing lossless 24-bit FLAC stems to cache...")
+            if progress_cb:
+                progress_cb("Writing lossless 24-bit FLAC stems to cache...")
 
-        sr = int(getattr(sep, "samplerate", cfg.sample_rate) or cfg.sample_rate)
-        _write_unified_flacs_from_arrays(
-            stem_arrays=stem_arrays,
-            paths=paths,
-            sample_rate=sr,
-            on_stem_written=on_stem_written,
-        )
+            sr = int(getattr(sep, "samplerate", cfg.sample_rate) or cfg.sample_rate)
+            _write_unified_flacs_from_arrays(
+                stem_arrays=stem_arrays,
+                paths=paths,
+                sample_rate=sr,
+                on_stem_written=on_stem_written,
+                inplace=True,
+            )
+    finally:
+        raw_mix = None
+        if isinstance(raw_stems, dict):
+            raw_stems.clear()
+        raw_stems = None
+        stem_arrays.clear()
+        gc.collect()
+        release_mlx_cache()
 
     return paths

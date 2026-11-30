@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import gc
 import logging
 import math
 from pathlib import Path
+import sys
 import tempfile
 import threading
 from typing import Any
@@ -30,6 +32,14 @@ def unload_beat_this_model() -> None:
     """Release any cached `beat-this` model from memory."""
     with _BEAT_THIS_LOCK:
         _BEAT_THIS_CACHE.clear()
+    gc.collect()
+    torch = sys.modules.get("torch")
+    if torch is not None and hasattr(torch, "mps") and torch.backends.mps.is_available():
+        try:
+            torch.mps.synchronize()
+            torch.mps.empty_cache()
+        except Exception:
+            pass
 
 
 def _get_beat_this_model(checkpoint_path: str, device: str) -> Any:
@@ -228,30 +238,47 @@ def _run_beat_this_frames(
 
     fps = 50.0
     preferred_device = "mps" if torch.backends.mps.is_available() else "cpu"
-    with tempfile.TemporaryDirectory(prefix="mashedup_beat_") as tmp_dir:
-        readable = ensure_soundfile_readable(audio_path, Path(tmp_dir))
-        signal, sr = bt_load_audio(str(readable))
-        duration_sec = float(len(signal) / max(int(sr), 1))
+    used_mps = preferred_device == "mps"
+    beat_logits: Any = None
+    downbeat_logits: Any = None
+    signal: Any = None
+    try:
+        with tempfile.TemporaryDirectory(prefix="mashedup_beat_") as tmp_dir:
+            readable = ensure_soundfile_readable(audio_path, Path(tmp_dir))
+            signal, sr = bt_load_audio(str(readable))
+            duration_sec = float(len(signal) / max(int(sr), 1))
 
-        try:
-            frame_model = _get_beat_this_model(checkpoint_path="final0", device=preferred_device)
-            beat_logits, downbeat_logits = frame_model(signal, sr)
-        except Exception as mps_exc:
-            if preferred_device != "cpu":
-                logger.info("beat-this MPS inference fell back to CPU: %s", mps_exc)
-                frame_model = _get_beat_this_model(checkpoint_path="final0", device="cpu")
+            try:
+                frame_model = _get_beat_this_model(checkpoint_path="final0", device=preferred_device)
                 beat_logits, downbeat_logits = frame_model(signal, sr)
-            else:
-                raise
+            except Exception as mps_exc:
+                if preferred_device != "cpu":
+                    logger.info("beat-this MPS inference fell back to CPU: %s", mps_exc)
+                    with _BEAT_THIS_LOCK:
+                        _BEAT_THIS_CACHE.pop(("final0", preferred_device), None)
+                    frame_model = _get_beat_this_model(checkpoint_path="final0", device="cpu")
+                    beat_logits, downbeat_logits = frame_model(signal, sr)
+                else:
+                    raise
 
-    post = Postprocessor(type="minimal", fps=int(fps))
-    beats, downbeats = post(beat_logits, downbeat_logits)
+        post = Postprocessor(type="minimal", fps=int(fps))
+        beats, downbeats = post(beat_logits, downbeat_logits)
 
-    beat_times = sorted(float(t) for t in np.asarray(beats, dtype=np.float64).ravel() if t >= 0.0)
-    downbeat_times = sorted(float(t) for t in np.asarray(downbeats, dtype=np.float64).ravel() if t >= 0.0)
-    beat_probs = torch.sigmoid(beat_logits).detach().cpu().numpy().astype(np.float64, copy=False).ravel()
-    db_probs = torch.sigmoid(downbeat_logits).detach().cpu().numpy().astype(np.float64, copy=False).ravel()
-    return beat_times, downbeat_times, beat_probs, db_probs, fps, duration_sec
+        beat_times = sorted(float(t) for t in np.asarray(beats, dtype=np.float64).ravel() if t >= 0.0)
+        downbeat_times = sorted(float(t) for t in np.asarray(downbeats, dtype=np.float64).ravel() if t >= 0.0)
+        beat_probs = torch.sigmoid(beat_logits).detach().cpu().numpy().astype(np.float64, copy=False).ravel()
+        db_probs = torch.sigmoid(downbeat_logits).detach().cpu().numpy().astype(np.float64, copy=False).ravel()
+        return beat_times, downbeat_times, beat_probs, db_probs, fps, duration_sec
+    finally:
+        beat_logits = None
+        downbeat_logits = None
+        signal = None
+        if used_mps and hasattr(torch, "mps") and torch.backends.mps.is_available():
+            try:
+                torch.mps.synchronize()
+                torch.mps.empty_cache()
+            except Exception:
+                pass
 
 
 def _run_librosa_fallback(audio_path: Path) -> tuple[list[float], list[int]]:

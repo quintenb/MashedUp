@@ -5,7 +5,6 @@ import {
   Crown,
   Headphones,
   Link2,
-  MoreHorizontal,
   Pencil,
   Plus,
   RefreshCw,
@@ -51,6 +50,7 @@ import {
 } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
+import { formatBeatSpanCompact } from "@/lib/beatgrid";
 import { liveMeters } from "@/lib/liveMeters";
 import { cn } from "@/lib/utils";
 import { FX_UNIT_STYLES } from "./FxRackBar";
@@ -64,6 +64,11 @@ import {
   COLOR_FX_META,
   SLOTS_PER_PAGE,
   STEM_META,
+  STEM_TYPES,
+  STOP_FX_BEAT_OPTIONS,
+  STOP_FX_DECAY_PRESETS,
+  STOP_FX_LIST,
+  STOP_FX_META,
   TRACK_COLOR_PALETTE,
   camelotSemitoneDistance,
   canonicalizeActiveStems,
@@ -85,7 +90,9 @@ import {
   type SlotPage,
   type SlotPickerTarget,
   type SlotSnapshot,
+  type SlotTempoWarpInfo,
   type StemType,
+  type StopFxKind,
   type VisibleLaneCount,
 } from "@/types";
 
@@ -106,6 +113,7 @@ interface SampleBankProps {
   onNotify: (msg: string) => void;
   dragSourceSlot?: { lane: number; slot: number } | null;
   dragTargetSlot?: { lane: number; slot: number; isSwap: boolean } | null;
+  browseSlot?: SlotPickerTarget | null;
   onSlotPointerDown?: (laneIdx: number, slot: SlotSnapshot, e: React.PointerEvent) => void;
 }
 
@@ -173,13 +181,24 @@ const ColorFxPicker: React.FC<{
         aria-label={ariaLabel}
         title={`${meta.label}: ${meta.description} (click to switch Color FX)`}
         className={cn(
-          "audio-print inline-flex cursor-pointer items-center gap-0.5 rounded px-1 py-[1px] transition-colors outline-none hover:bg-white/10 focus-visible:ring-1 focus-visible:ring-ring",
+          "audio-print inline-flex cursor-pointer items-center justify-center gap-0.5 rounded px-1 py-[1px] transition-colors outline-none hover:bg-white/10 focus-visible:ring-1 focus-visible:ring-ring",
           isCustom && "bg-white/[0.06] font-bold"
         )}
         style={isCustom ? { color: meta.accent } : undefined}
       >
-        <span>{meta.short}</span>
-        <ChevronDown className="size-2 opacity-65" />
+        <span className="inline-grid place-items-center">
+          {COLOR_FX_LIST.map((fxId) => (
+            <span
+              key={fxId}
+              aria-hidden="true"
+              className="invisible col-start-1 row-start-1 font-bold"
+            >
+              {COLOR_FX_META[fxId].short}
+            </span>
+          ))}
+          <span className="col-start-1 row-start-1">{meta.short}</span>
+        </span>
+        <ChevronDown className="size-2 shrink-0 opacity-65" />
       </DropdownMenuTrigger>
       <DropdownMenuContent align="center" sideOffset={4} className="w-48">
         <DropdownMenuGroup>
@@ -217,21 +236,312 @@ const ColorFxPicker: React.FC<{
 
 const formatSignedSemitones = (st: number) => (st > 0 ? `+${st}` : `${st}`);
 
+const formatBpmCompact = (bpm: number) => {
+  const rounded = Math.round(bpm * 10) / 10;
+  return Number.isInteger(rounded) ? String(rounded) : rounded.toFixed(1);
+};
+
 const CAMELOT_NAME_MAP = new Map<string, string>(CAMELOT_KEYS.map((k) => [k.code, k.name]));
+
+const SlotBpmBadgeDropdown: React.FC<{
+  laneIdx: number;
+  slot: SlotSnapshot;
+  tempoWarp: SlotTempoWarpInfo;
+  masterBpm: number;
+  hasFreeBounds: boolean;
+  isShortRow: boolean;
+}> = React.memo(({ laneIdx, slot, tempoWarp, masterBpm, hasFreeBounds, isShortRow }) => {
+  const [open, setOpen] = useState(false);
+
+  const warpedPreview = useMemo(
+    () => computeSlotTempoWarp(tempoWarp.nativeBpm, masterBpm, true) ?? tempoWarp,
+    [tempoWarp, masterBpm]
+  );
+
+  const nativeBpmLabel = formatBpmCompact(tempoWarp.nativeBpm);
+  const masterBpmLabel = formatBpmCompact(masterBpm);
+  const effectiveBpmLabel = formatBpmCompact(tempoWarp.effectiveMasterBpm);
+  const targetMasterBpm = Math.max(40, Math.min(240, Math.round(tempoWarp.nativeBpm * 10) / 10));
+  const targetMasterBpmLabel = formatBpmCompact(targetMasterBpm);
+  const isMasterAtOwnBpm = Math.abs(targetMasterBpm - masterBpm) < 0.05;
+
+  const stopEvent = (e: React.SyntheticEvent) => {
+    e.stopPropagation();
+  };
+
+  const handleMatchMaster = () => {
+    api.setSlotWarpEnabled(laneIdx, slot.slot_order, true);
+    setOpen(false);
+  };
+
+  const handleOriginalSpeed = () => {
+    api.setSlotWarpEnabled(laneIdx, slot.slot_order, false);
+    setOpen(false);
+  };
+
+  const handleSetMasterToOwn = () => {
+    api.setMasterBpm(targetMasterBpm);
+    setOpen(false);
+  };
+
+  const handleSetWarpMode = (mode: "beat_lock" | "bar_lock") => {
+    api.setSlotWarpMode(laneIdx, slot.slot_order, mode);
+  };
+
+  const octaveTag =
+    tempoWarp.octaveScale === 0.5 ? "½× " : tempoWarp.octaveScale === 2 ? "2× " : "";
+  const previewOctaveTag =
+    warpedPreview.octaveScale === 0.5 ? "½× " : warpedPreview.octaveScale === 2 ? "2× " : "";
+
+  const badgeTitle = tempoWarp.isWarped
+    ? `Synced to ${effectiveBpmLabel} BPM (Original ${nativeBpmLabel} BPM · ${octaveTag}${tempoWarp.formattedDelta} tempo warp) — click to match or set Master BPM`
+    : `Original ${nativeBpmLabel} BPM (Tempo Warp OFF — playing at native speed) — click to match Master (${masterBpmLabel} BPM)`;
+
+  const statusLine = tempoWarp.isWarped
+    ? Math.abs(tempoWarp.percentDelta) < 0.05
+      ? tempoWarp.octaveScale === 1
+        ? `Matched to Master (${masterBpmLabel} BPM) · 0%`
+        : `Synced ${octaveTag.trim()} to Master (${masterBpmLabel} BPM) · 0%`
+      : `Playing ${effectiveBpmLabel} BPM (${octaveTag}${tempoWarp.formattedDelta})`
+    : `Playing native speed (${nativeBpmLabel} BPM) · Warp off`;
+
+  const matchMasterSubtitle =
+    Math.abs(warpedPreview.percentDelta) < 0.05 && warpedPreview.octaveScale === 1
+      ? "Exact match · 0%"
+      : `Tempo Warp · ${previewOctaveTag}${warpedPreview.formattedDelta}`;
+
+  return (
+    <DropdownMenu open={open} onOpenChange={setOpen}>
+      <DropdownMenuTrigger
+        data-slot-control="true"
+        onClick={stopEvent}
+        onPointerDown={stopEvent}
+        onKeyDown={(e) => {
+          if (e.key === "Enter" || e.key === " ") {
+            e.stopPropagation();
+          }
+        }}
+        title={badgeTitle}
+        aria-label={`Sample tempo ${nativeBpmLabel} BPM${
+          tempoWarp.isWarped
+            ? `, synced to ${effectiveBpmLabel} BPM (${tempoWarp.formattedDelta})`
+            : ", tempo warp off"
+        }. Open tempo match menu`}
+        className={cn(
+          "group/bpm inline-flex shrink-0 cursor-pointer items-center rounded-full border font-mono leading-none tabular-nums select-none outline-none transition-all hover:brightness-125 focus-visible:ring-1 focus-visible:ring-ring",
+          isShortRow
+            ? "gap-0.5 px-1.5 py-[1.5px] text-[10px]"
+            : "gap-1 px-1.5 py-[2.5px] text-[11px]",
+          tempoWarp.isWarped
+            ? "border-transparent bg-transparent hover:border-white/15 hover:bg-white/[0.06]"
+            : "border-dashed border-zinc-500/75 bg-zinc-900/75 hover:border-zinc-400",
+          open && "border-white/25 bg-white/[0.09]"
+        )}
+      >
+        <span className="font-bold text-[#f8fafc]">{effectiveBpmLabel}</span>
+        <span
+          className={cn(
+            "font-semibold tracking-tight text-[#8b99b1]",
+            isShortRow
+              ? "hidden text-[8.5px] @[185px]:inline"
+              : "hidden text-[9.5px] @[175px]:inline"
+          )}
+        >
+          BPM
+        </span>
+        <span className="text-white/25" aria-hidden="true">
+          ·
+        </span>
+        {tempoWarp.isWarped ? (
+          <span
+            className={cn(
+              "font-bold",
+              isShortRow ? "text-[9.5px]" : "text-[11px]",
+              Math.abs(tempoWarp.percentDelta) < 0.05
+                ? "text-emerald-400"
+                : Math.abs(tempoWarp.percentDelta) <= 4
+                  ? "text-sky-400"
+                  : Math.abs(tempoWarp.percentDelta) <= 8
+                    ? "text-amber-300"
+                    : "text-rose-400"
+            )}
+          >
+            {octaveTag}
+            {tempoWarp.formattedDelta}
+          </span>
+        ) : (
+          <span
+            className={cn(
+              "font-bold text-zinc-400",
+              isShortRow ? "text-[9px]" : "text-[10px]"
+            )}
+          >
+            RAW
+          </span>
+        )}
+        <ChevronDown
+          className={cn(
+            "shrink-0 text-muted-foreground opacity-65 transition-transform group-hover/bpm:opacity-100",
+            isShortRow ? "size-2.5" : "size-3",
+            open && "rotate-180 opacity-100"
+          )}
+        />
+      </DropdownMenuTrigger>
+
+      <DropdownMenuContent
+        align="start"
+        sideOffset={5}
+        className="w-60 p-1.5"
+        onClick={stopEvent}
+        onPointerDown={stopEvent}
+        onKeyDown={stopEvent}
+      >
+        {/* Header: Sample Native BPM + Live Playing Status */}
+        <div className="px-1.5 py-1">
+          <div className="flex items-center justify-between gap-2">
+            <span className="font-mono text-[9.5px] font-semibold tracking-wider text-muted-foreground uppercase">
+              Sample Tempo
+            </span>
+            <span className="inline-flex items-center gap-1 font-mono text-[11px] font-bold text-foreground tabular-nums">
+              <span>{nativeBpmLabel}</span>
+              <span className="font-sans text-[10px] font-normal text-muted-foreground">BPM</span>
+            </span>
+          </div>
+          <div className="mt-0.5 truncate font-mono text-[10px] text-muted-foreground">
+            {statusLine}
+          </div>
+        </div>
+
+        <DropdownMenuSeparator />
+
+        <DropdownMenuGroup>
+          <DropdownMenuItem
+            onClick={handleMatchMaster}
+            className={cn(
+              "flex items-center gap-2 py-1.5 text-xs",
+              tempoWarp.isWarped && "bg-accent/70"
+            )}
+          >
+            <Link2 className="size-3.5 shrink-0 text-sky-400" />
+            <div className="min-w-0 flex-1">
+              <div className="flex items-center gap-1 font-semibold text-foreground">
+                <span>Match Master</span>
+                <span className="font-mono font-bold text-sky-400 tabular-nums">
+                  {masterBpmLabel} BPM
+                </span>
+              </div>
+              <div className="font-mono text-[10px] text-muted-foreground">
+                {matchMasterSubtitle}
+              </div>
+            </div>
+            {tempoWarp.isWarped && <Check className="size-3.5 shrink-0 text-emerald-400" />}
+          </DropdownMenuItem>
+
+          <DropdownMenuItem
+            onClick={handleOriginalSpeed}
+            className={cn(
+              "flex items-center gap-2 py-1.5 text-xs",
+              !tempoWarp.isWarped && "bg-accent/70"
+            )}
+          >
+            <RotateCcw className="size-3.5 shrink-0 text-zinc-300" />
+            <div className="min-w-0 flex-1">
+              <div className="flex items-center gap-1 font-semibold text-foreground">
+                <span>Original Speed</span>
+                <span className="font-mono font-bold text-zinc-200 tabular-nums">
+                  {nativeBpmLabel} BPM
+                </span>
+              </div>
+              <div className="font-mono text-[10px] text-muted-foreground">
+                Native tempo · RAW (Tempo Warp off)
+              </div>
+            </div>
+            {!tempoWarp.isWarped && <Check className="size-3.5 shrink-0 text-emerald-400" />}
+          </DropdownMenuItem>
+
+          <DropdownMenuItem
+            onClick={handleSetMasterToOwn}
+            className={cn(
+              "flex items-center gap-2 py-1.5 text-xs",
+              isMasterAtOwnBpm && "bg-accent/45"
+            )}
+          >
+            <Crown className="size-3.5 shrink-0 text-amber-400" />
+            <div className="min-w-0 flex-1">
+              <div className="flex items-center gap-1 font-semibold text-foreground">
+                <span>Set Master to</span>
+                <span className="font-mono font-bold text-amber-300 tabular-nums">
+                  {targetMasterBpmLabel} BPM
+                </span>
+              </div>
+              <div className="font-mono text-[10px] text-muted-foreground">
+                {isMasterAtOwnBpm
+                  ? `Session tempo already ${targetMasterBpmLabel} BPM`
+                  : `Match session tempo (${masterBpmLabel} → ${targetMasterBpmLabel})`}
+              </div>
+            </div>
+            {isMasterAtOwnBpm && <Check className="size-3.5 shrink-0 text-emerald-400" />}
+          </DropdownMenuItem>
+        </DropdownMenuGroup>
+
+        {!hasFreeBounds && tempoWarp.isWarped && (
+          <>
+            <DropdownMenuSeparator />
+            <div className="px-1 py-1">
+              <div className="mb-1 flex items-center justify-between px-0.5 font-mono text-[9.5px] font-semibold tracking-wider text-muted-foreground uppercase">
+                <span>Beatgrid Warp</span>
+                <span className="text-[9px] font-normal normal-case text-muted-foreground">
+                  {slot.warp_mode === "bar_lock" ? "Swing" : "Tight"}
+                </span>
+              </div>
+              <div className="grid grid-cols-2 gap-1">
+                <button
+                  type="button"
+                  onClick={() => handleSetWarpMode("beat_lock")}
+                  className={cn(
+                    "cursor-pointer rounded border py-1 font-mono text-[10px] font-semibold transition-colors",
+                    slot.warp_mode === "beat_lock"
+                      ? "border-primary bg-primary/20 text-foreground ring-1 ring-primary/50"
+                      : "border-border/70 bg-background/60 text-muted-foreground hover:bg-accent hover:text-foreground"
+                  )}
+                  title="Beat-Lock: quantize every beat tightly to the Master Clock"
+                >
+                  Beat-Lock
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleSetWarpMode("bar_lock")}
+                  className={cn(
+                    "cursor-pointer rounded border py-1 font-mono text-[10px] font-semibold transition-colors",
+                    slot.warp_mode === "bar_lock"
+                      ? "border-primary bg-primary/20 text-foreground ring-1 ring-primary/50"
+                      : "border-border/70 bg-background/60 text-muted-foreground hover:bg-accent hover:text-foreground"
+                  )}
+                  title="Bar-Lock: preserve micro-timing and swing inside each bar"
+                >
+                  Bar-Lock
+                </button>
+              </div>
+            </div>
+          </>
+        )}
+      </DropdownMenuContent>
+    </DropdownMenu>
+  );
+});
 
 const SlotKeyBadgeDropdown: React.FC<{
   laneIdx: number;
   slot: SlotSnapshot;
   nativeKey: string;
   masterCamelot: string;
-  isPitchedSlot: boolean;
   isShortRow: boolean;
-}> = React.memo(({ laneIdx, slot, nativeKey, masterCamelot, isPitchedSlot, isShortRow }) => {
+}> = React.memo(({ laneIdx, slot, nativeKey, masterCamelot, isShortRow }) => {
   const [open, setOpen] = useState(false);
 
   const isKeySyncOff = slot.key_sync === false;
-  const applied = isPitchedSlot ? slot.applied_semitones : 0;
-  const hasKeyShift = isPitchedSlot && applied !== 0;
+  const applied = slot.applied_semitones;
+  const hasKeyShift = applied !== 0;
   const effectiveKey = hasKeyShift
     ? transposeCamelotKey(nativeKey, applied) ?? nativeKey
     : nativeKey;
@@ -241,8 +551,8 @@ const SlotKeyBadgeDropdown: React.FC<{
   const effectiveName = CAMELOT_NAME_MAP.get(effectiveKey) ?? "";
   const masterColor = CAMELOT_COLORS[masterCamelot] ?? "#38bdf8";
 
-  const isMatchedMaster = isPitchedSlot && !isKeySyncOff && slot.semitone_override === 0;
-  const isOwnKeyActive = isPitchedSlot && isKeySyncOff && slot.semitone_override === 0;
+  const isMatchedMaster = !isKeySyncOff && slot.semitone_override === 0;
+  const isOwnKeyActive = isKeySyncOff && slot.semitone_override === 0;
   const isAdjacentToMaster = isCamelotAdjacent(nativeKey, masterCamelot);
   const exactMasterShift = camelotSemitoneDistance(nativeKey, masterCamelot) ?? 0;
   const autoMasterShift = isAdjacentToMaster ? 0 : exactMasterShift;
@@ -309,23 +619,19 @@ const SlotKeyBadgeDropdown: React.FC<{
     api.setSlotSemitoneOverride(laneIdx, slot.slot_order, 0);
   };
 
-  const badgeTitle = !isPitchedSlot
-    ? `Key: ${nativeKey}${nativeName ? ` (${nativeName})` : ""} · Drums only (unpitched) — click to set Master Key`
-    : hasKeyShift
-      ? `Key: ${nativeKey}${nativeName ? ` (${nativeName})` : ""} → ${effectiveKey} (${formatSignedSemitones(applied)} st) — click to match or reset key`
-      : isOwnKeyActive
-        ? `Own Key: ${nativeKey}${nativeName ? ` (${nativeName})` : ""} (Key-Sync OFF) — click to match Master (${masterCamelot})`
-        : `Key: ${nativeKey}${nativeName ? ` (${nativeName})` : ""} (Synced to Master ${masterCamelot}) — click to match or reset key`;
+  const badgeTitle = hasKeyShift
+    ? `Key: ${nativeKey}${nativeName ? ` (${nativeName})` : ""} → ${effectiveKey} (${formatSignedSemitones(applied)} st) — click to match or reset key`
+    : isOwnKeyActive
+      ? `Own Key: ${nativeKey}${nativeName ? ` (${nativeName})` : ""} (Key-Sync OFF) — click to match Master (${masterCamelot})`
+      : `Key: ${nativeKey}${nativeName ? ` (${nativeName})` : ""} (Synced to Master ${masterCamelot}) — click to match or reset key`;
 
-  const statusLine = !isPitchedSlot
-    ? "Drums only · unpitched (time-stretch only)"
-    : hasKeyShift
-      ? `Playing ${effectiveKey}${effectiveName ? ` · ${effectiveName}` : ""} (${formatSignedSemitones(applied)} st)`
-      : isOwnKeyActive
-        ? `Playing own key (${nativeKey}) · Key-Sync off`
-        : nativeKey === masterCamelot
-          ? `Matched to Master (${masterCamelot}) · 0 st`
-          : `Harmonic with Master (${masterCamelot}) · 0 st`;
+  const statusLine = hasKeyShift
+    ? `Playing ${effectiveKey}${effectiveName ? ` · ${effectiveName}` : ""} (${formatSignedSemitones(applied)} st)`
+    : isOwnKeyActive
+      ? `Playing own key (${nativeKey}) · Key-Sync off`
+      : nativeKey === masterCamelot
+        ? `Matched to Master (${masterCamelot}) · 0 st`
+        : `Harmonic with Master (${masterCamelot}) · 0 st`;
 
   const isAmberShift = hasKeyShift && (slot.key_distance_warning || Math.abs(applied) > 3);
 
@@ -431,51 +737,47 @@ const SlotKeyBadgeDropdown: React.FC<{
         <DropdownMenuSeparator />
 
         <DropdownMenuGroup>
-          {isPitchedSlot && (
-            <>
-              <DropdownMenuItem
-                onClick={handleMatchMaster}
-                className={cn("flex items-center gap-2 py-1.5 text-xs", isMatchedMaster && "bg-accent/70")}
-              >
-                <Link2 className="size-3.5 shrink-0 text-sky-400" />
-                <div className="min-w-0 flex-1">
-                  <div className="flex items-center gap-1 font-semibold text-foreground">
-                    <span>Match Master</span>
-                    <span className="font-mono font-bold" style={{ color: masterColor }}>
-                      {masterCamelot}
-                    </span>
-                  </div>
-                  <div className="font-mono text-[10px] text-muted-foreground">
-                    {autoMasterShift === 0
-                      ? nativeKey === masterCamelot
-                        ? "Exact match · 0 st"
-                        : "Harmonic neighbor · 0 st"
-                      : `Auto Key-Sync · ${formatSignedSemitones(autoMasterShift)} st`}
-                  </div>
-                </div>
-                {isMatchedMaster && <Check className="size-3.5 shrink-0 text-emerald-400" />}
-              </DropdownMenuItem>
+          <DropdownMenuItem
+            onClick={handleMatchMaster}
+            className={cn("flex items-center gap-2 py-1.5 text-xs", isMatchedMaster && "bg-accent/70")}
+          >
+            <Link2 className="size-3.5 shrink-0 text-sky-400" />
+            <div className="min-w-0 flex-1">
+              <div className="flex items-center gap-1 font-semibold text-foreground">
+                <span>Match Master</span>
+                <span className="font-mono font-bold" style={{ color: masterColor }}>
+                  {masterCamelot}
+                </span>
+              </div>
+              <div className="font-mono text-[10px] text-muted-foreground">
+                {autoMasterShift === 0
+                  ? nativeKey === masterCamelot
+                    ? "Exact match · 0 st"
+                    : "Harmonic neighbor · 0 st"
+                  : `Auto Key-Sync · ${formatSignedSemitones(autoMasterShift)} st`}
+              </div>
+            </div>
+            {isMatchedMaster && <Check className="size-3.5 shrink-0 text-emerald-400" />}
+          </DropdownMenuItem>
 
-              <DropdownMenuItem
-                onClick={handleResetOwnKey}
-                className={cn("flex items-center gap-2 py-1.5 text-xs", isOwnKeyActive && "bg-accent/70")}
-              >
-                <RotateCcw className="size-3.5 shrink-0 text-zinc-300" />
-                <div className="min-w-0 flex-1">
-                  <div className="flex items-center gap-1 font-semibold text-foreground">
-                    <span>Reset to Own Key</span>
-                    <span className="font-mono font-bold" style={{ color: nativeColor }}>
-                      {nativeKey}
-                    </span>
-                  </div>
-                  <div className="font-mono text-[10px] text-muted-foreground">
-                    Original pitch · 0 st (Key-Sync off)
-                  </div>
-                </div>
-                {isOwnKeyActive && <Check className="size-3.5 shrink-0 text-emerald-400" />}
-              </DropdownMenuItem>
-            </>
-          )}
+          <DropdownMenuItem
+            onClick={handleResetOwnKey}
+            className={cn("flex items-center gap-2 py-1.5 text-xs", isOwnKeyActive && "bg-accent/70")}
+          >
+            <RotateCcw className="size-3.5 shrink-0 text-zinc-300" />
+            <div className="min-w-0 flex-1">
+              <div className="flex items-center gap-1 font-semibold text-foreground">
+                <span>Reset to Own Key</span>
+                <span className="font-mono font-bold" style={{ color: nativeColor }}>
+                  {nativeKey}
+                </span>
+              </div>
+              <div className="font-mono text-[10px] text-muted-foreground">
+                Original pitch · 0 st (Key-Sync off)
+              </div>
+            </div>
+            {isOwnKeyActive && <Check className="size-3.5 shrink-0 text-emerald-400" />}
+          </DropdownMenuItem>
 
           {nativeKey !== masterCamelot && (
             <DropdownMenuItem
@@ -498,117 +800,113 @@ const SlotKeyBadgeDropdown: React.FC<{
           )}
         </DropdownMenuGroup>
 
-        {isPitchedSlot && (
-          <>
-            <DropdownMenuSeparator />
-            <div className="px-1 py-1">
-              <div className="mb-1 flex items-center justify-between px-0.5 font-mono text-[9.5px] font-semibold tracking-wider text-muted-foreground uppercase">
-                <span>Match Key ({mode === "A" ? "Minor" : "Major"})</span>
-                <span className="text-[9px] font-normal normal-case">
-                  M = <span style={{ color: masterColor }}>{masterCamelot}</span>
-                </span>
-              </div>
-              <div className="grid grid-cols-4 gap-1">
-                {modeKeys.map((k) => {
-                  const isCurrent = effectiveKey === k.code;
-                  const isOwn = k.code === nativeKey;
-                  const isMasterHour =
-                    k.code === masterCamelot ||
-                    k.code.slice(0, -1) === masterCamelot.slice(0, -1);
-                  return (
-                    <button
-                      key={k.code}
-                      type="button"
-                      onClick={() => handleTransposeToKey(k.code, k.dist)}
-                      title={`${k.code} · ${k.name} (${formatSignedSemitones(k.dist)} st from ${nativeKey})${isOwn ? " — Own Key" : ""}${isMasterHour ? " — Master Key" : ""}`}
-                      className={cn(
-                        "relative flex cursor-pointer flex-col items-center justify-center rounded border px-1 py-1 font-mono leading-none transition-all hover:bg-accent/80",
-                        isCurrent
-                          ? "border-primary bg-primary/20 ring-1 ring-primary/60"
-                          : isMasterHour
-                            ? "border-sky-400/45 bg-sky-500/10"
-                            : "border-border/60 bg-background/50"
-                      )}
+        <DropdownMenuSeparator />
+        <div className="px-1 py-1">
+          <div className="mb-1 flex items-center justify-between px-0.5 font-mono text-[9.5px] font-semibold tracking-wider text-muted-foreground uppercase">
+            <span>Match Key ({mode === "A" ? "Minor" : "Major"})</span>
+            <span className="text-[9px] font-normal normal-case">
+              M = <span style={{ color: masterColor }}>{masterCamelot}</span>
+            </span>
+          </div>
+          <div className="grid grid-cols-4 gap-1">
+            {modeKeys.map((k) => {
+              const isCurrent = effectiveKey === k.code;
+              const isOwn = k.code === nativeKey;
+              const isMasterHour =
+                k.code === masterCamelot ||
+                k.code.slice(0, -1) === masterCamelot.slice(0, -1);
+              return (
+                <button
+                  key={k.code}
+                  type="button"
+                  onClick={() => handleTransposeToKey(k.code, k.dist)}
+                  title={`${k.code} · ${k.name} (${formatSignedSemitones(k.dist)} st from ${nativeKey})${isOwn ? " — Own Key" : ""}${isMasterHour ? " — Master Key" : ""}`}
+                  className={cn(
+                    "relative flex cursor-pointer flex-col items-center justify-center rounded border px-1 py-1 font-mono leading-none transition-all hover:bg-accent/80",
+                    isCurrent
+                      ? "border-primary bg-primary/20 ring-1 ring-primary/60"
+                      : isMasterHour
+                        ? "border-sky-400/45 bg-sky-500/10"
+                        : "border-border/60 bg-background/50"
+                  )}
+                >
+                  <span
+                    className="text-[10px] font-bold"
+                    style={{ color: k.color }}
+                  >
+                    {k.code}
+                  </span>
+                  <span className="mt-0.5 text-[8.5px] text-muted-foreground">
+                    {isOwn ? "own" : formatSignedSemitones(k.dist)}
+                  </span>
+                  {isMasterHour && (
+                    <span
+                      className="absolute top-0.5 right-0.5 text-[7px] font-extrabold leading-none"
+                      style={{ color: masterColor }}
                     >
-                      <span
-                        className="text-[10px] font-bold"
-                        style={{ color: k.color }}
-                      >
-                        {k.code}
-                      </span>
-                      <span className="mt-0.5 text-[8.5px] text-muted-foreground">
-                        {isOwn ? "own" : formatSignedSemitones(k.dist)}
-                      </span>
-                      {isMasterHour && (
-                        <span
-                          className="absolute top-0.5 right-0.5 text-[7px] font-extrabold leading-none"
-                          style={{ color: masterColor }}
-                        >
-                          M
-                        </span>
-                      )}
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
+                      M
+                    </span>
+                  )}
+                </button>
+              );
+            })}
+          </div>
+        </div>
 
-            <DropdownMenuSeparator />
+        <DropdownMenuSeparator />
 
-            {/* Fine Semitone Stepper (stays open for live nudging) */}
-            <div className="px-1 py-1">
-              <div className="mb-1 flex items-center justify-between px-0.5 font-mono text-[9.5px] font-semibold tracking-wider text-muted-foreground uppercase">
-                <span>Pitch Shift</span>
-                <span className="text-[9.5px] font-bold text-foreground">
-                  {formatSignedSemitones(applied)} st
-                </span>
-              </div>
-              <div className="grid grid-cols-5 gap-1">
-                <button
-                  type="button"
-                  onClick={() => handleNudgeSemitone(-12)}
-                  className="cursor-pointer rounded border border-border/70 bg-background/60 py-1 font-mono text-[10px] font-semibold text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
-                  title="Down 1 octave (-12 st)"
-                >
-                  -12
-                </button>
-                <button
-                  type="button"
-                  onClick={() => handleNudgeSemitone(-1)}
-                  className="cursor-pointer rounded border border-border/70 bg-background/60 py-1 font-mono text-[10px] font-semibold text-foreground transition-colors hover:bg-accent"
-                  title="Down 1 semitone (-1 st)"
-                >
-                  -1
-                </button>
-                <button
-                  type="button"
-                  onClick={handleResetOverride}
-                  disabled={slot.semitone_override === 0}
-                  className="cursor-pointer rounded border border-border/70 bg-secondary/70 py-1 font-mono text-[10px] font-bold text-foreground transition-colors hover:bg-accent disabled:cursor-default disabled:opacity-45"
-                  title="Reset manual semitone shift to 0"
-                >
-                  0
-                </button>
-                <button
-                  type="button"
-                  onClick={() => handleNudgeSemitone(1)}
-                  className="cursor-pointer rounded border border-border/70 bg-background/60 py-1 font-mono text-[10px] font-semibold text-foreground transition-colors hover:bg-accent"
-                  title="Up 1 semitone (+1 st)"
-                >
-                  +1
-                </button>
-                <button
-                  type="button"
-                  onClick={() => handleNudgeSemitone(12)}
-                  className="cursor-pointer rounded border border-border/70 bg-background/60 py-1 font-mono text-[10px] font-semibold text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
-                  title="Up 1 octave (+12 st)"
-                >
-                  +12
-                </button>
-              </div>
-            </div>
-          </>
-        )}
+        {/* Fine Semitone Stepper (stays open for live nudging) */}
+        <div className="px-1 py-1">
+          <div className="mb-1 flex items-center justify-between px-0.5 font-mono text-[9.5px] font-semibold tracking-wider text-muted-foreground uppercase">
+            <span>Pitch Shift</span>
+            <span className="text-[9.5px] font-bold text-foreground">
+              {formatSignedSemitones(applied)} st
+            </span>
+          </div>
+          <div className="grid grid-cols-5 gap-1">
+            <button
+              type="button"
+              onClick={() => handleNudgeSemitone(-12)}
+              className="cursor-pointer rounded border border-border/70 bg-background/60 py-1 font-mono text-[10px] font-semibold text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+              title="Down 1 octave (-12 st)"
+            >
+              -12
+            </button>
+            <button
+              type="button"
+              onClick={() => handleNudgeSemitone(-1)}
+              className="cursor-pointer rounded border border-border/70 bg-background/60 py-1 font-mono text-[10px] font-semibold text-foreground transition-colors hover:bg-accent"
+              title="Down 1 semitone (-1 st)"
+            >
+              -1
+            </button>
+            <button
+              type="button"
+              onClick={handleResetOverride}
+              disabled={slot.semitone_override === 0}
+              className="cursor-pointer rounded border border-border/70 bg-secondary/70 py-1 font-mono text-[10px] font-bold text-foreground transition-colors hover:bg-accent disabled:cursor-default disabled:opacity-45"
+              title="Reset manual semitone shift to 0"
+            >
+              0
+            </button>
+            <button
+              type="button"
+              onClick={() => handleNudgeSemitone(1)}
+              className="cursor-pointer rounded border border-border/70 bg-background/60 py-1 font-mono text-[10px] font-semibold text-foreground transition-colors hover:bg-accent"
+              title="Up 1 semitone (+1 st)"
+            >
+              +1
+            </button>
+            <button
+              type="button"
+              onClick={() => handleNudgeSemitone(12)}
+              className="cursor-pointer rounded border border-border/70 bg-background/60 py-1 font-mono text-[10px] font-semibold text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+              title="Up 1 octave (+12 st)"
+            >
+              +12
+            </button>
+          </div>
+        </div>
       </DropdownMenuContent>
     </DropdownMenu>
   );
@@ -670,6 +968,7 @@ interface F1LaneFocus {
   page: number; // 0 = Page 1, 1 = Page 2
   isBlockStart: boolean;
   badgeClass: string;
+  browseMode: boolean;
 }
 
 export const SampleBank: React.FC<SampleBankProps> = React.memo(
@@ -690,6 +989,7 @@ export const SampleBank: React.FC<SampleBankProps> = React.memo(
     onNotify,
     dragSourceSlot = null,
     dragTargetSlot = null,
+    browseSlot = null,
     onSlotPointerDown,
   }) => {
     const isShortRow = layout === "multi-row";
@@ -697,6 +997,16 @@ export const SampleBank: React.FC<SampleBankProps> = React.memo(
     const isEightColGrid =
       (layout === "single-row" && visibleLaneCount === 8) ||
       (layout === "multi-row" && visibleLaneCount === 16);
+
+    const bankSectionRef = useRef<HTMLElement | null>(null);
+
+    useEffect(() => {
+      if (!browseSlot || !bankSectionRef.current) return;
+      const el = bankSectionRef.current.querySelector<HTMLElement>(
+        `[data-drop-lane="${browseSlot.lane}"][data-drop-slot="${browseSlot.slot}"]`
+      );
+      el?.scrollIntoView({ block: "nearest", inline: "nearest" });
+    }, [browseSlot?.lane, browseSlot?.slot]);
 
     const activeFxUnits = useMemo(
       () =>
@@ -758,6 +1068,7 @@ export const SampleBank: React.FC<SampleBankProps> = React.memo(
             page: u.bank,
             isBlockStart: offset === 0,
             badgeClass,
+            browseMode: Boolean(u.browse_mode),
           });
         }
       });
@@ -971,11 +1282,12 @@ export const SampleBank: React.FC<SampleBankProps> = React.memo(
                   <span
                     className={cn(
                       "shrink-0 rounded border px-1 py-[1px] font-mono text-[8.5px] font-bold leading-none",
-                      focus.badgeClass
+                      focus.badgeClass,
+                      focus.browseMode && "ring-1 ring-sky-300/80"
                     )}
-                    title={`${focus.unitLabel} focused on Lanes ${laneNum}–${laneNum + 3} (Page ${activePage + 1})`}
+                    title={`${focus.unitLabel} focused on Lanes ${laneNum}–${laneNum + 3} (Page ${activePage + 1})${focus.browseMode ? " · Browse Mode" : ""}`}
                   >
-                    {focus.unitLabel}
+                    {focus.browseMode ? `${focus.unitLabel}·B` : focus.unitLabel}
                   </span>
                 )}
 
@@ -1031,13 +1343,15 @@ export const SampleBank: React.FC<SampleBankProps> = React.memo(
                 variant="ghost"
                 className={cn(
                   "size-5 shrink-0 transition-colors",
-                  playingSlot || queuedSlot
-                    ? "text-foreground/85 hover:bg-destructive/20 hover:text-destructive"
-                    : "text-muted-foreground/55 hover:text-foreground"
+                  lane.exiting_slot != null
+                    ? "text-orange-400 hover:bg-destructive/20 hover:text-destructive"
+                    : playingSlot || queuedSlot
+                      ? "text-foreground/85 hover:bg-destructive/20 hover:text-destructive"
+                      : "text-muted-foreground/55 hover:text-foreground"
                 )}
-                onClick={() => api.stopLane(laneIdx)}
+                onClick={(e) => api.stopLane(laneIdx, e.shiftKey)}
                 aria-label={`Stop Lane ${laneNum}`}
-                title={`Stop Lane ${laneNum}`}
+                title={`Stop Lane ${laneNum} (Click: play to end · Shift+Click: stop now)`}
               >
                 <Square className="size-2 fill-current" />
               </Button>
@@ -1412,10 +1726,29 @@ export const SampleBank: React.FC<SampleBankProps> = React.memo(
                 const slotActiveStems = isEmpty
                   ? []
                   : canonicalizeActiveStems(primaryStem, slot.active_stems);
+                const slotAvailableStems = isEmpty
+                  ? []
+                  : slot.available_stems && slot.available_stems.length > 0
+                    ? STEM_TYPES.filter(
+                        (st) =>
+                          slot.available_stems!.includes(st) || slotActiveStems.includes(st)
+                      )
+                    : slotActiveStems;
                 const isOneShot = !isEmpty && slot.play_mode === "one_shot";
                 const isKeySyncOff = !isEmpty && slot.key_sync === false;
-                const isPitchedSlot = !isEmpty && slotActiveStems.some((s) => s !== "drums");
-                const appliedSemitones = isPitchedSlot ? slot.applied_semitones : 0;
+                const stopFxKind: StopFxKind = (!isEmpty && slot.stop_fx) || "none";
+                const stopFxMeta = STOP_FX_META[stopFxKind];
+                const introBeats = !isEmpty ? Math.max(0, slot.intro_beats ?? 0) : 0;
+                const outroBeats = !isEmpty ? Math.max(0, slot.outro_beats ?? 0) : 0;
+                const isExiting =
+                  !isEmpty &&
+                  slot.state === "playing" &&
+                  lane.exiting_slot === slot.slot_order;
+                const isTailing =
+                  !isEmpty &&
+                  slot.state !== "playing" &&
+                  lane.tailing_slot === slot.slot_order;
+                const appliedSemitones = !isEmpty ? slot.applied_semitones : 0;
                 const effectiveKey =
                   slot.camelot_key && appliedSemitones !== 0
                     ? transposeCamelotKey(slot.camelot_key, appliedSemitones) ?? slot.camelot_key
@@ -1431,7 +1764,7 @@ export const SampleBank: React.FC<SampleBankProps> = React.memo(
                   : computeSlotTempoWarp(
                       slot.bpm,
                       masterBpm,
-                      slot.warp_enabled !== false && !hasFreeBounds
+                      slot.warp_enabled !== false
                     );
 
                 const isDragSource =
@@ -1444,6 +1777,11 @@ export const SampleBank: React.FC<SampleBankProps> = React.memo(
                   dragTargetSlot.slot === slot.slot_order;
                 const isSwapTarget = isDragTarget && Boolean(dragTargetSlot?.isSwap);
                 const isMoveTarget = isDragTarget && !isSwapTarget;
+                const isBrowseFocused =
+                  !isDragTarget &&
+                  browseSlot !== null &&
+                  browseSlot.lane === laneIdx &&
+                  browseSlot.slot === slot.slot_order;
 
                 return (
                   <div
@@ -1513,27 +1851,42 @@ export const SampleBank: React.FC<SampleBankProps> = React.memo(
                       isMoveTarget &&
                         "!opacity-100 border-solid border-sky-400 bg-sky-500/15 ring-2 ring-sky-400/70",
                       isSwapTarget &&
-                        "!opacity-100 border-solid border-amber-400 bg-amber-500/15 ring-2 ring-amber-400/70"
+                        "!opacity-100 border-solid border-amber-400 bg-amber-500/15 ring-2 ring-amber-400/70",
+                      isBrowseFocused &&
+                        "z-10 !border-solid !border-sky-400 ring-2 ring-sky-400/80 shadow-[0_0_20px_-3px_rgba(56,189,248,0.65)]",
+                      isBrowseFocused && isEmpty && "bg-sky-500/15"
                     )}
                     style={
                       !isEmpty
                         ? ({
                             "--slot-color": sampleAccent.color,
                             "--slot-bg": sampleAccent.bg,
-                            ...(slot.state === "playing" && !isDragTarget
-                              ? {
-                                  backgroundImage: `linear-gradient(180deg, color-mix(in srgb, ${sampleAccent.color} 26%, #1c2435) 0%, color-mix(in srgb, ${sampleAccent.color} 16%, #131926) 100%)`,
-                                  borderColor: `color-mix(in srgb, ${sampleAccent.color} 58%, rgba(255, 255, 255, 0.16))`,
-                                  boxShadow: `inset 0 1px 0 color-mix(in srgb, ${sampleAccent.color} 35%, rgba(255, 255, 255, 0.14)), 0 0 18px -5px color-mix(in srgb, ${sampleAccent.color} 55%, transparent), 0 4px 12px -3px rgba(0, 0, 0, 0.65)`,
-                                }
-                              : slot.state === "loaded" && slot.color && !isDragTarget
+                              ...(isExiting && !isDragTarget
                                 ? {
-                                    backgroundImage: `linear-gradient(180deg, color-mix(in srgb, ${sampleAccent.color} 12%, #212838) 0%, color-mix(in srgb, ${sampleAccent.color} 7%, #171c28) 100%)`,
-                                    borderColor: `color-mix(in srgb, ${sampleAccent.color} 40%, rgba(255, 255, 255, 0.12))`,
-                                    boxShadow:
-                                      "inset 0 1px 0 rgba(255, 255, 255, 0.12), 0 4px 12px -3px rgba(0, 0, 0, 0.6)",
+                                    backgroundImage: `linear-gradient(180deg, color-mix(in srgb, #fb923c 28%, #1c2435) 0%, color-mix(in srgb, #fb923c 16%, #131926) 100%)`,
+                                    borderColor: `color-mix(in srgb, #fb923c 78%, rgba(255, 255, 255, 0.2))`,
+                                    boxShadow: `inset 0 1px 0 color-mix(in srgb, #fb923c 38%, rgba(255, 255, 255, 0.14)), 0 0 20px -4px rgba(251, 146, 60, 0.65), 0 4px 12px -3px rgba(0, 0, 0, 0.65)`,
                                   }
-                                : {}),
+                                : slot.state === "playing" && !isDragTarget
+                                ? {
+                                    backgroundImage: `linear-gradient(180deg, color-mix(in srgb, ${sampleAccent.color} 26%, #1c2435) 0%, color-mix(in srgb, ${sampleAccent.color} 16%, #131926) 100%)`,
+                                    borderColor: `color-mix(in srgb, ${sampleAccent.color} 58%, rgba(255, 255, 255, 0.16))`,
+                                    boxShadow: `inset 0 1px 0 color-mix(in srgb, ${sampleAccent.color} 35%, rgba(255, 255, 255, 0.14)), 0 0 18px -5px color-mix(in srgb, ${sampleAccent.color} 55%, transparent), 0 4px 12px -3px rgba(0, 0, 0, 0.65)`,
+                                  }
+                                : isTailing && !isDragTarget
+                                  ? {
+                                      backgroundImage: `linear-gradient(180deg, color-mix(in srgb, ${stopFxMeta.accent} 20%, #1c2435) 0%, color-mix(in srgb, ${stopFxMeta.accent} 10%, #141a27) 100%)`,
+                                      borderColor: `color-mix(in srgb, ${stopFxMeta.accent} 62%, rgba(255, 255, 255, 0.16))`,
+                                      boxShadow: `inset 0 1px 0 color-mix(in srgb, ${stopFxMeta.accent} 28%, rgba(255, 255, 255, 0.12)), 0 0 16px -4px color-mix(in srgb, ${stopFxMeta.accent} 55%, transparent), 0 4px 12px -3px rgba(0, 0, 0, 0.6)`,
+                                    }
+                                  : slot.state === "loaded" && slot.color && !isDragTarget
+                                    ? {
+                                        backgroundImage: `linear-gradient(180deg, color-mix(in srgb, ${sampleAccent.color} 12%, #212838) 0%, color-mix(in srgb, ${sampleAccent.color} 7%, #171c28) 100%)`,
+                                        borderColor: `color-mix(in srgb, ${sampleAccent.color} 40%, rgba(255, 255, 255, 0.12))`,
+                                        boxShadow:
+                                          "inset 0 1px 0 rgba(255, 255, 255, 0.12), 0 4px 12px -3px rgba(0, 0, 0, 0.6)",
+                                      }
+                                    : {}),
                           } as React.CSSProperties & Record<string, string>)
                         : undefined
                     }
@@ -1557,7 +1910,34 @@ export const SampleBank: React.FC<SampleBankProps> = React.memo(
                                       : ""
                                 }`
                               : ""
-                          }\n${isOneShot ? "Left-click: trigger/restart · Shift+Click: stop" : "Left-click: play/stop · Shift+Click: instant"} · Drag: move/swap · Right-click: Edit`
+                          }${
+                            introBeats > 1e-4 || outroBeats > 1e-4
+                              ? ` · ${[
+                                  introBeats > 1e-4
+                                    ? `Intro ${formatBeatSpanCompact(introBeats)}`
+                                    : null,
+                                  outroBeats > 1e-4
+                                    ? `Outro ${formatBeatSpanCompact(outroBeats)}`
+                                    : null,
+                                ]
+                                  .filter(Boolean)
+                                  .join(" / ")}`
+                              : ""
+                          }${
+                            stopFxKind !== "none"
+                              ? ` · Stop FX: ${stopFxMeta.label}${stopFxMeta.showsBeats ? ` (${slot.stop_fx_beats ?? stopFxMeta.defaultBeats}b)` : ""}`
+                              : ""
+                          }\n${
+                            isExiting
+                              ? outroBeats > 1e-4
+                                ? "Finishing loop → Outro · Click: keep looping · Shift+Click: stop now"
+                                : "Playing to end · Click: keep looping · Shift+Click: stop now"
+                              : isOneShot
+                                ? "Left-click: trigger/restart · Shift+Click: stop now"
+                                : slot.state === "playing"
+                                  ? "Left-click: play to end · Shift+Click: stop now"
+                                  : "Left-click: play · Shift+Click: play now"
+                          } · Drag: move/swap · Right-click: Edit`
                         : `Click to pick a sample for Lane ${laneNum} · Slot #${slotNum} (Page ${activePage + 1})`
                     }
                   >
@@ -1566,13 +1946,15 @@ export const SampleBank: React.FC<SampleBankProps> = React.memo(
                         className={cn(
                           "flex items-center gap-1 font-mono transition-colors",
                           isShortRow ? "text-[10px]" : "text-xs",
-                          isDragTarget
+                          isDragTarget || isBrowseFocused
                             ? "font-semibold text-sky-300"
                             : "text-muted-foreground/50 group-hover/slot:text-primary"
                         )}
                       >
                         {isDragTarget ? (
                           <span>Drop · #{slotNum}</span>
+                        ) : isBrowseFocused ? (
+                          <span>Push · #{slotNum}</span>
                         ) : (
                           <>
                             <Plus
@@ -1587,12 +1969,17 @@ export const SampleBank: React.FC<SampleBankProps> = React.memo(
                       </div>
                     ) : (
                       <>
+                        {isBrowseFocused && (
+                          <span className="pointer-events-none absolute right-1.5 bottom-1.5 z-10 rounded bg-sky-400 px-1.5 py-0.5 font-mono text-[8.5px] font-extrabold tracking-wider uppercase text-slate-950 shadow-md">
+                            F1 · Push
+                          </span>
+                        )}
                         {isSwapTarget && (
                           <span className="pointer-events-none absolute right-1.5 bottom-1.5 z-10 rounded bg-amber-400 px-1.5 py-0.5 font-mono text-[8.5px] font-extrabold tracking-wider text-slate-950 shadow-sm">
                             SWAP
                           </span>
                         )}
-                        {/* Row 1: Cover Art / Stem Glyph, Sharp Titles, Beat-LED Pill & Menu */}
+                        {/* Row 1: Cover Art / Stem Glyph, Sharp Titles & Beat-LED Pill */}
                         {isShortRow ? (
                           <div className="flex shrink-0 items-center gap-1.5">
                             <SlotCoverArt
@@ -1607,8 +1994,16 @@ export const SampleBank: React.FC<SampleBankProps> = React.memo(
                             <div className="min-w-0 flex-1 truncate text-[11px] font-bold leading-tight tracking-[-0.01em] text-[#f8fafc]">
                               {displayLabel}
                             </div>
-                            <div className="flex shrink-0 items-center gap-1">
-                              {lengthInfo && !isOneShot && (
+                            {isOneShot ? (
+                              <SlotOneShotPill
+                                playing={slot.state === "playing"}
+                                queued={slot.state === "queued"}
+                                quantized={Boolean(slot.quantize_oneshot)}
+                                color={sampleAccent.color}
+                                compact={true}
+                              />
+                            ) : (
+                              lengthInfo && (
                                 <SlotBeatCountdown
                                   laneIdx={laneIdx}
                                   totalBeats={lengthInfo.beats}
@@ -1618,26 +2013,8 @@ export const SampleBank: React.FC<SampleBankProps> = React.memo(
                                   color={sampleAccent.color}
                                   compact={true}
                                 />
-                              )}
-                              <button
-                                type="button"
-                                data-slot-control="true"
-                                className="hidden size-4 items-center justify-center rounded-[5px] border border-white/[0.12] bg-white/[0.05] text-[#94a3b8] transition-colors hover:border-white/25 hover:bg-white/10 hover:text-white group-hover/slot:inline-flex focus:inline-flex"
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  const rect = e.currentTarget.getBoundingClientRect();
-                                  setSlotMenuState({
-                                    laneIdx,
-                                    slot,
-                                    x: rect.left,
-                                    y: rect.bottom + 4,
-                                  });
-                                }}
-                                title="Replace, Edit, Color, or Clear sample"
-                              >
-                                <MoreHorizontal className="size-3" />
-                              </button>
-                            </div>
+                              )
+                            )}
                           </div>
                         ) : (
                           <div className="flex shrink-0 items-center gap-2">
@@ -1660,8 +2037,16 @@ export const SampleBank: React.FC<SampleBankProps> = React.memo(
                                 </div>
                               )}
                             </div>
-                            <div className="flex shrink-0 items-center gap-1.5">
-                              {lengthInfo && !isOneShot && (
+                            {isOneShot ? (
+                              <SlotOneShotPill
+                                playing={slot.state === "playing"}
+                                queued={slot.state === "queued"}
+                                quantized={Boolean(slot.quantize_oneshot)}
+                                color={sampleAccent.color}
+                                compact={false}
+                              />
+                            ) : (
+                              lengthInfo && (
                                 <SlotBeatCountdown
                                   laneIdx={laneIdx}
                                   totalBeats={lengthInfo.beats}
@@ -1671,36 +2056,83 @@ export const SampleBank: React.FC<SampleBankProps> = React.memo(
                                   color={sampleAccent.color}
                                   compact={false}
                                 />
-                              )}
-                              <button
-                                type="button"
-                                data-slot-control="true"
-                                className="inline-flex size-6 items-center justify-center rounded-[7px] border border-white/[0.12] bg-white/[0.05] text-[#94a3b8] transition-colors hover:border-white/25 hover:bg-white/10 hover:text-white"
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  const rect = e.currentTarget.getBoundingClientRect();
-                                  setSlotMenuState({
-                                    laneIdx,
-                                    slot,
-                                    x: rect.left,
-                                    y: rect.bottom + 4,
-                                  });
-                                }}
-                                title="Replace, Edit, Color, or Clear sample"
-                              >
-                                <MoreHorizontal className="size-3.5" />
-                              </button>
-                            </div>
+                              )
+                            )}
                           </div>
                         )}
 
                         {/* Crisp Full-Width Horizontal Divider */}
                         <div className="h-px w-full shrink-0 bg-white/[0.09]" />
 
-                        {/* Row 2: Soft Stem Chip (Left) + Sharp BPM, Delta & Key Dropdown (Right) */}
+                        {/* Row 2: Soft Stem Chip / Interactive Stem Lane Toggles (Left) + Sharp BPM, Delta & Key Dropdown (Right) */}
                         <div className="flex shrink-0 items-center justify-between gap-1.5 font-mono leading-none">
                           <div className="flex min-w-0 items-center gap-1">
-                            {slotActiveStems.length === 1 ? (
+                            {slotAvailableStems.length > 1 ? (
+                              <div
+                                data-slot-control="true"
+                                className="inline-flex shrink-0 items-center gap-[3px]"
+                                onPointerDown={(e) => e.stopPropagation()}
+                                onClick={(e) => e.stopPropagation()}
+                              >
+                                {slotAvailableStems.map((stem) => {
+                                  const meta = STEM_META[stem];
+                                  const isOn = slotActiveStems.includes(stem);
+                                  return (
+                                    <button
+                                      key={stem}
+                                      type="button"
+                                      data-slot-control="true"
+                                      aria-pressed={isOn}
+                                      aria-label={`${isOn ? "Mute" : "Enable"} ${meta.label} stem`}
+                                      title={`${isOn ? "Turn OFF" : "Turn ON"} ${meta.label} stem (Option-click to solo)`}
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        let next: StemType[];
+                                        if (e.altKey) {
+                                          next = [stem];
+                                        } else if (isOn) {
+                                          if (slotActiveStems.length <= 1) {
+                                            onNotify("Keep at least one stem lane active");
+                                            return;
+                                          }
+                                          next = slotActiveStems.filter((s) => s !== stem);
+                                        } else {
+                                          next = canonicalizeActiveStems(primaryStem, [
+                                            ...slotActiveStems,
+                                            stem,
+                                          ]);
+                                        }
+                                        void api
+                                          .setSlotActiveStems(laneIdx, slot.slot_order, next)
+                                          .catch((err) =>
+                                            onNotify(`Stem toggle failed: ${String(err)}`)
+                                          );
+                                      }}
+                                      className={cn(
+                                        "inline-flex cursor-pointer items-center justify-center rounded border font-mono font-bold leading-none transition-all",
+                                        isShortRow
+                                          ? "min-w-[16px] px-[4px] py-[2px] text-[9.5px]"
+                                          : "min-w-[20px] px-[5px] py-[3px] text-[10.5px]",
+                                        isOn
+                                          ? "shadow-xs hover:brightness-115"
+                                          : "border-white/[0.1] bg-white/[0.03] text-zinc-500 opacity-50 hover:border-white/25 hover:text-zinc-200 hover:opacity-85"
+                                      )}
+                                      style={
+                                        isOn
+                                          ? {
+                                              backgroundColor: meta.bg,
+                                              borderColor: meta.border,
+                                              color: meta.color,
+                                            }
+                                          : undefined
+                                      }
+                                    >
+                                      {meta.short[0]}
+                                    </button>
+                                  );
+                                })}
+                              </div>
+                            ) : slotActiveStems.length === 1 ? (
                               (() => {
                                 const stemMeta = STEM_META[slotActiveStems[0]];
                                 return (
@@ -1733,83 +2165,67 @@ export const SampleBank: React.FC<SampleBankProps> = React.memo(
                             ) : (
                               <StemBadges stems={slotActiveStems} compact={isShortRow} />
                             )}
-                            {isOneShot && (
+                            {isExiting && (
                               <span
                                 className={cn(
-                                  "inline-flex shrink-0 items-center rounded-[5px] border border-amber-500/30 bg-amber-500/20 font-mono font-extrabold leading-none text-amber-300",
+                                  "inline-flex shrink-0 animate-pulse items-center rounded-[4px] border border-orange-400/70 bg-orange-500/25 font-mono font-extrabold leading-none tracking-[0.05em] text-orange-200 uppercase",
                                   isShortRow
-                                    ? "px-1 py-[2px] text-[9px]"
-                                    : "px-1.5 py-[3.5px] text-[9.5px]"
+                                    ? "px-1 py-[2px] text-[8px]"
+                                    : "px-1.5 py-[3px] text-[9px]"
                                 )}
+                                title={
+                                  outroBeats > 1e-4
+                                    ? "Finishing loop → Outro (click to keep looping · Shift+Click to stop now)"
+                                    : "Playing to end of loop (click to keep looping · Shift+Click to stop now)"
+                                }
                               >
-                                1S
+                                {outroBeats > 1e-4 ? "OUTRO" : "END"}
                               </span>
+                            )}
+                            {stopFxKind !== "none" && (
+                              <button
+                                type="button"
+                                data-slot-control="true"
+                                title={`Stop FX: ${stopFxMeta.label} — click to configure`}
+                                onPointerDown={(e) => e.stopPropagation()}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  setEditingSlot({ laneIdx, slot });
+                                }}
+                                className={cn(
+                                  "inline-flex shrink-0 items-center rounded-[4px] border font-mono font-extrabold leading-none tracking-[0.05em] uppercase transition-all hover:brightness-125",
+                                  isShortRow
+                                    ? "px-1 py-[2px] text-[8px]"
+                                    : "px-1.5 py-[3px] text-[9px]",
+                                  isTailing && "animate-pulse"
+                                )}
+                                style={{
+                                  color: isTailing
+                                    ? "#ffffff"
+                                    : `color-mix(in srgb, ${stopFxMeta.accent} 82%, #ffffff)`,
+                                  backgroundColor: isTailing
+                                    ? `color-mix(in srgb, ${stopFxMeta.accent} 42%, rgba(10, 14, 24, 0.7))`
+                                    : `color-mix(in srgb, ${stopFxMeta.accent} 16%, rgba(10, 14, 24, 0.55))`,
+                                  borderColor: isTailing
+                                    ? stopFxMeta.accent
+                                    : `color-mix(in srgb, ${stopFxMeta.accent} 34%, transparent)`,
+                                }}
+                              >
+                                {stopFxMeta.short}
+                              </button>
                             )}
                           </div>
 
                           <div className="flex shrink-0 items-center gap-1.5">
                             {tempoWarp && (
-                              <span
-                                className={cn(
-                                  "inline-flex shrink-0 items-baseline gap-1 font-mono leading-none tabular-nums",
-                                  isShortRow ? "text-[10px]" : "text-[11.5px]"
-                                )}
-                                title={
-                                  tempoWarp.isWarped
-                                    ? `Synced to ${tempoWarp.effectiveMasterBpm.toFixed(1)} BPM (Original ${tempoWarp.nativeBpm.toFixed(1)} BPM · ${tempoWarp.octaveScale === 0.5 ? "Half-time ½× · " : tempoWarp.octaveScale === 2 ? "Double-time 2× · " : ""}${tempoWarp.formattedDelta} tempo warp)`
-                                    : `Original ${tempoWarp.nativeBpm.toFixed(1)} BPM (Tempo Warp OFF — playing at native speed)`
-                                }
-                              >
-                                <span className="font-bold text-[#f8fafc]">
-                                  {Number.isInteger(Number(tempoWarp.effectiveMasterBpm.toFixed(1)))
-                                    ? Math.round(tempoWarp.effectiveMasterBpm)
-                                    : tempoWarp.effectiveMasterBpm.toFixed(1)}
-                                </span>
-                                <span
-                                  className={cn(
-                                    "font-semibold tracking-tight text-[#8b99b1]",
-                                    isShortRow
-                                      ? "hidden text-[8.5px] @[185px]:inline"
-                                      : "hidden text-[9.5px] @[175px]:inline"
-                                  )}
-                                >
-                                  BPM
-                                </span>
-                                <span className="text-white/25" aria-hidden="true">
-                                  ·
-                                </span>
-                                {tempoWarp.isWarped ? (
-                                  <span
-                                    className={cn(
-                                      "font-bold",
-                                      isShortRow ? "text-[9.5px]" : "text-[11px]",
-                                      Math.abs(tempoWarp.percentDelta) < 0.05
-                                        ? "text-emerald-400"
-                                        : Math.abs(tempoWarp.percentDelta) <= 4
-                                          ? "text-sky-400"
-                                          : Math.abs(tempoWarp.percentDelta) <= 8
-                                            ? "text-amber-300"
-                                            : "text-rose-400"
-                                    )}
-                                  >
-                                    {tempoWarp.octaveScale === 0.5
-                                      ? "½× "
-                                      : tempoWarp.octaveScale === 2
-                                        ? "2× "
-                                        : ""}
-                                    {tempoWarp.formattedDelta}
-                                  </span>
-                                ) : (
-                                  <span
-                                    className={cn(
-                                      "font-bold text-zinc-400",
-                                      isShortRow ? "text-[9px]" : "text-[10px]"
-                                    )}
-                                  >
-                                    RAW
-                                  </span>
-                                )}
-                              </span>
+                              <SlotBpmBadgeDropdown
+                                laneIdx={laneIdx}
+                                slot={slot}
+                                tempoWarp={tempoWarp}
+                                masterBpm={masterBpm}
+                                hasFreeBounds={hasFreeBounds}
+                                isShortRow={isShortRow}
+                              />
                             )}
                             {slot.camelot_key && (
                               <SlotKeyBadgeDropdown
@@ -1817,7 +2233,6 @@ export const SampleBank: React.FC<SampleBankProps> = React.memo(
                                 slot={slot}
                                 nativeKey={slot.camelot_key}
                                 masterCamelot={masterCamelot}
-                                isPitchedSlot={isPitchedSlot}
                                 isShortRow={isShortRow}
                               />
                             )}
@@ -1827,11 +2242,16 @@ export const SampleBank: React.FC<SampleBankProps> = React.memo(
                         {/* Row 3: Recessed Waveform Well */}
                         <SlotWaveform
                           peaks={slot.waveform_peaks}
+                          stemPeaks={slot.stem_waveform_peaks}
+                          activeStems={slotActiveStems}
                           laneIdx={laneIdx}
                           totalBeats={lengthInfo?.beats ?? Math.max(1, slot.bar_count) * 4}
+                          introBeats={introBeats}
+                          outroBeats={outroBeats}
                           effectiveBpm={masterBpm}
                           playing={slot.state === "playing"}
                           queued={slot.state === "queued"}
+                          exiting={isExiting}
                           color={sampleAccent.color}
                           energyScore={slot.energy_score}
                           compact={isShortRow}
@@ -1863,7 +2283,11 @@ export const SampleBank: React.FC<SampleBankProps> = React.memo(
         : "grid min-h-0 flex-1 grid-cols-2 gap-1.5 sm:grid-cols-4 xl:grid-cols-8 xl:grid-rows-[minmax(0,1fr)]";
 
     return (
-      <section aria-label="Sample Bank" className="relative flex min-h-0 flex-1 flex-col">
+      <section
+        ref={bankSectionRef}
+        aria-label="Sample Bank"
+        className="relative flex min-h-0 flex-1 flex-col"
+      >
         {layout === "strip" ? (
           <div className="flex min-h-0 flex-1 items-start gap-1.5 overflow-x-auto pb-1 [scrollbar-width:thin]">
             {visibleLanes.map(renderLane)}
@@ -1993,6 +2417,79 @@ export const SampleBank: React.FC<SampleBankProps> = React.memo(
                     })}
                   </div>
                 </div>
+                <div className="my-1 h-px bg-border/70" />
+                <div className="px-2 py-1.5">
+                  <div className="mb-1.5 flex items-center justify-between">
+                    <span className="font-mono text-[10px] font-semibold text-muted-foreground">
+                      Stop FX
+                    </span>
+                    <span className="font-mono text-[9.5px] text-muted-foreground/80">
+                      {STOP_FX_META[slotMenuState.slot.stop_fx ?? "none"].label}
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-3 gap-1">
+                    {STOP_FX_LIST.map((kind) => {
+                      const meta = STOP_FX_META[kind];
+                      const isActive = (slotMenuState.slot.stop_fx ?? "none") === kind;
+                      return (
+                        <button
+                          key={kind}
+                          type="button"
+                          title={meta.description}
+                          onClick={() => {
+                            const { laneIdx, slot } = slotMenuState;
+                            const beats =
+                              slot.stop_fx === kind
+                                ? (slot.stop_fx_beats ?? meta.defaultBeats)
+                                : meta.defaultBeats;
+                            const decay =
+                              slot.stop_fx === kind
+                                ? (slot.stop_fx_decay ?? meta.defaultDecay)
+                                : meta.defaultDecay;
+                            api.setSlotStopFx(laneIdx, slot.slot_order, kind, beats, decay);
+                            if (slot.loop_id) {
+                              void api
+                                .updateLoop({
+                                  id: slot.loop_id,
+                                  stop_fx: kind,
+                                  stop_fx_beats: beats,
+                                  stop_fx_decay: decay,
+                                })
+                                .catch((err) => {
+                                  onNotify(`Failed to save Stop FX: ${String(err)}`);
+                                });
+                            }
+                            setSlotMenuState({
+                              ...slotMenuState,
+                              slot: {
+                                ...slot,
+                                stop_fx: kind,
+                                stop_fx_beats: beats,
+                                stop_fx_decay: decay,
+                              },
+                            });
+                          }}
+                          className={cn(
+                            "rounded border px-1.5 py-1 font-mono text-[9.5px] font-bold uppercase transition-colors",
+                            isActive
+                              ? "text-white"
+                              : "border-border/60 bg-background/40 text-muted-foreground hover:border-border hover:text-foreground"
+                          )}
+                          style={
+                            isActive
+                              ? {
+                                  backgroundColor: `color-mix(in srgb, ${meta.accent} 32%, #131926)`,
+                                  borderColor: meta.accent,
+                                }
+                              : undefined
+                          }
+                        >
+                          {meta.short}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
               </>
             )}
             <div className="my-1 h-px bg-border/70" />
@@ -2019,10 +2516,21 @@ export const SampleBank: React.FC<SampleBankProps> = React.memo(
               const primaryStem: StemType = slot.stem_type ?? "drums";
               const accent = resolveSampleAccentColor(primaryStem, slot.color);
               const activeStems = canonicalizeActiveStems(primaryStem, slot.active_stems);
+              const availableStems =
+                slot.available_stems && slot.available_stems.length > 0
+                  ? STEM_TYPES.filter(
+                      (st) => slot.available_stems!.includes(st) || activeStems.includes(st)
+                    )
+                  : activeStems;
               const isOneShot = slot.play_mode === "one_shot";
               const isKeySyncOn = slot.key_sync !== false;
+              const hasFreeBounds =
+                typeof slot.start_sec === "number" &&
+                Number.isFinite(slot.start_sec) &&
+                typeof slot.end_sec === "number" &&
+                Number.isFinite(slot.end_sec) &&
+                slot.end_sec > slot.start_sec;
               const isWarpOn = slot.warp_enabled !== false;
-              const isPitchedSample = activeStems.some((s) => s !== "drums");
 
               const persistMetaUpdate = async (patch: Parameters<typeof api.updateLoop>[0]) => {
                 if (!slot.loop_id) return;
@@ -2082,6 +2590,107 @@ export const SampleBank: React.FC<SampleBankProps> = React.memo(
                         className="h-7 w-[220px] text-xs"
                       />
                     </div>
+
+                    {/* Active Stem Lanes (turn individual stems on/off) */}
+                    {availableStems.length > 1 && (
+                      <div className="flex flex-col gap-1.5 rounded-lg border border-border/80 bg-card/60 p-2.5">
+                        <div className="flex items-center justify-between">
+                          <span className="text-[11px] font-medium text-muted-foreground">
+                            Active Stem Lanes
+                          </span>
+                          {activeStems.length < availableStems.length && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const allNext = [...availableStems];
+                                void api
+                                  .setSlotActiveStems(laneIdx, slot.slot_order, allNext)
+                                  .catch((err) =>
+                                    onNotify(`Stem update failed: ${String(err)}`)
+                                  );
+                                if (slot.loop_id) {
+                                  void persistMetaUpdate({
+                                    id: slot.loop_id,
+                                    active_stems: allNext,
+                                  });
+                                }
+                                setEditingSlot({
+                                  ...editingSlot,
+                                  slot: { ...slot, active_stems: allNext },
+                                });
+                              }}
+                              className="cursor-pointer rounded px-1.5 py-0.5 font-mono text-[10px] font-bold text-sky-400 hover:bg-sky-500/15"
+                            >
+                              ALL ON
+                            </button>
+                          )}
+                        </div>
+                        <div className="grid grid-cols-4 gap-1.5">
+                          {availableStems.map((stem) => {
+                            const meta = STEM_META[stem];
+                            const isOn = activeStems.includes(stem);
+                            return (
+                              <button
+                                key={stem}
+                                type="button"
+                                aria-pressed={isOn}
+                                title={`${isOn ? "Disable" : "Enable"} ${meta.label} (Option-click to solo)`}
+                                onClick={(e) => {
+                                  let next: StemType[];
+                                  if (e.altKey) {
+                                    next = [stem];
+                                  } else if (isOn) {
+                                    if (activeStems.length <= 1) {
+                                      onNotify("Keep at least one stem lane active");
+                                      return;
+                                    }
+                                    next = activeStems.filter((s) => s !== stem);
+                                  } else {
+                                    next = canonicalizeActiveStems(primaryStem, [
+                                      ...activeStems,
+                                      stem,
+                                    ]);
+                                  }
+                                  void api
+                                    .setSlotActiveStems(laneIdx, slot.slot_order, next)
+                                    .catch((err) =>
+                                      onNotify(`Stem update failed: ${String(err)}`)
+                                    );
+                                  if (slot.loop_id) {
+                                    void persistMetaUpdate({
+                                      id: slot.loop_id,
+                                      active_stems: next,
+                                    });
+                                  }
+                                  setEditingSlot({
+                                    ...editingSlot,
+                                    slot: { ...slot, active_stems: next },
+                                  });
+                                }}
+                                className={cn(
+                                  "flex h-7 cursor-pointer items-center justify-center gap-1 rounded border font-mono text-[10.5px] font-bold transition-all",
+                                  isOn
+                                    ? "shadow-xs"
+                                    : "border-white/10 bg-white/[0.03] text-zinc-500 hover:border-white/25 hover:text-zinc-200"
+                                )}
+                                style={
+                                  isOn
+                                    ? {
+                                        backgroundColor: meta.bg,
+                                        borderColor: meta.border,
+                                        color: meta.color,
+                                      }
+                                    : undefined
+                                }
+                              >
+                                {isOn && <Check className="size-3" />}
+                                <span>{meta.short}</span>
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    )}
 
                     {/* Per-Sample BPM & Key Overrides */}
                     <div className="grid grid-cols-2 gap-2.5 rounded-lg border border-border/80 bg-card/60 p-2.5">
@@ -2246,7 +2855,7 @@ export const SampleBank: React.FC<SampleBankProps> = React.memo(
                       </ToggleGroup>
                     </div>
 
-                    {/* One-Shot Options (Quantize + Warp) */}
+                    {/* One-Shot Quantize Option */}
                     {isOneShot && (
                       <div className="flex flex-col gap-2 rounded-lg border border-amber-500/30 bg-amber-500/[0.06] p-2.5">
                         <div className="flex items-center justify-between">
@@ -2275,37 +2884,39 @@ export const SampleBank: React.FC<SampleBankProps> = React.memo(
                             }}
                           />
                         </div>
-                        <div className="flex items-center justify-between">
-                          <div>
-                            <div className="text-xs font-medium text-foreground">
-                              Tempo Warp to Master BPM ({masterBpm.toFixed(1)})
-                            </div>
-                            <div className="text-[10.5px] text-muted-foreground">
-                              Off = plays at original native speed
-                            </div>
-                          </div>
-                          <Switch
-                            checked={isWarpOn}
-                            onCheckedChange={(checked) => {
-                              api.setSlotWarpEnabled(laneIdx, slot.slot_order, checked);
-                              if (slot.loop_id) {
-                                void persistMetaUpdate({
-                                  id: slot.loop_id,
-                                  warp_enabled: checked,
-                                });
-                              }
-                              setEditingSlot({
-                                ...editingSlot,
-                                slot: { ...slot, warp_enabled: checked },
-                              });
-                            }}
-                          />
-                        </div>
                       </div>
                     )}
 
-                    {/* Dynamic Beatgrid Warp (when warping enabled) */}
-                    {isWarpOn && (
+                    {/* Tempo Warp Toggle (Loops & One-Shots) */}
+                    <div className="flex items-center justify-between rounded-lg border border-border bg-card/70 p-3">
+                      <div>
+                        <div className="text-xs font-medium text-foreground">
+                          Tempo Warp to Master BPM ({formatBpmCompact(masterBpm)})
+                        </div>
+                        <div className="text-[10.5px] text-muted-foreground">
+                          Off = plays at original native speed (RAW)
+                        </div>
+                      </div>
+                      <Switch
+                        checked={isWarpOn}
+                        onCheckedChange={(checked) => {
+                          api.setSlotWarpEnabled(laneIdx, slot.slot_order, checked);
+                          if (slot.loop_id) {
+                            void persistMetaUpdate({
+                              id: slot.loop_id,
+                              warp_enabled: checked,
+                            });
+                          }
+                          setEditingSlot({
+                            ...editingSlot,
+                            slot: { ...slot, warp_enabled: checked },
+                          });
+                        }}
+                      />
+                    </div>
+
+                    {/* Dynamic Beatgrid Warp (when warping enabled on beat-snapped clips) */}
+                    {isWarpOn && !hasFreeBounds && (
                       <div className="flex items-center justify-between gap-2">
                         <span className="text-xs font-medium text-muted-foreground">
                           Beatgrid Warp
@@ -2344,9 +2955,165 @@ export const SampleBank: React.FC<SampleBankProps> = React.memo(
                       </div>
                     )}
 
+                    {/* Per-Sample Stop FX (Echo Out / Reverb Out / Dub Wash / Soft Fade / Tape Stop) */}
+                    {(() => {
+                      const activeStopFx: StopFxKind = slot.stop_fx ?? "none";
+                      const stopMeta = STOP_FX_META[activeStopFx];
+                      const activeBeats = slot.stop_fx_beats ?? stopMeta.defaultBeats;
+                      const activeDecay = slot.stop_fx_decay ?? stopMeta.defaultDecay;
+                      const applyStopFx = (nextKind: StopFxKind, nextBeats: number, nextDecay: number) => {
+                        api.setSlotStopFx(laneIdx, slot.slot_order, nextKind, nextBeats, nextDecay);
+                        if (slot.loop_id) {
+                          void persistMetaUpdate({
+                            id: slot.loop_id,
+                            stop_fx: nextKind,
+                            stop_fx_beats: nextBeats,
+                            stop_fx_decay: nextDecay,
+                          });
+                        }
+                        setEditingSlot({
+                          ...editingSlot,
+                          slot: {
+                            ...slot,
+                            stop_fx: nextKind,
+                            stop_fx_beats: nextBeats,
+                            stop_fx_decay: nextDecay,
+                          },
+                        });
+                      };
+                      const nearestDecay = STOP_FX_DECAY_PRESETS.reduce((best, p) =>
+                        Math.abs(p.value - activeDecay) < Math.abs(best.value - activeDecay)
+                          ? p
+                          : best
+                      );
+                      return (
+                        <div className="flex flex-col gap-2.5 rounded-lg border border-border bg-card/70 p-3">
+                          <div className="flex items-center justify-between gap-2">
+                            <div>
+                              <div className="text-xs font-medium text-foreground">
+                                Stop Transition FX
+                              </div>
+                              <div className="text-[10.5px] text-muted-foreground">
+                                {stopMeta.description}
+                              </div>
+                            </div>
+                            <span
+                              className="rounded border px-1.5 py-0.5 font-mono text-[10px] font-bold uppercase"
+                              style={{
+                                borderColor: `color-mix(in srgb, ${stopMeta.accent} 50%, transparent)`,
+                                backgroundColor: `color-mix(in srgb, ${stopMeta.accent} 16%, transparent)`,
+                                color:
+                                  activeStopFx === "none"
+                                    ? "var(--muted-foreground)"
+                                    : stopMeta.accent,
+                              }}
+                            >
+                              {stopMeta.label}
+                            </span>
+                          </div>
+
+                          <div className="grid grid-cols-3 gap-1.5">
+                            {STOP_FX_LIST.map((kind) => {
+                              const m = STOP_FX_META[kind];
+                              const selected = activeStopFx === kind;
+                              return (
+                                <button
+                                  key={kind}
+                                  type="button"
+                                  onClick={() => {
+                                    const nextBeats =
+                                      kind === activeStopFx ? activeBeats : m.defaultBeats;
+                                    const nextDecay =
+                                      kind === activeStopFx ? activeDecay : m.defaultDecay;
+                                    applyStopFx(kind, nextBeats, nextDecay);
+                                  }}
+                                  className={cn(
+                                    "rounded-md border px-2 py-1.5 text-center font-mono text-[11px] font-semibold transition-colors",
+                                    selected
+                                      ? "text-white shadow-sm"
+                                      : "border-border/70 bg-background/50 text-muted-foreground hover:border-border hover:text-foreground"
+                                  )}
+                                  style={
+                                    selected
+                                      ? {
+                                          backgroundColor: `color-mix(in srgb, ${m.accent} 28%, #131926)`,
+                                          borderColor: m.accent,
+                                        }
+                                      : undefined
+                                  }
+                                >
+                                  {m.label}
+                                </button>
+                              );
+                            })}
+                          </div>
+
+                          {(stopMeta.showsBeats || stopMeta.showsDecay) && (
+                            <div className="flex flex-col gap-2 border-t border-border/60 pt-2">
+                              {stopMeta.showsBeats && (
+                                <div className="flex items-center justify-between gap-2">
+                                  <span className="text-[11px] font-medium text-muted-foreground">
+                                    {stopMeta.beatsLabel} (beats)
+                                  </span>
+                                  <div className="inline-flex gap-1">
+                                    {STOP_FX_BEAT_OPTIONS.map((opt) => {
+                                      const on = Math.abs(activeBeats - opt.value) < 0.05;
+                                      return (
+                                        <button
+                                          key={opt.value}
+                                          type="button"
+                                          onClick={() => applyStopFx(activeStopFx, opt.value, activeDecay)}
+                                          className={cn(
+                                            "h-6 min-w-[30px] rounded border px-1.5 font-mono text-[10.5px] font-semibold transition-colors",
+                                            on
+                                              ? "border-primary bg-primary text-primary-foreground"
+                                              : "border-border/70 bg-background/50 text-muted-foreground hover:text-foreground"
+                                          )}
+                                        >
+                                          {opt.label}
+                                        </button>
+                                      );
+                                    })}
+                                  </div>
+                                </div>
+                              )}
+                              {stopMeta.showsDecay && (
+                                <div className="flex items-center justify-between gap-2">
+                                  <span className="text-[11px] font-medium text-muted-foreground">
+                                    {stopMeta.decayLabel}
+                                  </span>
+                                  <div className="inline-flex gap-1">
+                                    {STOP_FX_DECAY_PRESETS.map((preset) => {
+                                      const on = nearestDecay.value === preset.value;
+                                      return (
+                                        <button
+                                          key={preset.label}
+                                          type="button"
+                                          onClick={() =>
+                                            applyStopFx(activeStopFx, activeBeats, preset.value)
+                                          }
+                                          className={cn(
+                                            "h-6 rounded border px-2 font-mono text-[10.5px] font-semibold transition-colors",
+                                            on
+                                              ? "border-primary bg-primary text-primary-foreground"
+                                              : "border-border/70 bg-background/50 text-muted-foreground hover:text-foreground"
+                                          )}
+                                        >
+                                          {preset.label}
+                                        </button>
+                                      );
+                                    })}
+                                  </div>
+                                </div>
+                              )}
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })()}
+
                     {/* Per-Sample Key-Sync Toggle & Semitone Override */}
-                    {isPitchedSample && (
-                      <div className="flex flex-col gap-3 rounded-lg border border-border bg-card/70 p-3">
+                    <div className="flex flex-col gap-3 rounded-lg border border-border bg-card/70 p-3">
                         <div className="flex items-center justify-between">
                           <div>
                             <div className="text-xs font-medium text-foreground">
@@ -2450,7 +3217,6 @@ export const SampleBank: React.FC<SampleBankProps> = React.memo(
                           </Button>
                         </div>
                       </div>
-                    )}
 
                     {/* Custom Pad & LED Color */}
                     <div className="flex items-center justify-between gap-2">
@@ -2741,6 +3507,94 @@ const SlotBeatCountdown: React.FC<{
         </span>
         <span ref={numRef}>{initialSplit.num}</span>
       </span>
+    </span>
+  );
+});
+
+const SlotOneShotPill: React.FC<{
+  playing: boolean;
+  queued: boolean;
+  quantized: boolean;
+  color: string;
+  compact?: boolean;
+}> = React.memo(({ playing, queued, quantized, color, compact = false }) => {
+  const modeTooltip = `One-Shot (${quantized ? "Quantized" : "Instant"}) — click to trigger/restart · Shift+Click to stop`;
+
+  if (!playing && queued) {
+    return (
+      <span
+        className={cn(
+          "inline-flex shrink-0 items-center gap-1 rounded-full border font-mono font-bold tracking-wider uppercase leading-none select-none",
+          compact ? "h-4 px-1.5 text-[8.5px]" : "h-6 px-2 text-[9.5px]"
+        )}
+        style={{
+          color,
+          backgroundColor: `color-mix(in srgb, ${color} 18%, rgba(9, 12, 18, 0.88))`,
+          borderColor: `color-mix(in srgb, ${color} 60%, transparent)`,
+        }}
+        title="One-Shot queued on quantize grid — Shift+Click to stop"
+      >
+        <Zap
+          className={cn("shrink-0 animate-pulse fill-current", compact ? "size-2.5" : "size-3")}
+          aria-hidden="true"
+        />
+        NEXT
+      </span>
+    );
+  }
+
+  if (playing) {
+    return (
+      <span
+        className={cn(
+          "inline-flex shrink-0 items-center rounded-full border border-amber-400/65 bg-amber-500/20 font-mono font-extrabold uppercase leading-none text-amber-200 select-none shadow-[inset_0_1px_2px_rgba(0,0,0,0.4),0_0_10px_-2px_rgba(251,191,36,0.55)]",
+          compact
+            ? "h-4 gap-0.5 px-1.5 text-[8.5px] tracking-[0.04em]"
+            : "h-6 gap-1 px-2 text-[9.5px] tracking-[0.06em]"
+        )}
+        title={modeTooltip}
+      >
+        <Zap
+          className={cn(
+            "shrink-0 fill-amber-300 text-amber-300",
+            compact ? "size-2.5" : "size-3"
+          )}
+          aria-hidden="true"
+        />
+        {compact ? (
+          <span className="hidden @[155px]:inline">1-SHOT</span>
+        ) : (
+          <>
+            <span className="hidden @[215px]:inline">ONE-SHOT</span>
+            <span className="@[215px]:hidden">1-SHOT</span>
+          </>
+        )}
+      </span>
+    );
+  }
+
+  return (
+    <span
+      className={cn(
+        "inline-flex shrink-0 items-center rounded-full bg-[rgba(8,12,20,0.84)] font-mono font-extrabold uppercase leading-none text-amber-300 select-none shadow-[inset_0_1px_3px_rgba(0,0,0,0.75),0_0_0_1px_rgba(251,191,36,0.36)]",
+        compact
+          ? "h-4 gap-0.5 px-1.5 text-[8.5px] tracking-[0.04em]"
+          : "h-6 gap-1 px-2 text-[9.5px] tracking-[0.06em]"
+      )}
+      title={modeTooltip}
+    >
+      <Zap
+        className={cn("shrink-0 text-amber-400", compact ? "size-2.5" : "size-3")}
+        aria-hidden="true"
+      />
+      {compact ? (
+        <span className="hidden @[155px]:inline">1-SHOT</span>
+      ) : (
+        <>
+          <span className="hidden @[215px]:inline">ONE-SHOT</span>
+          <span className="@[215px]:hidden">1-SHOT</span>
+        </>
+      )}
     </span>
   );
 });

@@ -5,17 +5,22 @@
 //!   enumeration, or CPU work is `async` and runs off the macOS main thread via
 //!   `tauri::async_runtime::spawn_blocking` so the UI NEVER blocks or beachballs!
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::UNIX_EPOCH;
 
 use chrono::Utc;
 use mashedup_audio_engine::decoder::StereoBuffer;
-use mashedup_audio_engine::engine::AudioEngine;
+use mashedup_audio_engine::engine::{
+    compute_slot_waveform_peaks_with_wings, effective_beatgrid_for_loop, AudioEngine,
+    SlotWaveformData, SLOT_WAVEFORM_BINS,
+};
 use mashedup_audio_engine::midi::{MidiBinding, MidiTarget};
 use mashedup_audio_engine::types::{
-    AudioDeviceInfo, AudioRoutingConfig, BeatDivision, BeatFxKind, ColorFxKind, EngineTelemetry,
-    QuantizeMode, RecorderFormat, SamplePlayMode, StemType, WarpMode, NUM_LANES, SLOTS_PER_LANE,
+    canonicalize_active_stems, stems_to_mask, AudioDeviceInfo, AudioRoutingConfig, BeatDivision,
+    BeatFxKind, BeatGridData, ColorFxKind, EngineTelemetry, QuantizeMode, RecorderFormat,
+    SamplePlayMode, SlotStemWaveforms, StemType, StopFxKind, WarpMode, NUM_LANES, SLOTS_PER_LANE,
 };
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, State};
@@ -34,7 +39,7 @@ use crate::ingest::{
     DEFAULT_LALALAI_EXTRACTION_LEVEL, DEFAULT_LALALAI_SPLITTER, DEFAULT_OPENROUTER_MODEL,
     DEFAULT_STEM_BACKEND, STEM_SEPARATOR_SETTINGS_KEY,
 };
-use crate::library_files::{self, FolderNodeDto, LibraryRowDto};
+use crate::library_files::{self, FolderNodeDto, LibraryRowDto, RecordingDto};
 use crate::sample_packs::{
     self, HubPackDetailDto, HubPackSummary, PackManifest, PublishPackResultDto,
 };
@@ -98,9 +103,12 @@ pub async fn load_sample_to_slot(
     let engine = Arc::clone(&state.engine);
     blocking(move || {
         let meta = store.get_loop_slot_meta(&loop_id).map_err(err_str)?;
+        let track_id = meta.track_id.clone();
         engine
             .load_sample_into_slot(lane, slot, meta)
-            .map_err(err_str)
+            .map_err(err_str)?;
+        let _ = store.touch_track(&track_id);
+        Ok(())
     })
     .await
 }
@@ -117,9 +125,11 @@ pub async fn load_track_to_lanes(
     let engine = Arc::clone(&state.engine);
     blocking(move || {
         let metas = store.get_track_loop_metas(&track_id).map_err(err_str)?;
-        engine
+        let loaded = engine
             .load_loops_to_lanes(start_lane, true, metas)
-            .map_err(err_str)
+            .map_err(err_str)?;
+        let _ = store.touch_track(&track_id);
+        Ok(loaded)
     })
     .await
 }
@@ -171,8 +181,8 @@ pub fn toggle_slot(
 }
 
 #[tauri::command]
-pub fn stop_lane(state: State<'_, AppState>, lane: usize) {
-    state.engine.stop_lane(lane);
+pub fn stop_lane(state: State<'_, AppState>, lane: usize, immediate: Option<bool>) {
+    state.engine.stop_lane(lane, immediate.unwrap_or(false));
 }
 
 #[tauri::command]
@@ -260,6 +270,36 @@ pub fn set_slot_warp_enabled(
 }
 
 #[tauri::command]
+pub fn set_slot_stop_fx(
+    state: State<'_, AppState>,
+    lane: usize,
+    slot: usize,
+    stop_fx: StopFxKind,
+    stop_fx_beats: f32,
+    stop_fx_decay: f32,
+) {
+    state
+        .engine
+        .set_slot_stop_fx(lane, slot, stop_fx, stop_fx_beats, stop_fx_decay);
+}
+
+#[tauri::command]
+pub async fn set_slot_active_stems(
+    state: State<'_, AppState>,
+    lane: usize,
+    slot: usize,
+    active_stems: Vec<StemType>,
+) -> Result<Vec<StemType>, String> {
+    let engine = Arc::clone(&state.engine);
+    blocking(move || {
+        engine
+            .set_slot_active_stems(lane, slot, active_stems)
+            .map_err(err_str)
+    })
+    .await
+}
+
+#[tauri::command]
 pub fn set_fx_unit_enabled(state: State<'_, AppState>, unit: usize, enabled: bool) {
     state.engine.set_fx_unit_enabled(unit, enabled);
 }
@@ -302,7 +342,10 @@ pub async fn start_cue_preview(
     let sync = sync_to_master.unwrap_or(true);
     blocking(move || {
         let meta = store.get_loop_slot_meta(&loop_id).map_err(err_str)?;
-        engine.start_cue_preview(meta, preload, sync).map_err(err_str)
+        let track_id = meta.track_id.clone();
+        engine.start_cue_preview(meta, preload, sync).map_err(err_str)?;
+        let _ = store.touch_track(&track_id);
+        Ok(())
     })
     .await
 }
@@ -313,8 +356,12 @@ pub fn set_cue_preview_stems(state: State<'_, AppState>, active_stems: Vec<StemT
 }
 
 #[tauri::command]
-pub fn stop_cue_preview(state: State<'_, AppState>) {
-    state.engine.stop_cue_preview();
+pub fn stop_cue_preview(state: State<'_, AppState>, allow_outro: Option<bool>) {
+    if allow_outro.unwrap_or(false) {
+        state.engine.stop_cue_preview_with_outro();
+    } else {
+        state.engine.stop_cue_preview();
+    }
 }
 
 /// Decode all available separated stem buffers for a track in parallel via `AudioBufferCache`
@@ -451,6 +498,7 @@ pub async fn play_track_preview(
     let store = Arc::clone(&state.store);
     let engine = Arc::clone(&state.engine);
     blocking(move || {
+        let _ = store.touch_track(&track_id);
         if engine.is_track_preview_loaded(&track_id) {
             if let Some(stems) = active_stems.as_deref() {
                 engine.set_track_preview_stems(stems);
@@ -577,6 +625,7 @@ pub async fn play_file_preview(
 #[tauri::command]
 pub async fn start_recording(
     state: State<'_, AppState>,
+    app: AppHandle,
     format: RecorderFormat,
 ) -> Result<String, String> {
     let engine = Arc::clone(&state.engine);
@@ -588,15 +637,152 @@ pub async fn start_recording(
         };
         let stamp = Utc::now().format("%Y%m%d_%H%M%S");
         let out_path = recordings_dir.join(format!("mashedup_set_{stamp}.{ext}"));
-        engine.start_recording(out_path, format).map_err(err_str)
+        let res = engine.start_recording(out_path, format).map_err(err_str)?;
+        let _ = app.emit("mashedup://recordings-updated", true);
+        Ok(res)
     })
     .await
 }
 
 #[tauri::command]
-pub async fn stop_recording(state: State<'_, AppState>) -> Result<Option<String>, String> {
+pub async fn stop_recording(
+    state: State<'_, AppState>,
+    app: AppHandle,
+) -> Result<Option<String>, String> {
     let engine = Arc::clone(&state.engine);
-    blocking(move || engine.stop_recording().map_err(err_str)).await
+    blocking(move || {
+        let saved = engine.stop_recording().map_err(err_str)?;
+        let _ = app.emit("mashedup://recordings-updated", true);
+        Ok(saved)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn list_recordings(state: State<'_, AppState>) -> Result<Vec<RecordingDto>, String> {
+    let store = Arc::clone(&state.store);
+    let engine = Arc::clone(&state.engine);
+    let art_dir = state.artwork_cache_dir.clone();
+    let rec_dir = state.recordings_dir.clone();
+    blocking(move || {
+        let tel = engine.telemetry();
+        let active = if tel.recording {
+            tel.recording_path
+                .as_deref()
+                .map(|p| (p, tel.recording_sec))
+        } else {
+            None
+        };
+        library_files::list_recordings(&store, &art_dir, &rec_dir, active).map_err(err_str)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn rename_recording(
+    state: State<'_, AppState>,
+    app: AppHandle,
+    file_path: String,
+    new_name: String,
+) -> Result<RecordingDto, String> {
+    let store = Arc::clone(&state.store);
+    let engine = Arc::clone(&state.engine);
+    let art_dir = state.artwork_cache_dir.clone();
+    let rec_dir = state.recordings_dir.clone();
+    blocking(move || {
+        let tel = engine.telemetry();
+        let active = if tel.recording {
+            tel.recording_path.as_deref()
+        } else {
+            None
+        };
+        if engine.is_track_preview_loaded(&file_path) {
+            engine.stop_track_preview();
+        }
+        let updated = library_files::rename_recording(
+            &store,
+            &art_dir,
+            &rec_dir,
+            &file_path,
+            &new_name,
+            active,
+        )
+        .map_err(err_str)?;
+        let _ = app.emit("mashedup://recordings-updated", true);
+        let _ = app.emit("mashedup://library-updated", true);
+        Ok(updated)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn delete_recording(
+    state: State<'_, AppState>,
+    app: AppHandle,
+    file_path: String,
+) -> Result<(), String> {
+    let store = Arc::clone(&state.store);
+    let engine = Arc::clone(&state.engine);
+    let rec_dir = state.recordings_dir.clone();
+    blocking(move || {
+        let tel = engine.telemetry();
+        let active = if tel.recording {
+            tel.recording_path.as_deref()
+        } else {
+            None
+        };
+        if engine.is_track_preview_loaded(&file_path) {
+            engine.stop_track_preview();
+        }
+        library_files::delete_recording(&store, &rec_dir, &file_path, active).map_err(err_str)?;
+        let _ = app.emit("mashedup://recordings-updated", true);
+        let _ = app.emit("mashedup://library-updated", true);
+        Ok(())
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn reveal_in_finder(
+    state: State<'_, AppState>,
+    path: Option<String>,
+) -> Result<(), String> {
+    let rec_dir = state.recordings_dir.clone();
+    blocking(move || {
+        let target = match path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(p) => {
+                let pb = PathBuf::from(p);
+                if !pb.exists() {
+                    return Err(format!("Path does not exist: {p}"));
+                }
+                (pb, true)
+            }
+            None => {
+                let _ = std::fs::create_dir_all(&rec_dir);
+                (rec_dir, false)
+            }
+        };
+
+        #[cfg(target_os = "macos")]
+        {
+            let mut cmd = std::process::Command::new("open");
+            if target.1 && target.0.is_file() {
+                cmd.arg("-R");
+            }
+            cmd.arg(&target.0);
+            let status = cmd.status().map_err(err_str)?;
+            if !status.success() {
+                return Err("Failed to open Finder".to_string());
+            }
+            Ok(())
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = target;
+            Err("Reveal in Finder is only supported on macOS".to_string())
+        }
+    })
+    .await
 }
 
 #[tauri::command]
@@ -767,11 +953,17 @@ pub async fn load_mashup_set(
             };
 
         if let Some(lanes_loops) = flat_lanes {
+            let mut touched_tracks = std::collections::HashSet::new();
             for (lane, lane_slots) in lanes_loops.iter().take(NUM_LANES).enumerate() {
                 for (slot, lid_opt) in lane_slots.iter().take(SLOTS_PER_LANE).enumerate() {
                     if let Some(lid) = lid_opt.as_ref() {
                         if let Ok(meta) = store.get_loop_slot_meta(lid) {
-                            let _ = engine.load_sample_into_slot(lane, slot, meta);
+                            let tid = meta.track_id.clone();
+                            if engine.load_sample_into_slot(lane, slot, meta).is_ok()
+                                && touched_tracks.insert(tid.clone())
+                            {
+                                let _ = store.touch_track(&tid);
+                            }
                         }
                     }
                 }
@@ -866,6 +1058,18 @@ pub async fn list_library_rows(state: State<'_, AppState>) -> Result<Vec<Library
     let store = Arc::clone(&state.store);
     let art_dir = state.artwork_cache_dir.clone();
     blocking(move || library_files::list_library_rows(&store, &art_dir).map_err(err_str)).await
+}
+
+#[tauri::command]
+pub async fn list_recent_library_rows(
+    state: State<'_, AppState>,
+    limit: Option<usize>,
+) -> Result<Vec<LibraryRowDto>, String> {
+    let store = Arc::clone(&state.store);
+    let art_dir = state.artwork_cache_dir.clone();
+    let cap = limit.unwrap_or(30).clamp(1, 200);
+    blocking(move || library_files::list_recent_library_rows(&store, &art_dir, cap).map_err(err_str))
+        .await
 }
 
 #[tauri::command]
@@ -1195,12 +1399,15 @@ pub async fn reselect_track_loops(
     model: Option<String>,
 ) -> Result<ReselectTrackResultDto, String> {
     let ingest = Arc::clone(&state.ingest);
+    let store = Arc::clone(&state.store);
     let ai = use_ai.unwrap_or(true);
     let replace = replace_pinned.unwrap_or(false);
     let result = blocking(move || {
-        ingest
+        let res = ingest
             .reselect_track_loops(&track_id, ai, replace, model.as_deref())
-            .map_err(err_str)
+            .map_err(err_str)?;
+        let _ = store.touch_track(&track_id);
+        Ok(res)
     })
     .await?;
     let _ = app.emit("mashedup://library-updated", true);
@@ -1311,7 +1518,7 @@ pub async fn get_track_waveforms(
     let store = Arc::clone(&state.store);
     let engine = Arc::clone(&state.engine);
     let state_stems_dir = state.stems_cache_dir.clone();
-    let n_bins = bins.unwrap_or(600).clamp(64, 16000);
+    let n_bins = bins.unwrap_or(600).clamp(64, 32768);
 
     blocking(move || {
         let (stems_dir_opt, db_duration) =
@@ -1404,15 +1611,16 @@ pub async fn get_track_waveforms(
             (Vec::new(), 0.0)
         };
 
-        let duration_sec = if db_duration > 0.0 {
-            db_duration
+        let decoded_dur = drums_r
+            .1
+            .max(bass_r.1)
+            .max(melody_r.1)
+            .max(vocals_r.1)
+            .max(mix_dur);
+        let duration_sec = if decoded_dur > 0.0 {
+            decoded_dur
         } else {
-            drums_r
-                .1
-                .max(bass_r.1)
-                .max(melody_r.1)
-                .max(vocals_r.1)
-                .max(mix_dur)
+            db_duration
         };
 
         // Only persist into SQLite waveform cache once all 4 stems exist
@@ -1438,6 +1646,139 @@ pub async fn get_track_waveforms(
             ready_stems,
             mix: mix_peaks,
         })
+    })
+    .await
+}
+
+/// Compute exact beat-aligned PCM waveform peaks (`0..=255`, combined + per-stem) for every loop
+/// of a track directly from its decoded stem buffers in `AudioBufferCache` — identical to the
+/// Remix Deck slot waveforms so beat/bar markers align 1:1 with transients on Prep & Picker cards.
+#[tauri::command]
+pub async fn get_track_loop_waveforms(
+    state: State<'_, AppState>,
+    track_id: String,
+    bins: Option<usize>,
+) -> Result<HashMap<String, SlotWaveformData>, String> {
+    let store = Arc::clone(&state.store);
+    let engine = Arc::clone(&state.engine);
+    let state_stems_dir = state.stems_cache_dir.clone();
+    let n_bins = bins.unwrap_or(SLOT_WAVEFORM_BINS).clamp(64, 1024);
+
+    blocking(move || {
+        let detail = store.get_track_detail(&track_id).map_err(err_str)?;
+        if detail.loops.is_empty() {
+            return Ok(HashMap::new());
+        }
+
+        let dir_path = detail
+            .track
+            .stems_dir
+            .as_deref()
+            .map(PathBuf::from)
+            .unwrap_or_else(|| state_stems_dir.join(&track_id));
+        let (stem_paths, _) = stem_paths_and_fingerprint(&dir_path);
+
+        let cache = engine.buffer_cache();
+        let stem_buffers: [Option<Arc<StereoBuffer>>; 4] = std::thread::scope(|s| {
+            let handles: Vec<_> = stem_paths
+                .iter()
+                .map(|p_opt| {
+                    let c = &cache;
+                    s.spawn(move || p_opt.as_ref().and_then(|p| c.get_or_decode(p).ok()))
+                })
+                .collect();
+            let mut it = handles.into_iter().map(|h| h.join().ok().flatten());
+            [
+                it.next().unwrap_or(None),
+                it.next().unwrap_or(None),
+                it.next().unwrap_or(None),
+                it.next().unwrap_or(None),
+            ]
+        });
+
+        let has_any_stem = stem_buffers.iter().any(|b| b.is_some());
+        let mix_fallback: Option<Arc<StereoBuffer>> = if !has_any_stem {
+            let p = Path::new(&detail.track.file_path);
+            if p.is_file() {
+                cache.get_or_decode(p).ok()
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        if !has_any_stem && mix_fallback.is_none() {
+            return Ok(HashMap::new());
+        }
+
+        let base_grid = BeatGridData {
+            beat_times: detail.beat_times,
+            downbeat_indices: detail.downbeat_indices,
+            avg_bpm: detail.track.avg_bpm.unwrap_or(120.0),
+        };
+        let mix_buffers: [Option<Arc<StereoBuffer>>; 4] = [mix_fallback, None, None, None];
+
+        let mut out = HashMap::with_capacity(detail.loops.len());
+        for lp in &detail.loops {
+            let eff_grid = effective_beatgrid_for_loop(
+                &base_grid,
+                lp.start_beat,
+                lp.end_beat,
+                lp.bpm_override,
+            );
+
+            if has_any_stem {
+                let primary =
+                    StemType::from_str_name(&lp.stem_type).unwrap_or(StemType::Drums);
+                let parsed: Vec<StemType> = lp
+                    .active_stems
+                    .iter()
+                    .filter_map(|s| StemType::from_str_name(s))
+                    .collect();
+                let active = canonicalize_active_stems(primary, &parsed);
+                let mask = stems_to_mask(&active);
+                let wf = compute_slot_waveform_peaks_with_wings(
+                    &stem_buffers,
+                    mask,
+                    &eff_grid,
+                    lp.start_beat,
+                    lp.end_beat,
+                    lp.start_sec,
+                    lp.end_sec,
+                    lp.intro_beats,
+                    lp.outro_beats,
+                    n_bins,
+                );
+                if !wf.peaks.is_empty() {
+                    out.insert(lp.id.clone(), wf);
+                }
+            } else {
+                let wf = compute_slot_waveform_peaks_with_wings(
+                    &mix_buffers,
+                    StemType::Drums.bit(),
+                    &eff_grid,
+                    lp.start_beat,
+                    lp.end_beat,
+                    lp.start_sec,
+                    lp.end_sec,
+                    lp.intro_beats,
+                    lp.outro_beats,
+                    n_bins,
+                );
+                if !wf.peaks.is_empty() {
+                    out.insert(
+                        lp.id.clone(),
+                        SlotWaveformData {
+                            peaks: wf.peaks,
+                            stems: SlotStemWaveforms::default(),
+                        },
+                    );
+                }
+            }
+        }
+
+        Ok(out)
     })
     .await
 }
@@ -1602,10 +1943,14 @@ pub async fn get_hardware_status(state: State<'_, AppState>) -> Result<HardwareS
 }
 
 #[tauri::command]
-pub async fn rescan_hardware(state: State<'_, AppState>) -> Result<HardwareStatusDto, String> {
+pub async fn rescan_hardware(
+    state: State<'_, AppState>,
+    app: AppHandle,
+) -> Result<HardwareStatusDto, String> {
     let hardware = Arc::clone(&state.hardware);
     blocking(move || {
         hardware.rescan_f1_units();
+        hardware.auto_connect_midi(app);
         Ok(hardware.status())
     })
     .await
@@ -1630,6 +1975,28 @@ pub async fn set_f1_bank(
     let hardware = Arc::clone(&state.hardware);
     blocking(move || {
         hardware.set_f1_bank(block, bank);
+        Ok(hardware.status())
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn set_f1_browse_state(
+    state: State<'_, AppState>,
+    serial: Option<String>,
+    browse_mode: Option<bool>,
+    cursor_lane: Option<usize>,
+    cursor_slot: Option<usize>,
+    clear_cursor: Option<bool>,
+) -> Result<HardwareStatusDto, String> {
+    let hardware = Arc::clone(&state.hardware);
+    let cursor = match (cursor_lane, cursor_slot) {
+        (Some(lane), Some(slot)) if lane < NUM_LANES && slot < SLOTS_PER_LANE => Some((lane, slot)),
+        _ => None,
+    };
+    let clear = clear_cursor.unwrap_or(false);
+    blocking(move || {
+        hardware.set_f1_browse_state(serial.as_deref(), browse_mode, cursor, clear);
         Ok(hardware.status())
     })
     .await

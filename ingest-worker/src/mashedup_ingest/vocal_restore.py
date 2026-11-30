@@ -443,6 +443,7 @@ def restore_vocal_array(
         gc.collect()
         if mps_active:
             try:
+                torch.mps.synchronize()
                 torch.mps.empty_cache()
             except Exception:
                 pass

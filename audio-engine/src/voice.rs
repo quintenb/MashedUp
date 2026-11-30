@@ -6,11 +6,14 @@
 
 use std::sync::Arc;
 
-use crate::camelot::compute_key_sync_mode;
+use crate::camelot::compute_key_sync_for_slot_stem;
 use crate::decoder::StereoBuffer;
-use crate::dsp::{ColorFxProcessor, GainSmoother, PeakMeter};
+use crate::dsp::{ColorFxProcessor, GainSmoother, PeakMeter, StopTailFx};
 use crate::rt_pool::{mix_add_in_place, mix_add_scaled};
-use crate::types::{BeatGridData, ColorFxKind, QuantizeMode, SamplePlayMode, StemType, WarpMode};
+use crate::types::{
+    default_stop_fx_beats, default_stop_fx_decay, BeatGridData, ColorFxKind, QuantizeMode,
+    SamplePlayMode, StemType, StopFxKind, WarpMode,
+};
 use crate::warp::{resolve_octave_tempo_scale, LoopWarper};
 
 /// Up to 4 `Arc<StereoBuffer>`s and 1 `Arc<BeatGridData>` returned for off-thread drop.
@@ -28,6 +31,10 @@ pub struct LoadedSlotAudio {
     pub start_beat: usize,
     pub end_beat: usize,
     pub pickup_ms: f64,
+    /// Optional musical intro duration (in sample beats) played once before Beat 1 on start.
+    pub intro_beats: f64,
+    /// Optional musical outro duration (in sample beats) played once after loop end on stop.
+    pub outro_beats: f64,
     pub warp_mode: WarpMode,
     pub camelot_bytes: [u8; 4],
     pub camelot_len: u8,
@@ -43,6 +50,12 @@ pub struct LoadedSlotAudio {
     /// Optional explicit free-time start/end timestamps (seconds).
     pub start_sec: Option<f64>,
     pub end_sec: Option<f64>,
+    /// Per-sample stop transition effect (Echo Out, Reverb Out, Dub Wash, Fade Out, Tape Stop).
+    pub stop_fx: StopFxKind,
+    /// Musical beat duration for Stop FX (`0.25..=8.0`).
+    pub stop_fx_beats: f32,
+    /// Stop FX tail decay / intensity (`0.0..=1.0`).
+    pub stop_fx_decay: f32,
     /// Linear LUFS auto-gain multiplier for this slot (`1.0` = unity gain).
     pub auto_gain_linear: f32,
 }
@@ -71,6 +84,8 @@ impl LoadedSlotAudio {
             start_beat,
             end_beat,
             pickup_ms,
+            intro_beats: 0.0,
+            outro_beats: 0.0,
             warp_mode,
             camelot_bytes,
             camelot_len,
@@ -81,6 +96,9 @@ impl LoadedSlotAudio {
             warp_enabled: true,
             start_sec: None,
             end_sec: None,
+            stop_fx: StopFxKind::None,
+            stop_fx_beats: default_stop_fx_beats(),
+            stop_fx_decay: default_stop_fx_decay(),
             auto_gain_linear: 1.0,
         }
     }
@@ -116,8 +134,21 @@ struct PendingSlotHandoff {
     allow_adjacent: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ActiveStopMode {
+    /// Standard 6 ms click-free hard cut.
+    Cut,
+    /// 20 ms dry fade feeding into an active EchoOut / ReverbOut / DubWash stop tail.
+    TailCrossfade,
+    /// Beat-synced smooth volume fade out.
+    FadeOut,
+    /// Beat-synced vinyl / tape brake.
+    TapeStop,
+}
+
 /// Real-time audio voice owning one Stem Column (e.g. Deck A -> Drums) or the Cue Preview voice.
 pub struct StemVoice {
+    sample_rate: u32,
     pub stem_type: StemType,
     pub slots: [Option<LoadedSlotAudio>; 8],
     pub active_slot: Option<usize>,
@@ -139,6 +170,7 @@ pub struct StemVoice {
 
     vol_smoother: GainSmoother,
     color_fx: ColorFxProcessor,
+    stop_tail: StopTailFx,
     peak: PeakMeter,
     warpers: [LoopWarper; 4],
     scratch: Vec<f32>,
@@ -146,7 +178,13 @@ pub struct StemVoice {
     /// Click-free start/stop envelope (`0.0..=1.0`, ~6ms ramp).
     env_gain: f32,
     env_step: f32,
+    tail_fade_step: f32,
     stopping: bool,
+    stop_fade_mode: ActiveStopMode,
+    fade_elapsed_frames: f64,
+    fade_total_frames: f64,
+    fade_start_gain: f32,
+    last_bpm: f64,
     pending_handoff: Option<PendingSlotHandoff>,
     pending_drop: DroppedVoiceResources,
 }
@@ -161,8 +199,9 @@ impl StemVoice {
     }
 
     fn new_with_sync(stem_type: StemType, sample_rate: u32, keep_inactive_synced: bool) -> Self {
-        let sr = sample_rate as f32;
+        let sr = sample_rate.max(8000) as f32;
         Self {
+            sample_rate: sample_rate.max(8000),
             stem_type,
             slots: std::array::from_fn(|_| None),
             active_slot: None,
@@ -177,25 +216,35 @@ impl StemVoice {
             stem_gains: std::array::from_fn(|_| GainSmoother::new(1.0, sr, 6.0)),
             vol_smoother: GainSmoother::new(0.9, sr, 6.0),
             color_fx: ColorFxProcessor::new(sr),
+            stop_tail: StopTailFx::new(sr),
             peak: PeakMeter::new(sr),
             warpers: std::array::from_fn(|si| LoopWarper::new_for_stem(StemType::ALL[si], sample_rate)),
             scratch: vec![0.0; 4096 * 2],
             stem_scratch: vec![0.0; 4096 * 2],
             env_gain: 0.0,
             env_step: 1.0 / (0.006 * sr).max(32.0),
+            tail_fade_step: 1.0 / (0.020 * sr).max(32.0),
             stopping: false,
+            stop_fade_mode: ActiveStopMode::Cut,
+            fade_elapsed_frames: 0.0,
+            fade_total_frames: (0.5 * sr) as f64,
+            fade_start_gain: 1.0,
+            last_bpm: 124.0,
             pending_handoff: None,
             pending_drop: ([None, None, None, None], None),
         }
     }
 
     pub fn set_sample_rate(&mut self, sample_rate: u32) {
-        let sr = sample_rate as f32;
+        let sr_u32 = sample_rate.max(8000);
+        self.sample_rate = sr_u32;
+        let sr = sr_u32 as f32;
         self.vol_smoother = GainSmoother::new(self.effective_target_gain(), sr, 6.0);
         self.color_fx.set_sample_rate(sr);
+        self.stop_tail.set_sample_rate(sr);
         self.peak = PeakMeter::new(sr);
         for (si, w) in self.warpers.iter_mut().enumerate() {
-            w.set_output_sample_rate(sample_rate);
+            w.set_output_sample_rate(sr_u32);
             let target = if (self.audible_stem_mask & (1 << si)) != 0 {
                 1.0
             } else {
@@ -204,8 +253,20 @@ impl StemVoice {
             self.stem_gains[si] = GainSmoother::new(target, sr, 6.0);
         }
         self.env_step = 1.0 / (0.006 * sr).max(32.0);
+        self.tail_fade_step = 1.0 / (0.020 * sr).max(32.0);
         if self.active_slot.is_some() && !self.stopping {
             self.env_gain = 0.0;
+            if let Some(slot_idx) = self.active_slot {
+                if let Some(slot) = self.slots[slot_idx].as_ref() {
+                    self.stop_tail.arm(
+                        slot_idx,
+                        slot.stop_fx,
+                        slot.stop_fx_beats,
+                        slot.stop_fx_decay,
+                        self.last_bpm,
+                    );
+                }
+            }
         }
     }
 
@@ -214,10 +275,17 @@ impl StemVoice {
         if slot_idx >= 8 {
             return (audio.stem_buffers, Some(audio.beatgrid));
         }
-        match self.slots[slot_idx].replace(audio) {
+        let (stop_fx, stop_fx_beats, stop_fx_decay) =
+            (audio.stop_fx, audio.stop_fx_beats, audio.stop_fx_decay);
+        let replaced = match self.slots[slot_idx].replace(audio) {
             Some(old) => (old.stem_buffers, Some(old.beatgrid)),
             None => ([None, None, None, None], None),
+        };
+        if self.active_slot == Some(slot_idx) && !self.stopping {
+            self.stop_tail
+                .update_armed(slot_idx, stop_fx, stop_fx_beats, stop_fx_decay, self.last_bpm);
         }
+        replaced
     }
 
     pub fn clear_slot(&mut self, slot_idx: usize) -> DroppedVoiceResources {
@@ -232,7 +300,7 @@ impl StemVoice {
             self.pending_handoff = None;
         }
         if self.active_slot == Some(slot_idx) {
-            self.stop();
+            self.hard_stop();
         }
         match self.slots[slot_idx].take() {
             Some(old) => (old.stem_buffers, Some(old.beatgrid)),
@@ -273,7 +341,7 @@ impl StemVoice {
             self.pending_handoff = None;
         }
         if self.active_slot == Some(slot_idx) {
-            self.stop();
+            self.hard_stop();
         }
         self.slots[slot_idx].take()
     }
@@ -333,13 +401,35 @@ impl StemVoice {
             return (dropped_bufs, dropped_grid);
         };
 
+        // If an outgoing slot was actively playing with a tail Stop FX (EchoOut / ReverbOut / DubWash),
+        // launch its tail seamlessly on the outgoing bank so it rings out underneath the newly triggered slot!
+        if let Some(prev_idx) = self.active_slot {
+            if !self.stopping {
+                if let Some(prev_slot) = self.slots[prev_idx].as_ref() {
+                    if prev_slot.stop_fx.is_tail_fx() {
+                        self.stop_tail.trigger_tail(self.last_bpm, false);
+                    }
+                }
+            }
+        }
+        self.stop_tail.cancel_tape_stop();
+        self.stop_tail.finish_fade_feed();
+
         if self.active_slot.is_none() && !self.color_fx.has_tail() {
             self.color_fx.reset();
         }
         self.pending_handoff = None;
         self.active_slot = Some(slot_idx);
         self.stopping = false;
+        self.stop_fade_mode = ActiveStopMode::Cut;
         self.env_gain = 0.0;
+        self.stop_tail.arm(
+            slot_idx,
+            slot.stop_fx,
+            slot.stop_fx_beats,
+            slot.stop_fx_decay,
+            self.last_bpm,
+        );
         self.active_auto_gain = if slot.auto_gain_linear.is_finite() && slot.auto_gain_linear > 0.0 {
             slot.auto_gain_linear.clamp(0.25, 4.0)
         } else {
@@ -361,32 +451,39 @@ impl StemVoice {
                 if let Some(buf) = slot.stem_buffers[si].clone() {
                     let one_shot = matches!(slot.play_mode, SamplePlayMode::OneShot);
                     let (old_b, old_g) = if native_playback {
-                        self.warpers[si].trigger_loop_native_with_options(
+                        self.warpers[si].trigger_loop_native_with_wings(
                             buf,
                             Arc::clone(&slot.beatgrid),
                             slot.start_beat,
                             slot.end_beat,
                             slot.pickup_ms,
+                            slot.intro_beats,
+                            slot.outro_beats,
                             one_shot,
                             slot.start_sec,
                             slot.end_sec,
                         )
                     } else {
-                        let decision = compute_key_sync_mode(
+                        let is_drums_only_slot =
+                            (slot.active_stem_mask & !StemType::Drums.bit()) == 0;
+                        let decision = compute_key_sync_for_slot_stem(
                             stem,
+                            is_drums_only_slot,
                             slot.camelot_str(),
                             master_camelot,
                             auto_key_sync && slot.key_sync,
                             slot.semitone_override,
                             allow_adjacent_bypass,
                         );
-                        self.warpers[si].trigger_sample(
+                        self.warpers[si].trigger_sample_with_wings(
                             buf,
                             Arc::clone(&slot.beatgrid),
                             slot.start_beat,
                             slot.end_beat,
                             slot.warp_mode,
                             slot.pickup_ms,
+                            slot.intro_beats,
+                            slot.outro_beats,
                             decision.total_semitones,
                             decision.preserve_formants,
                             one_shot,
@@ -462,15 +559,228 @@ impl StemVoice {
     }
 
     pub fn stop(&mut self) {
+        self.stop_at_bpm(self.last_bpm);
+    }
+
+    /// Arm seamless play-to-end exit on the active sample: looping samples finish their current
+    /// loop iteration (plus any configured outro) and then stop cleanly; one-shots already play to end.
+    pub fn arm_finish_at_end(&mut self) -> bool {
         self.pending_handoff = None;
+        let Some(slot_idx) = self.active_slot else {
+            return false;
+        };
+        if self.stopping {
+            return false;
+        }
+        if self.slot_is_oneshot(slot_idx) {
+            return true;
+        }
+        let mut armed_any = false;
+        for (si, w) in self.warpers.iter_mut().enumerate() {
+            if (self.running_stem_mask & (1 << si)) != 0 && w.arm_finish_at_end() {
+                armed_any = true;
+            }
+        }
+        armed_any
+    }
+
+    /// Cancel an armed play-to-end exit if all running stems are still inside the loop body,
+    /// seamlessly resuming looping in lockstep.
+    pub fn cancel_finish_at_end(&mut self) -> bool {
+        if self.active_slot.is_none() || self.stopping || !self.is_exiting_outro() {
+            return false;
+        }
+        let can_cancel_all = StemType::ALL.into_iter().all(|st| {
+            let si = st.index();
+            if (self.running_stem_mask & st.bit()) == 0 {
+                true
+            } else {
+                self.warpers[si].can_cancel_finish_at_end()
+            }
+        });
+        if !can_cancel_all {
+            return false;
+        }
+        let mut cancelled_any = false;
+        for (si, w) in self.warpers.iter_mut().enumerate() {
+            if (self.running_stem_mask & (1 << si)) != 0 && w.cancel_finish_at_end() {
+                cancelled_any = true;
+            }
+        }
+        cancelled_any
+    }
+
+    /// Musical stop: if the active looping sample has an outro and isn't already exiting, arm
+    /// seamless exit into the outro after the current loop completes. Calling again while exiting
+    /// (or when there is no outro / still in intro) stops immediately via `stop_at_bpm`.
+    pub fn request_stop_at_bpm(&mut self, bpm: f64) {
+        self.pending_handoff = None;
+        if let Some(slot_idx) = self.active_slot {
+            if !self.stopping
+                && !self.is_exiting_outro()
+                && !self.slot_is_oneshot(slot_idx)
+                && self.slots[slot_idx]
+                    .as_ref()
+                    .map(|s| s.outro_beats > 1e-4)
+                    .unwrap_or(false)
+            {
+                let mut armed_any = false;
+                for (si, w) in self.warpers.iter_mut().enumerate() {
+                    if (self.running_stem_mask & (1 << si)) != 0 && w.arm_outro_exit() {
+                        armed_any = true;
+                    }
+                }
+                if armed_any {
+                    return;
+                }
+            }
+        }
+        self.stop_at_bpm(bpm);
+    }
+
+    #[inline]
+    pub fn is_exiting_outro(&self) -> bool {
+        self.active_slot.is_some()
+            && !self.stopping
+            && self
+                .primary_running_warper()
+                .map(|w| w.is_exiting_outro())
+                .unwrap_or(false)
+    }
+
+    /// Returns the slot currently finishing its loop / playing its musical outro before stopping.
+    #[inline]
+    pub fn exiting_slot(&self) -> Option<usize> {
+        if self.is_exiting_outro() {
+            self.active_slot
+        } else {
+            None
+        }
+    }
+
+    /// Stop this voice using the active slot's configured `StopFxKind` (synced to `bpm`).
+    /// Calling `stop_at_bpm` a second time while already stopping or tailing acts as an immediate
+    /// panic kill (6 ms click-free mute of both dry voice and ringing tails).
+    pub fn stop_at_bpm(&mut self, bpm: f64) {
+        self.pending_handoff = None;
+        let safe_bpm = bpm.clamp(40.0, 240.0);
+        self.last_bpm = safe_bpm;
+
+        let Some(slot_idx) = self.active_slot else {
+            // Already stopped -> second stop kills any ringing tail immediately
+            if self.stop_tail.has_tail() {
+                self.stop_tail.kill_tails();
+            }
+            return;
+        };
+
+        if self.stopping {
+            // Already stopping (e.g., mid FadeOut / TapeStop / TailCrossfade) -> force hard cut + tail kill
+            self.stop_fade_mode = ActiveStopMode::Cut;
+            self.stop_tail.kill_tails();
+            return;
+        }
+
+        let (kind, beats, decay) = self.slots[slot_idx]
+            .as_ref()
+            .map(|s| (s.stop_fx, s.stop_fx_beats, s.stop_fx_decay))
+            .unwrap_or((StopFxKind::None, default_stop_fx_beats(), default_stop_fx_decay()));
+
+        self.stopping = true;
+        match kind {
+            StopFxKind::None => {
+                self.stop_fade_mode = ActiveStopMode::Cut;
+            }
+            StopFxKind::EchoOut | StopFxKind::ReverbOut | StopFxKind::DubWash => {
+                if self.stop_tail.trigger_tail(safe_bpm, true) {
+                    self.stop_fade_mode = ActiveStopMode::TailCrossfade;
+                } else {
+                    self.stop_fade_mode = ActiveStopMode::Cut;
+                }
+            }
+            StopFxKind::FadeOut => {
+                self.stop_fade_mode = ActiveStopMode::FadeOut;
+                let dur = ((60.0 / safe_bpm)
+                    * beats.clamp(0.25, 8.0) as f64
+                    * self.sample_rate as f64)
+                    .max((0.020 * self.sample_rate as f32) as f64);
+                self.fade_total_frames = dur;
+                self.fade_elapsed_frames = 0.0;
+                self.fade_start_gain = self.env_gain.clamp(0.0, 1.0);
+            }
+            StopFxKind::TapeStop => {
+                self.stop_fade_mode = ActiveStopMode::TapeStop;
+                self.stop_tail.start_tape_stop(beats, decay, safe_bpm);
+            }
+        }
+    }
+
+    /// Immediate 6 ms hard cut + panic kill of any ringing Stop FX tail (used when clearing/moving slots).
+    pub fn hard_stop(&mut self) {
+        self.pending_handoff = None;
+        self.stop_fade_mode = ActiveStopMode::Cut;
+        self.stop_tail.kill_tails();
         if self.active_slot.is_some() {
             self.stopping = true;
         }
     }
 
+    /// Kill only ringing stop tails (6 ms click-free fade) without affecting an actively playing slot.
+    pub fn kill_stop_tails(&mut self) {
+        self.stop_tail.kill_tails();
+    }
+
     #[inline]
     pub fn is_stopping(&self) -> bool {
         self.stopping
+    }
+
+    #[inline]
+    pub fn has_stop_tail(&self) -> bool {
+        self.stop_tail.has_tail()
+            || (self.stopping
+                && self.active_slot.is_some()
+                && !matches!(self.stop_fade_mode, ActiveStopMode::Cut))
+    }
+
+    /// Returns the slot currently ringing out a Stop FX tail (FadeOut, TapeStop, EchoOut, ReverbOut, DubWash).
+    #[inline]
+    pub fn tailing_slot(&self) -> Option<usize> {
+        if self.stopping
+            && self.active_slot.is_some()
+            && !matches!(self.stop_fade_mode, ActiveStopMode::Cut)
+        {
+            return self.active_slot;
+        }
+        self.stop_tail.tailing_slot()
+    }
+
+    pub fn set_slot_stop_fx(
+        &mut self,
+        slot_idx: usize,
+        kind: StopFxKind,
+        beats: f32,
+        decay: f32,
+    ) {
+        let clamped_beats = if beats.is_finite() {
+            beats.clamp(0.25, 8.0)
+        } else {
+            default_stop_fx_beats()
+        };
+        let clamped_decay = if decay.is_finite() {
+            decay.clamp(0.0, 1.0)
+        } else {
+            default_stop_fx_decay()
+        };
+        if let Some(slot) = self.slots.get_mut(slot_idx).and_then(|s| s.as_mut()) {
+            slot.stop_fx = kind;
+            slot.stop_fx_beats = clamped_beats;
+            slot.stop_fx_decay = clamped_decay;
+            if self.active_slot == Some(slot_idx) && !self.stopping {
+                self.stop_tail
+                    .update_armed(slot_idx, kind, clamped_beats, clamped_decay, self.last_bpm);
+            }
+        }
     }
 
     pub fn set_volume(&mut self, vol: f32) {
@@ -507,7 +817,7 @@ impl StemVoice {
 
     #[inline]
     pub fn has_fx_tail(&self) -> bool {
-        self.color_fx.has_tail()
+        self.color_fx.has_tail() || self.stop_tail.has_tail()
     }
 
     pub fn set_slot_warp_mode(&mut self, slot_idx: usize, mode: WarpMode) {
@@ -561,6 +871,19 @@ impl StemVoice {
         }
     }
 
+    /// Align an immediate / unquantized launch of a warped loop with an explicit intro so Beat 1
+    /// of the loop lands dead-on a Master Clock bar (or beat) entry point.
+    pub fn align_intro_start_to_master_beat(&mut self, master_beat_pos: f64, master_bpm: f64) {
+        if self.active_slot.is_none() {
+            return;
+        }
+        for (si, w) in self.warpers.iter_mut().enumerate() {
+            if (self.running_stem_mask & (1 << si)) != 0 {
+                w.align_intro_start_to_master_beat(master_beat_pos, master_bpm);
+            }
+        }
+    }
+
     /// Clear any negative `pickup_ms` pre-roll offset so Beat 1 begins directly at `loop_beat_pos = 0.0`.
     pub fn clear_pickup_offset(&mut self) {
         if self.active_slot.is_none() {
@@ -578,12 +901,106 @@ impl StemVoice {
         let Some(slot) = self.slots.get(slot_idx).and_then(|s| s.as_ref()) else {
             return 1.0;
         };
-        if !slot.warp_enabled || (slot.start_sec.is_some() && slot.end_sec.is_some()) {
+        if !slot.warp_enabled {
             return 1.0;
         }
-        let end_clamped = slot.end_beat.max(slot.start_beat + 1);
-        let nominal = slot.beatgrid.nominal_loop_bpm(slot.start_beat, end_clamped);
+        let nominal = match (slot.start_sec, slot.end_sec) {
+            (Some(s), Some(e)) if s.is_finite() && e.is_finite() && e > s + 0.01 => {
+                let s_clamped = s.max(0.0);
+                let e_clamped = e.max(s_clamped + 0.05);
+                let raw_span = (slot.beatgrid.beat_at_time(e_clamped)
+                    - slot.beatgrid.beat_at_time(s_clamped))
+                .max(0.05);
+                let target_beats = if matches!(slot.play_mode, SamplePlayMode::OneShot) {
+                    raw_span
+                } else {
+                    BeatGridData::snap_free_loop_beats(raw_span)
+                };
+                (60.0 * target_beats / (e_clamped - s_clamped)).clamp(40.0, 240.0)
+            }
+            _ => {
+                let end_clamped = slot.end_beat.max(slot.start_beat + 1);
+                slot.beatgrid.nominal_loop_bpm(slot.start_beat, end_clamped)
+            }
+        };
         resolve_octave_tempo_scale(master_bpm, nominal, 0.0)
+    }
+
+    /// True when `slot_idx` has an explicit musical intro (`intro_beats > 0`).
+    pub fn slot_has_intro(&self, slot_idx: usize) -> bool {
+        self.slots
+            .get(slot_idx)
+            .and_then(|s| s.as_ref())
+            .map(|s| s.intro_beats.is_finite() && s.intro_beats > 1e-4)
+            .unwrap_or(false)
+    }
+
+    /// Compute the explicit musical `intro_beats` duration in **Master Clock beats** for `slot_idx`
+    /// (clamped to available audio before Beat 1, accounting for half/double-time octave scaling).
+    pub fn slot_intro_master_beats(&self, slot_idx: usize, master_bpm: f64) -> f64 {
+        let Some(slot) = self.slots.get(slot_idx).and_then(|s| s.as_ref()) else {
+            return 0.0;
+        };
+        if !slot.intro_beats.is_finite() || slot.intro_beats <= 1e-4 {
+            return 0.0;
+        }
+        let has_free_bounds = match (slot.start_sec, slot.end_sec) {
+            (Some(s), Some(e)) => s.is_finite() && e.is_finite() && e > s + 0.01,
+            _ => false,
+        };
+        let start_coord = if has_free_bounds {
+            slot.beatgrid.beat_at_time(slot.start_sec.unwrap().max(0.0))
+        } else {
+            slot.start_beat as f64
+        };
+        let max_intro = (start_coord - slot.beatgrid.beat_at_time(0.0)).max(0.0);
+        let actual_intro = slot.intro_beats.clamp(0.0, 64.0).min(max_intro);
+        if actual_intro <= 1e-4 {
+            return 0.0;
+        }
+        if !slot.warp_enabled {
+            let start_sec = if has_free_bounds {
+                slot.start_sec.unwrap().max(0.0)
+            } else {
+                slot.beatgrid.beat_time(slot.start_beat)
+            };
+            let intro_start_sec = slot.beatgrid.time_at_beat(start_coord - actual_intro).max(0.0);
+            let intro_sec = (start_sec - intro_start_sec).max(0.0);
+            return (intro_sec * (master_bpm / 60.0)).max(0.0);
+        }
+        let octave_scale = self.slot_octave_scale(slot_idx, master_bpm);
+        (actual_intro / octave_scale.max(0.25)).max(0.0)
+    }
+
+    /// Total pre-downbeat lead-in duration in **Master Clock beats** (explicit `intro_beats` if set,
+    /// otherwise legacy vocal `pickup_ms`).
+    pub fn slot_lead_in_master_beats(&self, slot_idx: usize, master_bpm: f64) -> f64 {
+        if self.slot_has_intro(slot_idx) {
+            self.slot_intro_master_beats(slot_idx, master_bpm)
+        } else {
+            self.slot_pickup_master_beats(slot_idx, master_bpm)
+        }
+    }
+
+    /// Master-clock beat duration of the currently playing loop cycle (if active and warped).
+    pub fn active_loop_master_beats(&self, master_bpm: f64) -> Option<f64> {
+        if self.active_slot.is_none() || self.stopping {
+            return None;
+        }
+        let w = self.primary_running_warper()?;
+        Some(w.master_beats_per_loop(master_bpm))
+    }
+
+    /// Remaining Master-clock beats until the currently playing loop finishes its current iteration.
+    pub fn master_beats_until_loop_end(&self, _master_bpm: f64) -> Option<f64> {
+        if self.active_slot.is_none() || self.stopping {
+            return None;
+        }
+        let w = self.primary_running_warper()?;
+        let loop_beats = w.loop_len_beats();
+        let rem_loop_beats = (loop_beats - w.loop_beat_pos()).max(0.0);
+        let scale = w.active_octave_scale().max(0.25);
+        Some(rem_loop_beats / scale)
     }
 
     /// Compute the vocal `pickup_ms` lead-in duration in **Master Clock beats** for `slot_idx`
@@ -592,19 +1009,30 @@ impl StemVoice {
         let Some(slot) = self.slots.get(slot_idx).and_then(|s| s.as_ref()) else {
             return 0.0;
         };
-        if !slot.warp_enabled || (slot.start_sec.is_some() && slot.end_sec.is_some()) {
+        if !slot.warp_enabled {
             return 0.0;
         }
         let pickup_sec = (slot.pickup_ms / 1000.0).clamp(0.0, 0.75);
         if pickup_sec <= 0.001 {
             return 0.0;
         }
-        let start_sec = slot.beatgrid.beat_time(slot.start_beat);
+        let has_free_bounds = match (slot.start_sec, slot.end_sec) {
+            (Some(s), Some(e)) => s.is_finite() && e.is_finite() && e > s + 0.01,
+            _ => false,
+        };
+        let start_sec = if has_free_bounds {
+            slot.start_sec.unwrap().max(0.0)
+        } else {
+            slot.beatgrid.beat_time(slot.start_beat)
+        };
         let actual_pickup_sec = (start_sec - (start_sec - pickup_sec).max(0.0)).max(0.0);
         if actual_pickup_sec <= 0.001 {
             return 0.0;
         }
-        let lead_step = if slot.start_beat > 0 {
+        let lead_step = if has_free_bounds {
+            let start_beat_pos = slot.beatgrid.beat_at_time(start_sec);
+            slot.beatgrid.beat_duration_at(start_beat_pos)
+        } else if slot.start_beat > 0 {
             (slot.beatgrid.beat_time(slot.start_beat)
                 - slot.beatgrid.beat_time(slot.start_beat - 1))
             .clamp(0.18, 2.0)
@@ -688,11 +1116,13 @@ impl StemVoice {
             if self.active_slot == Some(slot_idx) {
                 let cam = slot.camelot_str();
                 let ov = slot.semitone_override;
+                let is_drums_only_slot = (slot.active_stem_mask & !StemType::Drums.bit()) == 0;
                 for stem in StemType::ALL {
                     let si = stem.index();
                     if (self.running_stem_mask & stem.bit()) != 0 {
-                        let d = compute_key_sync_mode(
+                        let d = compute_key_sync_for_slot_stem(
                             stem,
+                            is_drums_only_slot,
                             cam,
                             master_camelot,
                             auto_key_sync && key_sync,
@@ -731,6 +1161,142 @@ impl StemVoice {
         }
     }
 
+    /// Live-update which stems are active on a slot (click-free 6ms ramp if already running,
+    /// or phase-synced start if enabling a stem that wasn't running yet).
+    /// Returns any replaced `Arc<StereoBuffer>` / `Arc<BeatGridData>` for off-thread drop.
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_slot_active_stems(
+        &mut self,
+        slot_idx: usize,
+        mask: u8,
+        mut new_buffers: [Option<Arc<StereoBuffer>>; 4],
+        master_camelot: &str,
+        auto_key_sync: bool,
+        allow_adjacent_bypass: bool,
+    ) -> (DroppedVoiceResources, [Option<Arc<StereoBuffer>>; 4]) {
+        let mut dropped_bufs: [Option<Arc<StereoBuffer>>; 4] = [None, None, None, None];
+        let mut dropped_grid: Option<Arc<BeatGridData>> = None;
+
+        let Some(slot) = self.slots.get_mut(slot_idx).and_then(|s| s.as_mut()) else {
+            return ((dropped_bufs, dropped_grid), new_buffers);
+        };
+
+        for si in 0..4 {
+            if slot.stem_buffers[si].is_none() {
+                slot.stem_buffers[si] = new_buffers[si].take();
+            }
+        }
+
+        let mut avail_mask = 0u8;
+        for stem in StemType::ALL {
+            if slot.stem_buffers[stem.index()].is_some() {
+                avail_mask |= stem.bit();
+            }
+        }
+        let valid_mask = (mask & 0b1111) & avail_mask;
+        if valid_mask == 0 {
+            return ((dropped_bufs, dropped_grid), new_buffers);
+        }
+
+        slot.active_stem_mask = valid_mask;
+
+        if self.active_slot != Some(slot_idx) {
+            return ((dropped_bufs, dropped_grid), new_buffers);
+        }
+
+        // Clones only Arc handles (strong count stays >= 2 via `self.slots[slot_idx]`, zero RT dealloc).
+        let slot_copy = slot.clone();
+        let is_drums_only_slot = (valid_mask & !StemType::Drums.bit()) == 0;
+        let cam = slot_copy.camelot_str();
+        let one_shot = matches!(slot_copy.play_mode, SamplePlayMode::OneShot);
+
+        let ref_warper_idx = StemType::ALL
+            .into_iter()
+            .map(|s| s.index())
+            .find(|&si| {
+                (self.audible_stem_mask & (1 << si)) != 0
+                    && (self.running_stem_mask & (1 << si)) != 0
+            })
+            .or_else(|| {
+                StemType::ALL
+                    .into_iter()
+                    .map(|s| s.index())
+                    .find(|&si| (self.running_stem_mask & (1 << si)) != 0)
+            });
+
+        for stem in StemType::ALL {
+            let si = stem.index();
+            let bit = stem.bit();
+            let want_audible = (valid_mask & bit) != 0;
+            let is_running = (self.running_stem_mask & bit) != 0;
+
+            if want_audible && !is_running {
+                if let Some(buf) = slot_copy.stem_buffers[si].clone() {
+                    let decision = compute_key_sync_for_slot_stem(
+                        stem,
+                        is_drums_only_slot,
+                        cam,
+                        master_camelot,
+                        auto_key_sync && slot_copy.key_sync,
+                        slot_copy.semitone_override,
+                        allow_adjacent_bypass,
+                    );
+                    let (old_b, old_g) = self.warpers[si].trigger_sample_with_wings(
+                        buf,
+                        Arc::clone(&slot_copy.beatgrid),
+                        slot_copy.start_beat,
+                        slot_copy.end_beat,
+                        slot_copy.warp_mode,
+                        slot_copy.pickup_ms,
+                        slot_copy.intro_beats,
+                        slot_copy.outro_beats,
+                        decision.total_semitones,
+                        decision.preserve_formants,
+                        one_shot,
+                        slot_copy.warp_enabled,
+                        slot_copy.start_sec,
+                        slot_copy.end_sec,
+                    );
+                    dropped_bufs[si] = old_b;
+                    if dropped_grid.is_none() {
+                        dropped_grid = old_g;
+                    }
+                    if let Some(ref_idx) = ref_warper_idx {
+                        if ref_idx != si {
+                            let (left, right) = if si < ref_idx {
+                                let (a, b) = self.warpers.split_at_mut(ref_idx);
+                                (&mut a[si], &b[0])
+                            } else {
+                                let (a, b) = self.warpers.split_at_mut(si);
+                                (&mut b[0], &a[ref_idx])
+                            };
+                            left.sync_phase_from(right);
+                        }
+                    }
+                    self.running_stem_mask |= bit;
+                    self.stem_gains[si].set_immediate(0.0);
+                    self.stem_gains[si].set_target(1.0);
+                }
+            } else if is_running {
+                let target = if want_audible { 1.0 } else { 0.0 };
+                self.stem_gains[si].set_target(target);
+                let decision = compute_key_sync_for_slot_stem(
+                    stem,
+                    is_drums_only_slot,
+                    cam,
+                    master_camelot,
+                    auto_key_sync && slot_copy.key_sync,
+                    slot_copy.semitone_override,
+                    allow_adjacent_bypass,
+                );
+                self.warpers[si].set_pitch(decision.total_semitones, decision.preserve_formants);
+            }
+        }
+
+        self.audible_stem_mask = valid_mask & self.running_stem_mask;
+        ((dropped_bufs, dropped_grid), new_buffers)
+    }
+
     pub fn set_slot_semitone_override(
         &mut self,
         slot_idx: usize,
@@ -745,11 +1311,13 @@ impl StemVoice {
                 let cam = slot.camelot_str();
                 let ov = slot.semitone_override;
                 let ks = slot.key_sync;
+                let is_drums_only_slot = (slot.active_stem_mask & !StemType::Drums.bit()) == 0;
                 for stem in StemType::ALL {
                     let si = stem.index();
                     if (self.running_stem_mask & stem.bit()) != 0 {
-                        let d = compute_key_sync_mode(
+                        let d = compute_key_sync_for_slot_stem(
                             stem,
+                            is_drums_only_slot,
                             cam,
                             master_camelot,
                             auto_key_sync && ks,
@@ -774,11 +1342,13 @@ impl StemVoice {
                 let cam = slot.camelot_str();
                 let ov = slot.semitone_override;
                 let ks = slot.key_sync;
+                let is_drums_only_slot = (slot.active_stem_mask & !StemType::Drums.bit()) == 0;
                 for stem in StemType::ALL {
                     let si = stem.index();
                     if (self.running_stem_mask & stem.bit()) != 0 {
-                        let d = compute_key_sync_mode(
+                        let d = compute_key_sync_for_slot_stem(
                             stem,
+                            is_drums_only_slot,
                             cam,
                             master_camelot,
                             auto_key_sync && ks,
@@ -911,6 +1481,36 @@ impl StemVoice {
         self.render_segment(master_bpm, frames, deck_out, col_cue_out);
     }
 
+    #[inline]
+    fn step_env_gain(&mut self) -> f32 {
+        if self.stopping {
+            match self.stop_fade_mode {
+                ActiveStopMode::Cut => {
+                    self.env_gain = (self.env_gain - self.env_step).max(0.0);
+                }
+                ActiveStopMode::TailCrossfade => {
+                    self.env_gain = (self.env_gain - self.tail_fade_step).max(0.0);
+                }
+                ActiveStopMode::FadeOut => {
+                    self.fade_elapsed_frames += 1.0;
+                    let p = (self.fade_elapsed_frames / self.fade_total_frames.max(1.0))
+                        .clamp(0.0, 1.0) as f32;
+                    let u = 1.0 - p;
+                    // Smooth Hermite S-curve from fade_start_gain -> 0.0
+                    self.env_gain = self.fade_start_gain * (u * u * (3.0 - 2.0 * u));
+                }
+                ActiveStopMode::TapeStop => {
+                    if self.env_gain < 1.0 {
+                        self.env_gain = (self.env_gain + self.env_step).min(1.0);
+                    }
+                }
+            }
+        } else if self.env_gain < 1.0 {
+            self.env_gain = (self.env_gain + self.env_step).min(1.0);
+        }
+        self.env_gain
+    }
+
     fn render_segment(
         &mut self,
         master_bpm: f64,
@@ -918,23 +1518,38 @@ impl StemVoice {
         deck_out: &mut [f32],
         col_cue_out: &mut [f32],
     ) {
+        self.last_bpm = master_bpm;
         let is_active = self.active_slot.is_some() && self.running_stem_mask != 0;
         if !is_active {
-            if !self.color_fx.has_tail() {
+            let color_tail = self.color_fx.has_tail();
+            let stop_tail = self.stop_tail.has_tail();
+            if !color_tail && !stop_tail {
                 self.peak.decay_frames(frames);
                 return;
             }
-            // Ring out Space / DubEcho tails cleanly after a stem stops
+            // Ring out Color FX (Space / DubEcho) and/or per-sample Stop FX tails cleanly after stop
             let n = frames.min(self.scratch.len() / 2);
-            for i in 0..n {
-                let (l, r) = self.color_fx.process_stereo(0.0, 0.0, master_bpm);
-                self.peak.observe(l.abs().max(r.abs()));
-                deck_out[i * 2] += l;
-                deck_out[i * 2 + 1] += r;
-                if self.cue {
-                    col_cue_out[i * 2] += l;
-                    col_cue_out[i * 2 + 1] += r;
+            if color_tail {
+                for i in 0..n {
+                    let (l, r) = self.color_fx.process_stereo(0.0, 0.0, master_bpm);
+                    self.scratch[i * 2] = l;
+                    self.scratch[i * 2 + 1] = r;
                 }
+            } else {
+                self.scratch[..n * 2].fill(0.0);
+            }
+            if stop_tail {
+                self.stop_tail
+                    .mix_tails_into(None, &mut self.scratch[..n * 2], n, master_bpm);
+            }
+            for i in 0..n {
+                let l = self.scratch[i * 2];
+                let r = self.scratch[i * 2 + 1];
+                self.peak.observe(l.abs().max(r.abs()));
+            }
+            mix_add_in_place(&mut deck_out[..n * 2], &self.scratch[..n * 2]);
+            if self.cue {
+                mix_add_in_place(&mut col_cue_out[..n * 2], &self.scratch[..n * 2]);
             }
             return;
         }
@@ -970,65 +1585,83 @@ impl StemVoice {
         let fast_gain = !self.stopping && self.env_gain >= 1.0 && self.vol_smoother.is_settled();
 
         if self.color_fx.is_fast_bypass() && fast_gain {
-            // Ultra-fast vectorized path: settled gain + bypassed Color FX
+            // Fast path: settled gain + bypassed Color FX
             let gain = self.vol_smoother.current();
             if gain > 1e-6 {
                 let slice = &mut self.scratch[..n * 2];
                 for i in 0..n {
-                    let l = slice[i * 2] * gain;
-                    let r = slice[i * 2 + 1] * gain;
-                    slice[i * 2] = l;
-                    slice[i * 2 + 1] = r;
-                    self.peak.observe(l.abs().max(r.abs()));
-                }
-                mix_add_in_place(&mut deck_out[..n * 2], slice);
-                if self.cue {
-                    mix_add_in_place(&mut col_cue_out[..n * 2], slice);
+                    slice[i * 2] *= gain;
+                    slice[i * 2 + 1] *= gain;
                 }
             } else {
-                self.peak.decay_frames(n);
+                self.scratch[..n * 2].fill(0.0);
             }
         } else if post_fader_fx {
             // Apply fader/envelope gain first, then block-process Color FX
             for i in 0..n {
-                if self.stopping {
-                    self.env_gain = (self.env_gain - self.env_step).max(0.0);
-                } else if self.env_gain < 1.0 {
-                    self.env_gain = (self.env_gain + self.env_step).min(1.0);
-                }
-                let gain = self.vol_smoother.next() * self.env_gain;
+                let env = self.step_env_gain();
+                let gain = self.vol_smoother.next() * env;
                 self.scratch[i * 2] *= gain;
                 self.scratch[i * 2 + 1] *= gain;
             }
             self.color_fx.process_block(&mut self.scratch[..n * 2], n, master_bpm);
-            for i in 0..n {
-                self.peak
-                    .observe(self.scratch[i * 2].abs().max(self.scratch[i * 2 + 1].abs()));
-            }
-            mix_add_in_place(&mut deck_out[..n * 2], &self.scratch[..n * 2]);
-            if self.cue {
-                mix_add_in_place(&mut col_cue_out[..n * 2], &self.scratch[..n * 2]);
-            }
         } else {
             // Pre-fader tonal/nonlinear Color FX: block-process FX, then apply fader/envelope gain
             self.color_fx.process_block(&mut self.scratch[..n * 2], n, master_bpm);
             for i in 0..n {
-                if self.stopping {
-                    self.env_gain = (self.env_gain - self.env_step).max(0.0);
-                } else if self.env_gain < 1.0 {
-                    self.env_gain = (self.env_gain + self.env_step).min(1.0);
+                let env = self.step_env_gain();
+                let gain = self.vol_smoother.next() * env;
+                self.scratch[i * 2] *= gain;
+                self.scratch[i * 2 + 1] *= gain;
+            }
+        }
+
+        // Per-sample Stop FX stage (post-fader & post-ColorFX so tails match lane volume and tone)
+        if !self.stopping {
+            // Silently pre-capture dry audio when the active slot has a tail Stop FX armed (0% wet while playing)
+            self.stop_tail.capture_block(&self.scratch[..n * 2], n);
+            // If an earlier slot on this lane still has a ringing tail in the alternate bank, sum it cleanly
+            if self.stop_tail.has_tail() {
+                self.stop_tail
+                    .mix_tails_into(None, &mut self.scratch[..n * 2], n, master_bpm);
+            }
+        } else {
+            match self.stop_fade_mode {
+                ActiveStopMode::TailCrossfade => {
+                    // Feed the ~20 ms fading dry audio into the newly engaged stop tail bank while mixing wet return
+                    self.stem_scratch[..n * 2].copy_from_slice(&self.scratch[..n * 2]);
+                    self.stop_tail.mix_tails_into(
+                        Some(&self.stem_scratch[..n * 2]),
+                        &mut self.scratch[..n * 2],
+                        n,
+                        master_bpm,
+                    );
                 }
-                let gain = self.vol_smoother.next() * self.env_gain;
-                let l = self.scratch[i * 2] * gain;
-                let r = self.scratch[i * 2 + 1] * gain;
-                self.scratch[i * 2] = l;
-                self.scratch[i * 2 + 1] = r;
-                self.peak.observe(l.abs().max(r.abs()));
+                ActiveStopMode::TapeStop => {
+                    self.stop_tail
+                        .process_tape_stop_block(&mut self.scratch[..n * 2], n);
+                    if self.stop_tail.has_tail() {
+                        self.stop_tail
+                            .mix_tails_into(None, &mut self.scratch[..n * 2], n, master_bpm);
+                    }
+                }
+                ActiveStopMode::Cut | ActiveStopMode::FadeOut => {
+                    if self.stop_tail.has_tail() {
+                        self.stop_tail
+                            .mix_tails_into(None, &mut self.scratch[..n * 2], n, master_bpm);
+                    }
+                }
             }
-            mix_add_in_place(&mut deck_out[..n * 2], &self.scratch[..n * 2]);
-            if self.cue {
-                mix_add_in_place(&mut col_cue_out[..n * 2], &self.scratch[..n * 2]);
-            }
+        }
+
+        // Observe peak meter & mix into Master / Cue buses
+        for i in 0..n {
+            self.peak
+                .observe(self.scratch[i * 2].abs().max(self.scratch[i * 2 + 1].abs()));
+        }
+        mix_add_in_place(&mut deck_out[..n * 2], &self.scratch[..n * 2]);
+        if self.cue {
+            mix_add_in_place(&mut col_cue_out[..n * 2], &self.scratch[..n * 2]);
         }
 
         let all_warpers_finished = {
@@ -1046,9 +1679,35 @@ impl StemVoice {
             any_running && all_done
         };
 
-        if (self.stopping && self.env_gain <= 1e-5) || all_warpers_finished {
+        // When a One-Shot naturally reaches its end, automatically fire its tail Stop FX
+        // (Echo Out / Reverb Out / Dub Wash) so vocal shouts & chops dissolve smoothly instead of cutting dry!
+        if all_warpers_finished && !self.stopping {
+            if let Some(slot_idx) = self.active_slot {
+                if let Some(slot) = self.slots[slot_idx].as_ref() {
+                    if slot.stop_fx.is_tail_fx() {
+                        self.stop_tail.trigger_tail(master_bpm, false);
+                    }
+                }
+            }
+        }
+
+        let stop_finished = if self.stopping {
+            match self.stop_fade_mode {
+                ActiveStopMode::TapeStop => !self.stop_tail.is_tape_stopping(),
+                _ => self.env_gain <= 1e-5,
+            }
+        } else {
+            false
+        };
+
+        if stop_finished || all_warpers_finished {
+            if self.stop_fade_mode == ActiveStopMode::TailCrossfade {
+                self.stop_tail.finish_fade_feed();
+            }
+            self.stop_tail.cancel_tape_stop();
             self.active_slot = None;
             self.stopping = false;
+            self.stop_fade_mode = ActiveStopMode::Cut;
             self.env_gain = 0.0;
             self.running_stem_mask = 0;
             self.audible_stem_mask = 0;

@@ -18,19 +18,25 @@ use anyhow::{anyhow, Context, Result};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{Device, SampleFormat, Stream, StreamConfig, SupportedBufferSize};
 use rtrb::{Consumer, Producer, RingBuffer};
+use serde::{Deserialize, Serialize};
 
-use crate::camelot::compute_key_sync_mode;
+use crate::camelot::compute_key_sync_for_slot_stem;
 use crate::decoder::{AudioBufferCache, StereoBuffer};
-use crate::dsp::{fast_tanh, BeatFxUnit, GainSmoother, PeakMeter};
+use crate::dsp::{
+    soft_clip, BeatFxUnit, GainSmoother, LookaheadLimiter, PeakMeter, SubsonicFilter,
+};
 use crate::quantizer::{MasterClock, QuantizedAction, QuantizerQueue};
 use crate::recorder::{LiveSetRecorder, RecorderTap};
+#[cfg(target_os = "macos")]
+use crate::rt_pool::{get_macos_device_buffer_frame_size, list_macos_output_devices};
 use crate::rt_pool::{mix_add_in_place, RtDeckPool};
 use crate::types::{
-    canonicalize_active_stems, has_pitched_stem, lufs_to_auto_gain_linear, stems_to_mask,
-    AudioDeviceInfo, AudioRoutingConfig, BeatDivision, BeatFxKind, BeatGridData, ColorFxKind,
-    EngineTelemetry, FxUnitSnapshot, LaneSnapshot, LiveMeterFrame, LoopSlotMeta, QuantizeMode,
-    RecorderFormat, SamplePlayMode, SlotSnapshot, SlotState, StemType, WarpMode, NUM_LANES,
-    SLOTS_PER_LANE, SLOTS_PER_PAGE,
+    canonicalize_active_stems, default_stop_fx_beats, default_stop_fx_decay, has_pitched_stem,
+    lufs_to_auto_gain_linear, stems_to_mask, AudioDeviceInfo, AudioRoutingConfig, BeatDivision,
+    BeatFxKind, BeatGridData, ColorFxKind, EngineTelemetry, FxUnitSnapshot, LaneSnapshot,
+    LiveMeterFrame, LoopSlotMeta, QuantizeMode, RecorderFormat, SamplePlayMode, SlotSnapshot,
+    SlotState, SlotStemWaveforms, StemType, StopFxKind, WarpMode, NUM_LANES, SLOTS_PER_LANE,
+    SLOTS_PER_PAGE,
 };
 use crate::voice::{DroppedVoiceResources, LoadedSlotAudio, StemVoice};
 
@@ -74,6 +80,7 @@ pub enum AudioCommand {
     },
     StopLane {
         lane: usize,
+        immediate: bool,
     },
     StopAll,
     SetLaneVolume {
@@ -126,6 +133,19 @@ pub enum AudioCommand {
         slot: usize,
         warp_enabled: bool,
     },
+    SetSlotStopFx {
+        lane: usize,
+        slot: usize,
+        stop_fx: StopFxKind,
+        stop_fx_beats: f32,
+        stop_fx_decay: f32,
+    },
+    SetSlotActiveStems {
+        lane: usize,
+        slot: usize,
+        active_stem_mask: u8,
+        stem_buffers: [Option<Arc<StereoBuffer>>; 4],
+    },
     SetFxUnitEnabled {
         unit: usize,
         enabled: bool,
@@ -164,6 +184,8 @@ pub enum AudioCommand {
         cue_channels: [usize; 2],
         cue_mix: f32,
         split_cue: bool,
+        master_headroom_db: f32,
+        master_limiter_enabled: bool,
     },
     /// Audition any library loop in the Headphone Cue bus (optionally beat-synced & key-matched,
     /// or at native original speed & pitch when `sync_to_master` is `false` for Prep Editor).
@@ -175,7 +197,16 @@ pub enum AudioCommand {
     },
     /// Smoothly toggle active stems on the currently auditioning Cue Preview loop (6ms ramp).
     SetCuePreviewStemMask(u8),
+    /// Live-update the Stop FX on the currently auditioning Cue Preview loop.
+    SetCuePreviewStopFx {
+        stop_fx: StopFxKind,
+        stop_fx_beats: f32,
+        stop_fx_decay: f32,
+    },
     StopCuePreview,
+    /// Musical stop for Cue Preview: if auditioning a loop with an outro, finish loop and play outro;
+    /// calling again while exiting hard-stops immediately.
+    StopCuePreviewWithOutro,
     /// Load a decoded full-track stereo buffer into the Prep Editor whole-track player.
     LoadTrackPreview {
         buffer: Arc<StereoBuffer>,
@@ -219,13 +250,17 @@ pub struct AudioStateFrame {
     pub bar_count: u64,
     pub master_peak_l: f32,
     pub master_peak_r: f32,
+    pub master_limiter_gr_db: f32,
     pub cue_peak_l: f32,
     pub cue_peak_r: f32,
     pub active_slots: [Option<usize>; NUM_LANES],
     pub queued_slots: [Option<usize>; NUM_LANES],
+    pub exiting_slots: [Option<usize>; NUM_LANES],
+    pub tailing_slots: [Option<usize>; NUM_LANES],
     pub lane_progress: [f32; NUM_LANES],
     pub lane_peak: [f32; NUM_LANES],
     pub cue_preview_active: bool,
+    pub cue_preview_exiting: bool,
     pub cue_preview_position_sec: f64,
     pub cue_preview_seq: u32,
     pub track_preview_playing: bool,
@@ -244,13 +279,17 @@ impl Default for AudioStateFrame {
             bar_count: 0,
             master_peak_l: 0.0,
             master_peak_r: 0.0,
+            master_limiter_gr_db: 0.0,
             cue_peak_l: 0.0,
             cue_peak_r: 0.0,
             active_slots: [None; NUM_LANES],
             queued_slots: [None; NUM_LANES],
+            exiting_slots: [None; NUM_LANES],
+            tailing_slots: [None; NUM_LANES],
             lane_progress: [0.0; NUM_LANES],
             lane_peak: [0.0; NUM_LANES],
             cue_preview_active: false,
+            cue_preview_exiting: false,
             cue_preview_position_sec: 0.0,
             cue_preview_seq: 0,
             track_preview_playing: false,
@@ -301,6 +340,11 @@ pub struct AudioKernel {
     cue_channels: [usize; 2],
     cue_mix: f32,
     split_cue: bool,
+    master_headroom_smoother: GainSmoother,
+    master_limiter_enabled: bool,
+    master_subsonic_hpf: SubsonicFilter,
+    master_limiter: LookaheadLimiter,
+    cue_limiter: LookaheadLimiter,
 
     groups: [RtLaneGroup; 4],
     cue_preview: StemVoice,
@@ -359,6 +403,15 @@ impl AudioKernel {
             cue_channels: routing.cue_channels,
             cue_mix: routing.cue_mix,
             split_cue: routing.split_cue,
+            master_headroom_smoother: GainSmoother::new(
+                headroom_db_to_linear(routing.master_headroom_db),
+                sr as f32,
+                10.0,
+            ),
+            master_limiter_enabled: routing.master_limiter_enabled,
+            master_subsonic_hpf: SubsonicFilter::new(sr as f32),
+            master_limiter: LookaheadLimiter::new(sr as f32, -0.5),
+            cue_limiter: LookaheadLimiter::new(sr as f32, -0.5),
             groups: std::array::from_fn(|_| RtLaneGroup::new(sr)),
             cue_preview: StemVoice::new_cue_preview(StemType::Melody, sr),
             cue_preview_sync_to_master: true,
@@ -427,6 +480,13 @@ impl AudioKernel {
         self.cue_channels = routing.cue_channels;
         self.cue_mix = routing.cue_mix.clamp(0.0, 1.0);
         self.split_cue = routing.split_cue;
+        let target_headroom = headroom_db_to_linear(routing.master_headroom_db);
+        self.master_headroom_smoother.set_target(target_headroom);
+        if self.master_limiter_enabled != routing.master_limiter_enabled {
+            self.master_limiter_enabled = routing.master_limiter_enabled;
+            self.master_limiter.reset();
+            self.cue_limiter.reset();
+        }
 
         let sr = sample_rate.max(8000);
         if sr != self.sample_rate {
@@ -447,6 +507,10 @@ impl AudioKernel {
                 };
                 self.track_preview_stem_gains[si] = GainSmoother::new(target, sr as f32, 6.0);
             }
+            self.master_headroom_smoother = GainSmoother::new(target_headroom, sr as f32, 10.0);
+            self.master_subsonic_hpf.set_sample_rate(sr as f32);
+            self.master_limiter.set_sample_rate(sr as f32);
+            self.cue_limiter.set_sample_rate(sr as f32);
             self.master_peak_l = PeakMeter::new(sr as f32);
             self.master_peak_r = PeakMeter::new(sr as f32);
             self.cue_peak_l = PeakMeter::new(sr as f32);
@@ -516,11 +580,28 @@ impl AudioKernel {
             return;
         }
         let had_active = self.any_lane_active();
+        let had_clock_reference = had_active || self.quantizer.has_pending_beat_events();
+        let has_intro = self.voice(lane).slot_has_intro(slot);
+        let intro_master = if has_intro {
+            self.voice(lane)
+                .slot_intro_master_beats(slot, self.clock.bpm)
+        } else {
+            0.0
+        };
         self.clock.playing = true;
-        if !had_active && !self.quantizer.has_pending_beat_events() {
-            // Align master clock downbeat to beat 0 so the first loop starts with zero delay
-            // and all subsequent quantized loops lock cleanly to it.
-            self.clock.beat_pos = 0.0;
+        if !had_clock_reference {
+            if intro_master > 1e-6 {
+                // Start the Master Clock early by `intro_master` before a quantize/bar downbeat so
+                // Beat 1 of the loop lands dead-on an entry boundary (`beat_in_bar == 0`, and
+                // aligned with 4-Bar / Phrase quantize when active) for all subsequent launches!
+                let align_grid = self.quantize.beats().max(4.0);
+                let target_bar = (intro_master / align_grid).ceil().max(1.0) * align_grid;
+                self.clock.beat_pos = (target_bar - intro_master).max(0.0);
+            } else {
+                // Align master clock downbeat to beat 0 so the first loop starts with zero delay
+                // and all subsequent quantized loops lock cleanly to it.
+                self.clock.beat_pos = 0.0;
+            }
         }
         self.quantizer.clear_lane(lane);
         let (cam, len) = self.master_camelot();
@@ -531,12 +612,19 @@ impl AudioKernel {
         let old = self
             .voice_mut(lane)
             .trigger_slot(slot, cam_str, true, allow_adjacent);
-        // Immediate launches start on-beat rather than late by `pickup_ms`; if other lanes are
-        // already playing, lock warped loops directly onto the current Master Clock bar phase!
-        self.voice_mut(lane).clear_pickup_offset();
-        if had_active {
+        if !has_intro {
+            // Immediate launches without an explicit intro start on-beat rather than late by `pickup_ms`;
+            // if other lanes are already playing, lock warped loops directly onto the current Master Clock bar phase!
+            self.voice_mut(lane).clear_pickup_offset();
+            if had_clock_reference {
+                self.voice_mut(lane)
+                    .align_start_to_master_beat(master_beat, master_bpm);
+            }
+        } else if had_clock_reference {
+            // Immediate / Quantize-Off launch of a loop with an intro while other lanes are active:
+            // align the intro so Beat 1 of the loop lands dead-on a Master Clock bar/beat entry point!
             self.voice_mut(lane)
-                .align_start_to_master_beat(master_beat, master_bpm);
+                .align_intro_start_to_master_beat(master_beat, master_bpm);
         }
         self.defer_drop(old);
     }
@@ -545,13 +633,24 @@ impl AudioKernel {
         if lane >= NUM_LANES {
             return;
         }
-        let pickup_master_beats = self
+        let has_intro = self.voice(lane).slot_has_intro(slot);
+        let lead_in_master_beats = self
             .voice(lane)
-            .slot_pickup_master_beats(slot, self.clock.bpm);
-        let fire_beat = (target_beat - pickup_master_beats).max(self.clock.beat_pos);
+            .slot_lead_in_master_beats(slot, self.clock.bpm);
+        let mut downbeat = target_beat;
+        let grid = self.quantize.beats();
+        // For an explicit musical intro, if we already passed the point where the intro needs to
+        // begin in order to land Beat 1 on `target_beat`, advance to the next quantize boundary
+        // so the full intro plays cleanly without being truncated!
+        if has_intro && lead_in_master_beats > 1e-6 && grid > 0.0 {
+            while downbeat - lead_in_master_beats < self.clock.beat_pos - 1e-6 {
+                downbeat += grid;
+            }
+        }
+        let fire_beat = (downbeat - lead_in_master_beats).max(self.clock.beat_pos);
         self.quantizer.schedule_with_pickup(
             fire_beat,
-            target_beat,
+            downbeat,
             QuantizedAction::TriggerSlot { lane, slot },
         );
     }
@@ -583,43 +682,119 @@ impl AudioKernel {
             self.clock.playing = true;
         }
         let had_active = self.any_lane_active();
-        let immediate = self.quantize == QuantizeMode::Off
-            || (!had_active && !self.quantizer.has_pending_beat_events());
+        let from_silence = !had_active && !self.quantizer.has_pending_beat_events();
+        let immediate = self.quantize == QuantizeMode::Off || from_silence;
+        let master_bpm = self.clock.bpm;
+
+        // Compute longest explicit intro among slots being launched so Beat 1 of all lanes in the
+        // scene lands together on the exact same downbeat!
+        let mut max_intro_master = 0.0_f64;
+        for (lane, slot_opt) in slots.iter().enumerate() {
+            if let Some(slot) = *slot_opt {
+                if slot < SLOTS_PER_LANE && self.voice(lane).slot_has_intro(slot) {
+                    max_intro_master = max_intro_master
+                        .max(self.voice(lane).slot_intro_master_beats(slot, master_bpm));
+                }
+            }
+        }
 
         if immediate {
-            if !had_active && !self.quantizer.has_pending_beat_events() {
-                self.clock.beat_pos = 0.0;
-            }
             let (cam, len) = self.master_camelot();
             let cam_str = std::str::from_utf8(&cam[..len as usize]).unwrap_or("8A");
             let allow_adjacent = self.allow_adjacent_key;
+
+            if from_silence && max_intro_master > 1e-6 {
+                // Start the longest-intro lane immediately and schedule shorter/no-intro lanes
+                // so every lane's Beat 1 lands simultaneously on `target_bar`!
+                let align_grid = self.quantize.beats().max(4.0);
+                let target_bar = (max_intro_master / align_grid).ceil().max(1.0) * align_grid;
+                let start_clock_beat = (target_bar - max_intro_master).max(0.0);
+                self.clock.beat_pos = start_clock_beat;
+                for lane in 0..NUM_LANES {
+                    self.quantizer.clear_lane(lane);
+                    match slots[lane] {
+                        Some(slot) if slot < SLOTS_PER_LANE => {
+                            let lead_in = self
+                                .voice(lane)
+                                .slot_lead_in_master_beats(slot, master_bpm);
+                            let fire_beat = (target_bar - lead_in).max(start_clock_beat);
+                            if (fire_beat - start_clock_beat).abs() < 1e-6 {
+                                let old = self
+                                    .voice_mut(lane)
+                                    .trigger_slot(slot, cam_str, true, allow_adjacent);
+                                let scale = self.voice(lane).slot_octave_scale(slot, master_bpm);
+                                if lead_in > 1e-6 {
+                                    self.voice_mut(lane)
+                                        .set_initial_loop_beat(-(lead_in * scale), master_bpm);
+                                } else {
+                                    self.voice_mut(lane).clear_pickup_offset();
+                                }
+                                self.defer_drop(old);
+                            } else {
+                                self.quantizer.schedule_with_pickup(
+                                    fire_beat,
+                                    target_bar,
+                                    QuantizedAction::TriggerSlot { lane, slot },
+                                );
+                            }
+                        }
+                        _ => {
+                            self.voice_mut(lane).request_stop_at_bpm(master_bpm);
+                        }
+                    }
+                }
+                return;
+            }
+
+            if from_silence {
+                self.clock.beat_pos = 0.0;
+            }
             let master_beat = self.clock.beat_pos;
-            let master_bpm = self.clock.bpm;
             for lane in 0..NUM_LANES {
                 self.quantizer.clear_lane(lane);
                 match slots[lane] {
                     Some(slot) if slot < SLOTS_PER_LANE => {
+                        let has_intro = self.voice(lane).slot_has_intro(slot);
                         let old = self
                             .voice_mut(lane)
                             .trigger_slot(slot, cam_str, true, allow_adjacent);
-                        self.voice_mut(lane).clear_pickup_offset();
-                        if had_active {
+                        if !has_intro {
+                            self.voice_mut(lane).clear_pickup_offset();
+                            if had_active {
+                                self.voice_mut(lane)
+                                    .align_start_to_master_beat(master_beat, master_bpm);
+                            }
+                        } else if had_active {
                             self.voice_mut(lane)
-                                .align_start_to_master_beat(master_beat, master_bpm);
+                                .align_intro_start_to_master_beat(master_beat, master_bpm);
                         }
                         self.defer_drop(old);
                     }
                     _ => {
-                        self.voice_mut(lane).stop();
+                        self.voice_mut(lane).request_stop_at_bpm(master_bpm);
                     }
                 }
             }
         } else {
-            let target = self.clock.next_quantized_beat(self.quantize);
+            let mut target = self.clock.next_quantized_beat(self.quantize);
+            let grid = self.quantize.beats();
+            if max_intro_master > 1e-6 && grid > 0.0 {
+                while target - max_intro_master < self.clock.beat_pos - 1e-6 {
+                    target += grid;
+                }
+            }
             for lane in 0..NUM_LANES {
                 match slots[lane] {
                     Some(slot) if slot < SLOTS_PER_LANE => {
-                        self.schedule_slot_at_beat_rt(lane, slot, target);
+                        let lead_in = self
+                            .voice(lane)
+                            .slot_lead_in_master_beats(slot, master_bpm);
+                        let fire_beat = (target - lead_in).max(self.clock.beat_pos);
+                        self.quantizer.schedule_with_pickup(
+                            fire_beat,
+                            target,
+                            QuantizedAction::TriggerSlot { lane, slot },
+                        );
                     }
                     _ => {
                         if self.voice(lane).active_slot.is_some()
@@ -708,14 +883,17 @@ impl AudioKernel {
                     }
                     let is_oneshot = self.voice(lane).slot_is_oneshot(slot);
                     if is_oneshot {
-                        // One-shots retrigger from the start on plain press and stop on Shift-press.
+                        // One-shots retrigger from the start on plain press and stop directly on Shift-press.
                         if immediate {
                             if self.quantizer.queued_slot(lane) == Some(slot) {
                                 self.quantizer.clear_lane(lane);
                             }
-                            if self.voice(lane).active_slot == Some(slot) {
+                            if self.voice(lane).active_slot == Some(slot)
+                                || self.voice(lane).tailing_slot() == Some(slot)
+                            {
                                 self.quantizer.clear_lane(lane);
-                                self.voice_mut(lane).stop();
+                                let bpm = self.clock.bpm;
+                                self.voice_mut(lane).stop_at_bpm(bpm);
                             }
                         } else if self.voice(lane).slot_is_unquantized_oneshot(slot) {
                             self.launch_slot_now_rt(lane, slot);
@@ -723,14 +901,27 @@ impl AudioKernel {
                             self.trigger_slot_rt(lane, slot);
                         }
                     } else if immediate {
-                        self.launch_slot_now_rt(lane, slot);
+                        // Shift+Click on a playing loop ends it directly; on any other loop it launches immediately.
+                        if self.voice(lane).active_slot == Some(slot) {
+                            self.quantizer.clear_lane(lane);
+                            let bpm = self.clock.bpm;
+                            self.voice_mut(lane).stop_at_bpm(bpm);
+                        } else {
+                            self.launch_slot_now_rt(lane, slot);
+                        }
                     } else if self.quantizer.queued_slot(lane) == Some(slot) {
                         self.quantizer.clear_lane(lane);
                     } else if self.voice(lane).active_slot == Some(slot)
                         && !self.voice(lane).is_stopping()
                     {
                         self.quantizer.clear_lane(lane);
-                        self.voice_mut(lane).stop();
+                        if self.voice(lane).is_exiting_outro() {
+                            // Plain-clicking again while still inside the loop body cancels the pending stop;
+                            // if already inside the outro, keep finishing (only Shift+Click cuts directly).
+                            self.voice_mut(lane).cancel_finish_at_end();
+                        } else {
+                            self.voice_mut(lane).arm_finish_at_end();
+                        }
                     } else if self.voice(lane).active_slot.is_some()
                         && !self.voice(lane).is_stopping()
                     {
@@ -739,8 +930,37 @@ impl AudioKernel {
                             self.clock.bpm,
                             self.quantize,
                         ) {
-                            self.quantizer
-                                .schedule_on_loop_end(QuantizedAction::TriggerSlot { lane, slot });
+                            self.voice_mut(lane).cancel_finish_at_end();
+                            let lead_in = self
+                                .voice(lane)
+                                .slot_lead_in_master_beats(slot, self.clock.bpm);
+                            if self.voice(lane).slot_has_intro(slot) && lead_in > 1e-6 {
+                                if let (Some(rem), Some(loop_len)) = (
+                                    self.voice(lane).master_beats_until_loop_end(self.clock.bpm),
+                                    self.voice(lane).active_loop_master_beats(self.clock.bpm),
+                                ) {
+                                    let mut target = self.clock.beat_pos + rem;
+                                    while target - lead_in < self.clock.beat_pos - 1e-6
+                                        && loop_len > 0.05
+                                    {
+                                        target += loop_len;
+                                    }
+                                    let fire = (target - lead_in).max(self.clock.beat_pos);
+                                    self.quantizer.schedule_with_pickup(
+                                        fire,
+                                        target,
+                                        QuantizedAction::TriggerSlot { lane, slot },
+                                    );
+                                } else {
+                                    self.trigger_slot_rt(lane, slot);
+                                }
+                            } else {
+                                self.quantizer
+                                    .schedule_on_loop_end(QuantizedAction::TriggerSlot {
+                                        lane,
+                                        slot,
+                                    });
+                            }
                         } else {
                             self.trigger_slot_rt(lane, slot);
                         }
@@ -751,18 +971,38 @@ impl AudioKernel {
                 AudioCommand::TriggerScene { slots } => {
                     self.trigger_scene_rt(slots);
                 }
-                AudioCommand::StopLane { lane } => {
+                AudioCommand::StopLane { lane, immediate } => {
                     if lane < NUM_LANES {
                         self.quantizer.clear_lane(lane);
-                        self.voice_mut(lane).stop();
+                        let bpm = self.clock.bpm;
+                        if immediate {
+                            self.voice_mut(lane).stop_at_bpm(bpm);
+                        } else if self.voice(lane).active_slot.is_some()
+                            && !self.voice(lane).is_stopping()
+                        {
+                            self.voice_mut(lane).arm_finish_at_end();
+                        } else {
+                            self.voice_mut(lane).stop_at_bpm(bpm);
+                        }
                     }
                 }
                 AudioCommand::StopAll => {
+                    let bpm = self.clock.bpm;
+                    let any_active = self.any_lane_active();
                     for lane in 0..NUM_LANES {
                         self.quantizer.clear_lane(lane);
-                        self.voice_mut(lane).stop();
+                        if any_active {
+                            self.voice_mut(lane).stop_at_bpm(bpm);
+                        } else {
+                            // 2nd StopAll press when all lanes are already stopped = instant panic tail kill!
+                            self.voice_mut(lane).hard_stop();
+                        }
                     }
-                    self.cue_preview.stop();
+                    if any_active {
+                        self.cue_preview.stop_at_bpm(bpm);
+                    } else {
+                        self.cue_preview.hard_stop();
+                    }
                     self.track_preview_playing = false;
                 }
                 AudioCommand::SetLaneVolume { lane, volume } => {
@@ -856,8 +1096,55 @@ impl AudioKernel {
                     warp_enabled,
                 } => {
                     if lane < NUM_LANES {
+                        let master_beat = self.clock.beat_pos;
+                        let master_bpm = self.clock.bpm;
+                        let should_phase_sync = warp_enabled && self.clock.playing;
                         self.voice_mut(lane)
                             .set_slot_warp_enabled(slot, warp_enabled);
+                        if should_phase_sync && self.voice(lane).active_slot == Some(slot) {
+                            self.voice_mut(lane)
+                                .sync_phase_to_master_beat(master_beat, master_bpm);
+                        }
+                    }
+                }
+                AudioCommand::SetSlotStopFx {
+                    lane,
+                    slot,
+                    stop_fx,
+                    stop_fx_beats,
+                    stop_fx_decay,
+                } => {
+                    if lane < NUM_LANES {
+                        self.voice_mut(lane)
+                            .set_slot_stop_fx(slot, stop_fx, stop_fx_beats, stop_fx_decay);
+                    }
+                }
+                AudioCommand::SetSlotActiveStems {
+                    lane,
+                    slot,
+                    active_stem_mask,
+                    stem_buffers,
+                } => {
+                    if lane < NUM_LANES {
+                        let (cam, len) = self.master_camelot();
+                        let cam_str = std::str::from_utf8(&cam[..len as usize]).unwrap_or("8A");
+                        let allow_adjacent = self.allow_adjacent_key;
+                        let (old_res, unused_bufs) = self.voice_mut(lane).set_slot_active_stems(
+                            slot,
+                            active_stem_mask,
+                            stem_buffers,
+                            cam_str,
+                            true,
+                            allow_adjacent,
+                        );
+                        self.defer_drop(old_res);
+                        for b in unused_bufs {
+                            self.defer_drop_buf(b);
+                        }
+                    } else {
+                        for b in stem_buffers {
+                            self.defer_drop_buf(b);
+                        }
                     }
                 }
                 AudioCommand::SetFxUnitEnabled { unit, enabled } => {
@@ -916,11 +1203,20 @@ impl AudioKernel {
                     cue_channels,
                     cue_mix,
                     split_cue,
+                    master_headroom_db,
+                    master_limiter_enabled,
                 } => {
                     self.master_channels = master_channels;
                     self.cue_channels = cue_channels;
                     self.cue_mix = cue_mix.clamp(0.0, 1.0);
                     self.split_cue = split_cue;
+                    self.master_headroom_smoother
+                        .set_target(headroom_db_to_linear(master_headroom_db));
+                    if self.master_limiter_enabled != master_limiter_enabled {
+                        self.master_limiter_enabled = master_limiter_enabled;
+                        self.master_limiter.reset();
+                        self.cue_limiter.reset();
+                    }
                 }
                 AudioCommand::StartCuePreview {
                     stem_type,
@@ -945,13 +1241,38 @@ impl AudioKernel {
                         true,
                         !sync_to_master,
                     );
+                    if sync_to_master && self.any_lane_active() {
+                        if self.cue_preview.slot_has_intro(0) {
+                            self.cue_preview.align_intro_start_to_master_beat(
+                                self.clock.beat_pos,
+                                self.clock.bpm,
+                            );
+                        } else {
+                            self.cue_preview.clear_pickup_offset();
+                            self.cue_preview
+                                .align_start_to_master_beat(self.clock.beat_pos, self.clock.bpm);
+                        }
+                    }
                     self.defer_drop(old2);
                 }
                 AudioCommand::SetCuePreviewStemMask(mask) => {
                     self.cue_preview.set_live_stem_mask(mask);
                 }
+                AudioCommand::SetCuePreviewStopFx {
+                    stop_fx,
+                    stop_fx_beats,
+                    stop_fx_decay,
+                } => {
+                    self.cue_preview
+                        .set_slot_stop_fx(0, stop_fx, stop_fx_beats, stop_fx_decay);
+                }
                 AudioCommand::StopCuePreview => {
-                    self.cue_preview.stop();
+                    let bpm = self.clock.bpm;
+                    self.cue_preview.stop_at_bpm(bpm);
+                }
+                AudioCommand::StopCuePreviewWithOutro => {
+                    let bpm = self.clock.bpm;
+                    self.cue_preview.request_stop_at_bpm(bpm);
                 }
                 AudioCommand::LoadTrackPreview {
                     buffer,
@@ -1146,7 +1467,7 @@ impl AudioKernel {
                     }
                     QuantizedAction::StopLane { lane } => {
                         if lane < NUM_LANES {
-                            self.voice_mut(lane).stop();
+                            self.voice_mut(lane).request_stop_at_bpm(master_bpm);
                         }
                     }
                 }
@@ -1360,7 +1681,58 @@ impl AudioKernel {
         }
 
         // 4. Render Library Headphone Cue Pre-Listen Voice (straight to Cue bus!)
-        if self.cue_preview.active_slot.is_some() {
+        let cue_preview_audible =
+            self.cue_preview.active_slot.is_some() || self.cue_preview.has_fx_tail();
+        if cue_preview_audible && self.cue_preview_sync_to_master {
+            self.cue_preview_buf[..n_samples].fill(0.0);
+            self.cue_preview.render_into(
+                master_bpm,
+                frames,
+                &mut self.cue_preview_buf,
+                &mut self.cue_buf,
+            );
+            for i in 0..frames {
+                self.cue_buf[i * 2] += self.cue_preview_buf[i * 2];
+                self.cue_buf[i * 2 + 1] += self.cue_preview_buf[i * 2 + 1];
+            }
+        }
+
+        // 4a. Apply Master Headroom trim smoothly to summed performance Master & synced Cue buses
+        //     so layered beat-synced loops have clean headroom before hitting the master limiter.
+        if self.master_headroom_smoother.is_settled() {
+            let g = self.master_headroom_smoother.current();
+            if (g - 1.0).abs() > 1e-6 {
+                for k in 0..n_samples {
+                    self.master_buf[k] *= g;
+                    self.cue_buf[k] *= g;
+                }
+            }
+        } else {
+            for i in 0..frames {
+                let g = self.master_headroom_smoother.next();
+                self.master_buf[i * 2] *= g;
+                self.master_buf[i * 2 + 1] *= g;
+                self.cue_buf[i * 2] *= g;
+                self.cue_buf[i * 2 + 1] *= g;
+            }
+        }
+
+        // Process performance Cue bus through a matching 3 ms LookaheadLimiter so live Cue & Master
+        // remain 100% sample-aligned in headphones (zero comb filtering!) and clip-protected.
+        // Solo Prep Editor previews below are added afterward for 0-latency bit-exact auditioning.
+        let use_limiter = self.master_limiter_enabled;
+        if use_limiter {
+            for i in 0..frames {
+                let (lim_cl, lim_cr) = self
+                    .cue_limiter
+                    .process_stereo(self.cue_buf[i * 2], self.cue_buf[i * 2 + 1]);
+                self.cue_buf[i * 2] = lim_cl;
+                self.cue_buf[i * 2 + 1] = lim_cr;
+            }
+        }
+
+        // Unsynced Prep Editor Cue Preview stays at native unity level & 0-sample latency
+        if cue_preview_audible && !self.cue_preview_sync_to_master {
             self.cue_preview_buf[..n_samples].fill(0.0);
             self.cue_preview.render_into(
                 master_bpm,
@@ -1457,7 +1829,8 @@ impl AudioKernel {
             }
         }
 
-        // 5. Soft-clip Master & Cue buses, tap Master Recorder, and route to CoreAudio channels!
+        // 5. Subsonic HPF (28 Hz) + Stereo-Linked 3 ms Lookahead Brickwall Limiter + C1 safety clip,
+        //    tap Master Recorder, and route to CoreAudio channels!
         out.fill(0.0);
         let has_dedicated_cue_bus = out_ch >= 4
             && self.cue_channels[0] < out_ch
@@ -1474,8 +1847,16 @@ impl AudioKernel {
         let cr_ch = self.cue_channels[1].min(out_ch - 1);
 
         for i in 0..frames {
-            let m_l = soft_clip(self.master_buf[i * 2]);
-            let m_r = soft_clip(self.master_buf[i * 2 + 1]);
+            let (hpf_l, hpf_r) = self
+                .master_subsonic_hpf
+                .process_stereo(self.master_buf[i * 2], self.master_buf[i * 2 + 1]);
+
+            let (m_l, m_r) = if use_limiter {
+                let (lim_ml, lim_mr) = self.master_limiter.process_stereo(hpf_l, hpf_r);
+                (soft_clip(lim_ml), soft_clip(lim_mr))
+            } else {
+                (soft_clip(hpf_l), soft_clip(hpf_r))
+            };
             let raw_c_l = soft_clip(self.cue_buf[i * 2]);
             let raw_c_r = soft_clip(self.cue_buf[i * 2 + 1]);
 
@@ -1505,8 +1886,7 @@ impl AudioKernel {
                 out[base + cl_ch] = soft_clip(hp_l);
                 out[base + cr_ch] = soft_clip(hp_r);
             } else {
-                let (out_l, out_r) =
-                    if self.cue_preview.active_slot.is_some() || track_preview_audible {
+                let (out_l, out_r) = if cue_preview_audible || track_preview_audible {
                         (
                             soft_clip(m_l * 0.35 + raw_c_l),
                             soft_clip(m_r * 0.35 + raw_c_r),
@@ -1541,9 +1921,16 @@ impl AudioKernel {
                 bar_count: self.clock.bar_count(),
                 master_peak_l: self.master_peak_l.level(),
                 master_peak_r: self.master_peak_r.level(),
+                master_limiter_gr_db: if self.master_limiter_enabled {
+                    self.master_limiter.gr_db()
+                } else {
+                    0.0
+                },
                 cue_peak_l: self.cue_peak_l.level(),
                 cue_peak_r: self.cue_peak_r.level(),
-                cue_preview_active: self.cue_preview.active_slot.is_some(),
+                cue_preview_active: self.cue_preview.active_slot.is_some()
+                    && !self.cue_preview.is_stopping(),
+                cue_preview_exiting: self.cue_preview.is_exiting_outro(),
                 cue_preview_position_sec: self.cue_preview.position_sec(),
                 cue_preview_seq: self.cue_preview_seq,
                 track_preview_playing: self.track_preview_playing,
@@ -1553,7 +1940,13 @@ impl AudioKernel {
             };
             for lane in 0..NUM_LANES {
                 let voice = self.voice(lane);
-                frame.active_slots[lane] = voice.active_slot;
+                frame.active_slots[lane] = if voice.is_stopping() {
+                    None
+                } else {
+                    voice.active_slot
+                };
+                frame.exiting_slots[lane] = voice.exiting_slot();
+                frame.tailing_slots[lane] = voice.tailing_slot();
                 frame.queued_slots[lane] = self.quantizer.queued_slot(lane);
                 frame.lane_progress[lane] = voice.progress();
                 frame.lane_peak[lane] = voice.peak_level();
@@ -1614,11 +2007,27 @@ unsafe fn render_lane_group_job(
 }
 
 #[inline]
-fn soft_clip(x: f32) -> f32 {
-    if x.abs() <= 0.85 {
-        x
+fn headroom_db_to_linear(db: f32) -> f32 {
+    let clamped = if db.is_finite() {
+        db.clamp(-12.0, 0.0)
     } else {
-        fast_tanh(x)
+        -6.0
+    };
+    10.0_f32.powf(clamped / 20.0)
+}
+
+/// Combined + per-stem beat-aligned waveform envelopes cached per slot on the non-RT mirror.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SlotWaveformData {
+    pub peaks: Vec<u8>,
+    #[serde(default, skip_serializing_if = "SlotStemWaveforms::is_empty")]
+    pub stems: SlotStemWaveforms,
+}
+
+impl SlotWaveformData {
+    fn clear(&mut self) {
+        self.peaks.clear();
+        self.stems.clear();
     }
 }
 
@@ -1631,7 +2040,7 @@ struct MirrorLane {
     muted: bool,
     cue: bool,
     slots: [Option<LoopSlotMeta>; SLOTS_PER_LANE],
-    slot_waveforms: [Vec<u8>; SLOTS_PER_LANE],
+    slot_waveforms: [SlotWaveformData; SLOTS_PER_LANE],
 }
 
 impl MirrorLane {
@@ -1644,11 +2053,11 @@ impl MirrorLane {
             muted: false,
             cue: false,
             slots: std::array::from_fn(|_| None),
-            slot_waveforms: std::array::from_fn(|_| Vec::new()),
+            slot_waveforms: std::array::from_fn(|_| SlotWaveformData::default()),
         }
     }
 
-    fn set_slot(&mut self, slot: usize, meta: LoopSlotMeta, waveform: Vec<u8>) {
+    fn set_slot(&mut self, slot: usize, meta: LoopSlotMeta, waveform: SlotWaveformData) {
         self.slots[slot] = Some(meta);
         self.slot_waveforms[slot] = waveform;
     }
@@ -1716,6 +2125,9 @@ pub struct TelemetrySyncState {
         u64,
         [Option<usize>; NUM_LANES],
         [Option<usize>; NUM_LANES],
+        [Option<usize>; NUM_LANES],
+        [Option<usize>; NUM_LANES],
+        bool,
         bool,
         bool,
         bool,
@@ -1818,27 +2230,34 @@ impl AudioEngine {
 
     /// List all available CoreAudio output devices and their channel counts.
     pub fn list_output_devices() -> Vec<AudioDeviceInfo> {
-        let host = cpal::default_host();
-        let default_name = host
-            .default_output_device()
-            .and_then(|d| d.name().ok());
+        #[cfg(target_os = "macos")]
+        {
+            return list_macos_output_devices();
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let host = cpal::default_host();
+            let default_name = host
+                .default_output_device()
+                .and_then(|d| d.name().ok());
 
-        let Ok(devices) = host.output_devices() else {
-            return Vec::new();
-        };
+            let Ok(devices) = host.output_devices() else {
+                return Vec::new();
+            };
 
-        devices
-            .filter_map(|dev| {
-                let name = dev.name().ok()?;
-                let cfg = dev.default_output_config().ok()?;
-                Some(AudioDeviceInfo {
-                    is_default: default_name.as_deref() == Some(name.as_str()),
-                    name,
-                    channels: cfg.channels() as usize,
-                    default_sample_rate: cfg.sample_rate().0,
+            devices
+                .filter_map(|dev| {
+                    let name = dev.name().ok()?;
+                    let cfg = dev.default_output_config().ok()?;
+                    Some(AudioDeviceInfo {
+                        is_default: default_name.as_deref() == Some(name.as_str()),
+                        name,
+                        channels: cfg.channels() as usize,
+                        default_sample_rate: cfg.sample_rate().0,
+                    })
                 })
-            })
-            .collect()
+                .collect()
+        }
     }
 
     /// Reconfigure CoreAudio device / Master & Headphone Cue channel routing live.
@@ -1879,6 +2298,8 @@ impl AudioEngine {
                 cue_channels: routing.cue_channels,
                 cue_mix: routing.cue_mix,
                 split_cue: routing.split_cue,
+                master_headroom_db: routing.master_headroom_db,
+                master_limiter_enabled: routing.master_limiter_enabled,
             });
             self.bump_rev();
             return Ok(());
@@ -1937,64 +2358,44 @@ impl AudioEngine {
             (inner.routing.device_name.clone(), snap)
         };
 
-        let host = cpal::default_host();
+        // On macOS, `Self::list_output_devices()` performs pure read-only CoreAudio HAL queries
+        // with ZERO `AudioUnit` creation and ZERO `HALC_ProxyIOContext::_TellServerAboutStreamUsage`
+        // churn (avoiding `coreaudiod`/`usbaudiod` contention & glitches on shared USB DJ interfaces).
+        let devices = Self::list_output_devices();
+        let default_dev = devices.iter().find(|d| d.is_default);
+
         let needs_reopen = match (configured_device.as_deref(), active_snapshot) {
             // Stream died or disconnected: reopen if any output device is available
-            (_, Some((_, _, _, true))) | (_, None) => host.default_output_device().is_some(),
+            (_, Some((_, _, _, true))) | (_, None) => default_dev.is_some() || !devices.is_empty(),
 
             // "System Default Output": follow macOS Sound Output device, sample rate, and channel changes
-            (None, Some((active_name, active_sr, active_ch, false))) => {
-                match host.default_output_device() {
-                    Some(dev) => {
-                        let def_name = dev.name().ok();
-                        let def_cfg = dev.default_output_config().ok();
-                        let name_changed = def_name.as_deref() != Some(active_name.as_str());
-                        let fmt_changed = def_cfg
-                            .map(|c| {
-                                c.sample_rate().0 != active_sr || c.channels() as usize != active_ch
-                            })
-                            .unwrap_or(false);
-                        name_changed || fmt_changed
-                    }
-                    None => false,
+            (None, Some((active_name, active_sr, active_ch, false))) => match default_dev {
+                Some(def) => {
+                    def.name != active_name
+                        || def.default_sample_rate != active_sr
+                        || def.channels != active_ch
                 }
-            }
+                None => false,
+            },
 
             // Explicit device selected:
             // - If we're currently on a fallback device, switch onto the preferred device as soon as it appears.
             // - If the active device disappeared from CoreAudio, fall back to System Default so audio continues!
             (Some(target_name), Some((active_name, active_sr, active_ch, false))) => {
-                let mut target_present = false;
-                let mut active_present = false;
-                let mut active_fmt_changed = false;
-                if let Ok(devs) = host.output_devices() {
-                    for d in devs {
-                        let Ok(name) = d.name() else { continue };
-                        if name == target_name && d.default_output_config().is_ok() {
-                            target_present = true;
-                        }
-                        if name == active_name {
-                            if let Ok(cfg) = d.default_output_config() {
-                                active_present = true;
-                                if cfg.sample_rate().0 != active_sr
-                                    || cfg.channels() as usize != active_ch
-                                {
-                                    active_fmt_changed = true;
-                                }
-                            }
-                        }
-                    }
-                }
+                let target_present = devices.iter().any(|d| d.name == target_name);
+                let active_dev = devices.iter().find(|d| d.name == active_name);
+                let active_present = active_dev.is_some();
+                let active_fmt_changed = active_dev
+                    .map(|d| d.default_sample_rate != active_sr || d.channels != active_ch)
+                    .unwrap_or(false);
+
                 if active_name != target_name {
                     // On fallback: switch if preferred device came back, or if fallback itself vanished/drifted
                     if target_present || !active_present || active_fmt_changed {
                         true
                     } else {
                         // Also follow System Default while on fallback so switching macOS output works
-                        host.default_output_device()
-                            .and_then(|d| d.name().ok())
-                            .as_deref()
-                            != Some(active_name.as_str())
+                        default_dev.map(|d| d.name.as_str()) != Some(active_name.as_str())
                     }
                 } else {
                     // On preferred device: recover if it vanished or its hardware format changed
@@ -2032,6 +2433,24 @@ impl AudioEngine {
         self.inner.lock().unwrap().routing.clone()
     }
 
+    /// Update Headphone Cue / Master mix (`0.0..=1.0`) directly without querying CoreAudio HAL
+    /// or rebuilding the output stream (safe for high-rate 14-bit MIDI knob turns).
+    pub fn set_cue_mix(&self, cue_mix: f32) {
+        let mut inner = self.inner.lock().unwrap();
+        let mix = cue_mix.clamp(0.0, 1.0);
+        inner.routing.cue_mix = mix;
+        let r = inner.routing.clone();
+        let _ = inner.cmd_tx.push(AudioCommand::SetCueRouting {
+            master_channels: r.master_channels,
+            cue_channels: r.cue_channels,
+            cue_mix: mix,
+            split_cue: r.split_cue,
+            master_headroom_db: r.master_headroom_db,
+            master_limiter_enabled: r.master_limiter_enabled,
+        });
+        self.bump_rev();
+    }
+
     /// Decode (or fetch from shared `AudioBufferCache`) all active stem files for a sample into RAM
     /// (off the audio thread) and load it into ANY lane (`lane: 0..16`) and slot (`slot: 0..8`).
     pub fn load_sample_into_slot(
@@ -2054,7 +2473,7 @@ impl AudioEngine {
         let stem_buffers = decode_meta_stem_buffers(&self.buffer_cache, &meta, false)?;
         let eff_grid = Arc::new(effective_sample_beatgrid(&meta));
         let audio = build_loaded_slot_audio(stem_buffers, Arc::clone(&eff_grid), &meta);
-        let waveform = compute_slot_waveform_peaks(
+        let waveform = compute_slot_waveform_peaks_with_wings(
             &audio.stem_buffers,
             audio.active_stem_mask,
             &audio.beatgrid,
@@ -2062,20 +2481,12 @@ impl AudioEngine {
             audio.end_beat,
             audio.start_sec,
             audio.end_sec,
+            audio.intro_beats,
+            audio.outro_beats,
             SLOT_WAVEFORM_BINS,
         );
-        let sample_bpm = meta
-            .bpm
-            .filter(|b| b.is_finite() && *b >= 40.0 && *b <= 240.0)
-            .unwrap_or_else(|| {
-                let nom = eff_grid.nominal_loop_bpm(meta.start_beat, meta.end_beat);
-                if nom.is_finite() && nom >= 40.0 && nom <= 240.0 {
-                    nom
-                } else {
-                    eff_grid.avg_bpm
-                }
-            });
-        let sample_cam = if meta.key_sync && has_pitched_stem(&meta.active_stems) {
+        let sample_bpm = resolve_slot_native_bpm(&meta, &eff_grid);
+        let sample_cam = if meta.key_sync {
             meta.camelot_key.clone()
         } else {
             None
@@ -2093,7 +2504,7 @@ impl AudioEngine {
             .push(AudioCommand::LoadSlot { lane, slot, audio });
         // When dropping the very first sample into an empty Sample Bank, adopt its BPM & Key onto Master Clock!
         if bank_was_empty {
-            adopt_master_tempo_key(&mut inner, Some(sample_bpm), sample_cam.as_deref());
+            adopt_master_tempo_key(&mut inner, sample_bpm, sample_cam.as_deref());
         }
         self.bump_waveform_rev();
         self.bump_rev();
@@ -2104,7 +2515,15 @@ impl AudioEngine {
     pub fn refresh_loop_if_loaded(&self, mut meta: LoopSlotMeta) -> Result<bool> {
         meta.active_stems = canonicalize_active_stems(meta.stem_type, &meta.active_stems);
         let targets: Vec<(usize, usize, i32)> = {
-            let inner = self.inner.lock().unwrap();
+            let mut inner = self.inner.lock().unwrap();
+            // If this loop is currently auditioning in Prep Cue Preview, live-update its Stop FX immediately!
+            if inner.cue_preview_loop_id.as_deref() == Some(meta.loop_id.as_str()) {
+                let _ = inner.cmd_tx.push(AudioCommand::SetCuePreviewStopFx {
+                    stop_fx: meta.stop_fx,
+                    stop_fx_beats: meta.stop_fx_beats,
+                    stop_fx_decay: meta.stop_fx_decay,
+                });
+            }
             let mut found = Vec::new();
             for lane in 0..NUM_LANES {
                 for slot in 0..SLOTS_PER_LANE {
@@ -2125,7 +2544,7 @@ impl AudioEngine {
         let stem_buffers = decode_meta_stem_buffers(&self.buffer_cache, &meta, false)?;
         let grid = Arc::new(effective_sample_beatgrid(&meta));
         let active_stem_mask = stems_to_mask(&meta.active_stems);
-        let waveform = compute_slot_waveform_peaks(
+        let waveform = compute_slot_waveform_peaks_with_wings(
             &stem_buffers,
             active_stem_mask,
             &grid,
@@ -2133,6 +2552,8 @@ impl AudioEngine {
             meta.end_beat,
             meta.start_sec,
             meta.end_sec,
+            meta.intro_beats,
+            meta.outro_beats,
             SLOT_WAVEFORM_BINS,
         );
 
@@ -2215,11 +2636,10 @@ impl AudioEngine {
 
         let track_bpm = metas
             .first()
-            .map(|m| m.beatgrid.avg_bpm)
-            .filter(|b| b.is_finite() && *b >= 40.0 && *b <= 240.0);
+            .and_then(|m| resolve_slot_native_bpm(m, &m.beatgrid));
         let track_cam = metas.first().and_then(|m| m.camelot_key.clone());
 
-        let mut prepared: Vec<(usize, usize, LoopSlotMeta, LoadedSlotAudio, Vec<u8>)> =
+        let mut prepared: Vec<(usize, usize, LoopSlotMeta, LoadedSlotAudio, SlotWaveformData)> =
             Vec::with_capacity(metas.len());
         for mut meta in metas {
             let slot = meta.slot_order;
@@ -2258,7 +2678,7 @@ impl AudioEngine {
             let lane = start_lane + meta.stem_type.index();
             meta.slot_order = slot;
             let audio = build_loaded_slot_audio(stem_buffers, grid, &meta);
-            let waveform = compute_slot_waveform_peaks(
+            let waveform = compute_slot_waveform_peaks_with_wings(
                 &audio.stem_buffers,
                 audio.active_stem_mask,
                 &audio.beatgrid,
@@ -2266,6 +2686,8 @@ impl AudioEngine {
                 audio.end_beat,
                 audio.start_sec,
                 audio.end_sec,
+                audio.intro_beats,
+                audio.outro_beats,
                 SLOT_WAVEFORM_BINS,
             );
             prepared.push((lane, slot, meta, audio, waveform));
@@ -2463,12 +2885,14 @@ impl AudioEngine {
         }
     }
 
-    pub fn stop_lane(&self, lane: usize) {
+    pub fn stop_lane(&self, lane: usize, immediate: bool) {
         if lane >= NUM_LANES {
             return;
         }
         let mut inner = self.inner.lock().unwrap();
-        let _ = inner.cmd_tx.push(AudioCommand::StopLane { lane });
+        let _ = inner
+            .cmd_tx
+            .push(AudioCommand::StopLane { lane, immediate });
         self.bump_rev();
     }
 
@@ -2478,7 +2902,10 @@ impl AudioEngine {
         for offset in 0..4 {
             let lane = start_lane + offset;
             if lane < NUM_LANES {
-                let _ = inner.cmd_tx.push(AudioCommand::StopLane { lane });
+                let _ = inner.cmd_tx.push(AudioCommand::StopLane {
+                    lane,
+                    immediate: true,
+                });
             }
         }
         self.bump_rev();
@@ -2535,6 +2962,41 @@ impl AudioEngine {
             .cmd_tx
             .push(AudioCommand::SetLaneColorFx { lane, kind });
         self.bump_rev();
+    }
+
+    pub fn cycle_lane_color_fx(&self, lane: usize) -> Option<ColorFxKind> {
+        if lane >= NUM_LANES {
+            return None;
+        }
+        let mut inner = self.inner.lock().unwrap();
+        let next = inner.lanes[lane].color_fx.next();
+        inner.lanes[lane].color_fx = next;
+        let _ = inner
+            .cmd_tx
+            .push(AudioCommand::SetLaneColorFx { lane, kind: next });
+        self.bump_rev();
+        Some(next)
+    }
+
+    pub fn cycle_lane_group_color_fx(&self, start_lane: usize) -> Option<ColorFxKind> {
+        if start_lane >= NUM_LANES {
+            return None;
+        }
+        let mut inner = self.inner.lock().unwrap();
+        let next = inner.lanes[start_lane].color_fx.next();
+        for offset in 0..4usize {
+            let Some(lane) = start_lane.checked_add(offset) else {
+                break;
+            };
+            if lane < NUM_LANES {
+                inner.lanes[lane].color_fx = next;
+                let _ = inner
+                    .cmd_tx
+                    .push(AudioCommand::SetLaneColorFx { lane, kind: next });
+            }
+        }
+        self.bump_rev();
+        Some(next)
     }
 
     pub fn set_lane_mute(&self, lane: usize, muted: bool) {
@@ -2694,6 +3156,103 @@ impl AudioEngine {
         self.bump_rev();
     }
 
+    pub fn set_slot_stop_fx(
+        &self,
+        lane: usize,
+        slot: usize,
+        stop_fx: StopFxKind,
+        stop_fx_beats: f32,
+        stop_fx_decay: f32,
+    ) {
+        if lane >= NUM_LANES || slot >= SLOTS_PER_LANE {
+            return;
+        }
+        let beats = if stop_fx_beats.is_finite() {
+            stop_fx_beats.clamp(0.25, 8.0)
+        } else {
+            default_stop_fx_beats()
+        };
+        let decay = if stop_fx_decay.is_finite() {
+            stop_fx_decay.clamp(0.0, 1.0)
+        } else {
+            default_stop_fx_decay()
+        };
+        let mut inner = self.inner.lock().unwrap();
+        if let Some(meta) = inner.lanes[lane].slots[slot].as_mut() {
+            meta.stop_fx = stop_fx;
+            meta.stop_fx_beats = beats;
+            meta.stop_fx_decay = decay;
+        }
+        let _ = inner.cmd_tx.push(AudioCommand::SetSlotStopFx {
+            lane,
+            slot,
+            stop_fx,
+            stop_fx_beats: beats,
+            stop_fx_decay: decay,
+        });
+        self.bump_rev();
+    }
+
+    /// Live-toggle which stems are active on a Sample Bank slot (click-free 6ms ramp for already-running
+    /// stems, phase-locked entry for newly enabled stems, plus updated slot waveform).
+    pub fn set_slot_active_stems(
+        &self,
+        lane: usize,
+        slot: usize,
+        active_stems: Vec<StemType>,
+    ) -> Result<Vec<StemType>> {
+        if lane >= NUM_LANES || slot >= SLOTS_PER_LANE {
+            return Err(anyhow!("Invalid lane/slot ({lane}, {slot})"));
+        }
+
+        let mut meta_clone = {
+            let inner = self.inner.lock().unwrap();
+            inner.lanes[lane].slots[slot]
+                .clone()
+                .ok_or_else(|| anyhow!("Slot ({lane}, {slot}) is empty"))?
+        };
+
+        let canonical = canonicalize_active_stems(meta_clone.stem_type, &active_stems);
+        meta_clone.active_stems = canonical.clone();
+
+        let stem_buffers = decode_meta_stem_buffers(&self.buffer_cache, &meta_clone, false)?;
+        let active_stem_mask = stems_to_mask(&canonical);
+        let eff_grid = effective_sample_beatgrid(&meta_clone);
+        let waveform = compute_slot_waveform_peaks_with_wings(
+            &stem_buffers,
+            active_stem_mask,
+            &eff_grid,
+            meta_clone.start_beat,
+            meta_clone.end_beat,
+            meta_clone.start_sec,
+            meta_clone.end_sec,
+            meta_clone.intro_beats,
+            meta_clone.outro_beats,
+            SLOT_WAVEFORM_BINS,
+        );
+
+        let mut inner = self.inner.lock().unwrap();
+        drain_garbage(&mut inner);
+        if let Some(existing) = inner.lanes[lane].slots[slot].as_mut() {
+            if existing.loop_id != meta_clone.loop_id {
+                return Ok(existing.active_stems.clone());
+            }
+            existing.active_stems = canonical.clone();
+        } else {
+            return Ok(canonical);
+        }
+        inner.lanes[lane].slot_waveforms[slot] = waveform;
+        let _ = inner.cmd_tx.push(AudioCommand::SetSlotActiveStems {
+            lane,
+            slot,
+            active_stem_mask,
+            stem_buffers,
+        });
+        self.bump_waveform_rev();
+        self.bump_rev();
+        Ok(canonical)
+    }
+
     pub fn set_fx_unit_enabled(&self, unit: usize, enabled: bool) {
         if unit >= 4 {
             return;
@@ -2767,6 +3326,60 @@ impl AudioEngine {
         self.bump_rev();
     }
 
+    pub fn toggle_fx_unit_enabled(&self, unit: usize) -> bool {
+        if unit >= 4 {
+            return false;
+        }
+        let mut inner = self.inner.lock().unwrap();
+        let enabled = !inner.fx_units[unit].enabled;
+        inner.fx_units[unit].enabled = enabled;
+        let _ = inner
+            .cmd_tx
+            .push(AudioCommand::SetFxUnitEnabled { unit, enabled });
+        self.bump_rev();
+        enabled
+    }
+
+    pub fn cycle_fx_unit_kind(&self, unit: usize) -> Option<BeatFxKind> {
+        if unit >= 4 {
+            return None;
+        }
+        let mut inner = self.inner.lock().unwrap();
+        let kind = inner.fx_units[unit].kind.next();
+        inner.fx_units[unit].kind = kind;
+        let _ = inner.cmd_tx.push(AudioCommand::SetFxUnitKind { unit, kind });
+        self.bump_rev();
+        Some(kind)
+    }
+
+    pub fn next_fx_unit_beat_div(&self, unit: usize) -> Option<BeatDivision> {
+        if unit >= 4 {
+            return None;
+        }
+        let mut inner = self.inner.lock().unwrap();
+        let beat_div = inner.fx_units[unit].beat_div.next();
+        inner.fx_units[unit].beat_div = beat_div;
+        let _ = inner
+            .cmd_tx
+            .push(AudioCommand::SetFxUnitBeatDiv { unit, beat_div });
+        self.bump_rev();
+        Some(beat_div)
+    }
+
+    pub fn prev_fx_unit_beat_div(&self, unit: usize) -> Option<BeatDivision> {
+        if unit >= 4 {
+            return None;
+        }
+        let mut inner = self.inner.lock().unwrap();
+        let beat_div = inner.fx_units[unit].beat_div.prev();
+        inner.fx_units[unit].beat_div = beat_div;
+        let _ = inner
+            .cmd_tx
+            .push(AudioCommand::SetFxUnitBeatDiv { unit, beat_div });
+        self.bump_rev();
+        Some(beat_div)
+    }
+
     /// Set the global Master Clock BPM (all warped lanes lock directly to this tempo).
     pub fn set_master_bpm(&self, bpm: f64) {
         let mut inner = self.inner.lock().unwrap();
@@ -2801,11 +3414,29 @@ impl AudioEngine {
         self.bump_rev();
     }
 
+    pub fn cycle_quantize(&self) -> QuantizeMode {
+        let mut inner = self.inner.lock().unwrap();
+        let next = inner.quantize.next();
+        inner.quantize = next;
+        let _ = inner.cmd_tx.push(AudioCommand::SetQuantize(next));
+        self.bump_rev();
+        next
+    }
+
     pub fn set_playing(&self, playing: bool) {
         let mut inner = self.inner.lock().unwrap();
         inner.playing = playing;
         let _ = inner.cmd_tx.push(AudioCommand::SetPlaying(playing));
         self.bump_rev();
+    }
+
+    pub fn toggle_playing(&self) -> bool {
+        let mut inner = self.inner.lock().unwrap();
+        let playing = !inner.playing;
+        inner.playing = playing;
+        let _ = inner.cmd_tx.push(AudioCommand::SetPlaying(playing));
+        self.bump_rev();
+        playing
     }
 
     /// Pre-listen any library loop in the Headphone Cue bus, optionally beat-synced & key-matched
@@ -2841,8 +3472,20 @@ impl AudioEngine {
                 (Some(s), Some(_)) => s.max(0.0),
                 _ => eff_grid.beat_time(meta.start_beat),
             };
-            let pickup_sec = (meta.pickup_ms / 1000.0).clamp(0.0, 0.75);
-            (start_sec - pickup_sec).max(0.0)
+            if meta.intro_beats.is_finite() && meta.intro_beats > 1e-4 {
+                let start_coord = match (meta.start_sec, meta.end_sec) {
+                    (Some(s), Some(e)) if s.is_finite() && e.is_finite() && e > s + 0.01 => {
+                        eff_grid.beat_at_time(s.max(0.0))
+                    }
+                    _ => meta.start_beat as f64,
+                };
+                eff_grid
+                    .time_at_beat(start_coord - meta.intro_beats.clamp(0.0, 64.0))
+                    .max(0.0)
+            } else {
+                let pickup_sec = (meta.pickup_ms / 1000.0).clamp(0.0, 0.75);
+                (start_sec - pickup_sec).max(0.0)
+            }
         };
         let audio = build_loaded_slot_audio(stem_buffers, eff_grid, &meta);
         let mut inner = self.inner.lock().unwrap();
@@ -2887,12 +3530,46 @@ impl AudioEngine {
         true
     }
 
+    pub fn set_cue_preview_stop_fx(
+        &self,
+        stop_fx: StopFxKind,
+        stop_fx_beats: f32,
+        stop_fx_decay: f32,
+    ) {
+        let beats = if stop_fx_beats.is_finite() {
+            stop_fx_beats.clamp(0.25, 8.0)
+        } else {
+            default_stop_fx_beats()
+        };
+        let decay = if stop_fx_decay.is_finite() {
+            stop_fx_decay.clamp(0.0, 1.0)
+        } else {
+            default_stop_fx_decay()
+        };
+        let mut inner = self.inner.lock().unwrap();
+        if inner.cue_preview_loop_id.is_some() {
+            let _ = inner.cmd_tx.push(AudioCommand::SetCuePreviewStopFx {
+                stop_fx,
+                stop_fx_beats: beats,
+                stop_fx_decay: decay,
+            });
+        }
+    }
+
     pub fn stop_cue_preview(&self) {
         self.cue_preview_gen.fetch_add(1, Ordering::SeqCst);
         let mut inner = self.inner.lock().unwrap();
         inner.cue_preview_loop_id = None;
         inner.cue_preview_loaded_mask = 0;
         let _ = inner.cmd_tx.push(AudioCommand::StopCuePreview);
+        self.bump_rev();
+    }
+
+    /// Musical stop for Cue Preview: arms outro exit if the auditioning loop has an outro
+    /// (calling a second time while exiting hard-stops immediately).
+    pub fn stop_cue_preview_with_outro(&self) {
+        let mut inner = self.inner.lock().unwrap();
+        let _ = inner.cmd_tx.push(AudioCommand::StopCuePreviewWithOutro);
         self.bump_rev();
     }
 
@@ -3106,6 +3783,11 @@ impl AudioEngine {
         self.bump_rev();
     }
 
+    /// Returns `true` if a live set recording is currently active.
+    pub fn is_recording(&self) -> bool {
+        self.inner.lock().unwrap().recorder.is_some()
+    }
+
     /// Start lock-free Master WAV or FLAC live set recording.
     pub fn start_recording(&self, output_path: PathBuf, format: RecorderFormat) -> Result<String> {
         let mut inner = self.inner.lock().unwrap();
@@ -3201,11 +3883,16 @@ impl AudioEngine {
             (true, inner.cue_preview_position_sec)
         };
 
+        let cue_exiting = cue_active && f.cue_preview_seq == inner.cue_preview_seq && f.cue_preview_exiting;
+
         let structural_key = (
             rev,
             f.active_slots,
             f.queued_slots,
+            f.exiting_slots,
+            f.tailing_slots,
             cue_active,
+            cue_exiting,
             tp_playing,
             is_rec,
         );
@@ -3239,6 +3926,7 @@ impl AudioEngine {
                 recording_sec: rec_sec,
                 master_peak_l: quantize_meter(f.master_peak_l),
                 master_peak_r: quantize_meter(f.master_peak_r),
+                master_limiter_gr_db: quantize_gr_db(f.master_limiter_gr_db),
                 cue_peak_l: quantize_meter(f.cue_peak_l),
                 cue_peak_r: quantize_meter(f.cue_peak_r),
                 lane_progress: f.lane_progress.map(quantize_progress),
@@ -3284,6 +3972,15 @@ fn quantize_meter(v: f32) -> f32 {
         0.0
     } else {
         (v * 200.0).round() / 200.0
+    }
+}
+
+#[inline]
+fn quantize_gr_db(v: f32) -> f32 {
+    if !v.is_finite() || v < 0.05 {
+        0.0
+    } else {
+        (v.clamp(0.0, 24.0) * 10.0).round() / 10.0
     }
 }
 
@@ -3342,33 +4039,20 @@ fn decode_meta_stem_buffers(
     Ok(decoded)
 }
 
-const SLOT_WAVEFORM_BINS: usize = 96;
+pub const SLOT_WAVEFORM_BINS: usize = 384;
 
-/// Linearly interpolate source timestamp (seconds) for a fractional absolute beat index.
-#[inline]
-fn beat_to_sec_lerp(beatgrid: &BeatGridData, beat_f: f64) -> f64 {
-    let clamped = beat_f.max(0.0);
-    let b0 = clamped.floor() as usize;
-    let frac = clamped - b0 as f64;
-    let t0 = beatgrid.beat_time(b0);
-    if frac <= 1e-6 {
-        t0
-    } else {
-        let t1 = beatgrid.beat_time(b0 + 1);
-        t0 + (t1 - t0) * frac
-    }
-}
-
-/// Build the effective beatgrid for a sample, honoring any per-sample BPM override cleanly.
-fn effective_sample_beatgrid(meta: &LoopSlotMeta) -> BeatGridData {
-    let base = &meta.beatgrid;
-    let Some(override_bpm) = meta
-        .bpm
-        .filter(|b| b.is_finite() && *b >= 40.0 && *b <= 240.0)
+/// Build the effective beatgrid for a loop, honoring any per-sample BPM override cleanly.
+pub fn effective_beatgrid_for_loop(
+    base: &BeatGridData,
+    start_beat: usize,
+    end_beat: usize,
+    bpm_override: Option<f64>,
+) -> BeatGridData {
+    let Some(override_bpm) = bpm_override.filter(|b| b.is_finite() && *b >= 40.0 && *b <= 240.0)
     else {
         return base.clone();
     };
-    let nominal = base.nominal_loop_bpm(meta.start_beat, meta.end_beat);
+    let nominal = base.nominal_loop_bpm(start_beat, end_beat);
     if (override_bpm - nominal).abs() < 0.05 && !base.beat_times.is_empty() {
         return base.clone();
     }
@@ -3381,7 +4065,7 @@ fn effective_sample_beatgrid(meta: &LoopSlotMeta) -> BeatGridData {
     }
     // Scale beat intervals around `start_beat` so nominal loop BPM matches `override_bpm`
     // while keeping `start_beat` anchored at its exact audio timestamp!
-    let anchor_sec = base.beat_time(meta.start_beat);
+    let anchor_sec = base.beat_time(start_beat);
     let scale = (nominal / override_bpm).clamp(0.25, 4.0);
     let scaled_times: Vec<f64> = base
         .beat_times
@@ -3395,8 +4079,15 @@ fn effective_sample_beatgrid(meta: &LoopSlotMeta) -> BeatGridData {
     }
 }
 
-/// Compute a beat-aligned (or free-time) `0..=255` peak envelope across the sample span from the slot's
-/// active stem buffer(s) so the Remix Deck card waveform aligns 1:1 with the warped playhead.
+/// Build the effective beatgrid for a sample, honoring any per-sample BPM override cleanly.
+fn effective_sample_beatgrid(meta: &LoopSlotMeta) -> BeatGridData {
+    effective_beatgrid_for_loop(&meta.beatgrid, meta.start_beat, meta.end_beat, meta.bpm)
+}
+
+/// Compute a beat-aligned (or free-time) `0..=255` combined + per-stem peak envelope across the
+/// sample span from the slot's active stem buffer(s) so the Remix Deck card waveform aligns 1:1
+/// with the warped playhead and renders djay-style stem-colored waves.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn compute_slot_waveform_peaks(
     stem_buffers: &[Option<Arc<StereoBuffer>>; 4],
@@ -3407,18 +4098,45 @@ fn compute_slot_waveform_peaks(
     free_start_sec: Option<f64>,
     free_end_sec: Option<f64>,
     num_bins: usize,
-) -> Vec<u8> {
+) -> SlotWaveformData {
+    compute_slot_waveform_peaks_with_wings(
+        stem_buffers,
+        active_stem_mask,
+        beatgrid,
+        start_beat,
+        end_beat,
+        free_start_sec,
+        free_end_sec,
+        0.0,
+        0.0,
+        num_bins,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn compute_slot_waveform_peaks_with_wings(
+    stem_buffers: &[Option<Arc<StereoBuffer>>; 4],
+    active_stem_mask: u8,
+    beatgrid: &BeatGridData,
+    start_beat: usize,
+    end_beat: usize,
+    free_start_sec: Option<f64>,
+    free_end_sec: Option<f64>,
+    intro_beats: f64,
+    outro_beats: f64,
+    num_bins: usize,
+) -> SlotWaveformData {
     if num_bins == 0 {
-        return Vec::new();
+        return SlotWaveformData::default();
     }
 
-    let mut active: [&StereoBuffer; 4] = [&EMPTY_STEREO_BUF; 4];
+    let mut active: [(StemType, &StereoBuffer); 4] = [(StemType::Drums, &EMPTY_STEREO_BUF); 4];
     let mut active_count = 0usize;
     for stem in StemType::ALL {
         if (active_stem_mask & stem.bit()) != 0 {
             if let Some(buf) = stem_buffers[stem.index()].as_deref() {
                 if buf.num_frames() > 0 {
-                    active[active_count] = buf;
+                    active[active_count] = (stem, buf);
                     active_count += 1;
                 }
             }
@@ -3426,20 +4144,46 @@ fn compute_slot_waveform_peaks(
     }
     if active_count == 0 {
         // Fallback to any loaded stem buffer if mask was empty
-        for buf in stem_buffers.iter().flatten() {
-            if buf.num_frames() > 0 {
-                active[active_count] = buf;
-                active_count += 1;
+        for stem in StemType::ALL {
+            if let Some(buf) = stem_buffers[stem.index()].as_deref() {
+                if buf.num_frames() > 0 {
+                    active[active_count] = (stem, buf);
+                    active_count += 1;
+                }
             }
         }
     }
     if active_count == 0 {
-        return Vec::new();
+        return SlotWaveformData::default();
     }
 
     let len_beats = end_beat.saturating_sub(start_beat).max(1) as f64;
+    let safe_intro = if intro_beats.is_finite() && intro_beats > 1e-4 {
+        intro_beats.clamp(0.0, 64.0)
+    } else {
+        0.0
+    };
+    let safe_outro = if outro_beats.is_finite() && outro_beats > 1e-4 {
+        outro_beats.clamp(0.0, 64.0)
+    } else {
+        0.0
+    };
     let free_span = match (free_start_sec, free_end_sec) {
-        (Some(s), Some(e)) if e > s + 0.01 => Some((s.max(0.0), e)),
+        (Some(s), Some(e)) if e > s + 0.01 => {
+            let s0 = if safe_intro > 0.0 {
+                let sb = beatgrid.beat_at_time(s.max(0.0));
+                beatgrid.time_at_beat(sb - safe_intro).max(0.0)
+            } else {
+                s.max(0.0)
+            };
+            let e0 = if safe_outro > 0.0 {
+                let eb = beatgrid.beat_at_time(e);
+                beatgrid.time_at_beat(eb + safe_outro).max(e)
+            } else {
+                e
+            };
+            Some((s0, e0))
+        }
         _ => None,
     };
     let bin_time_bounds = |bin: usize| -> (f64, f64) {
@@ -3449,10 +4193,12 @@ fn compute_slot_waveform_peaks(
             let t1 = fs + ((bin + 1) as f64 / num_bins as f64) * span;
             (t0.max(0.0), t1.max(t0))
         } else {
-            let b0 = start_beat as f64 + (bin as f64 / num_bins as f64) * len_beats;
-            let b1 = start_beat as f64 + ((bin + 1) as f64 / num_bins as f64) * len_beats;
-            let t0 = beat_to_sec_lerp(beatgrid, b0).max(0.0);
-            let t1 = beat_to_sec_lerp(beatgrid, b1).max(t0);
+            let total_beats = safe_intro + len_beats + safe_outro;
+            let b_start = start_beat as f64 - safe_intro;
+            let b0 = b_start + (bin as f64 / num_bins as f64) * total_beats;
+            let b1 = b_start + ((bin + 1) as f64 / num_bins as f64) * total_beats;
+            let t0 = beatgrid.time_at_beat(b0).max(0.0);
+            let t1 = beatgrid.time_at_beat(b1).max(t0);
             (t0, t1)
         }
     };
@@ -3460,13 +4206,13 @@ fn compute_slot_waveform_peaks(
     let mut max_peak = 0.0_f32;
 
     if active_count == 1 {
-        let buf = active[0];
+        let (stem, buf) = active[0];
         let sr = buf.sample_rate.max(1) as f64;
         let total_frames = buf.num_frames();
         for (bin, slot) in raw_peaks.iter_mut().enumerate() {
             let (t0, t1) = bin_time_bounds(bin);
-            let f0 = ((t0 * sr).floor() as usize).min(total_frames.saturating_sub(1));
-            let f1 = (((t1 * sr).ceil() as usize).max(f0 + 1)).min(total_frames);
+            let f0 = ((t0 * sr).round() as usize).min(total_frames.saturating_sub(1));
+            let f1 = (((t1 * sr).round() as usize).max(f0 + 1)).min(total_frames);
             let span = f1.saturating_sub(f0);
             let step = (span / 1024).max(1);
             let mut mx = 0.0_f32;
@@ -3482,63 +4228,116 @@ fn compute_slot_waveform_peaks(
                 max_peak = mx;
             }
         }
-    } else {
-        let ref_buf = active[0];
-        let ref_sr = ref_buf.sample_rate.max(1) as f64;
-        let ref_frames = ref_buf.num_frames();
-        let same_sr = active[..active_count]
-            .iter()
-            .all(|b| b.sample_rate == ref_buf.sample_rate);
 
-        for (bin, slot) in raw_peaks.iter_mut().enumerate() {
-            let (t0, t1) = bin_time_bounds(bin);
-            let f0 = ((t0 * ref_sr).floor() as usize).min(ref_frames.saturating_sub(1));
-            let f1 = (((t1 * ref_sr).ceil() as usize).max(f0 + 1)).min(ref_frames);
-            let span = f1.saturating_sub(f0);
-            let step = (span / 768).max(1);
-            let mut mx = 0.0_f32;
-            let mut f = f0;
-            while f < f1 {
-                let mut sum_l = 0.0_f32;
-                let mut sum_r = 0.0_f32;
-                if same_sr {
-                    for b in &active[..active_count] {
-                        if f < b.num_frames() {
-                            sum_l += b.samples[f * 2];
-                            sum_r += b.samples[f * 2 + 1];
-                        }
-                    }
-                } else {
-                    let t = f as f64 / ref_sr;
-                    for b in &active[..active_count] {
-                        let bf = (t * b.sample_rate.max(1) as f64).floor() as usize;
-                        if bf < b.num_frames() {
-                            sum_l += b.samples[bf * 2];
-                            sum_r += b.samples[bf * 2 + 1];
-                        }
+        let peaks = if max_peak <= 0.002 {
+            vec![0u8; num_bins]
+        } else {
+            let gain = (1.0 / max_peak.max(0.28)).min(3.5);
+            raw_peaks
+                .into_iter()
+                .map(|p| ((p * gain).clamp(0.0, 1.0) * 255.0).round() as u8)
+                .collect()
+        };
+        let mut stems = SlotStemWaveforms::default();
+        stems.set(stem, peaks.clone());
+        return SlotWaveformData { peaks, stems };
+    }
+
+    let (_, ref_buf) = active[0];
+    let ref_sr = ref_buf.sample_rate.max(1) as f64;
+    let ref_frames = ref_buf.num_frames();
+    let same_sr = active[..active_count]
+        .iter()
+        .all(|(_, b)| b.sample_rate == ref_buf.sample_rate);
+    let mut raw_stems: [Vec<f32>; 4] = std::array::from_fn(|idx| {
+        if idx < active_count {
+            vec![0.0_f32; num_bins]
+        } else {
+            Vec::new()
+        }
+    });
+
+    for (bin, slot) in raw_peaks.iter_mut().enumerate() {
+        let (t0, t1) = bin_time_bounds(bin);
+        let f0 = ((t0 * ref_sr).round() as usize).min(ref_frames.saturating_sub(1));
+        let f1 = (((t1 * ref_sr).round() as usize).max(f0 + 1)).min(ref_frames);
+        let span = f1.saturating_sub(f0);
+        let step = (span / 768).max(1);
+        let mut mx = 0.0_f32;
+        let mut stem_mx = [0.0_f32; 4];
+        let mut f = f0;
+        while f < f1 {
+            let mut sum_l = 0.0_f32;
+            let mut sum_r = 0.0_f32;
+            if same_sr {
+                for k in 0..active_count {
+                    let b = active[k].1;
+                    if f < b.num_frames() {
+                        let sl = b.samples[f * 2];
+                        let sr_val = b.samples[f * 2 + 1];
+                        stem_mx[k] = stem_mx[k].max(sl.abs()).max(sr_val.abs());
+                        sum_l += sl;
+                        sum_r += sr_val;
                     }
                 }
-                mx = mx.max(sum_l.abs()).max(sum_r.abs());
-                f += step;
+            } else {
+                let t = f as f64 / ref_sr;
+                for k in 0..active_count {
+                    let b = active[k].1;
+                    let bf = (t * b.sample_rate.max(1) as f64).floor() as usize;
+                    if bf < b.num_frames() {
+                        let sl = b.samples[bf * 2];
+                        let sr_val = b.samples[bf * 2 + 1];
+                        stem_mx[k] = stem_mx[k].max(sl.abs()).max(sr_val.abs());
+                        sum_l += sl;
+                        sum_r += sr_val;
+                    }
+                }
             }
-            *slot = mx;
-            if mx > max_peak {
-                max_peak = mx;
+            mx = mx.max(sum_l.abs()).max(sum_r.abs());
+            f += step;
+        }
+        *slot = mx;
+        if mx > max_peak {
+            max_peak = mx;
+        }
+        for k in 0..active_count {
+            raw_stems[k][bin] = stem_mx[k];
+            if stem_mx[k] > max_peak {
+                max_peak = stem_mx[k];
             }
         }
     }
 
     if max_peak <= 0.002 {
-        return vec![0u8; num_bins];
+        let zeros = vec![0u8; num_bins];
+        let mut stems = SlotStemWaveforms::default();
+        for &(stem, _) in &active[..active_count] {
+            stems.set(stem, zeros.clone());
+        }
+        return SlotWaveformData {
+            peaks: zeros,
+            stems,
+        };
     }
 
-    // Gentle capped normalization: loud drops reach full height while quiet loops stay legible
-    // and genuinely near-silent stems remain visibly low.
+    // Gentle capped normalization shared across combined & per-stem envelopes so relative
+    // loudness between active stems is preserved accurately at every bin.
     let gain = (1.0 / max_peak.max(0.28)).min(3.5);
-    raw_peaks
+    let peaks: Vec<u8> = raw_peaks
         .into_iter()
         .map(|p| ((p * gain).clamp(0.0, 1.0) * 255.0).round() as u8)
-        .collect()
+        .collect();
+    let mut stems = SlotStemWaveforms::default();
+    for k in 0..active_count {
+        let stem = active[k].0;
+        let q: Vec<u8> = std::mem::take(&mut raw_stems[k])
+            .into_iter()
+            .map(|p| ((p * gain).clamp(0.0, 1.0) * 255.0).round() as u8)
+            .collect();
+        stems.set(stem, q);
+    }
+    SlotWaveformData { peaks, stems }
 }
 
 static EMPTY_STEREO_BUF: StereoBuffer = StereoBuffer {
@@ -3561,6 +4360,8 @@ fn build_loaded_slot_audio(
         start_beat: meta.start_beat,
         end_beat: meta.end_beat,
         pickup_ms: meta.pickup_ms,
+        intro_beats: meta.intro_beats,
+        outro_beats: meta.outro_beats,
         warp_mode: meta.warp_mode,
         camelot_bytes,
         camelot_len,
@@ -3571,7 +4372,41 @@ fn build_loaded_slot_audio(
         warp_enabled: meta.warp_enabled,
         start_sec: meta.start_sec,
         end_sec: meta.end_sec,
+        stop_fx: meta.stop_fx,
+        stop_fx_beats: meta.stop_fx_beats,
+        stop_fx_decay: meta.stop_fx_decay,
         auto_gain_linear: lufs_to_auto_gain_linear(meta.integrated_lufs),
+    }
+}
+
+/// Resolve a slot's native BPM for display and Master Clock adoption:
+/// 1. Explicit per-sample BPM override (`meta.bpm`), when set and valid.
+/// 2. For genuinely variable-BPM tracks (`meta.is_variable_bpm`), the local loop span's
+///    `nominal_loop_bpm(start_beat, end_beat)` so sections at different tempos report accurately.
+/// 3. For constant-tempo tracks (`!meta.is_variable_bpm`), `grid.avg_bpm` so tiny
+///    beat-tracker / Fluid-Beatgrid micro-jitter (±2–10 ms) over a short loop doesn't cause
+///    samples from the same song to disagree (e.g. 134.8 vs 135.0 / -0.1%).
+fn resolve_slot_native_bpm(meta: &LoopSlotMeta, grid: &BeatGridData) -> Option<f64> {
+    if let Some(override_bpm) = meta
+        .bpm
+        .filter(|b| b.is_finite() && *b >= 40.0 && *b <= 240.0)
+    {
+        return Some(override_bpm);
+    }
+    if meta.is_variable_bpm {
+        let nom = grid.nominal_loop_bpm(meta.start_beat, meta.end_beat);
+        if nom.is_finite() && (40.0..=240.0).contains(&nom) {
+            return Some(nom);
+        }
+    }
+    if grid.avg_bpm.is_finite() && (40.0..=240.0).contains(&grid.avg_bpm) {
+        return Some(grid.avg_bpm);
+    }
+    let nom = grid.nominal_loop_bpm(meta.start_beat, meta.end_beat);
+    if nom.is_finite() && (40.0..=240.0).contains(&nom) {
+        Some(nom)
+    } else {
+        None
     }
 }
 
@@ -3605,12 +4440,14 @@ fn build_telemetry_locked(inner: &mut EngineInner, include_waveforms: bool) -> E
     let master_cam = inner.master_camelot.clone();
     let allow_adjacent = inner.allow_adjacent_key;
 
-    let lanes: [LaneSnapshot; NUM_LANES] = std::array::from_fn(|lane| {
-        let ml = &inner.lanes[lane];
-        let active_slot = f.active_slots[lane];
-        let queued_slot = f.queued_slots[lane];
+    let lanes: Vec<LaneSnapshot> = (0..NUM_LANES)
+        .map(|lane| {
+            let ml = &inner.lanes[lane];
+            let active_slot = f.active_slots[lane];
+            let queued_slot = f.queued_slots[lane];
 
-        let slots = std::array::from_fn(|slot_idx| {
+            let slots: Vec<SlotSnapshot> = (0..SLOTS_PER_LANE)
+                .map(|slot_idx| {
             let Some(meta) = &ml.slots[slot_idx] else {
                 return SlotSnapshot::empty(slot_idx);
             };
@@ -3622,13 +4459,25 @@ fn build_telemetry_locked(inner: &mut EngineInner, include_waveforms: bool) -> E
                 SlotState::Loaded
             };
             let active_stems = canonicalize_active_stems(meta.stem_type, &meta.active_stems);
+            let available_stems: Vec<StemType> = {
+                let mut avail: Vec<StemType> = StemType::ALL
+                    .into_iter()
+                    .filter(|st| meta.stem_file_paths[st.index()].is_some())
+                    .collect();
+                if avail.is_empty() {
+                    avail = active_stems.clone();
+                }
+                avail
+            };
+            let is_drums_only = !has_pitched_stem(&active_stems);
             let key_sync_stem = active_stems
                 .iter()
                 .copied()
                 .find(|st| st.is_pitched())
                 .unwrap_or(StemType::Drums);
-            let decision = compute_key_sync_mode(
+            let decision = compute_key_sync_for_slot_stem(
                 key_sync_stem,
+                is_drums_only,
                 meta.camelot_key.as_deref(),
                 &master_cam,
                 meta.key_sync,
@@ -3643,17 +4492,7 @@ fn build_telemetry_locked(inner: &mut EngineInner, include_waveforms: bool) -> E
                     meta.bar_count.saturating_mul(4)
                 }
             };
-            let sample_bpm = meta
-                .bpm
-                .filter(|b| b.is_finite() && *b >= 40.0 && *b <= 240.0)
-                .or_else(|| {
-                    let b = meta.beatgrid.nominal_loop_bpm(meta.start_beat, meta.end_beat);
-                    if b.is_finite() && b >= 40.0 && b <= 240.0 {
-                        Some(b)
-                    } else {
-                        None
-                    }
-                });
+            let sample_bpm = resolve_slot_native_bpm(meta, &meta.beatgrid);
             SlotSnapshot {
                 slot_order: slot_idx,
                 state,
@@ -3664,9 +4503,12 @@ fn build_telemetry_locked(inner: &mut EngineInner, include_waveforms: bool) -> E
                 lyrics_text: meta.lyrics_text.clone(),
                 stem_type: Some(meta.stem_type),
                 active_stems,
+                available_stems,
                 bar_count: meta.bar_count,
                 beat_count,
                 pickup_ms: meta.pickup_ms,
+                intro_beats: meta.intro_beats,
+                outro_beats: meta.outro_beats,
                 energy_score: meta.energy_score,
                 seam_score: meta.seam_score,
                 warp_mode: meta.warp_mode,
@@ -3683,13 +4525,22 @@ fn build_telemetry_locked(inner: &mut EngineInner, include_waveforms: bool) -> E
                 start_sec: meta.start_sec,
                 end_sec: meta.end_sec,
                 color: meta.color.clone(),
+                stop_fx: meta.stop_fx,
+                stop_fx_beats: meta.stop_fx_beats,
+                stop_fx_decay: meta.stop_fx_decay,
                 waveform_peaks: if include_waveforms {
-                    Some(ml.slot_waveforms[slot_idx].clone())
+                    Some(ml.slot_waveforms[slot_idx].peaks.clone())
+                } else {
+                    None
+                },
+                stem_waveform_peaks: if include_waveforms {
+                    Some(ml.slot_waveforms[slot_idx].stems.clone())
                 } else {
                     None
                 },
             }
-        });
+            })
+            .collect();
 
         LaneSnapshot {
             lane,
@@ -3701,11 +4552,14 @@ fn build_telemetry_locked(inner: &mut EngineInner, include_waveforms: bool) -> E
             cue: ml.cue,
             active_slot,
             queued_slot,
+            exiting_slot: f.exiting_slots[lane],
+            tailing_slot: f.tailing_slots[lane],
             progress: f.lane_progress[lane],
             peak_level: f.lane_peak[lane],
             slots,
         }
-    });
+    })
+    .collect();
 
     let (track_preview_playing, track_preview_position_sec) =
         if f.track_preview_seq == inner.track_preview_seq {
@@ -3743,6 +4597,7 @@ fn build_telemetry_locked(inner: &mut EngineInner, include_waveforms: bool) -> E
         bar_count: f.bar_count,
         master_peak_l: f.master_peak_l,
         master_peak_r: f.master_peak_r,
+        master_limiter_gr_db: f.master_limiter_gr_db,
         cue_peak_l: f.cue_peak_l,
         cue_peak_r: f.cue_peak_r,
         cue_mix: inner.routing.cue_mix,
@@ -3760,6 +4615,9 @@ fn build_telemetry_locked(inner: &mut EngineInner, include_waveforms: bool) -> E
         } else {
             0.0
         },
+        cue_preview_exiting: cue_preview_active
+            && f.cue_preview_seq == inner.cue_preview_seq
+            && f.cue_preview_exiting,
         track_preview_track_id: inner.track_preview_track_id.clone(),
         track_preview_playing,
         track_preview_position_sec,
@@ -3914,7 +4772,9 @@ fn open_cpal_stream(
 ) -> Result<ActiveStream> {
     let host = cpal::default_host();
     let device = if let Some(target_name) = &routing.device_name {
-        host.output_devices()
+        // Use `host.devices()` and filter by name FIRST so we don't instantiate AUHAL AudioUnits
+        // on every unrelated CoreAudio device just to look up `target_name`.
+        host.devices()
             .ok()
             .and_then(|mut devs| {
                 devs.find(|d| {
@@ -3946,10 +4806,14 @@ fn open_cpal_stream(
         config.buffer_size = cpal::BufferSize::Fixed(buf);
     }
 
-    let eff_buf_frames = match config.buffer_size {
+    let mut eff_buf_frames = match config.buffer_size {
         cpal::BufferSize::Fixed(b) => b,
         cpal::BufferSize::Default => routing.buffer_size.unwrap_or(512),
     };
+    #[cfg(target_os = "macos")]
+    if let Some(hw_buf) = get_macos_device_buffer_frame_size(Some(&device_name)) {
+        eff_buf_frames = eff_buf_frames.min(hw_buf);
+    }
 
     // Reconfigure the preserved AudioKernel for the new device AND bind the multi-core
     // real-time worker pool to CoreAudio's Audio Workgroup (`os_workgroup_t`) BEFORE starting!
@@ -4429,6 +5293,8 @@ mod tests {
                     start_beat: 0,
                     end_beat: 4,
                     pickup_ms: 0.0,
+                    intro_beats: 0.0,
+                    outro_beats: 0.0,
                     warp_mode: WarpMode::BeatLock,
                     camelot_bytes: cam,
                     camelot_len: cam_len,
@@ -4439,6 +5305,9 @@ mod tests {
                     warp_enabled: true,
                     start_sec: None,
                     end_sec: None,
+                    stop_fx: StopFxKind::None,
+                    stop_fx_beats: default_stop_fx_beats(),
+                    stop_fx_decay: default_stop_fx_decay(),
                     auto_gain_linear: 1.0,
                 },
                 sync_to_master: true,
@@ -4589,12 +5458,77 @@ mod tests {
         }
         assert_eq!(last.unwrap().queued_slots[0], None);
 
-        // 2nd ToggleSlot on playing slot 0 -> stops immediately (6ms click-free fade)!
+        // 2nd plain ToggleSlot on playing slot 0 -> arms play-to-end (exiting_slots[0] == Some(0)),
+        // staying active until the end of the loop instead of cutting immediately!
         cmd_tx
             .push(AudioCommand::ToggleSlot {
                 lane: 0,
                 slot: 0,
                 immediate: false,
+            })
+            .unwrap();
+        for _ in 0..4 {
+            kernel.process_output(&mut out, 2);
+        }
+        while let Ok(f) = tel_rx.pop() {
+            last = Some(f);
+        }
+        assert_eq!(last.unwrap().active_slots[0], Some(0));
+        assert_eq!(last.unwrap().exiting_slots[0], Some(0));
+
+        // Plain-clicking again while still inside the loop body cancels the pending stop (keeps looping)
+        cmd_tx
+            .push(AudioCommand::ToggleSlot {
+                lane: 0,
+                slot: 0,
+                immediate: false,
+            })
+            .unwrap();
+        for _ in 0..4 {
+            kernel.process_output(&mut out, 2);
+        }
+        while let Ok(f) = tel_rx.pop() {
+            last = Some(f);
+        }
+        assert_eq!(last.unwrap().active_slots[0], Some(0));
+        assert_eq!(last.unwrap().exiting_slots[0], None);
+
+        // Re-arm play-to-end and let the 4-beat loop finish naturally -> stops at loop end!
+        cmd_tx
+            .push(AudioCommand::ToggleSlot {
+                lane: 0,
+                slot: 0,
+                immediate: false,
+            })
+            .unwrap();
+        for _ in 0..60 {
+            kernel.process_output(&mut out, 2);
+        }
+        while let Ok(f) = tel_rx.pop() {
+            last = Some(f);
+        }
+        assert_eq!(last.unwrap().active_slots[0], None);
+        assert_eq!(last.unwrap().exiting_slots[0], None);
+
+        // Re-start slot 0, then Shift+Click (immediate: true) on playing slot 0 -> stops IMMEDIATELY!
+        cmd_tx
+            .push(AudioCommand::ToggleSlot {
+                lane: 0,
+                slot: 0,
+                immediate: false,
+            })
+            .unwrap();
+        kernel.process_output(&mut out, 2);
+        while let Ok(f) = tel_rx.pop() {
+            last = Some(f);
+        }
+        assert_eq!(last.unwrap().active_slots[0], Some(0));
+
+        cmd_tx
+            .push(AudioCommand::ToggleSlot {
+                lane: 0,
+                slot: 0,
+                immediate: true,
             })
             .unwrap();
         for _ in 0..4 {
@@ -4966,7 +5900,7 @@ mod tests {
         // 1. Single-stem drums: first half loud, second half silent
         let mut buffers: [Option<Arc<StereoBuffer>>; 4] = [None, None, None, None];
         buffers[StemType::Drums.index()] = Some(Arc::clone(&drums_buf));
-        let single_peaks = compute_slot_waveform_peaks(
+        let single_wf = compute_slot_waveform_peaks(
             &buffers,
             StemType::Drums.bit(),
             &grid,
@@ -4976,13 +5910,15 @@ mod tests {
             None,
             32,
         );
-        assert_eq!(single_peaks.len(), 32);
-        assert!(single_peaks[..16].iter().all(|&p| p >= 240));
-        assert!(single_peaks[16..].iter().all(|&p| p == 0));
+        assert_eq!(single_wf.peaks.len(), 32);
+        assert!(single_wf.peaks[..16].iter().all(|&p| p >= 240));
+        assert!(single_wf.peaks[16..].iter().all(|&p| p == 0));
+        assert_eq!(single_wf.stems.drums, single_wf.peaks);
+        assert!(single_wf.stems.vocals.is_empty());
 
         // 2. Multi-stem (drums + vocals): first half full (0.8), second half half-amplitude (~0.4 -> ~128)
         buffers[StemType::Vocals.index()] = Some(Arc::clone(&vocals_buf));
-        let multi_peaks = compute_slot_waveform_peaks(
+        let multi_wf = compute_slot_waveform_peaks(
             &buffers,
             StemType::Drums.bit() | StemType::Vocals.bit(),
             &grid,
@@ -4992,13 +5928,83 @@ mod tests {
             None,
             32,
         );
-        assert_eq!(multi_peaks.len(), 32);
-        assert!(multi_peaks[..16].iter().all(|&p| p >= 240));
+        assert_eq!(multi_wf.peaks.len(), 32);
+        assert!(multi_wf.peaks[..16].iter().all(|&p| p >= 240));
         assert!(
-            multi_peaks[16..].iter().all(|&p| (115..=140).contains(&p)),
+            multi_wf.peaks[16..].iter().all(|&p| (115..=140).contains(&p)),
             "Expected multi-stem second half around ~128, got {:?}",
-            &multi_peaks[16..]
+            &multi_wf.peaks[16..]
         );
+        // Per-stem envelopes preserve exact temporal dominance for djay-style stem coloring
+        assert_eq!(multi_wf.stems.drums.len(), 32);
+        assert_eq!(multi_wf.stems.vocals.len(), 32);
+        assert!(multi_wf.stems.bass.is_empty());
+        assert!(multi_wf.stems.melody.is_empty());
+        assert!(multi_wf.stems.drums[..16].iter().all(|&p| p >= 240));
+        assert!(multi_wf.stems.drums[16..].iter().all(|&p| p == 0));
+        assert!(multi_wf.stems.vocals[..16].iter().all(|&p| p == 0));
+        assert!(multi_wf.stems.vocals[16..].iter().all(|&p| (115..=140).contains(&p)));
+    }
+
+    #[test]
+    fn slot_waveform_peaks_align_transients_on_exact_beat_boundaries_without_early_bleed() {
+        let sr = 44100u32;
+        // 8 beats at ~128 BPM with a slightly irregular beatgrid
+        let beat_times = vec![
+            0.22857, 0.69524, 1.16190, 1.62857, 2.10476, 2.57143, 3.03809, 3.50476, 3.98095,
+        ];
+        let total_frames = ((beat_times.last().unwrap() + 0.5) * sr as f64) as usize;
+        let mut drums_samples = vec![0.0_f32; total_frames * 2];
+
+        // Place a crisp 60ms kick burst starting right ON each beat 0..8
+        let kick_frames = (0.060 * sr as f64) as usize;
+        for &bt in &beat_times[..8] {
+            let start = (bt * sr as f64).round() as usize;
+            for f in start..(start + kick_frames).min(total_frames) {
+                drums_samples[f * 2] = 0.9;
+                drums_samples[f * 2 + 1] = 0.9;
+            }
+        }
+
+        let drums_buf = Arc::new(StereoBuffer::new(drums_samples, sr));
+        let grid = BeatGridData {
+            beat_times,
+            downbeat_indices: vec![0, 4, 8],
+            avg_bpm: 128.0,
+        };
+        let buffers: [Option<Arc<StereoBuffer>>; 4] = [Some(drums_buf), None, None, None];
+        let wf = compute_slot_waveform_peaks_with_wings(
+            &buffers,
+            StemType::Drums.bit(),
+            &grid,
+            0,
+            8,
+            None,
+            None,
+            0.0,
+            0.0,
+            SLOT_WAVEFORM_BINS,
+        );
+        assert_eq!(wf.peaks.len(), SLOT_WAVEFORM_BINS);
+        let bins_per_beat = SLOT_WAVEFORM_BINS / 8;
+        for beat in 1..8 {
+            let beat_bin = beat * bins_per_beat;
+            // Bin immediately BEFORE the beat marker must remain silent (no early bleed!)
+            assert_eq!(
+                wf.peaks[beat_bin - 1],
+                0,
+                "Expected silence immediately before beat {beat} (bin {}), got {}",
+                beat_bin - 1,
+                wf.peaks[beat_bin - 1]
+            );
+            // Bin AT the beat marker must capture the full kick transient
+            assert!(
+                wf.peaks[beat_bin] >= 240,
+                "Expected full kick peak at beat {beat} (bin {}), got {}",
+                beat_bin,
+                wf.peaks[beat_bin]
+            );
+        }
     }
 
     #[test]
@@ -5080,6 +6086,13 @@ mod tests {
                 .push(AudioCommand::SetFxUnitEnabled {
                     unit: 0,
                     enabled: true,
+                })
+                .unwrap();
+            cmd_tx
+                .push(AudioCommand::SetFxUnitRouting {
+                    unit: 2,
+                    lane_mask: 0,
+                    master: true,
                 })
                 .unwrap();
             cmd_tx
@@ -6367,5 +7380,1324 @@ mod tests {
                 "Beat {beat}: 134 BPM (-6.7%) Drums misaligned by {err_134:+.2} ms"
             );
         }
+    }
+
+    #[test]
+    fn default_fx_units_start_off_and_unassigned() {
+        let routing = AudioRoutingConfig::default();
+        let (_cmd_tx, cmd_rx) = RingBuffer::<AudioCommand>::new(16);
+        let (tel_tx, _tel_rx) = RingBuffer::<AudioStateFrame>::new(8);
+        let (g_tx, _g_rx) = RingBuffer::<DeferredDrop>::new(8);
+        let kernel = AudioKernel::new(44100, &routing, cmd_rx, tel_tx, g_tx);
+
+        for unit_idx in 0..4 {
+            let snap = FxUnitSnapshot::default_unit(unit_idx);
+            assert!(!snap.enabled, "FX unit {unit_idx} snapshot should start off");
+            assert_eq!(snap.lane_mask, 0, "FX unit {unit_idx} snapshot should have no lanes assigned");
+            assert!(!snap.master, "FX unit {unit_idx} snapshot should not be routed to master");
+
+            let dsp_unit = &kernel.fx_units[unit_idx];
+            assert!(!dsp_unit.enabled, "FX unit {unit_idx} DSP should start off");
+            assert_eq!(dsp_unit.lane_mask, 0, "FX unit {unit_idx} DSP should have no lanes assigned");
+            assert!(!dsp_unit.master, "FX unit {unit_idx} DSP should not be routed to master");
+        }
+    }
+
+    #[test]
+    fn set_slot_active_stems_mutes_and_restores_stem_lanes_live() {
+        let routing = AudioRoutingConfig::default();
+        let (mut cmd_tx, cmd_rx) = RingBuffer::<AudioCommand>::new(32);
+        let (tel_tx, _tel_rx) = RingBuffer::<AudioStateFrame>::new(8);
+        let (g_tx, _g_rx) = RingBuffer::<DeferredDrop>::new(32);
+        let mut kernel = AudioKernel::new(44100, &routing, cmd_rx, tel_tx, g_tx);
+
+        let sr = 44100u32;
+        let frames = sr as usize * 4;
+        // Distinct tones per stem so we can verify stem muting/unmuting cleanly
+        let make_tone = |amp: f32, freq: f32| {
+            let mut samples = Vec::with_capacity(frames * 2);
+            for i in 0..frames {
+                let s = amp * (2.0 * std::f32::consts::PI * freq * i as f32 / sr as f32).sin();
+                samples.push(s);
+                samples.push(s);
+            }
+            Arc::new(StereoBuffer::new(samples, sr))
+        };
+        let buf_drums = make_tone(0.3, 120.0);
+        let buf_bass = make_tone(0.0, 60.0); // silent bass to prove muting drums drops output to silence!
+        let buf_melody = make_tone(0.0, 440.0);
+        let buf_vocals = make_tone(0.3, 880.0);
+        let grid = Arc::new(BeatGridData {
+            beat_times: (0..=8).map(|i| i as f64 * 0.5).collect(),
+            downbeat_indices: vec![0, 4, 8],
+            avg_bpm: 120.0,
+        });
+        let (cam, cam_len) = LoadedSlotAudio::encode_camelot(Some("8A"));
+
+        let audio = LoadedSlotAudio {
+            stem_buffers: [
+                Some(Arc::clone(&buf_drums)),
+                Some(Arc::clone(&buf_bass)),
+                Some(Arc::clone(&buf_melody)),
+                Some(Arc::clone(&buf_vocals)),
+            ],
+            active_stem_mask: 0b1111,
+            beatgrid: grid,
+            start_beat: 0,
+            end_beat: 8,
+            pickup_ms: 0.0,
+            intro_beats: 0.0,
+            outro_beats: 0.0,
+            warp_mode: WarpMode::BeatLock,
+            camelot_bytes: cam,
+            camelot_len: cam_len,
+            semitone_override: 0,
+            key_sync: false,
+            play_mode: SamplePlayMode::Loop,
+            quantize_oneshot: false,
+            warp_enabled: true,
+            start_sec: None,
+            end_sec: None,
+            stop_fx: StopFxKind::None,
+            stop_fx_beats: default_stop_fx_beats(),
+            stop_fx_decay: default_stop_fx_decay(),
+            auto_gain_linear: 1.0,
+        };
+
+        cmd_tx
+            .push(AudioCommand::LoadSlot {
+                lane: 0,
+                slot: 0,
+                audio,
+            })
+            .unwrap();
+        cmd_tx
+            .push(AudioCommand::ToggleSlot {
+                lane: 0,
+                slot: 0,
+                immediate: true,
+            })
+            .unwrap();
+
+        let mut out = vec![0.0_f32; 512 * 2];
+        for _ in 0..8 {
+            kernel.process_output(&mut out, 2);
+        }
+        let rms_all = (out.iter().map(|s| s * s).sum::<f32>() / out.len() as f32).sqrt();
+        assert!(rms_all > 0.05, "Expected audible audio with all 4 stems active, got {rms_all}");
+
+        // Mute drums & vocals (leaving only silent bass + melody) -> output must drop to ~0
+        cmd_tx
+            .push(AudioCommand::SetSlotActiveStems {
+                lane: 0,
+                slot: 0,
+                active_stem_mask: StemType::Bass.bit() | StemType::Melody.bit(),
+                stem_buffers: [None, None, None, None],
+            })
+            .unwrap();
+        for _ in 0..8 {
+            kernel.process_output(&mut out, 2);
+        }
+        let rms_muted = (out.iter().map(|s| s * s).sum::<f32>() / out.len() as f32).sqrt();
+        assert!(
+            rms_muted < 0.005,
+            "Expected near-silence after muting drums & vocals, got {rms_muted}"
+        );
+        assert_eq!(
+            kernel.voice(0).slots[0].as_ref().unwrap().active_stem_mask,
+            StemType::Bass.bit() | StemType::Melody.bit()
+        );
+
+        // Re-enable vocals live -> output must come back seamlessly
+        cmd_tx
+            .push(AudioCommand::SetSlotActiveStems {
+                lane: 0,
+                slot: 0,
+                active_stem_mask: StemType::Vocals.bit(),
+                stem_buffers: [None, None, None, None],
+            })
+            .unwrap();
+        for _ in 0..8 {
+            kernel.process_output(&mut out, 2);
+        }
+        let rms_restored = (out.iter().map(|s| s * s).sum::<f32>() / out.len() as f32).sqrt();
+        assert!(
+            rms_restored > 0.04,
+            "Expected vocals to return after re-enabling, got {rms_restored}"
+        );
+    }
+
+    #[test]
+    fn four_stacked_full_scale_beats_stay_unclipped_and_report_limiter_gr() {
+        let routing = AudioRoutingConfig::default(); // -6 dB headroom + 3 ms lookahead limiter
+        let sr = 44100u32;
+        let (mut cmd_tx, cmd_rx) = RingBuffer::<AudioCommand>::new(128);
+        let (tel_tx, mut tel_rx) = RingBuffer::<AudioStateFrame>::new(64);
+        let (g_tx, _g_rx) = RingBuffer::<DeferredDrop>::new(64);
+        let mut kernel = AudioKernel::new(sr, &routing, cmd_rx, tel_tx, g_tx);
+
+        // Full-scale 90 Hz + 220 Hz beat tone (peak ~0.95) across 4 simultaneous beat-locked lanes
+        let mut samples = Vec::with_capacity(sr as usize * 4 * 2);
+        for i in 0..(sr as usize * 4) {
+            let t = i as f32 / sr as f32;
+            let s = ((2.0 * std::f32::consts::PI * 90.0 * t).sin() * 0.65
+                + (2.0 * std::f32::consts::PI * 220.0 * t).sin() * 0.30)
+                .clamp(-0.95, 0.95);
+            samples.push(s);
+            samples.push(s);
+        }
+        let buf = Arc::new(StereoBuffer::new(samples, sr));
+        let grid = Arc::new(BeatGridData {
+            beat_times: (0..9).map(|i| i as f64 * 0.5).collect(),
+            downbeat_indices: vec![0, 4, 8],
+            avg_bpm: 120.0,
+        });
+        let (cam, cam_len) = LoadedSlotAudio::encode_camelot(Some("8A"));
+
+        cmd_tx.push(AudioCommand::SetMasterBpm(120.0)).unwrap();
+        cmd_tx.push(AudioCommand::SetQuantize(QuantizeMode::Off)).unwrap();
+        for lane in 0..4 {
+            cmd_tx
+                .push(AudioCommand::LoadSlot {
+                    lane,
+                    slot: 0,
+                    audio: LoadedSlotAudio::single_stem(
+                        StemType::Drums,
+                        Arc::clone(&buf),
+                        Arc::clone(&grid),
+                        0,
+                        8,
+                        0.0,
+                        WarpMode::BeatLock,
+                        cam,
+                        cam_len,
+                        0,
+                    ),
+                })
+                .unwrap();
+            cmd_tx.push(AudioCommand::TriggerSlot { lane, slot: 0 }).unwrap();
+        }
+
+        // Render 4 stacked full-scale beats (~3.4x raw full scale, ~1.7x post -6dB headroom)
+        let mut out = vec![0.0_f32; 512 * 2];
+        let mut max_abs = 0.0_f32;
+        for _ in 0..32 {
+            kernel.process_output(&mut out, 2);
+            for &s in &out {
+                assert!(s.is_finite());
+                max_abs = max_abs.max(s.abs());
+            }
+        }
+
+        // Strictly brickwall-protected below -0.45 dBFS (zero clipping!)
+        assert!(
+            max_abs <= 0.95,
+            "4 stacked full-scale beats clipped master output: max_abs={max_abs}"
+        );
+        assert!(
+            max_abs > 0.85,
+            "Master output should stay loud and healthy near ceiling: max_abs={max_abs}"
+        );
+
+        let mut last_frame = None;
+        while let Ok(f) = tel_rx.pop() {
+            last_frame = Some(f);
+        }
+        let playing = last_frame.expect("Expected telemetry frame");
+        assert!(
+            playing.master_limiter_gr_db > 1.5,
+            "Expected active limiter GR > 1.5 dB for 4 stacked beats, got {}",
+            playing.master_limiter_gr_db
+        );
+
+        // Stop all lanes and verify limiter GR decays back to 0.0
+        cmd_tx.push(AudioCommand::StopAll).unwrap();
+        for _ in 0..160 {
+            kernel.process_output(&mut out, 2);
+            while tel_rx.pop().is_ok() {}
+        }
+        for _ in 0..5 {
+            kernel.process_output(&mut out, 2);
+        }
+        let mut idle_frame = None;
+        while let Ok(f) = tel_rx.pop() {
+            idle_frame = Some(f);
+        }
+        assert_eq!(
+            quantize_gr_db(idle_frame.expect("Expected idle frame").master_limiter_gr_db),
+            0.0,
+            "Limiter GR should reset to 0.0 when stopped"
+        );
+    }
+
+    #[test]
+    fn per_sample_stop_fx_echo_out_oneshot_end_and_double_stop_kill() {
+        let sr = 44100u32;
+        let (mut cmd_tx, cmd_rx) = RingBuffer::new(64);
+        let (tel_tx, mut tel_rx) = RingBuffer::new(64);
+        let (garb_tx, _garb_rx) = RingBuffer::new(64);
+
+        let routing = AudioRoutingConfig {
+            master_channels: [0, 1],
+            cue_channels: [0, 1],
+            master_headroom_db: 0.0,
+            ..Default::default()
+        };
+        let mut kernel = AudioKernel::new(sr, &routing, cmd_rx, tel_tx, garb_tx);
+        cmd_tx.push(AudioCommand::SetMasterBpm(120.0)).unwrap();
+        cmd_tx.push(AudioCommand::SetQuantize(QuantizeMode::Off)).unwrap();
+
+        let num_frames = sr as usize * 3;
+        let mut samples = Vec::with_capacity(num_frames * 2);
+        for i in 0..num_frames {
+            let s = (2.0 * std::f32::consts::PI * 520.0 * i as f32 / sr as f32).sin() * 0.55;
+            samples.push(s);
+            samples.push(s);
+        }
+        let buf = Arc::new(StereoBuffer {
+            sample_rate: sr,
+            samples,
+        });
+        let grid = Arc::new(BeatGridData {
+            beat_times: (0..=8).map(|b| b as f64 * 0.5).collect(),
+            downbeat_indices: vec![0, 4, 8],
+            avg_bpm: 120.0,
+        });
+        let (cam, cam_len) = LoadedSlotAudio::encode_camelot(Some("8A"));
+
+        // 1. Vocal loop with EchoOut Stop FX
+        let mut vocal = LoadedSlotAudio::single_stem(
+            StemType::Vocals,
+            Arc::clone(&buf),
+            Arc::clone(&grid),
+            0,
+            4,
+            0.0,
+            WarpMode::BeatLock,
+            cam,
+            cam_len,
+            0,
+        );
+        vocal.stop_fx = StopFxKind::EchoOut;
+        vocal.stop_fx_beats = 0.5;
+        vocal.stop_fx_decay = 0.68;
+
+        cmd_tx
+            .push(AudioCommand::LoadSlot {
+                lane: 0,
+                slot: 0,
+                audio: vocal,
+            })
+            .unwrap();
+        cmd_tx
+            .push(AudioCommand::TriggerSlot { lane: 0, slot: 0 })
+            .unwrap();
+
+        // Play for ~0.5s to fill dry rolling capture buffer
+        let mut out = vec![0.0_f32; 512 * 2];
+        for _ in 0..44 {
+            kernel.process_output(&mut out, 2);
+            while tel_rx.pop().is_ok() {}
+        }
+
+        // Immediate stop (Shift+Click) on lane 0 -> should immediately transition active_slots[0] -> None,
+        // tailing_slots[0] -> Some(0), and keep emitting decaying echo audio after dry stops!
+        cmd_tx
+            .push(AudioCommand::StopLane {
+                lane: 0,
+                immediate: true,
+            })
+            .unwrap();
+        let mut tail_peak = 0.0_f32;
+        let mut saw_tail_telemetry = false;
+        for block in 0..50 {
+            kernel.process_output(&mut out, 2);
+            if block >= 4 {
+                for &s in &out {
+                    tail_peak = tail_peak.max(s.abs());
+                }
+            }
+            while let Ok(f) = tel_rx.pop() {
+                if f.active_slots[0].is_none() && f.tailing_slots[0] == Some(0) {
+                    saw_tail_telemetry = true;
+                }
+            }
+        }
+        assert!(saw_tail_telemetry, "Expected tailing_slots[0] == Some(0) after StopLane");
+        assert!(tail_peak > 0.05, "Expected audible EchoOut tail after stop, got {tail_peak}");
+
+        // Second StopLane press acts as instant panic kill -> silence within a few blocks!
+        cmd_tx
+            .push(AudioCommand::StopLane {
+                lane: 0,
+                immediate: true,
+            })
+            .unwrap();
+        for _ in 0..8 {
+            kernel.process_output(&mut out, 2);
+            while tel_rx.pop().is_ok() {}
+        }
+        kernel.process_output(&mut out, 2);
+        let post_kill_peak = out.iter().fold(0.0_f32, |a, &b| a.max(b.abs()));
+        assert!(
+            post_kill_peak < 1e-3,
+            "Double-stop panic kill did not silence tail: post_kill_peak={post_kill_peak}"
+        );
+
+        // 2. Short One-Shot with ReverbOut automatically rings out at its natural end
+        let mut oneshot = LoadedSlotAudio::single_stem(
+            StemType::Vocals,
+            Arc::clone(&buf),
+            Arc::clone(&grid),
+            0,
+            1,
+            0.0,
+            WarpMode::BeatLock,
+            cam,
+            cam_len,
+            0,
+        );
+        oneshot.play_mode = SamplePlayMode::OneShot;
+        oneshot.stop_fx = StopFxKind::ReverbOut;
+        oneshot.stop_fx_beats = 1.0;
+        oneshot.stop_fx_decay = 0.72;
+        cmd_tx
+            .push(AudioCommand::LoadSlot {
+                lane: 1,
+                slot: 0,
+                audio: oneshot,
+            })
+            .unwrap();
+        cmd_tx
+            .push(AudioCommand::TriggerSlot { lane: 1, slot: 0 })
+            .unwrap();
+
+        // Let the 1-beat (0.5s) one-shot finish naturally (45 blocks = ~0.52s)
+        for _ in 0..48 {
+            kernel.process_output(&mut out, 2);
+            while tel_rx.pop().is_ok() {}
+        }
+        // Now verify ReverbOut tail is ringing out automatically!
+        let mut oneshot_tail_peak = 0.0_f32;
+        let mut saw_oneshot_tail = false;
+        for _ in 0..25 {
+            kernel.process_output(&mut out, 2);
+            for &s in &out {
+                oneshot_tail_peak = oneshot_tail_peak.max(s.abs());
+            }
+            while let Ok(f) = tel_rx.pop() {
+                if f.active_slots[1].is_none() && f.tailing_slots[1] == Some(0) {
+                    saw_oneshot_tail = true;
+                }
+            }
+        }
+        assert!(saw_oneshot_tail, "One-shot natural end did not trigger ReverbOut tailing state");
+        assert!(
+            oneshot_tail_peak > 0.03,
+            "One-shot natural end ReverbOut tail was too quiet: {oneshot_tail_peak}"
+        );
+    }
+
+    #[test]
+    fn sample_intro_loops_middle_and_plays_outro_on_stop_with_double_stop_kill() {
+        let routing = AudioRoutingConfig::default();
+        let sr = 44100u32;
+        let (mut cmd_tx, cmd_rx) = RingBuffer::<AudioCommand>::new(128);
+        let (tel_tx, mut tel_rx) = RingBuffer::<AudioStateFrame>::new(64);
+        let (g_tx, _g_rx) = RingBuffer::<DeferredDrop>::new(64);
+        let mut kernel = AudioKernel::new(sr, &routing, cmd_rx, tel_tx, g_tx);
+
+        // 120 BPM (0.5s/beat): 12 beats total (6.0s).
+        // Distinct amplitudes per region so we can verify EXACTLY which region plays:
+        //   Intro  (beats 3..4, 1.5..2.0s): amp 0.25
+        //   Loop   (beats 4..8, 2.0..4.0s): amp 0.65
+        //   Outro  (beats 8..10, 4.0..5.0s): amp 0.90
+        let total_frames = sr as usize * 6;
+        let mut samples = vec![0.0_f32; total_frames * 2];
+        for f in 0..total_frames {
+            let t = f as f64 / sr as f64;
+            let amp = if t >= 1.5 && t < 2.0 {
+                0.25_f32
+            } else if t >= 2.0 && t < 4.0 {
+                0.65_f32
+            } else if t >= 4.0 && t < 5.0 {
+                0.90_f32
+            } else {
+                0.0_f32
+            };
+            let s = (2.0 * std::f64::consts::PI * 220.0 * t).sin() as f32 * amp;
+            samples[f * 2] = s;
+            samples[f * 2 + 1] = s;
+        }
+        let buf = Arc::new(StereoBuffer::new(samples, sr));
+        let grid = Arc::new(BeatGridData {
+            beat_times: (0..=12).map(|i| i as f64 * 0.5).collect(),
+            downbeat_indices: vec![0, 4, 8, 12],
+            avg_bpm: 120.0,
+        });
+        let (cam, cam_len) = LoadedSlotAudio::encode_camelot(Some("8A"));
+        let mut slot = LoadedSlotAudio::single_stem(
+            StemType::Vocals,
+            buf,
+            grid,
+            4,
+            8,
+            0.0,
+            WarpMode::BeatLock,
+            cam,
+            cam_len,
+            0,
+        );
+        slot.intro_beats = 1.0; // beats 3..4
+        slot.outro_beats = 2.0; // beats 8..10
+
+        cmd_tx.push(AudioCommand::SetMasterBpm(120.0)).unwrap();
+        cmd_tx
+            .push(AudioCommand::LoadSlot {
+                lane: 0,
+                slot: 0,
+                audio: slot,
+            })
+            .unwrap();
+        // Start from silence -> Master Clock starts at beat 3.0 so Beat 1 lands on bar boundary 4.0!
+        cmd_tx
+            .push(AudioCommand::ToggleSlot {
+                lane: 0,
+                slot: 0,
+                immediate: false,
+            })
+            .unwrap();
+
+        let block = 512usize;
+        let mut out = vec![0.0_f32; block * 2];
+        kernel.process_output(&mut out, 2);
+
+        // Should start inside the 1-beat intro (source position ~1.5s, master clock ~3.0)
+        assert!(
+            kernel.voice(0).position_sec() < 1.7,
+            "Expected playback to start in intro (~1.5s), got {}",
+            kernel.voice(0).position_sec()
+        );
+        assert!(
+            kernel.clock.beat_pos > 3.0 && kernel.clock.beat_pos < 3.1,
+            "Expected master clock aligned for 1-beat intro before bar 4.0, got {}",
+            kernel.clock.beat_pos
+        );
+
+        // Render 1.5 beats (~65 blocks): should now be inside loop body (2.0..4.0s)
+        for _ in 0..65 {
+            kernel.process_output(&mut out, 2);
+        }
+        let pos_loop1 = kernel.voice(0).position_sec();
+        assert!(
+            (2.0..4.0).contains(&pos_loop1),
+            "Expected playback inside loop body (2.0..4.0s), got {pos_loop1}"
+        );
+
+        // Render 5 more beats (~216 blocks): must wrap inside loop body, NEVER re-entering intro (< 2.0) or outro (>= 4.0)
+        for _ in 0..216 {
+            kernel.process_output(&mut out, 2);
+            let pos = kernel.voice(0).position_sec();
+            assert!(
+                (1.99..=4.01).contains(&pos),
+                "Looping body escaped into intro or outro! pos={pos}"
+            );
+        }
+
+        // First stop press -> arms outro exit (voice stays active, exiting_slot == Some(0))
+        cmd_tx
+            .push(AudioCommand::ToggleSlot {
+                lane: 0,
+                slot: 0,
+                immediate: false,
+            })
+            .unwrap();
+        kernel.process_output(&mut out, 2);
+        assert!(
+            kernel.voice(0).is_exiting_outro(),
+            "First stop should arm outro exit instead of hard-cutting"
+        );
+        assert_eq!(kernel.voice(0).exiting_slot(), Some(0));
+
+        // Render until voice finishes the loop and enters the outro (pos > 4.05s)
+        let mut entered_outro = false;
+        let mut saw_exiting_telemetry = false;
+        for _ in 0..400 {
+            kernel.process_output(&mut out, 2);
+            while let Ok(f) = tel_rx.pop() {
+                if f.exiting_slots[0] == Some(0) {
+                    saw_exiting_telemetry = true;
+                }
+            }
+            if kernel.voice(0).active_slot.is_some() && kernel.voice(0).position_sec() > 4.2 {
+                entered_outro = true;
+            }
+            if kernel.voice(0).active_slot.is_none() {
+                break;
+            }
+        }
+        assert!(saw_exiting_telemetry, "Telemetry never reported exiting_slots[0] == Some(0)");
+        assert!(entered_outro, "Sample never played through its outro (> 4.2s) before stopping");
+        assert!(
+            kernel.voice(0).active_slot.is_none(),
+            "Sample did not auto-stop after finishing its outro"
+        );
+
+        // Re-trigger, enter loop, arm outro with plain StopLane, verify second plain StopLane does
+        // NOT cut early, and Shift+Stop (immediate: true) cuts immediately!
+        cmd_tx
+            .push(AudioCommand::ToggleSlot {
+                lane: 0,
+                slot: 0,
+                immediate: false,
+            })
+            .unwrap();
+        for _ in 0..70 {
+            kernel.process_output(&mut out, 2);
+        }
+        cmd_tx
+            .push(AudioCommand::StopLane {
+                lane: 0,
+                immediate: false,
+            })
+            .unwrap();
+        kernel.process_output(&mut out, 2);
+        assert!(kernel.voice(0).is_exiting_outro());
+        cmd_tx
+            .push(AudioCommand::StopLane {
+                lane: 0,
+                immediate: false,
+            })
+            .unwrap();
+        for _ in 0..5 {
+            kernel.process_output(&mut out, 2);
+        }
+        assert_eq!(
+            kernel.voice(0).active_slot,
+            Some(0),
+            "Plain StopLane must keep playing to end (only Shift/immediate cuts directly)"
+        );
+        cmd_tx
+            .push(AudioCommand::StopLane {
+                lane: 0,
+                immediate: true,
+            })
+            .unwrap();
+        for _ in 0..5 {
+            kernel.process_output(&mut out, 2);
+        }
+        assert!(
+            kernel.voice(0).active_slot.is_none(),
+            "Immediate stop while exiting outro should hard-stop immediately"
+        );
+    }
+
+    #[test]
+    fn plain_stop_plays_loop_to_end_with_stop_fx_and_only_shift_cuts_directly() {
+        let routing = AudioRoutingConfig {
+            master_channels: [0, 1],
+            cue_channels: [0, 1],
+            master_headroom_db: 0.0,
+            ..Default::default()
+        };
+        let sr = 44100u32;
+        let (mut cmd_tx, cmd_rx) = RingBuffer::<AudioCommand>::new(128);
+        let (tel_tx, mut tel_rx) = RingBuffer::<AudioStateFrame>::new(256);
+        let (g_tx, _g_rx) = RingBuffer::<DeferredDrop>::new(64);
+        let mut kernel = AudioKernel::new(sr, &routing, cmd_rx, tel_tx, g_tx);
+
+        // 120 BPM = 22,050 frames/beat -> 4-beat loop = 88,200 frames (2.0 s)
+        let num_frames = sr as usize * 3;
+        let mut samples = Vec::with_capacity(num_frames * 2);
+        for i in 0..num_frames {
+            let s = (2.0 * std::f32::consts::PI * 440.0 * i as f32 / sr as f32).sin() * 0.55;
+            samples.push(s);
+            samples.push(s);
+        }
+        let buf = Arc::new(StereoBuffer::new(samples, sr));
+        let grid = Arc::new(BeatGridData {
+            beat_times: (0..=8).map(|i| i as f64 * 0.5).collect(),
+            downbeat_indices: vec![0, 4, 8],
+            avg_bpm: 120.0,
+        });
+        let (cam, cam_len) = LoadedSlotAudio::encode_camelot(Some("8A"));
+        let mut slot = LoadedSlotAudio::single_stem(
+            StemType::Melody,
+            buf,
+            grid,
+            0,
+            4,
+            0.0,
+            WarpMode::BeatLock,
+            cam,
+            cam_len,
+            0,
+        );
+        slot.stop_fx = StopFxKind::EchoOut;
+        slot.stop_fx_beats = 0.5;
+        slot.stop_fx_decay = 0.65;
+
+        cmd_tx.push(AudioCommand::SetMasterBpm(120.0)).unwrap();
+        cmd_tx
+            .push(AudioCommand::LoadSlot {
+                lane: 0,
+                slot: 0,
+                audio: slot,
+            })
+            .unwrap();
+        cmd_tx
+            .push(AudioCommand::ToggleSlot {
+                lane: 0,
+                slot: 0,
+                immediate: false,
+            })
+            .unwrap();
+
+        let block = 512usize;
+        let mut out = vec![0.0_f32; block * 2];
+        // Advance ~0.5 s (1 beat into the 4-beat loop)
+        for _ in 0..43 {
+            kernel.process_output(&mut out, 2);
+            while tel_rx.pop().is_ok() {}
+        }
+        assert_eq!(kernel.voice(0).active_slot, Some(0));
+
+        // Plain click on playing loop -> arms play-to-end (still playing until 2.0 s)
+        cmd_tx
+            .push(AudioCommand::ToggleSlot {
+                lane: 0,
+                slot: 0,
+                immediate: false,
+            })
+            .unwrap();
+        kernel.process_output(&mut out, 2);
+        assert_eq!(kernel.voice(0).active_slot, Some(0));
+        assert_eq!(kernel.voice(0).exiting_slot(), Some(0));
+
+        // Advance another 1.0 s (~86 blocks -> ~1.5 s total): must STILL be playing cleanly!
+        for _ in 0..86 {
+            kernel.process_output(&mut out, 2);
+            while tel_rx.pop().is_ok() {}
+        }
+        assert_eq!(
+            kernel.voice(0).active_slot,
+            Some(0),
+            "Sample must continue playing until the end of the 4-beat loop"
+        );
+        assert_eq!(kernel.voice(0).exiting_slot(), Some(0));
+
+        // Advance past 2.0 s (~60 more blocks): loop finishes naturally and automatically fires EchoOut tail!
+        let mut saw_tail = false;
+        let mut tail_peak = 0.0_f32;
+        for _ in 0..60 {
+            kernel.process_output(&mut out, 2);
+            if kernel.voice(0).active_slot.is_none() {
+                for &s in &out {
+                    tail_peak = tail_peak.max(s.abs());
+                }
+            }
+            while let Ok(f) = tel_rx.pop() {
+                if f.active_slots[0].is_none() && f.tailing_slots[0] == Some(0) {
+                    saw_tail = true;
+                }
+            }
+        }
+        assert_eq!(kernel.voice(0).active_slot, None);
+        assert!(
+            saw_tail && tail_peak > 0.03,
+            "Expected EchoOut tail after natural play-to-end stop (saw_tail={saw_tail}, peak={tail_peak})"
+        );
+
+        // Now start again, arm play-to-end, then Shift+Click (immediate: true) -> cuts dry immediately!
+        cmd_tx
+            .push(AudioCommand::ToggleSlot {
+                lane: 0,
+                slot: 0,
+                immediate: true,
+            })
+            .unwrap();
+        for _ in 0..10 {
+            kernel.process_output(&mut out, 2);
+        }
+        assert_eq!(kernel.voice(0).active_slot, Some(0));
+
+        cmd_tx
+            .push(AudioCommand::ToggleSlot {
+                lane: 0,
+                slot: 0,
+                immediate: false,
+            })
+            .unwrap();
+        kernel.process_output(&mut out, 2);
+        assert_eq!(kernel.voice(0).exiting_slot(), Some(0));
+
+        cmd_tx
+            .push(AudioCommand::ToggleSlot {
+                lane: 0,
+                slot: 0,
+                immediate: true,
+            })
+            .unwrap();
+        for _ in 0..8 {
+            kernel.process_output(&mut out, 2);
+        }
+        assert_eq!(
+            kernel.voice(0).active_slot,
+            None,
+            "Shift+Click on a playing/exiting loop must end it directly"
+        );
+    }
+
+    #[test]
+    fn quantized_auto_start_accounts_for_intro_and_bumps_when_late() {
+        let routing = AudioRoutingConfig::default();
+        let sr = 44100u32;
+        let (mut cmd_tx, cmd_rx) = RingBuffer::<AudioCommand>::new(128);
+        let (tel_tx, _tel_rx) = RingBuffer::<AudioStateFrame>::new(32);
+        let (g_tx, _g_rx) = RingBuffer::<DeferredDrop>::new(64);
+        let mut kernel = AudioKernel::new(sr, &routing, cmd_rx, tel_tx, g_tx);
+
+        // Lane 0: 120 BPM drums (no intro, beats 0..16)
+        // Lane 1: 120 BPM vocals (1-beat intro before beat 4, loop beats 4..12)
+        let drums = make_pulse_slot(StemType::Drums, 120.0, 0, 16, 0.0, sr, 0);
+        let mut vocals = make_pulse_slot(StemType::Vocals, 120.0, 4, 12, 0.0, sr, 0);
+        vocals.intro_beats = 1.0;
+
+        cmd_tx.push(AudioCommand::SetMasterBpm(120.0)).unwrap();
+        cmd_tx
+            .push(AudioCommand::SetQuantize(QuantizeMode::Bar1))
+            .unwrap();
+        cmd_tx
+            .push(AudioCommand::LoadSlot {
+                lane: 0,
+                slot: 0,
+                audio: drums,
+            })
+            .unwrap();
+        cmd_tx
+            .push(AudioCommand::LoadSlot {
+                lane: 1,
+                slot: 0,
+                audio: vocals,
+            })
+            .unwrap();
+
+        // Start drums at beat 0.0
+        cmd_tx
+            .push(AudioCommand::ToggleSlot {
+                lane: 0,
+                slot: 0,
+                immediate: false,
+            })
+            .unwrap();
+
+        let block = 512usize;
+        let mut out = vec![0.0_f32; block * 2];
+
+        // Case A: Press vocal pad at beat ~3.4 (TOO LATE to fit a full 1-beat intro before Bar 2 = beat 4.0!)
+        // Should bump downbeat to Bar 3 (beat 8.0) and start intro at beat 7.0!
+        while kernel.clock.beat_pos < 3.4 {
+            kernel.process_output(&mut out, 2);
+        }
+        cmd_tx
+            .push(AudioCommand::ToggleSlot {
+                lane: 1,
+                slot: 0,
+                immediate: false,
+            })
+            .unwrap();
+        kernel.process_output(&mut out, 2);
+
+        // At beat 4.5 (past Bar 2), Lane 1 must STILL be queued (not prematurely fired with truncated intro!)
+        while kernel.clock.beat_pos < 4.5 {
+            kernel.process_output(&mut out, 2);
+        }
+        assert!(
+            kernel.voice(1).active_slot.is_none(),
+            "Late trigger with 1-beat intro should wait for Bar 3 (fire at beat 7.0), not truncate!"
+        );
+
+        // At beat 7.2 (inside intro for Bar 3), Lane 1 MUST be playing its intro!
+        while kernel.clock.beat_pos < 7.2 {
+            kernel.process_output(&mut out, 2);
+        }
+        assert_eq!(
+            kernel.voice(1).active_slot,
+            Some(0),
+            "Vocal intro should have fired at beat 7.0!"
+        );
+        assert!(
+            kernel.voice(1).position_sec() < 2.0,
+            "Vocal should still be in its intro before beat 8.0, got pos={}",
+            kernel.voice(1).position_sec()
+        );
+
+        // At beat 9.5 (inside loop body after Bar 3 downbeat at 8.0), Beat 1 of vocals MUST be
+        // dead-locked in phase with drums!
+        while kernel.clock.beat_pos < 9.5 {
+            kernel.process_output(&mut out, 2);
+        }
+        // Drums at beat 9.5 -> beat 9.5 mod 16 = 9.5; Vocals started Beat 1 at 8.0 -> loop beat 1.5!
+        let drums_beat = kernel.voice(0).progress() as f64 * 16.0;
+        let vocals_total = 1.0 + 8.0; // intro_beats + loop_beats
+        let vocals_beat = kernel.voice(1).progress() as f64 * vocals_total - 1.0;
+        let phase_diff = ((drums_beat - vocals_beat) + 0.5).rem_euclid(1.0) - 0.5;
+        assert!(
+            phase_diff.abs() < 0.01,
+            "Vocal loop misaligned after quantized intro launch! drums_beat={drums_beat:.4}, vocals_beat={vocals_beat:.4}, diff={phase_diff:.5}"
+        );
+    }
+
+    #[test]
+    fn scene_launch_from_silence_syncs_intro_lane_with_no_intro_lane() {
+        let routing = AudioRoutingConfig::default();
+        let sr = 44100u32;
+        let (mut cmd_tx, cmd_rx) = RingBuffer::<AudioCommand>::new(128);
+        let (tel_tx, _tel_rx) = RingBuffer::<AudioStateFrame>::new(32);
+        let (g_tx, _g_rx) = RingBuffer::<DeferredDrop>::new(64);
+        let mut kernel = AudioKernel::new(sr, &routing, cmd_rx, tel_tx, g_tx);
+
+        // Lane 0: drums (no intro); Lane 1: vocals (0.5-beat intro)
+        let drums = make_pulse_slot(StemType::Drums, 120.0, 0, 16, 0.0, sr, 0);
+        let mut vocals = make_pulse_slot(StemType::Vocals, 120.0, 4, 12, 0.0, sr, 0);
+        vocals.intro_beats = 0.5;
+
+        cmd_tx.push(AudioCommand::SetMasterBpm(120.0)).unwrap();
+        cmd_tx
+            .push(AudioCommand::LoadSlot {
+                lane: 0,
+                slot: 0,
+                audio: drums,
+            })
+            .unwrap();
+        cmd_tx
+            .push(AudioCommand::LoadSlot {
+                lane: 1,
+                slot: 0,
+                audio: vocals,
+            })
+            .unwrap();
+
+        let mut scene = [None; NUM_LANES];
+        scene[0] = Some(0);
+        scene[1] = Some(0);
+        cmd_tx
+            .push(AudioCommand::TriggerScene { slots: scene })
+            .unwrap();
+
+        let block = 512usize;
+        let mut out = vec![0.0_f32; block * 2];
+        kernel.process_output(&mut out, 2);
+
+        // Vocals starts immediately at beat 3.5 playing its 0.5-beat intro; Drums waits for beat 4.0!
+        assert_eq!(kernel.voice(1).active_slot, Some(0));
+        assert_eq!(kernel.voice(0).active_slot, None);
+
+        // Advance past beat 4.5 -> both lanes must be active and dead-locked in beat phase!
+        while kernel.clock.beat_pos < 4.5 {
+            kernel.process_output(&mut out, 2);
+        }
+        assert_eq!(kernel.voice(0).active_slot, Some(0));
+        assert_eq!(kernel.voice(1).active_slot, Some(0));
+
+        let drums_beat = kernel.voice(0).progress() as f64 * 16.0;
+        let vocals_beat = kernel.voice(1).progress() as f64 * (0.5 + 8.0) - 0.5;
+        assert!(
+            (drums_beat - vocals_beat).abs() < 0.015,
+            "Scene Beat 1 alignment off! drums_beat={drums_beat:.4}, vocals_beat={vocals_beat:.4}"
+        );
+    }
+
+    #[test]
+    fn immediate_and_quantize_off_intro_launch_aligns_beat_one_to_bar_entry() {
+        let routing = AudioRoutingConfig::default();
+        let sr = 44100u32;
+        let (mut cmd_tx, cmd_rx) = RingBuffer::<AudioCommand>::new(128);
+        let (tel_tx, _tel_rx) = RingBuffer::<AudioStateFrame>::new(32);
+        let (g_tx, _g_rx) = RingBuffer::<DeferredDrop>::new(64);
+        let mut kernel = AudioKernel::new(sr, &routing, cmd_rx, tel_tx, g_tx);
+
+        // Lane 0: 125 BPM 8-beat drum loop (beats 0..8)
+        // Lane 1: 128 BPM 8-beat sample with a 4-beat intro (beats 8..16, intro = beats 4..8)
+        let drums = make_pulse_slot(StemType::Drums, 125.0, 0, 8, 0.0, sr, 0);
+        let mut lead = make_pulse_slot(StemType::Vocals, 128.0, 8, 16, 0.0, sr, 0);
+        lead.intro_beats = 4.0;
+
+        cmd_tx.push(AudioCommand::SetMasterBpm(125.0)).unwrap();
+        cmd_tx
+            .push(AudioCommand::SetQuantize(QuantizeMode::Off))
+            .unwrap();
+        cmd_tx
+            .push(AudioCommand::LoadSlot {
+                lane: 0,
+                slot: 0,
+                audio: drums,
+            })
+            .unwrap();
+        cmd_tx
+            .push(AudioCommand::LoadSlot {
+                lane: 1,
+                slot: 0,
+                audio: lead.clone(),
+            })
+            .unwrap();
+
+        // Start drums at beat 0.0 and advance to beat ~3.5 (just before bar 2 entry at beat 4.0)
+        cmd_tx
+            .push(AudioCommand::ToggleSlot {
+                lane: 0,
+                slot: 0,
+                immediate: false,
+            })
+            .unwrap();
+        let block = 512usize;
+        let mut out = vec![0.0_f32; block * 2];
+        while kernel.clock.beat_pos < 3.5 {
+            kernel.process_output(&mut out, 2);
+        }
+
+        // Launch intro sample immediately (Quantize::Off): must enter the intro at -0.5 beats so
+        // Beat 1 of the loop lands dead-on beat 4.0 (Bar 2 downbeat)!
+        cmd_tx
+            .push(AudioCommand::ToggleSlot {
+                lane: 1,
+                slot: 0,
+                immediate: false,
+            })
+            .unwrap();
+        kernel.process_output(&mut out, 2);
+        assert_eq!(kernel.voice(1).active_slot, Some(0));
+
+        // Still inside intro before beat 4.0 (progress < 4/12 = 0.3333)
+        let intro_prog = kernel.voice(1).progress();
+        assert!(
+            intro_prog > 0.25 && intro_prog < 4.0 / 12.0,
+            "Expected immediate intro launch at beat ~3.5 to enter near end of intro, got progress={intro_prog:.4}"
+        );
+
+        // Advance to beat 5.5 -> drums at 5.5 (1.5 beats into Bar 2), lead Beat 1 landed at 4.0 -> loop beat 1.5!
+        while kernel.clock.beat_pos < 5.5 {
+            kernel.process_output(&mut out, 2);
+        }
+        let drums_beat = kernel.voice(0).progress() as f64 * 8.0;
+        let lead_beat = kernel.voice(1).progress() as f64 * (4.0 + 8.0) - 4.0;
+        let bar_diff = ((drums_beat - lead_beat + 2.0).rem_euclid(4.0)) - 2.0;
+        assert!(
+            bar_diff.abs() < 0.02,
+            "Quantize::Off intro launch misaligned Beat 1 from bar grid! drums_beat={drums_beat:.4}, lead_beat={lead_beat:.4}, diff={bar_diff:.5}"
+        );
+
+        // Also test Shift+Click (immediate = true) under Quantize::Bar1 at beat ~0.5 (mod 8 = ~8.5)
+        cmd_tx
+            .push(AudioCommand::SetQuantize(QuantizeMode::Bar1))
+            .unwrap();
+        cmd_tx
+            .push(AudioCommand::StopLane {
+                lane: 1,
+                immediate: true,
+            })
+            .unwrap();
+        while kernel.clock.beat_pos < 8.5 {
+            kernel.process_output(&mut out, 2);
+        }
+        cmd_tx
+            .push(AudioCommand::ToggleSlot {
+                lane: 1,
+                slot: 0,
+                immediate: true,
+            })
+            .unwrap();
+        while kernel.clock.beat_pos < 13.5 {
+            kernel.process_output(&mut out, 2);
+        }
+        let drums_beat2 = kernel.voice(0).progress() as f64 * 8.0;
+        let lead_beat2 = kernel.voice(1).progress() as f64 * (4.0 + 8.0) - 4.0;
+        let bar_diff2 = ((drums_beat2 - lead_beat2 + 2.0).rem_euclid(4.0)) - 2.0;
+        assert!(
+            bar_diff2.abs() < 0.02,
+            "Shift+Click intro launch misaligned Beat 1 from bar grid! drums_beat={drums_beat2:.4}, lead_beat={lead_beat2:.4}, diff={bar_diff2:.5}"
+        );
+
+        // Also test synced Cue Preview of the same intro sample while drums are playing
+        cmd_tx
+            .push(AudioCommand::StartCuePreview {
+                stem_type: StemType::Vocals,
+                audio: lead,
+                sync_to_master: true,
+                seq: 1,
+            })
+            .unwrap();
+        kernel.process_output(&mut out, 2);
+        while kernel.clock.beat_pos < 17.5 {
+            kernel.process_output(&mut out, 2);
+        }
+        let drums_beat3 = kernel.voice(0).progress() as f64 * 8.0;
+        let cue_beat = kernel.cue_preview.progress() as f64 * (4.0 + 8.0) - 4.0;
+        let cue_diff = ((drums_beat3 - cue_beat + 2.0).rem_euclid(4.0)) - 2.0;
+        assert!(
+            cue_diff.abs() < 0.02,
+            "Synced Cue Preview intro launch misaligned Beat 1! drums_beat={drums_beat3:.4}, cue_beat={cue_beat:.4}, diff={cue_diff:.5}"
+        );
+    }
+
+    #[test]
+    fn from_silence_intro_launch_aligns_beat_one_with_bar4_quantize() {
+        let routing = AudioRoutingConfig::default();
+        let sr = 44100u32;
+        let (mut cmd_tx, cmd_rx) = RingBuffer::<AudioCommand>::new(128);
+        let (tel_tx, _tel_rx) = RingBuffer::<AudioStateFrame>::new(32);
+        let (g_tx, _g_rx) = RingBuffer::<DeferredDrop>::new(64);
+        let mut kernel = AudioKernel::new(sr, &routing, cmd_rx, tel_tx, g_tx);
+
+        let drums = make_pulse_slot(StemType::Drums, 125.0, 0, 8, 0.0, sr, 0);
+        let mut lead = make_pulse_slot(StemType::Vocals, 128.0, 8, 16, 0.0, sr, 0);
+        lead.intro_beats = 4.0;
+
+        cmd_tx.push(AudioCommand::SetMasterBpm(125.0)).unwrap();
+        cmd_tx
+            .push(AudioCommand::SetQuantize(QuantizeMode::Bar4))
+            .unwrap();
+        cmd_tx
+            .push(AudioCommand::LoadSlot {
+                lane: 0,
+                slot: 0,
+                audio: drums,
+            })
+            .unwrap();
+        cmd_tx
+            .push(AudioCommand::LoadSlot {
+                lane: 1,
+                slot: 0,
+                audio: lead,
+            })
+            .unwrap();
+
+        // Start 4-beat intro sample from silence under Bar4 quantize -> clock starts at beat 12.0 so Beat 1 hits beat 16.0!
+        cmd_tx
+            .push(AudioCommand::ToggleSlot {
+                lane: 1,
+                slot: 0,
+                immediate: false,
+            })
+            .unwrap();
+        let block = 512usize;
+        let mut out = vec![0.0_f32; block * 2];
+        kernel.process_output(&mut out, 2);
+        assert!(
+            (kernel.clock.beat_pos - 12.0).abs() < 0.1,
+            "Expected clock to start at beat 12.0 for 4-beat intro under Bar4 quantize, got {}",
+            kernel.clock.beat_pos
+        );
+
+        // Queue drums during the intro -> drums MUST enter right on Beat 1 (beat 16.0), not 12 beats later!
+        cmd_tx
+            .push(AudioCommand::ToggleSlot {
+                lane: 0,
+                slot: 0,
+                immediate: false,
+            })
+            .unwrap();
+        while kernel.clock.beat_pos < 16.5 {
+            kernel.process_output(&mut out, 2);
+        }
+        assert_eq!(
+            kernel.voice(0).active_slot,
+            Some(0),
+            "Drums queued during intro under Bar4 should enter on Beat 1 (beat 16.0)!"
+        );
+        let drums_beat = kernel.voice(0).progress() as f64 * 8.0;
+        let lead_beat = kernel.voice(1).progress() as f64 * (4.0 + 8.0) - 4.0;
+        assert!(
+            (drums_beat - lead_beat).abs() < 0.02,
+            "Drums and intro Beat 1 misaligned under Bar4! drums_beat={drums_beat:.4}, lead_beat={lead_beat:.4}"
+        );
+    }
+
+    #[test]
+    fn resolve_slot_native_bpm_keeps_same_song_loops_consistent_on_steady_tracks() {
+        let make_meta = |start_beat: usize,
+                         end_beat: usize,
+                         beatgrid: BeatGridData,
+                         is_variable_bpm: bool,
+                         bpm_override: Option<f64>| LoopSlotMeta {
+            loop_id: "l1".into(),
+            track_id: "t1".into(),
+            track_title: "Best in The Class".into(),
+            stem_type: StemType::Drums,
+            active_stems: vec![StemType::Drums, StemType::Bass],
+            slot_order: 0,
+            label: "DRM + BAS".into(),
+            lyrics_text: None,
+            start_beat,
+            end_beat,
+            bar_count: (end_beat - start_beat) / 4,
+            pickup_ms: 0.0,
+            intro_beats: 0.0,
+            outro_beats: 0.0,
+            energy_score: 0.8,
+            seam_score: 0.9,
+            warp_mode: WarpMode::BeatLock,
+            bpm: bpm_override,
+            is_variable_bpm,
+            camelot_key: Some("7A".into()),
+            musical_key: None,
+            semitone_override: 0,
+            key_sync: true,
+            play_mode: SamplePlayMode::Loop,
+            quantize_oneshot: false,
+            warp_enabled: true,
+            start_sec: None,
+            end_sec: None,
+            color: None,
+            stop_fx: StopFxKind::None,
+            stop_fx_beats: 1.0,
+            stop_fx_decay: 0.5,
+            integrated_lufs: None,
+            stem_file_path: String::new(),
+            stem_file_paths: [None, None, None, None],
+            beatgrid,
+        };
+
+        // Steady 135.0 BPM track whose beatgrid has 4.6 ms micro-jitter across beats 0..8
+        // (nominal_loop_bpm ≈ 134.82) while beats 8..16 sit at 135.00 BPM.
+        let mut steady_times = Vec::with_capacity(17);
+        let mut t = 0.0_f64;
+        steady_times.push(t);
+        for i in 0..16 {
+            let dt = if i == 0 {
+                60.0 / 135.0 + 0.004634
+            } else {
+                60.0 / 135.0
+            };
+            t += dt;
+            steady_times.push(t);
+        }
+        let steady_grid = BeatGridData {
+            beat_times: steady_times,
+            downbeat_indices: vec![0, 4, 8, 12, 16],
+            avg_bpm: 135.0,
+        };
+        assert!((steady_grid.nominal_loop_bpm(0, 8) - 134.824).abs() < 0.01);
+
+        let loop_a = make_meta(0, 8, steady_grid.clone(), false, None);
+        let loop_b = make_meta(8, 16, steady_grid.clone(), false, None);
+        assert_eq!(resolve_slot_native_bpm(&loop_a, &steady_grid), Some(135.0));
+        assert_eq!(resolve_slot_native_bpm(&loop_b, &steady_grid), Some(135.0));
+
+        // Explicit per-sample BPM override always wins.
+        let loop_ov = make_meta(0, 8, steady_grid.clone(), false, Some(140.0));
+        assert_eq!(resolve_slot_native_bpm(&loop_ov, &steady_grid), Some(140.0));
+
+        // Genuinely variable-BPM track uses each loop's local nominal BPM.
+        let mut var_times = vec![0.0_f64];
+        for _ in 0..8 {
+            var_times.push(var_times.last().unwrap() + 60.0 / 124.0);
+        }
+        for _ in 0..8 {
+            var_times.push(var_times.last().unwrap() + 60.0 / 130.0);
+        }
+        let var_grid = BeatGridData {
+            beat_times: var_times,
+            downbeat_indices: vec![0, 4, 8, 12, 16],
+            avg_bpm: 127.0,
+        };
+        let slow_loop = make_meta(0, 8, var_grid.clone(), true, None);
+        let fast_loop = make_meta(8, 16, var_grid.clone(), true, None);
+        assert!((resolve_slot_native_bpm(&slow_loop, &var_grid).unwrap() - 124.0).abs() < 1e-6);
+        assert!((resolve_slot_native_bpm(&fast_loop, &var_grid).unwrap() - 130.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn hardware_atomic_controls_and_telemetry_work_on_small_stack_thread() {
+        let routing = AudioRoutingConfig::default();
+        let (cmd_tx, cmd_rx) = RingBuffer::<AudioCommand>::new(1024);
+        let (telemetry_tx, telemetry_rx) = RingBuffer::<AudioStateFrame>::new(64);
+        let (garbage_tx, garbage_rx) = RingBuffer::<DeferredDrop>::new(1024);
+        let kernel = Arc::new(Mutex::new(AudioKernel::new(
+            48000,
+            &routing,
+            cmd_rx,
+            telemetry_tx,
+            garbage_tx,
+        )));
+        let engine = Arc::new(AudioEngine {
+            inner: Mutex::new(EngineInner {
+                stream: None,
+                kernel,
+                active_device: None,
+                routing,
+                cmd_tx,
+                telemetry_rx,
+                garbage_rx,
+                last_frame: AudioStateFrame::default(),
+                master_bpm: 124.0,
+                master_camelot: "8A".into(),
+                allow_adjacent_key: true,
+                quantize: QuantizeMode::Bar1,
+                playing: true,
+                lanes: std::array::from_fn(|_| MirrorLane::new()),
+                fx_units: std::array::from_fn(FxUnitSnapshot::default_unit),
+                cue_preview_loop_id: None,
+                cue_preview_loaded_mask: 0,
+                cue_preview_position_sec: 0.0,
+                cue_preview_seq: 0,
+                track_preview_track_id: None,
+                track_preview_playing: false,
+                track_preview_position_sec: 0.0,
+                track_preview_duration_sec: 0.0,
+                track_preview_seq: 0,
+                recorder: None,
+                last_recording_path: None,
+            }),
+            buffer_cache: Arc::new(AudioBufferCache::default()),
+            structural_rev: AtomicU64::new(1),
+            waveform_rev: AtomicU64::new(1),
+            cue_preview_gen: AtomicU64::new(0),
+            track_preview_gen: AtomicU64::new(0),
+        });
+
+        let eng = Arc::clone(&engine);
+        std::thread::Builder::new()
+            .name("small-stack-midi-sim".into())
+            .stack_size(128 * 1024)
+            .spawn(move || {
+                // Beat FX toggles & stepping (including Release FX / Beat FX On/Off)
+                assert!(eng.toggle_fx_unit_enabled(0));
+                assert!(!eng.toggle_fx_unit_enabled(0));
+                assert!(!eng.toggle_fx_unit_enabled(99));
+
+                assert!(eng.cycle_fx_unit_kind(0).is_some());
+                assert!(eng.cycle_fx_unit_kind(99).is_none());
+
+                let next_div = eng.next_fx_unit_beat_div(0).unwrap();
+                let prev_div = eng.prev_fx_unit_beat_div(0).unwrap();
+                assert_ne!(next_div, prev_div);
+                assert!(eng.next_fx_unit_beat_div(99).is_none());
+                assert!(eng.prev_fx_unit_beat_div(99).is_none());
+
+                // Transport, Quantize, Color FX, Cue Mix, Recording check
+                assert!(!eng.toggle_playing());
+                assert!(eng.toggle_playing());
+
+                let q1 = eng.cycle_quantize();
+                assert_ne!(q1, QuantizeMode::Bar1);
+
+                assert_eq!(eng.cycle_lane_color_fx(0), Some(ColorFxKind::Space));
+                assert_eq!(eng.cycle_lane_color_fx(99), None);
+                assert_eq!(eng.cycle_lane_group_color_fx(0), Some(ColorFxKind::DubEcho));
+                assert_eq!(eng.cycle_lane_group_color_fx(99), None);
+
+                eng.set_cue_mix(0.35);
+                assert!((eng.routing_config().cue_mix - 0.35).abs() < 1e-6);
+                assert!(!eng.is_recording());
+
+                // Even full telemetry_light() runs safely on a 128 KB stack!
+                let snap = eng.telemetry_light();
+                assert_eq!(snap.lanes.len(), NUM_LANES);
+                assert_eq!(snap.lanes[0].slots.len(), SLOTS_PER_LANE);
+            })
+            .unwrap()
+            .join()
+            .unwrap();
     }
 }

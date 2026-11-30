@@ -27,7 +27,8 @@ CREATE TABLE IF NOT EXISTS tracks (
     integrated_lufs REAL,
     stems_dir TEXT,
     analysis_status TEXT DEFAULT 'pending',
-    created_at TEXT
+    created_at TEXT,
+    last_touched_at TEXT
 );
 
 CREATE TABLE IF NOT EXISTS beatgrids (
@@ -154,22 +155,25 @@ class LibraryDB:
         }
         if "integrated_lufs" not in track_cols:
             self._conn.execute("ALTER TABLE tracks ADD COLUMN integrated_lufs REAL")
+        if "last_touched_at" not in track_cols:
+            self._conn.execute("ALTER TABLE tracks ADD COLUMN last_touched_at TEXT")
         self._conn.commit()
 
     # ------------------------------------------------------------------
     # Tracks
     # ------------------------------------------------------------------
     def upsert_track(self, track: TrackRecord) -> None:
-        created_at = track.created_at or utc_now_iso()
+        now = utc_now_iso()
+        created_at = track.created_at or now
         track.created_at = created_at
         self._conn.execute(
             """
             INSERT INTO tracks (
                 id, file_path, title, artist, duration_sec, avg_bpm,
                 musical_key, camelot_key, is_variable_bpm, integrated_lufs, stems_dir,
-                analysis_status, created_at
+                analysis_status, created_at, last_touched_at
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(id) DO UPDATE SET
                 file_path = excluded.file_path,
                 title = excluded.title,
@@ -181,7 +185,8 @@ class LibraryDB:
                 is_variable_bpm = excluded.is_variable_bpm,
                 integrated_lufs = COALESCE(excluded.integrated_lufs, tracks.integrated_lufs),
                 stems_dir = excluded.stems_dir,
-                analysis_status = excluded.analysis_status
+                analysis_status = excluded.analysis_status,
+                last_touched_at = excluded.last_touched_at
             """,
             (
                 track.id,
@@ -197,6 +202,7 @@ class LibraryDB:
                 track.stems_dir,
                 track.analysis_status,
                 created_at,
+                now,
             ),
         )
         self._conn.commit()
@@ -358,6 +364,10 @@ class LibraryDB:
                 )
                 inserted.append(loop)
 
+        self._conn.execute(
+            "UPDATE tracks SET last_touched_at = ? WHERE id = ?",
+            (utc_now_iso(), track_id),
+        )
         self._conn.commit()
         return self.get_loops(track_id)
 

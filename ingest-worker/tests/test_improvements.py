@@ -242,3 +242,44 @@ def test_persistent_worker_json_protocol_handshake_and_commands() -> None:
         if proc.poll() is None:
             proc.kill()
             proc.wait(timeout=5)
+
+
+def test_release_all_cached_models_clears_whisper_and_djay_caches(monkeypatch) -> None:
+    import types
+
+    from mashedup_ingest import djay, worker
+
+    # Seed fake djay index cache
+    djay._INDEX_CACHE[("a", "b")] = object()  # type: ignore[assignment]
+
+    # Seed fake mlx_whisper.transcribe.ModelHolder in sys.modules
+    class FakeHolder:
+        model = object()
+        model_path = "fake/whisper"
+
+    fake_mod = types.ModuleType("mlx_whisper.transcribe")
+    fake_mod.ModelHolder = FakeHolder  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "mlx_whisper.transcribe", fake_mod)
+
+    worker.release_all_cached_models()
+
+    assert len(djay._INDEX_CACHE) == 0
+    assert FakeHolder.model is None
+    assert FakeHolder.model_path is None
+
+
+def test_configure_mlx_memory_limits_caps_cache(monkeypatch) -> None:
+    import types
+
+    from mashedup_ingest import mlx_stems
+
+    recorded: list[int] = []
+    fake_mx = types.ModuleType("mlx.core")
+    fake_mx.set_cache_limit = lambda n: recorded.append(int(n))  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "mlx.core", fake_mx)
+    monkeypatch.setattr(mlx_stems, "_MLX_LIMITS_CONFIGURED", False)
+    monkeypatch.setenv("MASHEDUP_MLX_CACHE_LIMIT_MB", "128")
+
+    mlx_stems._configure_mlx_memory_limits()
+    assert recorded == [128 * 1024 * 1024]
+    assert mlx_stems._MLX_LIMITS_CONFIGURED is True

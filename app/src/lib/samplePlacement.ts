@@ -1,4 +1,5 @@
 import {
+  LANES_PER_BLOCK,
   NUM_LANES,
   SLOTS_PER_LANE,
   SLOTS_PER_PAGE,
@@ -43,9 +44,21 @@ function resolveSlotColorKey(slot: SlotSnapshot): string {
 function buildOrderedSlotIndices(startSlot: number): number[] {
   const clampedStart =
     Number.isInteger(startSlot) && startSlot >= 0 && startSlot < SLOTS_PER_LANE ? startSlot : 0;
+  const pageCount = Math.ceil(SLOTS_PER_LANE / SLOTS_PER_PAGE);
+  const startPage = Math.floor(clampedStart / SLOTS_PER_PAGE);
+  const startOffsetInPage = clampedStart % SLOTS_PER_PAGE;
+
+  // Fill remaining slots on the active page first before spilling onto other pages.
   const order: number[] = [];
-  for (let offset = 0; offset < SLOTS_PER_LANE; offset++) {
-    order.push((clampedStart + offset) % SLOTS_PER_LANE);
+  for (let pageOffset = 0; pageOffset < pageCount; pageOffset++) {
+    const page = (startPage + pageOffset) % pageCount;
+    const pageBase = page * SLOTS_PER_PAGE;
+    const pageEnd = Math.min(SLOTS_PER_LANE, pageBase + SLOTS_PER_PAGE);
+    const pageLen = pageEnd - pageBase;
+    const firstOffset = pageOffset === 0 ? startOffsetInPage : 0;
+    for (let i = 0; i < pageLen; i++) {
+      order.push(pageBase + ((firstOffset + i) % pageLen));
+    }
   }
   return order;
 }
@@ -54,6 +67,9 @@ function buildOrderedSlotIndices(startSlot: number): number[] {
  * Plan placement for loading all samples of a song into the Sample Bank,
  * grouping samples with the same resolved color into the same lane so each
  * color gets its own lane (e.g. for shared lane color FX / volume / filter).
+ *
+ * Always fills available spaces in the currently visible lanes before
+ * overflowing into hidden lanes (which expands the visible lane count).
  */
 export function planLoadSongSamplesByColor(
   samples: readonly LoopDto[],
@@ -121,6 +137,10 @@ export function planLoadSongSamplesByColor(
   const visibleLimit = Math.min(visibleLaneCount, laneCount);
   const safeTargetLane =
     Number.isInteger(target.lane) && target.lane >= 0 && target.lane < laneCount ? target.lane : 0;
+  const safeTargetSlot =
+    Number.isInteger(target.slot) && target.slot >= 0 && target.slot < SLOTS_PER_LANE
+      ? target.slot
+      : 0;
 
   const visibleOrderFromTarget: number[] = [];
   if (visibleLimit > 0) {
@@ -133,52 +153,100 @@ export function planLoadSongSamplesByColor(
   for (let i = visibleLimit; i < laneCount; i++) {
     hiddenOrder.push(i);
   }
-  const allLanesOrdered = [...visibleOrderFromTarget, ...hiddenOrder];
 
   const laneStartSlot = (laneIdx: number): number => {
     if (laneIdx === safeTargetLane) {
-      return target.slot;
+      return safeTargetSlot;
     }
-    const blockIdx = Math.floor(laneIdx / 4);
-    const page = blockPages?.[blockIdx]?.page ?? Math.floor(target.slot / SLOTS_PER_PAGE);
+    const blockIdx = Math.floor(laneIdx / LANES_PER_BLOCK);
+    const page = blockPages?.[blockIdx]?.page ?? Math.floor(safeTargetSlot / SLOTS_PER_PAGE);
     return page * SLOTS_PER_PAGE;
   };
 
+  const countEmptySlotsOnActivePage = (laneIdx: number): number => {
+    const activePage = Math.floor(laneStartSlot(laneIdx) / SLOTS_PER_PAGE);
+    const pageStart = activePage * SLOTS_PER_PAGE;
+    const pageEnd = Math.min(SLOTS_PER_LANE, pageStart + SLOTS_PER_PAGE);
+    let free = 0;
+    for (let slotIdx = pageStart; slotIdx < pageEnd; slotIdx++) {
+      if (!occupied[laneIdx][slotIdx]) free++;
+    }
+    return free;
+  };
+
   const claimedLanes = new Set<number>();
-  const targetLaneWasEmpty = isCompletelyEmpty(safeTargetLane);
-  const targetLaneUniformColor = targetLaneWasEmpty ? null : initialUniformColor[safeTargetLane];
+  const targetLaneIsVisible = safeTargetLane < visibleLimit;
+  const targetLaneWasEmpty = targetLaneIsVisible && isCompletelyEmpty(safeTargetLane);
+  const targetLaneUniformColor =
+    targetLaneIsVisible && !targetLaneWasEmpty ? initialUniformColor[safeTargetLane] : null;
 
-  const pickLaneForColor = (color: string, isFirstGroup: boolean): number | null => {
-    // Prefer the clicked lane for the first color group if it is completely empty.
-    if (isFirstGroup && targetLaneWasEmpty && !claimedLanes.has(safeTargetLane)) {
-      return safeTargetLane;
+  const otherEmptyVisibleLaneCount = visibleOrderFromTarget.filter(
+    (laneIdx) => laneIdx !== safeTargetLane && isCompletelyEmpty(laneIdx)
+  ).length;
+  // When the user clicked a completely empty visible lane AND there are enough empty
+  // visible lanes for every color group in this song, keep the song together across
+  // adjacent empty visible lanes. Otherwise, prefer reusing existing matching-color
+  // visible lanes so available spaces fill up cleanly without mixing colors or expanding.
+  const preferEmptyVisibleLanes =
+    targetLaneWasEmpty && 1 + otherEmptyVisibleLaneCount >= colorGroups.length;
+
+  const visibleUniformColors = new Set<string>();
+  for (const laneIdx of visibleOrderFromTarget) {
+    const c = initialUniformColor[laneIdx];
+    if (c !== null && countEmptySlots(laneIdx) > 0) {
+      visibleUniformColors.add(c);
     }
+  }
 
-    // If the clicked lane already holds samples of this exact color and has free slots, reuse it.
-    if (
-      targetLaneUniformColor === color &&
-      !claimedLanes.has(safeTargetLane) &&
-      countEmptySlots(safeTargetLane) > 0
-    ) {
-      return safeTargetLane;
+  let orderedGroups = colorGroups;
+  if (colorGroups.length > 1 && !preferEmptyVisibleLanes) {
+    if (targetLaneWasEmpty) {
+      // Keep the first color group first so it lands in the clicked empty lane,
+      // then let remaining groups that match existing visible lanes claim theirs
+      // before unmatched groups take any remaining empty or fallback visible lane.
+      const [firstGroup, ...restGroups] = colorGroups;
+      const matchingRest = restGroups.filter((g) => visibleUniformColors.has(g.color));
+      const unmatchedRest = restGroups.filter((g) => !visibleUniformColors.has(g.color));
+      orderedGroups = [firstGroup, ...matchingRest, ...unmatchedRest];
+    } else {
+      // Clicked lane already has samples: assign matching-color groups first so an
+      // unmatched color never steals a lane whose color matches a later group.
+      const matching = colorGroups.filter((g) => visibleUniformColors.has(g.color));
+      const unmatched = colorGroups.filter((g) => !visibleUniformColors.has(g.color));
+      orderedGroups = [...matching, ...unmatched];
     }
+  }
 
-    // 1. Prefer a completely empty visible lane (starting from target.lane and wrapping).
-    for (const laneIdx of visibleOrderFromTarget) {
+  const pickMatchingOnActivePage = (
+    pool: readonly number[],
+    color: string,
+    neededCount: number
+  ): number | null => {
+    let bestLane: number | null = null;
+    let bestFree = 0;
+    for (const laneIdx of pool) {
+      if (claimedLanes.has(laneIdx) || initialUniformColor[laneIdx] !== color) continue;
+      const freeOnPage = countEmptySlotsOnActivePage(laneIdx);
+      if (freeOnPage >= neededCount) return laneIdx;
+      if (freeOnPage > bestFree) {
+        bestFree = freeOnPage;
+        bestLane = laneIdx;
+      }
+    }
+    return bestLane;
+  };
+
+  const pickCompletelyEmpty = (pool: readonly number[]): number | null => {
+    for (const laneIdx of pool) {
       if (!claimedLanes.has(laneIdx) && isCompletelyEmpty(laneIdx)) {
         return laneIdx;
       }
     }
+    return null;
+  };
 
-    // 2. Next, a completely empty hidden lane (lanes 9-16 when in 8-lane mode).
-    for (const laneIdx of hiddenOrder) {
-      if (!claimedLanes.has(laneIdx) && isCompletelyEmpty(laneIdx)) {
-        return laneIdx;
-      }
-    }
-
-    // 3. Fallback when no completely empty lane exists: an unclaimed lane matching this color with free slots.
-    for (const laneIdx of allLanesOrdered) {
+  const pickMatchingAnyPage = (pool: readonly number[], color: string): number | null => {
+    for (const laneIdx of pool) {
       if (
         !claimedLanes.has(laneIdx) &&
         initialUniformColor[laneIdx] === color &&
@@ -187,54 +255,110 @@ export function planLoadSongSamplesByColor(
         return laneIdx;
       }
     }
-
-    // 4. Next fallback: unclaimed lane with the most empty slots (visible preferred).
-    let bestLane: number | null = null;
-    let bestFree = 0;
-    for (const laneIdx of visibleOrderFromTarget) {
-      if (claimedLanes.has(laneIdx)) continue;
-      const free = countEmptySlots(laneIdx);
-      if (free > bestFree) {
-        bestFree = free;
-        bestLane = laneIdx;
-      }
-    }
-    if (bestLane !== null) return bestLane;
-
-    for (const laneIdx of hiddenOrder) {
-      if (claimedLanes.has(laneIdx)) continue;
-      const free = countEmptySlots(laneIdx);
-      if (free > bestFree) {
-        bestFree = free;
-        bestLane = laneIdx;
-      }
-    }
-    if (bestLane !== null) return bestLane;
-
-    // 5. Last resort: any lane with an empty slot.
-    for (const laneIdx of allLanesOrdered) {
-      if (countEmptySlots(laneIdx) > 0) {
-        return laneIdx;
-      }
-    }
-
     return null;
+  };
+
+  const pickMostFree = (pool: readonly number[], allowClaimed: boolean): number | null => {
+    let bestLane: number | null = null;
+    let bestFreeOnPage = 0;
+    for (const laneIdx of pool) {
+      if (!allowClaimed && claimedLanes.has(laneIdx)) continue;
+      const freeOnPage = countEmptySlotsOnActivePage(laneIdx);
+      if (freeOnPage > bestFreeOnPage) {
+        bestFreeOnPage = freeOnPage;
+        bestLane = laneIdx;
+      }
+    }
+    if (bestLane !== null) return bestLane;
+
+    let bestFree = 0;
+    for (const laneIdx of pool) {
+      if (!allowClaimed && claimedLanes.has(laneIdx)) continue;
+      const free = countEmptySlots(laneIdx);
+      if (free > bestFree) {
+        bestFree = free;
+        bestLane = laneIdx;
+      }
+    }
+    return bestLane;
+  };
+
+  const pickFromPool = (
+    pool: readonly number[],
+    color: string,
+    neededCount: number,
+    preferEmptyBeforeMatching: boolean
+  ): number | null => {
+    if (preferEmptyBeforeMatching) {
+      const emptyLane = pickCompletelyEmpty(pool);
+      if (emptyLane !== null) return emptyLane;
+      const matchingOnPage = pickMatchingOnActivePage(pool, color, neededCount);
+      if (matchingOnPage !== null) return matchingOnPage;
+    } else {
+      const matchingOnPage = pickMatchingOnActivePage(pool, color, neededCount);
+      if (matchingOnPage !== null) return matchingOnPage;
+      const emptyLane = pickCompletelyEmpty(pool);
+      if (emptyLane !== null) return emptyLane;
+    }
+
+    const matchingAnyPage = pickMatchingAnyPage(pool, color);
+    if (matchingAnyPage !== null) return matchingAnyPage;
+
+    const unclaimedMostFree = pickMostFree(pool, false);
+    if (unclaimedMostFree !== null) return unclaimedMostFree;
+
+    return pickMostFree(pool, true);
+  };
+
+  const pickLaneForColor = (
+    color: string,
+    isFirstGroup: boolean,
+    neededCount: number
+  ): number | null => {
+    // 0. Honor the clicked visible lane if it is completely empty (for the first group)
+    //    or already holds samples of this exact color with free slots.
+    if (isFirstGroup && targetLaneWasEmpty && !claimedLanes.has(safeTargetLane)) {
+      return safeTargetLane;
+    }
+    if (
+      targetLaneUniformColor === color &&
+      !claimedLanes.has(safeTargetLane) &&
+      countEmptySlots(safeTargetLane) > 0
+    ) {
+      return safeTargetLane;
+    }
+
+    // 1. Always exhaust available spaces in currently visible lanes first.
+    const visibleLane = pickFromPool(
+      visibleOrderFromTarget,
+      color,
+      neededCount,
+      preferEmptyVisibleLanes
+    );
+    if (visibleLane !== null) {
+      return visibleLane;
+    }
+
+    // 2. Only overflow into hidden lanes (expanding visible lane count) once all
+    //    currently visible lanes have zero empty slots left.
+    return pickFromPool(hiddenOrder, color, neededCount, true);
   };
 
   const placements: PlannedSamplePlacement[] = [];
   const lanesUsedSet = new Set<number>();
   let skipped = 0;
 
-  colorGroups.forEach((group, groupIdx) => {
+  orderedGroups.forEach((group, groupIdx) => {
     let cursor = 0;
     let firstLaneForGroup = true;
 
     while (cursor < group.samples.length) {
-      const laneIdx = pickLaneForColor(group.color, groupIdx === 0 && firstLaneForGroup);
+      const remaining = group.samples.length - cursor;
+      const laneIdx = pickLaneForColor(group.color, groupIdx === 0 && firstLaneForGroup, remaining);
       firstLaneForGroup = false;
 
       if (laneIdx === null) {
-        skipped += group.samples.length - cursor;
+        skipped += remaining;
         break;
       }
 

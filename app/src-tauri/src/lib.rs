@@ -96,6 +96,7 @@ pub fn run() {
         Arc::clone(&store),
         Arc::clone(&engine),
         Arc::clone(&scenes),
+        recordings_dir.clone(),
     ));
 
     let artwork_protocol_dir = artwork_cache_dir.clone();
@@ -154,6 +155,11 @@ pub fn run() {
             // Start 2× Kontrol F1 Native USB HID background loop
             hardware.start_f1_background_loop(handle.clone());
 
+            // Auto-connect saved MIDI port or an attached Pioneer DDJ-FLX10
+            if hardware.auto_connect_midi(handle.clone()).is_some() {
+                let _ = handle.emit("mashedup://hardware-updated", true);
+            }
+
             // Quietly pre-populate djay Pro BPM / Camelot Key / Beatgrid cache once if empty
             if store_for_setup.djay_file_cache_count() == 0 {
                 let ingest_bg = Arc::clone(&ingest_for_setup);
@@ -177,7 +183,7 @@ pub fn run() {
             thread::Builder::new()
                 .name("mashedup-audio-monitor".into())
                 .spawn(move || loop {
-                    thread::sleep(Duration::from_millis(250));
+                    thread::sleep(Duration::from_millis(500));
                     engine_monitor.sync_output_device();
                 })
                 .ok();
@@ -239,6 +245,8 @@ pub fn run() {
             commands::set_slot_play_mode,
             commands::set_slot_quantize_oneshot,
             commands::set_slot_warp_enabled,
+            commands::set_slot_stop_fx,
+            commands::set_slot_active_stems,
             commands::set_fx_unit_enabled,
             commands::set_fx_unit_kind,
             commands::set_fx_unit_wet,
@@ -256,6 +264,10 @@ pub fn run() {
             commands::play_file_preview,
             commands::start_recording,
             commands::stop_recording,
+            commands::list_recordings,
+            commands::rename_recording,
+            commands::delete_recording,
+            commands::reveal_in_finder,
             commands::list_audio_devices,
             commands::get_audio_routing,
             commands::set_audio_routing,
@@ -274,6 +286,7 @@ pub fn run() {
             commands::list_subfolders,
             commands::scan_folder_tracks,
             commands::list_library_rows,
+            commands::list_recent_library_rows,
             commands::list_pack_library_rows,
             commands::set_track_color,
             commands::get_track_detail,
@@ -294,6 +307,7 @@ pub fn run() {
             commands::open_track_for_prepare,
             commands::cancel_prepare,
             commands::get_track_waveforms,
+            commands::get_track_loop_waveforms,
             commands::prefetch_track_stems,
             commands::update_beatgrid,
             commands::update_sections,
@@ -307,6 +321,7 @@ pub fn run() {
             commands::rescan_hardware,
             commands::swap_f1_lane_pairs,
             commands::set_f1_bank,
+            commands::set_f1_browse_state,
             commands::connect_midi_port,
             commands::disconnect_midi,
             commands::arm_midi_learn,

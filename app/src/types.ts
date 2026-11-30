@@ -43,6 +43,13 @@ export function roundUpVisibleLaneCount(minLanes: number): VisibleLaneCount {
 export type StemType = "drums" | "bass" | "melody" | "vocals";
 export type WarpMode = "beat_lock" | "bar_lock";
 export type SamplePlayMode = "loop" | "one_shot";
+export type StopFxKind =
+  | "none"
+  | "echo_out"
+  | "reverb_out"
+  | "dub_wash"
+  | "fade_out"
+  | "tape_stop";
 export type QuantizeMode = "off" | "beat1" | "bar1" | "bar4" | "phrase";
 export type RecorderFormat = "wav" | "flac";
 export type SlotState = "empty" | "loaded" | "queued" | "playing";
@@ -180,6 +187,118 @@ export const BEAT_DIVISIONS: { id: BeatDivision; label: string }[] = [
   { id: "beat1", label: "1" },
   { id: "beat2", label: "2" },
   { id: "beat4", label: "4" },
+];
+
+export const STOP_FX_LIST: StopFxKind[] = [
+  "none",
+  "echo_out",
+  "reverb_out",
+  "dub_wash",
+  "fade_out",
+  "tape_stop",
+];
+
+export const STOP_FX_META: Record<
+  StopFxKind,
+  {
+    label: string;
+    short: string;
+    accent: string;
+    defaultBeats: number;
+    defaultDecay: number;
+    showsBeats: boolean;
+    showsDecay: boolean;
+    beatsLabel: string;
+    decayLabel: string;
+    description: string;
+  }
+> = {
+  none: {
+    label: "Cut",
+    short: "CUT",
+    accent: "#71717a",
+    defaultBeats: 0.75,
+    defaultDecay: 0.62,
+    showsBeats: false,
+    showsDecay: false,
+    beatsLabel: "Time",
+    decayLabel: "Tail",
+    description: "Instant 6 ms click-free hard cut (default)",
+  },
+  echo_out: {
+    label: "Echo Out",
+    short: "ECHO",
+    accent: "#10b981",
+    defaultBeats: 0.75,
+    defaultDecay: 0.62,
+    showsBeats: true,
+    showsDecay: true,
+    beatsLabel: "Echo Time",
+    decayLabel: "Feedback",
+    description: "100% dry while playing; beat-synced dub echo tails out on stop",
+  },
+  reverb_out: {
+    label: "Reverb Out",
+    short: "VERB",
+    accent: "#38bdf8",
+    defaultBeats: 1.0,
+    defaultDecay: 0.68,
+    showsBeats: false,
+    showsDecay: true,
+    beatsLabel: "Length",
+    decayLabel: "Wash Size",
+    description: "100% dry while playing; lush high-passed hall wash blooms on stop",
+  },
+  dub_wash: {
+    label: "Dub Wash",
+    short: "WASH",
+    accent: "#a855f7",
+    defaultBeats: 0.75,
+    defaultDecay: 0.66,
+    showsBeats: true,
+    showsDecay: true,
+    beatsLabel: "Echo Time",
+    decayLabel: "Wash Tail",
+    description: "Beat-synced dub echo dissolving into a lush hall reverb tail",
+  },
+  fade_out: {
+    label: "Soft Fade",
+    short: "FADE",
+    accent: "#f59e0b",
+    defaultBeats: 2.0,
+    defaultDecay: 0.5,
+    showsBeats: true,
+    showsDecay: false,
+    beatsLabel: "Fade Length",
+    decayLabel: "Curve",
+    description: "Smooth beat-synced S-curve volume fade out",
+  },
+  tape_stop: {
+    label: "Tape Stop",
+    short: "BRAKE",
+    accent: "#ec4899",
+    defaultBeats: 1.0,
+    defaultDecay: 0.62,
+    showsBeats: true,
+    showsDecay: true,
+    beatsLabel: "Brake Time",
+    decayLabel: "Curve",
+    description: "Beat-synced vinyl / tape pitch-down brake to silence",
+  },
+};
+
+export const STOP_FX_BEAT_OPTIONS: { value: number; label: string }[] = [
+  { value: 0.5, label: "1/2" },
+  { value: 0.75, label: "3/4" },
+  { value: 1.0, label: "1" },
+  { value: 2.0, label: "2" },
+  { value: 4.0, label: "4" },
+];
+
+export const STOP_FX_DECAY_PRESETS: { value: number; label: string }[] = [
+  { value: 0.35, label: "Short" },
+  { value: 0.62, label: "Med" },
+  { value: 0.85, label: "Long" },
 ];
 
 export interface FxUnitSnapshot {
@@ -419,6 +538,24 @@ export function computeSlotTempoWarp(
   };
 }
 
+/**
+ * True when `bpm` is within ±`tolerancePct`% of `targetBpm`.
+ * When `allowHalfDouble` is true (default), half-time (`targetBpm / 2`) and
+ * double-time (`targetBpm * 2`) tempos also match — mirroring auto-warp octave scaling.
+ */
+export function isBpmWithinTolerance(
+  bpm: number | null | undefined,
+  targetBpm: number,
+  tolerancePct = 10,
+  allowHalfDouble = true
+): boolean {
+  if (bpm == null || !Number.isFinite(bpm) || bpm <= 0) return false;
+  if (!Number.isFinite(targetBpm) || targetBpm <= 0) return false;
+  const tol = Math.max(0, tolerancePct) / 100 + 1e-9;
+  const targets = allowHalfDouble ? [targetBpm, targetBpm * 0.5, targetBpm * 2] : [targetBpm];
+  return targets.some((t) => Math.abs(bpm - t) / t <= tol);
+}
+
 /** Circular distance (0..6) between two Camelot wheel hours (12 wraps to 1). */
 export function camelotHourDistance(
   src: string | null | undefined,
@@ -494,10 +631,25 @@ export interface LibraryRowDto {
   is_variable_bpm: boolean;
   color: string | null;
   added_at: string | null;
+  last_touched_at?: string | null;
   analysis_status: "ready" | "pending" | "processing" | "error" | "unimported" | string;
   loop_count: number;
   has_beatgrid?: boolean;
   artwork_key: string | null;
+}
+
+export interface RecordingDto {
+  file_path: string;
+  file_name: string;
+  title: string;
+  format: string;
+  duration_sec: number;
+  file_size_bytes: number;
+  created_at: string | null;
+  is_recording: boolean;
+  track_id: string | null;
+  analysis_status: "ready" | "pending" | "processing" | "error" | "unimported" | string;
+  loop_count: number;
 }
 
 export interface SlotPickerTarget {
@@ -541,6 +693,18 @@ export function resolveSampleAccentColor(
   return { color: meta.color, bg: meta.bg, border: meta.border };
 }
 
+export interface SlotStemWaveforms {
+  drums?: number[];
+  bass?: number[];
+  melody?: number[];
+  vocals?: number[];
+}
+
+export interface LoopWaveformDataDto {
+  peaks: number[];
+  stems?: SlotStemWaveforms;
+}
+
 export interface SlotSnapshot {
   slot_order: number;
   state: SlotState;
@@ -551,9 +715,12 @@ export interface SlotSnapshot {
   lyrics_text: string | null;
   stem_type?: StemType | null;
   active_stems: StemType[];
+  available_stems?: StemType[];
   bar_count: number;
   beat_count: number;
   pickup_ms: number;
+  intro_beats?: number;
+  outro_beats?: number;
   energy_score: number;
   seam_score: number;
   warp_mode: WarpMode;
@@ -570,7 +737,11 @@ export interface SlotSnapshot {
   start_sec?: number | null;
   end_sec?: number | null;
   color?: string | null;
+  stop_fx?: StopFxKind;
+  stop_fx_beats?: number;
+  stop_fx_decay?: number;
   waveform_peaks?: number[];
+  stem_waveform_peaks?: SlotStemWaveforms;
 }
 
 export interface LaneSnapshot {
@@ -583,6 +754,8 @@ export interface LaneSnapshot {
   cue: boolean;
   active_slot: number | null;
   queued_slot: number | null;
+  exiting_slot?: number | null;
+  tailing_slot?: number | null;
   progress: number;
   peak_level: number;
   slots: SlotSnapshot[];
@@ -599,6 +772,7 @@ export interface EngineTelemetry {
   bar_count: number;
   master_peak_l: number;
   master_peak_r: number;
+  master_limiter_gr_db: number;
   cue_peak_l: number;
   cue_peak_r: number;
   cue_mix: number;
@@ -608,6 +782,7 @@ export interface EngineTelemetry {
   recording_path: string | null;
   cue_preview_loop_id: string | null;
   cue_preview_position_sec: number;
+  cue_preview_exiting?: boolean;
   track_preview_track_id: string | null;
   track_preview_playing: boolean;
   track_preview_position_sec: number;
@@ -626,6 +801,7 @@ export interface LiveMeterFrame {
   recording_sec: number;
   master_peak_l: number;
   master_peak_r: number;
+  master_limiter_gr_db: number;
   cue_peak_l: number;
   cue_peak_r: number;
   lane_progress: number[];
@@ -649,6 +825,7 @@ export interface TrackDto {
   stems_dir: string | null;
   analysis_status: string;
   created_at: string | null;
+  last_touched_at?: string | null;
   loop_count: number;
   artwork_key: string | null;
 }
@@ -681,6 +858,9 @@ export interface LoopDto {
   start_sec?: number | null;
   end_sec?: number | null;
   color?: string | null;
+  stop_fx?: StopFxKind;
+  stop_fx_beats?: number;
+  stop_fx_decay?: number;
   stem_type: StemType;
   active_stems: StemType[];
   slot_order: number;
@@ -691,6 +871,8 @@ export interface LoopDto {
   end_beat: number;
   bar_count: number;
   pickup_ms: number;
+  intro_beats?: number;
+  outro_beats?: number;
   energy_score: number;
   seam_score: number;
   warp_mode: WarpMode;
@@ -750,6 +932,8 @@ export interface AudioRoutingConfig {
   split_cue: boolean;
   sample_rate: number;
   buffer_size: number | null;
+  master_headroom_db: number;
+  master_limiter_enabled: boolean;
 }
 
 export interface IngestJobDto {
@@ -887,7 +1071,34 @@ export interface KontrolF1UnitState {
   bank: number;
   shift_held: boolean;
   connected: boolean;
+  browse_mode?: boolean;
+  browse_cursor?: [number, number] | null;
 }
+
+export type F1BrowseEvent =
+  | {
+      kind: "mode_toggled";
+      serial: string;
+      active: boolean;
+      lane_offset: number;
+      bank: number;
+    }
+  | {
+      kind: "encoder_turn";
+      serial: string;
+      delta: number;
+      lane_offset: number;
+    }
+  | {
+      kind: "encoder_push";
+      serial: string;
+      shift: boolean;
+    }
+  | {
+      kind: "stem_toggle";
+      serial: string;
+      stem: StemType;
+    };
 
 export interface MidiBinding {
   id: string;
@@ -971,6 +1182,8 @@ export interface PackLoopEntry {
   end_beat: number;
   bar_count: number;
   pickup_ms: number;
+  intro_beats?: number;
+  outro_beats?: number;
   energy_score: number;
   seam_score: number;
   warp_mode: string;

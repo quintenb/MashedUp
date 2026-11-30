@@ -44,6 +44,10 @@ pub struct PackLoopEntry {
     pub bar_count: usize,
     #[serde(default)]
     pub pickup_ms: f64,
+    #[serde(default)]
+    pub intro_beats: f64,
+    #[serde(default)]
+    pub outro_beats: f64,
     pub energy_score: f32,
     pub seam_score: f32,
     #[serde(default = "default_warp_mode")]
@@ -54,10 +58,28 @@ pub struct PackLoopEntry {
     pub is_hidden: bool,
     #[serde(default)]
     pub section_index: Option<usize>,
+    #[serde(default = "default_stop_fx_none")]
+    pub stop_fx: String,
+    #[serde(default = "default_stop_fx_beats_pack")]
+    pub stop_fx_beats: f32,
+    #[serde(default = "default_stop_fx_decay_pack")]
+    pub stop_fx_decay: f32,
 }
 
 fn default_warp_mode() -> String {
     "beat_lock".to_string()
+}
+
+fn default_stop_fx_none() -> String {
+    "none".to_string()
+}
+
+fn default_stop_fx_beats_pack() -> f32 {
+    0.75
+}
+
+fn default_stop_fx_decay_pack() -> f32 {
+    0.62
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -486,12 +508,17 @@ fn prepare_pack_bundle(
                 end_beat: l.end_beat,
                 bar_count: l.bar_count,
                 pickup_ms: l.pickup_ms,
+                intro_beats: l.intro_beats,
+                outro_beats: l.outro_beats,
                 energy_score: l.energy_score,
                 seam_score: l.seam_score,
                 warp_mode: l.warp_mode,
                 is_pinned: l.is_pinned,
                 is_hidden: l.is_hidden,
                 section_index: l.section_index,
+                stop_fx: l.stop_fx,
+                stop_fx_beats: l.stop_fx_beats,
+                stop_fx_decay: l.stop_fx_decay,
             })
             .collect();
 
@@ -1613,6 +1640,9 @@ fn persist_installed_track(
             start_sec: None,
             end_sec: None,
             color: None,
+            stop_fx: lp.stop_fx.clone(),
+            stop_fx_beats: lp.stop_fx_beats,
+            stop_fx_decay: lp.stop_fx_decay,
             stem_type: lp.stem_type.clone(),
             active_stems: if lp.active_stems.is_empty() {
                 vec![lp.stem_type.clone()]
@@ -1627,6 +1657,8 @@ fn persist_installed_track(
             end_beat: lp.end_beat,
             bar_count: lp.bar_count.max(1),
             pickup_ms: lp.pickup_ms,
+            intro_beats: lp.intro_beats,
+            outro_beats: lp.outro_beats,
             energy_score: lp.energy_score,
             seam_score: lp.seam_score,
             warp_mode: lp.warp_mode.clone(),

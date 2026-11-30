@@ -22,6 +22,7 @@ import {
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { cn } from "@/lib/utils";
+import { DragDeleteMorphOverlay } from "./DragDeleteMorphOverlay";
 import {
   NUM_LANES,
   VISIBLE_LANE_COUNTS,
@@ -49,6 +50,18 @@ interface ScenesBarProps {
   onScenesChanged: (s: MashupSceneDto[]) => void;
   onSetsChanged: () => void;
   onNotify: (msg: string) => void;
+  dragDeleteState?: {
+    active: boolean;
+    armed: boolean;
+    sampleLabel: string;
+    laneNumber: number;
+  } | null;
+  f1BrowseState?: {
+    laneNumber: number;
+    slotNumber: number;
+    pageNumber: 1 | 2;
+    onExit: () => void;
+  } | null;
 }
 
 export const ScenesBar: React.FC<ScenesBarProps> = React.memo(({
@@ -68,6 +81,8 @@ export const ScenesBar: React.FC<ScenesBarProps> = React.memo(({
   onScenesChanged,
   onSetsChanged,
   onNotify,
+  dragDeleteState,
+  f1BrowseState,
 }) => {
   const [modalOpen, setModalOpen] = useState(false);
   const [setName, setSetName] = useState("");
@@ -115,9 +130,32 @@ export const ScenesBar: React.FC<ScenesBarProps> = React.memo(({
     }
   };
 
+  const isDragDeleteActive = Boolean(dragDeleteState?.active);
+  const isDragDeleteArmed = Boolean(dragDeleteState?.armed);
+  const isF1BrowseOverlayActive = Boolean(f1BrowseState) && !isDragDeleteActive;
+  const isOverlayCovering = isDragDeleteActive || isF1BrowseOverlayActive;
+
   return (
     <>
-      <div className="audio-body flex shrink-0 flex-wrap items-center gap-2 rounded-xl border border-border px-2.5 py-1.5">
+      <div
+        className={cn(
+          "audio-body relative shrink-0 overflow-hidden rounded-xl border px-2.5 py-1.5 transition-colors duration-150",
+          isDragDeleteArmed
+            ? "border-destructive"
+            : isDragDeleteActive
+              ? "border-destructive/50"
+              : isF1BrowseOverlayActive
+                ? "border-sky-400/55"
+                : "border-border"
+        )}
+      >
+        <div
+          className={cn(
+            "flex w-full flex-wrap items-center gap-2 transition-opacity duration-150",
+            isOverlayCovering && "pointer-events-none opacity-0"
+          )}
+          aria-hidden={isOverlayCovering || undefined}
+        >
         <span className="audio-print font-bold">SCENES</span>
 
         <div className="flex flex-1 items-center gap-1.5 overflow-x-auto py-0.5">
@@ -343,6 +381,58 @@ export const ScenesBar: React.FC<ScenesBarProps> = React.memo(({
           <FolderOpen className="size-3" />
           Mashup Sets ({sets.length})
         </Button>
+        </div>
+
+        <div
+          aria-hidden={!isF1BrowseOverlayActive || undefined}
+          className={cn(
+            "absolute inset-0 z-10 flex items-center justify-between gap-2 rounded-[11px] bg-sky-500/12 px-3 text-xs transition-opacity duration-150",
+            isF1BrowseOverlayActive
+              ? "pointer-events-auto opacity-100"
+              : "pointer-events-none opacity-0"
+          )}
+        >
+          {f1BrowseState && (
+            <>
+              <div className="flex min-w-0 items-center gap-2 font-mono">
+                <span className="inline-flex shrink-0 items-center rounded bg-sky-500/25 px-1.5 py-0.5 text-[10px] font-bold tracking-wider uppercase text-sky-200 ring-1 ring-sky-400/50">
+                  F1 Browse Mode
+                </span>
+                <span className="truncate font-semibold text-foreground">
+                  Lane {f1BrowseState.laneNumber} · Slot #{f1BrowseState.slotNumber}
+                </span>
+                <span className="shrink-0 text-[11px] text-sky-200/80">
+                  (Page {f1BrowseState.pageNumber})
+                </span>
+              </div>
+              <div className="flex shrink-0 items-center gap-3 font-mono text-[10.5px] text-sky-200/85">
+                <span className="hidden md:inline">
+                  Turn Knob: Select Slot · Push Knob: Load Sample · Stop 1–4: Stems (D/B/M/V) · Browse: Exit
+                </span>
+                <button
+                  type="button"
+                  onClick={f1BrowseState.onExit}
+                  className="cursor-pointer rounded border border-sky-400/45 bg-sky-500/20 px-2 py-0.5 text-[10px] font-bold text-sky-100 transition-colors hover:bg-sky-500/35"
+                >
+                  Exit
+                </button>
+              </div>
+            </>
+          )}
+        </div>
+
+        <DragDeleteMorphOverlay
+          active={isDragDeleteActive}
+          armed={isDragDeleteArmed}
+          badge="EJECT"
+          idleLabel="Drag here to remove sample from slot"
+          armedLabel={
+            dragDeleteState
+              ? `Release to remove “${dragDeleteState.sampleLabel}” from Lane ${dragDeleteState.laneNumber}`
+              : "Release to remove sample from slot"
+          }
+          className="rounded-[11px]"
+        />
       </div>
 
       <Dialog open={modalOpen} onOpenChange={setModalOpen}>

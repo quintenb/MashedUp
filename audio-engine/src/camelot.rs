@@ -128,22 +128,20 @@ pub fn semitone_distance(src_camelot: &str, dst_camelot: &str) -> Option<i32> {
     Some(diff)
 }
 
-/// Compute Auto-Key-Sync decision for a loop stem against a target Camelot key.
-///
-/// When `allow_adjacent_bypass` is `true` (default for Auto-Key-Sync), keys that are
-/// already adjacent on the Camelot wheel (e.g. `1A` and `2A`, or `1A` and `12A`) do not
-/// require pitch-shifting (`auto_semitones = 0`). Pass `false` when the user explicitly
-/// transposed a deck to a specific target key via the key selector.
-pub fn compute_key_sync_mode(
+/// Compute Auto-Key-Sync decision for a loop stem against a target Camelot key,
+/// optionally allowing Drums to pitch-shift (used for Drums-only samples so users can
+/// match Master Key or manually transpose them just like pitched stems).
+pub fn compute_key_sync_for_slot_stem(
     stem_type: StemType,
+    allow_drums_pitch: bool,
     loop_camelot: Option<&str>,
     target_camelot: &str,
     auto_key_sync: bool,
     manual_override: i32,
     allow_adjacent_bypass: bool,
 ) -> PitchDecision {
-    if !stem_type.is_pitched() {
-        // Drums are NEVER pitch-shifted (time-stretch only)
+    if !stem_type.is_pitched() && !allow_drums_pitch {
+        // Drums inside multi-stem loops stay unpitched (time-stretch only)
         return PitchDecision {
             auto_semitones: 0,
             total_semitones: 0,
@@ -173,6 +171,31 @@ pub fn compute_key_sync_mode(
         amber_warning: auto_semitones.abs() > 3,
         preserve_formants: stem_type.preserve_formants(),
     }
+}
+
+/// Compute Auto-Key-Sync decision for a loop stem against a target Camelot key.
+///
+/// When `allow_adjacent_bypass` is `true` (default for Auto-Key-Sync), keys that are
+/// already adjacent on the Camelot wheel (e.g. `1A` and `2A`, or `1A` and `12A`) do not
+/// require pitch-shifting (`auto_semitones = 0`). Pass `false` when the user explicitly
+/// transposed a deck to a specific target key via the key selector.
+pub fn compute_key_sync_mode(
+    stem_type: StemType,
+    loop_camelot: Option<&str>,
+    target_camelot: &str,
+    auto_key_sync: bool,
+    manual_override: i32,
+    allow_adjacent_bypass: bool,
+) -> PitchDecision {
+    compute_key_sync_for_slot_stem(
+        stem_type,
+        false,
+        loop_camelot,
+        target_camelot,
+        auto_key_sync,
+        manual_override,
+        allow_adjacent_bypass,
+    )
 }
 
 /// Compute Auto-Key-Sync decision for a loop stem against the global Master Key.
@@ -345,6 +368,21 @@ mod tests {
         assert_eq!(vocals.total_semitones, -4);
         assert!(vocals.amber_warning); // | -4 | > 3 -> amber warning pill!
         assert!(vocals.preserve_formants);
+
+        // Drums-only slots can opt into pitch shifting / Key-Sync
+        let drums_solo = compute_key_sync_for_slot_stem(
+            StemType::Drums,
+            true,
+            Some("8A"),
+            "4A",
+            true,
+            0,
+            true,
+        );
+        assert_eq!(drums_solo.auto_semitones, -4);
+        assert_eq!(drums_solo.total_semitones, -4);
+        assert!(drums_solo.amber_warning);
+        assert!(!drums_solo.preserve_formants);
 
         // Relative key + octave jump override
         let bass = compute_key_sync(StemType::Bass, Some("8A"), "8B", true, -12);

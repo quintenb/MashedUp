@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { toast } from "sonner";
 import { api, isTauri } from "@/api";
 import type { SongColorLoadPlan } from "@/lib/samplePlacement";
 import { cn } from "@/lib/utils";
@@ -7,6 +8,7 @@ import {
   NUM_LANES,
   SLOTS_PER_LANE,
   SLOTS_PER_PAGE,
+  STEM_TYPES,
   canonicalizeActiveStems,
   getBlockSlotNumber,
   resolveSampleAccentColor,
@@ -21,19 +23,49 @@ import {
   type LoopDto,
   type MashupSceneDto,
   type MashupSetDto,
+  type SamplePackDto,
   type SlotPage,
   type SlotPickerTarget,
   type SlotSnapshot,
   type StemType,
   type VisibleLaneCount,
 } from "@/types";
+import { isPointerOverDeleteDropzone } from "./DragDeleteMorphOverlay";
 import { FxRackBar } from "./FxRackBar";
 import { SampleBank } from "./SampleBank";
-import { SamplePickerModal } from "./SamplePickerModal";
+import { SamplePickerModal, type F1BrowseModalHandle } from "./SamplePickerModal";
 import { ScenesBar } from "./ScenesBar";
 import { StemBadges } from "./StemBadges";
 
 const SLOT_DRAG_THRESHOLD_PX = 6;
+const SLOTS_PER_BLOCK = 4 * SLOTS_PER_LANE; // 32 slots per 4-lane block (P1: #1..#16, P2: #17..#32)
+
+function getF1ActiveLaneOffset(unit: KontrolF1UnitState): number {
+  return (unit.pair === "L1_4" ? 0 : 4) + (unit.secondary_active ? 8 : 0);
+}
+
+function stepF1BlockBrowseSlot(
+  current: SlotPickerTarget | null,
+  delta: number,
+  laneOffset: number
+): SlotPickerTarget {
+  const clampedOffset = Math.max(0, Math.min(NUM_LANES - 4, Math.floor(laneOffset / 4) * 4));
+  let curIdx = 0;
+  if (
+    current &&
+    current.lane >= clampedOffset &&
+    current.lane < clampedOffset + 4 &&
+    current.slot >= 0 &&
+    current.slot < SLOTS_PER_LANE
+  ) {
+    const colInBlock = current.lane - clampedOffset;
+    curIdx = current.slot * 4 + colInBlock;
+  }
+  const wrapped = (((curIdx + delta) % SLOTS_PER_BLOCK) + SLOTS_PER_BLOCK) % SLOTS_PER_BLOCK;
+  const slot = Math.floor(wrapped / 4);
+  const colInBlock = wrapped % 4;
+  return { lane: clampedOffset + colInBlock, slot };
+}
 
 interface SlotDragSource {
   lane: number;
@@ -50,6 +82,7 @@ interface SlotDragTarget {
 interface ActiveSlotDrag {
   source: SlotDragSource;
   target: SlotDragTarget | null;
+  isDelete: boolean;
 }
 
 function stripTrailingBarTag(label: string): string {
@@ -191,10 +224,13 @@ interface PerformanceViewProps {
   trackArtworkById?: ReadonlyMap<string, string | null>;
   scenes: MashupSceneDto[];
   sets: MashupSetDto[];
+  samplePacks?: SamplePackDto[];
+  dismissPickerSeq?: number;
   onScenesChanged: (s: MashupSceneDto[]) => void;
   onSetsChanged: () => void;
   onOpenPrep: (trackId: string) => void;
   onPrepareSongForSlot: (filePath: string, target: SlotPickerTarget) => void;
+  onEnsurePerformanceView?: () => void;
   onNotify: (msg: string) => void;
 }
 
@@ -219,16 +255,27 @@ export const PerformanceView: React.FC<PerformanceViewProps> = React.memo(
     trackArtworkById,
     scenes,
     sets,
+    samplePacks,
+    dismissPickerSeq = 0,
     onScenesChanged,
     onSetsChanged,
     onOpenPrep,
     onPrepareSongForSlot,
+    onEnsurePerformanceView,
     onNotify,
   }) => {
     const [stripMode, setStripMode] = useState<boolean>(readInitialSixteenStrip);
     const [fxRackOpen, setFxRackOpen] = useState<boolean>(readInitialFxRackOpen);
     const [visibleFxSlots, setVisibleFxSlots] = useState<number[]>(readInitialVisibleFxSlots);
     const [pickerTarget, setPickerTarget] = useState<SlotPickerTarget | null>(null);
+    const [f1BrowseSerial, setF1BrowseSerial] = useState<string | null>(null);
+    const [f1BrowseSlot, setF1BrowseSlot] = useState<SlotPickerTarget | null>(null);
+
+    useEffect(() => {
+      if (dismissPickerSeq === 0) return;
+      pickerTargetRef.current = null;
+      setPickerTarget(null);
+    }, [dismissPickerSeq]);
     const [activeDrag, setActiveDrag] = useState<ActiveSlotDrag | null>(null);
     const [blockPages, setBlockPages] =
       useState<[BlockPageState, BlockPageState, BlockPageState, BlockPageState]>(
@@ -241,12 +288,49 @@ export const PerformanceView: React.FC<PerformanceViewProps> = React.memo(
     blockPagesRef.current = blockPages;
     const f1UnitsRef = useRef(f1Units);
     f1UnitsRef.current = f1Units;
+    const visibleLaneCountRef = useRef(visibleLaneCount);
+    visibleLaneCountRef.current = visibleLaneCount;
+    const onChangeVisibleLaneCountRef = useRef(onChangeVisibleLaneCount);
+    onChangeVisibleLaneCountRef.current = onChangeVisibleLaneCount;
+    const onEnsurePerformanceViewRef = useRef(onEnsurePerformanceView);
+    onEnsurePerformanceViewRef.current = onEnsurePerformanceView;
     const onHardwareChangedRef = useRef(onHardwareChanged);
     onHardwareChangedRef.current = onHardwareChanged;
     const onNotifyRef = useRef(onNotify);
     onNotifyRef.current = onNotify;
+    const pickerTargetRef = useRef(pickerTarget);
+    pickerTargetRef.current = pickerTarget;
+    const f1BrowseSerialRef = useRef(f1BrowseSerial);
+    f1BrowseSerialRef.current = f1BrowseSerial;
+    const f1BrowseSlotRef = useRef(f1BrowseSlot);
+    f1BrowseSlotRef.current = f1BrowseSlot;
+    const pickerBrowseHandleRef = useRef<F1BrowseModalHandle | null>(null);
     const prevF1MapRef = useRef<Map<string, { blockIdx: number; bank: SlotPage }>>(new Map());
     const dragPageHoverRef = useRef<{ key: string; timer: number } | null>(null);
+    const pendingBrowseStemRef = useRef<{
+      slotKey: string;
+      beforeKey: string;
+      stems: StemType[];
+      inflight: number;
+      expectedUntil: number;
+    } | null>(null);
+    const browseStemQueueRef = useRef<Promise<unknown>>(Promise.resolve());
+
+    useEffect(() => {
+      const pending = pendingBrowseStemRef.current;
+      if (!pending || pending.inflight > 0) return;
+      const [laneStr, slotStr] = pending.slotKey.split(":");
+      const laneIdx = Number(laneStr);
+      const slotIdx = Number(slotStr);
+      const slotSnap = lanes[laneIdx]?.slots.find((s) => s.slot_order === slotIdx);
+      const curKey =
+        slotSnap && slotSnap.state !== "empty"
+          ? canonicalizeActiveStems(slotSnap.stem_type ?? "drums", slotSnap.active_stems).join(",")
+          : "";
+      if (curKey !== pending.beforeKey || Date.now() > pending.expectedUntil) {
+        pendingBrowseStemRef.current = null;
+      }
+    }, [lanes]);
 
     const clearDragPageHover = useCallback(() => {
       if (dragPageHoverRef.current) {
@@ -268,6 +352,34 @@ export const PerformanceView: React.FC<PerformanceViewProps> = React.memo(
         const prev = prevMap.get(u.serial);
         if (!prev || prev.bank !== bank || prev.blockIdx !== blockIdx) {
           updates.push({ blockIdx, page: bank });
+        }
+        if (
+          prev &&
+          prev.blockIdx !== blockIdx &&
+          u.serial === f1BrowseSerialRef.current &&
+          pickerTargetRef.current === null
+        ) {
+          const laneOffset = blockIdx * 4;
+          if (laneOffset + 4 > visibleLaneCountRef.current) {
+            const expanded = roundUpVisibleLaneCount(laneOffset + 4);
+            visibleLaneCountRef.current = expanded;
+            onChangeVisibleLaneCountRef.current(expanded);
+          }
+          const nextSlot: SlotPickerTarget = {
+            lane: laneOffset,
+            slot: bank * SLOTS_PER_PAGE,
+          };
+          f1BrowseSlotRef.current = nextSlot;
+          setF1BrowseSlot(nextSlot);
+          if (isTauri()) {
+            api
+              .setF1BrowseState({
+                serial: u.serial,
+                cursorLane: nextSlot.lane,
+                cursorSlot: nextSlot.slot,
+              })
+              .catch(() => {});
+          }
         }
       }
       prevF1MapRef.current = nextMap;
@@ -321,6 +433,255 @@ export const PerformanceView: React.FC<PerformanceViewProps> = React.memo(
           .catch(() => {});
       }
     }, []);
+
+    const handleSetBlockPageRef = useRef(handleSetBlockPage);
+    handleSetBlockPageRef.current = handleSetBlockPage;
+
+    const exitF1BrowseMode = useCallback(() => {
+      pickerTargetRef.current = null;
+      f1BrowseSerialRef.current = null;
+      f1BrowseSlotRef.current = null;
+      setPickerTarget(null);
+      setF1BrowseSerial(null);
+      setF1BrowseSlot(null);
+      if (isTauri()) {
+        api
+          .setF1BrowseState({ browseMode: false, clearCursor: true })
+          .then((hw) => onHardwareChangedRef.current?.(hw))
+          .catch(() => {});
+      }
+    }, []);
+
+    // Listen to Kontrol F1 Browse Mode events (Browse button toggle, Browse knob turn & push)
+    useEffect(() => {
+      if (!isTauri()) return;
+      const unlistenPromise = api.onF1Browse((ev) => {
+        if (ev.kind === "mode_toggled") {
+          if (ev.active) {
+            onEnsurePerformanceViewRef.current?.();
+            const neededLanes = ev.lane_offset + 4;
+            let effectiveVisible = visibleLaneCountRef.current;
+            if (neededLanes > effectiveVisible) {
+              effectiveVisible = roundUpVisibleLaneCount(neededLanes);
+              visibleLaneCountRef.current = effectiveVisible;
+              onChangeVisibleLaneCountRef.current(effectiveVisible);
+            }
+            const page: SlotPage = ev.bank === 1 ? 1 : 0;
+            const blockIdx = Math.floor(ev.lane_offset / 4);
+            const initialSlot: SlotPickerTarget = {
+              lane: ev.lane_offset,
+              slot: page * SLOTS_PER_PAGE,
+            };
+            f1BrowseSerialRef.current = ev.serial;
+            f1BrowseSlotRef.current = initialSlot;
+            setF1BrowseSerial(ev.serial);
+            setF1BrowseSlot(initialSlot);
+            handleSetBlockPageRef.current(blockIdx, page);
+            api
+              .setF1BrowseState({
+                serial: ev.serial,
+                cursorLane: initialSlot.lane,
+                cursorSlot: initialSlot.slot,
+              })
+              .catch(() => {});
+          } else if (f1BrowseSerialRef.current === ev.serial || f1BrowseSerialRef.current === null) {
+            pickerTargetRef.current = null;
+            f1BrowseSerialRef.current = null;
+            f1BrowseSlotRef.current = null;
+            setPickerTarget(null);
+            setF1BrowseSerial(null);
+            setF1BrowseSlot(null);
+          }
+          return;
+        }
+
+        if (ev.kind === "encoder_turn") {
+          if (pickerTargetRef.current !== null) {
+            pickerBrowseHandleRef.current?.handleEncoderTurn(ev.delta);
+            return;
+          }
+          const unit = f1UnitsRef.current.find((u) => u.serial === ev.serial);
+          const laneOffset =
+            typeof ev.lane_offset === "number"
+              ? ev.lane_offset
+              : unit
+                ? getF1ActiveLaneOffset(unit)
+                : Math.floor((f1BrowseSlotRef.current?.lane ?? 0) / 4) * 4;
+          const neededLanes = laneOffset + 4;
+          if (neededLanes > visibleLaneCountRef.current) {
+            const expanded = roundUpVisibleLaneCount(neededLanes);
+            visibleLaneCountRef.current = expanded;
+            onChangeVisibleLaneCountRef.current(expanded);
+          }
+          const nextSlot = stepF1BlockBrowseSlot(
+            f1BrowseSlotRef.current,
+            ev.delta,
+            laneOffset
+          );
+          f1BrowseSerialRef.current = ev.serial;
+          f1BrowseSlotRef.current = nextSlot;
+          setF1BrowseSerial(ev.serial);
+          setF1BrowseSlot(nextSlot);
+          const targetBlock = Math.floor(nextSlot.lane / 4);
+          const targetPage: SlotPage = nextSlot.slot >= SLOTS_PER_PAGE ? 1 : 0;
+          if (blockPagesRef.current[targetBlock]?.page !== targetPage) {
+            handleSetBlockPageRef.current(targetBlock, targetPage);
+          }
+          api
+            .setF1BrowseState({
+              serial: ev.serial,
+              cursorLane: nextSlot.lane,
+              cursorSlot: nextSlot.slot,
+            })
+            .catch(() => {});
+          return;
+        }
+
+        if (ev.kind === "encoder_push") {
+          if (pickerTargetRef.current !== null) {
+            pickerBrowseHandleRef.current?.handleEncoderPush(ev.shift);
+            return;
+          }
+          if (ev.shift) {
+            exitF1BrowseMode();
+            return;
+          }
+          const target = f1BrowseSlotRef.current;
+          if (target) {
+            pickerTargetRef.current = target;
+            setPickerTarget(target);
+          }
+          return;
+        }
+
+        if (ev.kind === "stem_toggle") {
+          if (pickerTargetRef.current !== null) return;
+          const target = f1BrowseSlotRef.current;
+          if (!target) return;
+          const slotSnap = lanesRef.current[target.lane]?.slots.find(
+            (s) => s.slot_order === target.slot
+          );
+          if (!slotSnap || slotSnap.state === "empty") return;
+
+          const primaryStem: StemType = slotSnap.stem_type ?? "drums";
+          const baseActive = canonicalizeActiveStems(primaryStem, slotSnap.active_stems);
+          const availableStems =
+            slotSnap.available_stems && slotSnap.available_stems.length > 0
+              ? STEM_TYPES.filter(
+                  (st) => slotSnap.available_stems!.includes(st) || baseActive.includes(st)
+                )
+              : baseActive;
+          if (!availableStems.includes(ev.stem)) return;
+
+          const slotKey = `${target.lane}:${target.slot}:${slotSnap.loop_id ?? ""}`;
+          const prevPending = pendingBrowseStemRef.current;
+          const usePending =
+            prevPending !== null &&
+            prevPending.slotKey === slotKey &&
+            (prevPending.inflight > 0 || Date.now() <= prevPending.expectedUntil);
+          const currentStems = usePending ? prevPending.stems : baseActive;
+          const isOn = currentStems.includes(ev.stem);
+
+          let next: StemType[];
+          if (isOn) {
+            if (currentStems.length <= 1) {
+              onNotifyRef.current("Keep at least one stem lane active");
+              return;
+            }
+            next = currentStems.filter((s) => s !== ev.stem);
+          } else {
+            next = canonicalizeActiveStems(primaryStem, [...currentStems, ev.stem]);
+          }
+
+          const beforeKey = usePending ? prevPending.beforeKey : baseActive.join(",");
+          const nextInflight = (usePending ? prevPending.inflight : 0) + 1;
+          pendingBrowseStemRef.current = {
+            slotKey,
+            beforeKey,
+            stems: next,
+            inflight: nextInflight,
+            expectedUntil: 0,
+          };
+
+          const laneIdx = target.lane;
+          const slotOrder = target.slot;
+          browseStemQueueRef.current = browseStemQueueRef.current.then(async () => {
+            try {
+              await api.setSlotActiveStems(laneIdx, slotOrder, next);
+              const cur = pendingBrowseStemRef.current;
+              if (cur && cur.slotKey === slotKey) {
+                cur.inflight = Math.max(0, cur.inflight - 1);
+                if (cur.inflight === 0) {
+                  cur.expectedUntil = Date.now() + 300;
+                }
+              }
+            } catch (err) {
+              const cur = pendingBrowseStemRef.current;
+              if (cur && cur.slotKey === slotKey) {
+                cur.inflight = Math.max(0, cur.inflight - 1);
+                if (cur.inflight === 0) {
+                  pendingBrowseStemRef.current = null;
+                }
+              }
+              onNotifyRef.current(`Stem toggle failed: ${String(err)}`);
+            }
+          });
+        }
+      });
+
+      return () => {
+        unlistenPromise.then((u) => u()).catch(() => {});
+      };
+    }, [exitF1BrowseMode]);
+
+    // Keep browse cursor inside the driving Kontrol F1's active 4-lane block (and visible lanes)
+    useEffect(() => {
+      if (!f1BrowseSerial || !f1BrowseSlot) return;
+      const unit = f1Units.find((u) => u.serial === f1BrowseSerial);
+      if (!unit) return;
+      const laneOffset = getF1ActiveLaneOffset(unit);
+      if (f1BrowseSlot.lane < laneOffset || f1BrowseSlot.lane >= laneOffset + 4) {
+        if (pickerTarget !== null) return;
+        if (laneOffset + 4 > visibleLaneCountRef.current) {
+          const expanded = roundUpVisibleLaneCount(laneOffset + 4);
+          visibleLaneCountRef.current = expanded;
+          onChangeVisibleLaneCountRef.current(expanded);
+        }
+        const nextSlot: SlotPickerTarget = {
+          lane: laneOffset,
+          slot: (unit.bank === 1 ? 1 : 0) * SLOTS_PER_PAGE,
+        };
+        f1BrowseSlotRef.current = nextSlot;
+        setF1BrowseSlot(nextSlot);
+        if (isTauri()) {
+          api
+            .setF1BrowseState({
+              serial: f1BrowseSerial,
+              cursorLane: nextSlot.lane,
+              cursorSlot: nextSlot.slot,
+            })
+            .catch(() => {});
+        }
+        return;
+      }
+      if (f1BrowseSlot.lane >= visibleLaneCount) {
+        exitF1BrowseMode();
+      }
+    }, [f1BrowseSerial, f1BrowseSlot, f1Units, pickerTarget, visibleLaneCount, exitF1BrowseMode]);
+
+    // Clear Browse Mode if the driving Kontrol F1 unit is disconnected
+    useEffect(() => {
+      if (!f1BrowseSerial) return;
+      const unitStillPresent = f1Units.some((u) => u.serial === f1BrowseSerial);
+      if (!unitStillPresent) {
+        pickerTargetRef.current = null;
+        f1BrowseSerialRef.current = null;
+        f1BrowseSlotRef.current = null;
+        setPickerTarget(null);
+        setF1BrowseSerial(null);
+        setF1BrowseSlot(null);
+      }
+    }, [f1BrowseSerial, f1Units]);
 
     const handleSetAllPages = useCallback((nextPage: SlotPage) => {
       setBlockPages((prev) => {
@@ -452,6 +813,7 @@ export const PerformanceView: React.FC<PerformanceViewProps> = React.memo(
             const nextDrag: ActiveSlotDrag = {
               source: pending.source,
               target: initialTarget,
+              isDelete: false,
             };
             activeDragRef.current = nextDrag;
             setActiveDrag(nextDrag);
@@ -460,6 +822,21 @@ export const PerformanceView: React.FC<PerformanceViewProps> = React.memo(
 
           ghostPosRef.current = { x: ev.clientX, y: ev.clientY };
           positionGhostElement(ghostRef.current, ev.clientX, ev.clientY);
+
+          const overDelete = isPointerOverDeleteDropzone(ev.clientX, ev.clientY);
+          if (overDelete) {
+            clearDragPageHover();
+            if (!activeDragRef.current.isDelete || activeDragRef.current.target !== null) {
+              const updated: ActiveSlotDrag = {
+                source: activeDragRef.current.source,
+                target: null,
+                isDelete: true,
+              };
+              activeDragRef.current = updated;
+              setActiveDrag(updated);
+            }
+            return;
+          }
 
           // Dwell-hover over a P1/P2 page control while dragging to flip pages automatically
           const elUnder = document.elementFromPoint(ev.clientX, ev.clientY);
@@ -496,10 +873,14 @@ export const PerformanceView: React.FC<PerformanceViewProps> = React.memo(
             lanesRef.current,
             blockPagesRef.current
           );
-          if (!slotDragTargetEqual(activeDragRef.current.target, nextTarget)) {
+          if (
+            activeDragRef.current.isDelete ||
+            !slotDragTargetEqual(activeDragRef.current.target, nextTarget)
+          ) {
             const updated: ActiveSlotDrag = {
               source: activeDragRef.current.source,
               target: nextTarget,
+              isDelete: false,
             };
             activeDragRef.current = updated;
             setActiveDrag(updated);
@@ -516,22 +897,52 @@ export const PerformanceView: React.FC<PerformanceViewProps> = React.memo(
             return;
           }
 
-          const finalTarget =
-            hitTestSlotDragTarget(
-              ev.clientX,
-              ev.clientY,
-              active.source,
-              lanesRef.current,
-              blockPagesRef.current
-            ) ?? active.target;
+          const droppedOnDelete = isPointerOverDeleteDropzone(ev.clientX, ev.clientY);
+          const finalTarget = droppedOnDelete
+            ? null
+            : (hitTestSlotDragTarget(
+                ev.clientX,
+                ev.clientY,
+                active.source,
+                lanesRef.current,
+                blockPagesRef.current
+              ) ?? active.target);
           const src = active.source;
           stopSlotDrag(true);
-
-          if (!finalTarget) return;
 
           const sampleLabel = src.snapshot.label
             ? stripTrailingBarTag(src.snapshot.label)
             : "Sample";
+
+          if (droppedOnDelete) {
+            const srcLocLabel = `Lane ${src.lane + 1} · #${getBlockSlotNumber(src.lane, src.slot)}`;
+            const restoreLoopId = src.snapshot.loop_id;
+            api
+              .clearSlot(src.lane, src.slot)
+              .then(() => {
+                toast(`Removed “${sampleLabel}” from ${srcLocLabel}`, {
+                  action: restoreLoopId
+                    ? {
+                        label: "Undo",
+                        onClick: () => {
+                          api
+                            .loadSampleToSlot(src.lane, src.slot, restoreLoopId)
+                            .catch((err) =>
+                              onNotifyRef.current(`Failed to restore sample: ${String(err)}`)
+                            );
+                        },
+                      }
+                    : undefined,
+                });
+              })
+              .catch((err) => {
+                onNotifyRef.current(`Failed to clear slot: ${String(err)}`);
+              });
+            return;
+          }
+
+          if (!finalTarget) return;
+
           const locLabel = `Lane ${finalTarget.lane + 1} · #${getBlockSlotNumber(finalTarget.lane, finalTarget.slot)}`;
 
           api
@@ -652,6 +1063,7 @@ export const PerformanceView: React.FC<PerformanceViewProps> = React.memo(
 
     const handleRemoveFx = useCallback((unitIdx: number) => {
       api.setFxUnitEnabled(unitIdx, false);
+      api.setFxUnitRouting(unitIdx, 0, false);
       setVisibleFxSlots((prev) => {
         const next = prev.filter((i) => i !== unitIdx);
         try {
@@ -810,8 +1222,41 @@ export const PerformanceView: React.FC<PerformanceViewProps> = React.memo(
       [lanes, pickerTarget]
     );
 
+    const scenesDragDeleteState = useMemo(() => {
+      if (!activeDrag) return null;
+      const sampleLabel = activeDrag.source.snapshot.label
+        ? stripTrailingBarTag(activeDrag.source.snapshot.label)
+        : "Sample";
+      return {
+        active: true,
+        armed: activeDrag.isDelete,
+        sampleLabel,
+        laneNumber: activeDrag.source.lane + 1,
+      };
+    }, [
+      activeDrag !== null,
+      activeDrag?.source.lane,
+      activeDrag?.source.snapshot.label,
+      activeDrag?.isDelete,
+    ]);
+
+    const scenesF1BrowseState = useMemo(() => {
+      if (!f1BrowseSerial || !f1BrowseSlot) return null;
+      return {
+        laneNumber: f1BrowseSlot.lane + 1,
+        slotNumber: getBlockSlotNumber(f1BrowseSlot.lane, f1BrowseSlot.slot),
+        pageNumber: (f1BrowseSlot.slot >= SLOTS_PER_PAGE ? 2 : 1) as 1 | 2,
+        onExit: exitF1BrowseMode,
+      };
+    }, [f1BrowseSerial, f1BrowseSlot, exitF1BrowseMode]);
+
     return (
       <div className="flex min-h-0 flex-1 flex-col gap-2">
+        <div
+          className={
+            pickerTarget ? "hidden" : "flex min-h-0 flex-1 flex-col gap-2"
+          }
+        >
         <ScenesBar
           scenes={scenes}
           sets={sets}
@@ -829,6 +1274,8 @@ export const PerformanceView: React.FC<PerformanceViewProps> = React.memo(
           onScenesChanged={onScenesChanged}
           onSetsChanged={onSetsChanged}
           onNotify={onNotify}
+          dragDeleteState={scenesDragDeleteState}
+          f1BrowseState={scenesF1BrowseState}
         />
 
         {fxRackOpen && (
@@ -858,11 +1305,12 @@ export const PerformanceView: React.FC<PerformanceViewProps> = React.memo(
           onNotify={onNotify}
           dragSourceSlot={dragSourceSlot}
           dragTargetSlot={dragTargetSlot}
+          browseSlot={f1BrowseSerial ? f1BrowseSlot : null}
           onSlotPointerDown={handleSlotPointerDown}
         />
 
         {activeDrag && (() => {
-          const { source, target } = activeDrag;
+          const { source, target, isDelete } = activeDrag;
           const primaryStem: StemType = source.snapshot.stem_type ?? "drums";
           const accent = resolveSampleAccentColor(primaryStem, source.snapshot.color);
           const stems = canonicalizeActiveStems(primaryStem, source.snapshot.active_stems);
@@ -873,9 +1321,11 @@ export const PerformanceView: React.FC<PerformanceViewProps> = React.memo(
           const vh = typeof window !== "undefined" ? window.innerHeight : 800;
           const initX = Math.min(ghostPosRef.current.x + 14, Math.max(8, vw - 220));
           const initY = Math.min(ghostPosRef.current.y + 14, Math.max(8, vh - 84));
-          const targetText = target
-            ? `${target.isSwap ? "Swap ↔" : "Move →"} Lane ${target.lane + 1} · #${getBlockSlotNumber(target.lane, target.slot)}`
-            : "Drop on any lane or slot";
+          const targetText = isDelete
+            ? "✕ Release to remove"
+            : target
+              ? `${target.isSwap ? "Swap ↔" : "Move →"} Lane ${target.lane + 1} · #${getBlockSlotNumber(target.lane, target.slot)}`
+              : "Drop on a slot · Drag up to remove";
 
           return (
             <div
@@ -883,10 +1333,12 @@ export const PerformanceView: React.FC<PerformanceViewProps> = React.memo(
               className="pointer-events-none fixed top-0 left-0 z-[100] w-[204px] rounded-lg border bg-popover/95 px-2.5 py-2 shadow-2xl backdrop-blur-md"
               style={{
                 transform: `translate3d(${initX}px, ${initY}px, 0)`,
-                borderColor: target?.isSwap ? "#fbbf24" : accent.border,
-                boxShadow: `0 12px 32px -6px rgba(0,0,0,0.65), 0 0 0 1px ${
-                  target?.isSwap ? "rgba(251,191,36,0.45)" : accent.border
-                }`,
+                borderColor: isDelete ? "#ef4444" : target?.isSwap ? "#fbbf24" : accent.border,
+                boxShadow: isDelete
+                  ? "0 12px 32px -6px rgba(239,68,68,0.45), 0 0 0 1px rgba(248,113,113,0.65)"
+                  : `0 12px 32px -6px rgba(0,0,0,0.65), 0 0 0 1px ${
+                      target?.isSwap ? "rgba(251,191,36,0.45)" : accent.border
+                    }`,
               }}
             >
               <div className="flex items-center gap-1.5 font-mono text-[9.5px]">
@@ -912,11 +1364,13 @@ export const PerformanceView: React.FC<PerformanceViewProps> = React.memo(
               <div
                 className={cn(
                   "mt-1 truncate font-mono text-[10px] font-medium",
-                  target
-                    ? target.isSwap
-                      ? "text-amber-300"
-                      : "text-sky-300"
-                    : "text-muted-foreground"
+                  isDelete
+                    ? "text-rose-300"
+                    : target
+                      ? target.isSwap
+                        ? "text-amber-300"
+                        : "text-sky-300"
+                      : "text-muted-foreground"
                 )}
               >
                 {targetText}
@@ -924,6 +1378,7 @@ export const PerformanceView: React.FC<PerformanceViewProps> = React.memo(
             </div>
           );
         })()}
+        </div>
 
         <SamplePickerModal
           target={pickerTarget}
@@ -931,10 +1386,17 @@ export const PerformanceView: React.FC<PerformanceViewProps> = React.memo(
           lanes={lanes}
           visibleLaneCount={visibleLaneCount}
           blockPages={blockPages}
+          samplePacks={samplePacks}
           masterBpm={masterBpm}
           masterCamelot={masterCamelot}
           cuePreviewLoopId={cuePreviewLoopId}
-          onClose={() => setPickerTarget(null)}
+          f1BrowseActive={f1BrowseSerial !== null}
+          browseHandleRef={pickerBrowseHandleRef}
+          onNotify={onNotify}
+          onClose={() => {
+            pickerTargetRef.current = null;
+            setPickerTarget(null);
+          }}
           onPickSample={handlePickSample}
           onPickAllSamples={handlePickAllSamples}
           onPrepareSongForSlot={onPrepareSongForSlot}

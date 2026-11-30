@@ -187,7 +187,19 @@ fn run_writer_thread(
             flac_stream
                 .write(&mut sink)
                 .map_err(|e| anyhow::anyhow!("FLAC write error: {:?}", e))?;
-            fs::write(output_path, sink.as_slice())
+            let mut flac_bytes = sink.as_slice().to_vec();
+            // RFC 9639 §8.2: fixed-blocksize streams MUST report min_block_size == max_block_size
+            // in STREAMINFO even when the final frame is shorter. `flacenc` writes the shorter
+            // trailing frame length into min_block_size, which causes strict parsers (such as
+            // Symphonia) to treat the stream as variable-blocksize and reject fixed-strategy frames.
+            if flac_bytes.len() >= 12
+                && &flac_bytes[0..4] == b"fLaC"
+                && (flac_bytes[4] & 0x7f) == 0
+            {
+                flac_bytes[8] = flac_bytes[10];
+                flac_bytes[9] = flac_bytes[11];
+            }
+            fs::write(output_path, &flac_bytes)
                 .with_context(|| format!("Failed to write FLAC file {:?}", output_path))?;
             Ok(())
         }
@@ -203,15 +215,28 @@ mod tests {
         for (fmt, ext) in [(RecorderFormat::Wav, "wav"), (RecorderFormat::Flac, "flac")] {
             let path = std::env::temp_dir().join(format!("mashedup_rec_test.{ext}"));
             let (rec, mut tap) = LiveSetRecorder::start(path.clone(), 44100, fmt).unwrap();
-            for i in 0..2205 {
+            // Write > 4096 frames (non-multiple of FLAC block size 4096) to verify trailing
+            // partial FLAC block produces a spec-compliant STREAMINFO decodable by Symphonia.
+            let total_frames = 5500usize;
+            for i in 0..total_frames {
                 let s = (2.0 * std::f32::consts::PI * 220.0 * i as f32 / 44100.0).sin() * 0.4;
                 tap.push_frame(s, -s);
             }
             thread::sleep(Duration::from_millis(30));
-            assert!(rec.elapsed_sec() > 0.01);
+            assert!(rec.elapsed_sec() > 0.05);
             let out = rec.stop().unwrap();
             let meta = fs::metadata(&out).unwrap();
             assert!(meta.len() > 200, "Expected non-empty {ext} file");
+
+            let probed = crate::decoder::probe_audio_file(&out, false).unwrap();
+            assert!(
+                probed.duration_sec > 0.10,
+                "Expected valid probed duration for {ext}, got {}",
+                probed.duration_sec
+            );
+            let decoded = crate::decoder::decode_audio_file(&out).unwrap();
+            assert_eq!(decoded.num_frames(), total_frames);
+
             let _ = fs::remove_file(&out);
         }
     }

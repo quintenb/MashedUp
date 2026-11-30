@@ -1,40 +1,48 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  ArrowLeft,
   Check,
-  FolderOpen,
+  ChevronDown,
+  ChevronRight,
+  Clock,
   Headphones,
   Layers,
+  Library,
   Loader2,
   Music2,
+  Package,
   Plus,
   Search,
   Sparkles,
   Square,
   Wand2,
+  X,
   Zap,
 } from "lucide-react";
 import { api, artworkUrl } from "@/api";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogHeader,
-  DialogTitle,
-} from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
+import {
+  buildLoopWaveformSignature,
+  extractLoopCardVisual,
+  type LoopCardVisual,
+} from "@/lib/loopWaveform";
 import {
   planLoadSongSamplesByColor,
   type SongColorLoadPlan,
 } from "@/lib/samplePlacement";
 import { cn } from "@/lib/utils";
+import { SlotWaveform } from "./SlotWaveform";
 import { StemBadges } from "./StemBadges";
 import {
   CAMELOT_COLORS,
+  STEM_META,
   camelotSemitoneDistance,
   canonicalizeActiveStems,
+  computeSlotTempoWarp,
   getBlockSlotNumber,
+  isBpmWithinTolerance,
   isCamelotAdjacent,
   resolveSampleAccentColor,
   type BlockPageState,
@@ -42,9 +50,18 @@ import {
   type LaneSnapshot,
   type LibraryRowDto,
   type LoopDto,
+  type LoopWaveformDataDto,
+  type SamplePackDto,
   type SlotPickerTarget,
+  type StemType,
+  type StemWaveformsDto,
   type VisibleLaneCount,
 } from "@/types";
+
+export interface F1BrowseModalHandle {
+  handleEncoderTurn: (delta: number) => void;
+  handleEncoderPush: (shift: boolean) => void;
+}
 
 interface SamplePickerModalProps {
   target: SlotPickerTarget | null;
@@ -52,28 +69,87 @@ interface SamplePickerModalProps {
   lanes: LaneSnapshot[];
   visibleLaneCount: VisibleLaneCount;
   blockPages?: readonly BlockPageState[];
+  samplePacks?: SamplePackDto[];
   masterBpm: number;
   masterCamelot: string;
   cuePreviewLoopId: string | null;
+  f1BrowseActive?: boolean;
+  browseHandleRef?: React.MutableRefObject<F1BrowseModalHandle | null>;
+  onNotify?: (msg: string) => void;
   onClose: () => void;
   onPickSample: (target: SlotPickerTarget, sample: LoopDto) => Promise<void>;
   onPickAllSamples: (songTitle: string, plan: SongColorLoadPlan) => Promise<void>;
   onPrepareSongForSlot: (filePath: string, target: SlotPickerTarget) => void;
 }
 
-type SongScope = "all" | "with_samples" | string; // string = folder path
+const RECENT_TRACK_LIMIT = 30;
+const CARD_WAVEFORM_BINS = 384;
 
-const SongThumb: React.FC<{ artworkKey: string | null; title: string }> = React.memo(
-  ({ artworkKey, title }) => {
+type PickerSource =
+  | { kind: "recent" }
+  | { kind: "with_samples" }
+  | { kind: "all" }
+  | { kind: "pack"; packId: string; name: string }
+  | { kind: "folder"; path: string; name: string };
+
+/** Lightweight client-side caches for decoded 4-stem & per-loop waveform peaks so revisiting a song is instant. */
+const trackWaveformsCache = new Map<string, StemWaveformsDto>();
+const trackLoopWaveformsCache = new Map<string, Record<string, LoopWaveformDataDto>>();
+
+function stripTrailingBarTag(label: string): string {
+  const cleaned = label.replace(/\s*·\s*\d+b$/i, "").trim();
+  return cleaned || label;
+}
+
+function formatDurationShort(sec: number): string {
+  if (!Number.isFinite(sec) || sec <= 0) return "";
+  const total = Math.round(sec);
+  const m = Math.floor(total / 60);
+  const s = total % 60;
+  return `${m}:${String(s).padStart(2, "0")}`;
+}
+
+function formatBpmCompact(bpm: number): string {
+  const rounded = Math.round(bpm * 10) / 10;
+  return Number.isInteger(rounded) ? String(rounded) : rounded.toFixed(1);
+}
+
+function formatBarsShort(beatCount: number, fallbackBarCount: number): string {
+  const beats = beatCount > 0 ? beatCount : Math.max(1, fallbackBarCount) * 4;
+  const bars = Number((beats / 4).toFixed(2));
+  return `${bars}b`;
+}
+
+/** Solid crisp folder icon matching LibraryView / macOS sidebar. */
+const SolidFolderIcon: React.FC<{ className?: string }> = ({ className }) => (
+  <svg
+    viewBox="0 0 20 16"
+    fill="currentColor"
+    aria-hidden="true"
+    className={cn("size-[14px] shrink-0", className)}
+  >
+    <path d="M1.8 1.5C0.81 1.5 0 2.31 0 3.3V13.7C0 14.69 0.81 15.5 1.8 15.5H18.2C19.19 15.5 20 14.69 20 13.7V5.3C20 4.31 19.19 3.5 18.2 3.5H9.6L7.95 1.88C7.62 1.63 7.21 1.5 6.8 1.5H1.8Z" />
+  </svg>
+);
+
+const SongThumb: React.FC<{ artworkKey: string | null; title: string; size?: "sm" | "md" }> =
+  React.memo(({ artworkKey, title, size = "sm" }) => {
     const [failed, setFailed] = useState(false);
     const src = !failed ? artworkUrl(artworkKey) : null;
     useEffect(() => {
       setFailed(false);
     }, [artworkKey]);
 
+    const cls = size === "md" ? "size-9" : "size-8";
+
     if (!src) {
       return (
-        <div className="flex size-8 shrink-0 items-center justify-center rounded bg-zinc-800/90 text-zinc-500 ring-1 ring-white/10">
+        <div
+          className={cn(
+            "flex shrink-0 items-center justify-center rounded bg-zinc-800/90 text-zinc-500 ring-1 ring-white/10",
+            cls
+          )}
+        >
           <Music2 className="size-3.5" />
         </div>
       );
@@ -85,8 +161,143 @@ const SongThumb: React.FC<{ artworkKey: string | null; title: string }> = React.
         loading="lazy"
         decoding="async"
         onError={() => setFailed(true)}
-        className="size-8 shrink-0 rounded bg-zinc-900 object-cover ring-1 ring-white/10"
+        className={cn(
+          "shrink-0 rounded bg-zinc-900 object-cover ring-1 ring-white/10",
+          cls
+        )}
       />
+    );
+  });
+
+/** Cover artwork / radial stem glyph matching SampleBank's SlotCoverArt. */
+const PickerCardCoverArt: React.FC<{
+  artworkKey: string | null | undefined;
+  title: string;
+  stem: StemType;
+  accentColor: string;
+}> = React.memo(({ artworkKey, title, stem, accentColor }) => {
+  const [failed, setFailed] = useState(false);
+  const src = !failed ? artworkUrl(artworkKey) : null;
+
+  useEffect(() => {
+    setFailed(false);
+  }, [artworkKey]);
+
+  if (!src) {
+    const glyph = STEM_META[stem].short[0];
+    return (
+      <div
+        className="flex size-[34px] shrink-0 items-center justify-center rounded-[7px] border font-sans text-[14px] font-extrabold leading-none text-white select-none"
+        style={{
+          background: `radial-gradient(circle at 38% 30%, color-mix(in srgb, ${accentColor} 62%, #ffffff) 0%, ${accentColor} 48%, color-mix(in srgb, ${accentColor} 35%, #0c1220) 100%)`,
+          borderColor: `color-mix(in srgb, ${accentColor} 50%, rgba(255, 255, 255, 0.24))`,
+          boxShadow: `0 2px 8px color-mix(in srgb, ${accentColor} 35%, rgba(0, 0, 0, 0.6)), inset 0 1px 0 rgba(255, 255, 255, 0.35)`,
+          textShadow: "0 1px 3px rgba(0, 0, 0, 0.45)",
+        }}
+        aria-hidden="true"
+      >
+        {glyph}
+      </div>
+    );
+  }
+
+  return (
+    <img
+      src={src}
+      alt={title}
+      draggable={false}
+      loading="lazy"
+      decoding="async"
+      onError={() => setFailed(true)}
+      className="size-[34px] shrink-0 rounded-[7px] bg-[#101622] object-cover shadow-[0_2px_6px_rgba(0,0,0,0.45),0_0_0_1px_rgba(255,255,255,0.16)] select-none"
+    />
+  );
+});
+
+const PickerFolderNode: React.FC<{
+  node: FolderNodeDto;
+  depth: number;
+  selectedPath: string | null;
+  expanded: Set<string>;
+  childrenMap: Record<string, FolderNodeDto[]>;
+  loadingPaths: Set<string>;
+  onSelect: (node: FolderNodeDto) => void;
+  onToggleExpand: (node: FolderNodeDto) => void;
+}> = React.memo(
+  ({
+    node,
+    depth,
+    selectedPath,
+    expanded,
+    childrenMap,
+    loadingPaths,
+    onSelect,
+    onToggleExpand,
+  }) => {
+    const isSelected = selectedPath === node.path;
+    const isExpanded = expanded.has(node.path);
+    const isLoading = loadingPaths.has(node.path);
+    const children = childrenMap[node.path] ?? [];
+
+    return (
+      <div>
+        <div
+          style={{ paddingLeft: `${depth * 14 + 6}px` }}
+          className={cn(
+            "group flex h-[27px] cursor-pointer items-center gap-1 rounded-[6px] pr-2 text-[12px] transition-colors select-none",
+            isSelected
+              ? "bg-[#3c3c41] text-white"
+              : "text-zinc-300 hover:bg-white/[0.06] hover:text-white",
+            !node.exists && "opacity-50"
+          )}
+          onClick={() => onSelect(node)}
+          title={node.path}
+        >
+          <button
+            type="button"
+            tabIndex={-1}
+            aria-label={isExpanded ? "Collapse folder" : "Expand folder"}
+            onClick={(e) => {
+              e.stopPropagation();
+              if (node.has_children) onToggleExpand(node);
+            }}
+            className={cn(
+              "flex size-4 shrink-0 items-center justify-center rounded text-zinc-400 hover:text-white",
+              !node.has_children && "pointer-events-none opacity-0"
+            )}
+          >
+            {isLoading ? (
+              <Loader2 className="size-3 animate-spin" />
+            ) : isExpanded ? (
+              <ChevronDown className="size-3" />
+            ) : (
+              <ChevronRight className="size-3" />
+            )}
+          </button>
+          <SolidFolderIcon
+            className={cn(isSelected ? "text-white" : "text-zinc-300/90")}
+          />
+          <span className="min-w-0 flex-1 truncate">{node.name}</span>
+        </div>
+
+        {isExpanded && children.length > 0 && (
+          <div className="flex flex-col gap-0.5">
+            {children.map((child) => (
+              <PickerFolderNode
+                key={child.path}
+                node={child}
+                depth={depth + 1}
+                selectedPath={selectedPath}
+                expanded={expanded}
+                childrenMap={childrenMap}
+                loadingPaths={loadingPaths}
+                onSelect={onSelect}
+                onToggleExpand={onToggleExpand}
+              />
+            ))}
+          </div>
+        )}
+      </div>
     );
   }
 );
@@ -97,9 +308,13 @@ export const SamplePickerModal: React.FC<SamplePickerModalProps> = ({
   lanes,
   visibleLaneCount,
   blockPages,
+  samplePacks: samplePacksProp,
   masterBpm,
   masterCamelot,
   cuePreviewLoopId,
+  f1BrowseActive = false,
+  browseHandleRef,
+  onNotify,
   onClose,
   onPickSample,
   onPickAllSamples,
@@ -107,19 +322,42 @@ export const SamplePickerModal: React.FC<SamplePickerModalProps> = ({
 }) => {
   const open = target !== null;
   const [folders, setFolders] = useState<FolderNodeDto[]>([]);
-  const [scope, setScope] = useState<SongScope>("all");
+  const [expandedFolders, setExpandedFolders] = useState<Set<string>>(() => new Set());
+  const [folderChildren, setFolderChildren] = useState<Record<string, FolderNodeDto[]>>({});
+  const [loadingSubfolders, setLoadingSubfolders] = useState<Set<string>>(() => new Set());
+  const [localPacks, setLocalPacks] = useState<SamplePackDto[]>([]);
+  const [source, setSource] = useState<PickerSource>({ kind: "recent" });
   const [rows, setRows] = useState<LibraryRowDto[]>([]);
   const [loadingRows, setLoadingRows] = useState(false);
   const [search, setSearch] = useState("");
+  const [keyMatchOnly, setKeyMatchOnly] = useState(false);
+  const [bpmMatchOnly, setBpmMatchOnly] = useState(false);
   const [selectedRow, setSelectedRow] = useState<LibraryRowDto | null>(null);
   const [samples, setSamples] = useState<LoopDto[]>([]);
+  const [trackBeatTimes, setTrackBeatTimes] = useState<number[]>([]);
+  const [trackDurationSec, setTrackDurationSec] = useState<number>(0);
+  const [trackWaveforms, setTrackWaveforms] = useState<StemWaveformsDto | null>(null);
+  const [exactLoopWaveforms, setExactLoopWaveforms] = useState<
+    Record<string, LoopWaveformDataDto>
+  >({});
   const [loadingSamples, setLoadingSamples] = useState(false);
   const [assigningId, setAssigningId] = useState<string | null>(null);
   const [loadingAll, setLoadingAll] = useState(false);
+  const [browseStep, setBrowseStep] = useState<"songs" | "samples">("songs");
+  const [selectedSampleIdx, setSelectedSampleIdx] = useState(0);
   const wasOpenRef = useRef(open);
   const didAuditionRef = useRef(false);
+  const autoAuditioningRef = useRef(false);
+  const lastAutoAuditionSampleIdRef = useRef<string | null>(null);
+  const pendingEnterSamplesRef = useRef(false);
+  const samplesForTrackIdRef = useRef<string | null>(null);
+  const songItemRefs = useRef<Map<string, HTMLButtonElement | null>>(new Map());
+  const sampleItemRefs = useRef<Map<string, HTMLDivElement | null>>(new Map());
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
 
-  // Load library folders & songs when modal opens or scope changes
+  const samplePacks = samplePacksProp ?? localPacks;
+
+  // Load library folders & packs when picker opens
   useEffect(() => {
     if (!open) return;
     let cancelled = false;
@@ -129,11 +367,85 @@ export const SamplePickerModal: React.FC<SamplePickerModalProps> = ({
         if (!cancelled) setFolders(list);
       })
       .catch(() => {});
+    if (!samplePacksProp) {
+      api
+        .listSamplePacks()
+        .then((list) => {
+          if (!cancelled) setLocalPacks(list);
+        })
+        .catch(() => {});
+    }
     return () => {
       cancelled = true;
     };
-  }, [open]);
+  }, [open, samplePacksProp]);
 
+  // Focus search input cleanly on open (unless user is navigating via F1 hardware)
+  useEffect(() => {
+    if (!open || f1BrowseActive) return;
+    const id = window.requestAnimationFrame(() => {
+      searchInputRef.current?.focus();
+    });
+    return () => window.cancelAnimationFrame(id);
+  }, [open, f1BrowseActive]);
+
+  // Escape key closes the full-workspace picker and returns to Sample Deck
+  useEffect(() => {
+    if (!open) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        onClose();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => window.removeEventListener("keydown", onKeyDown, true);
+  }, [open, onClose]);
+
+  const handleToggleFolderExpand = useCallback(async (node: FolderNodeDto) => {
+    setExpandedFolders((prev) => {
+      const next = new Set(prev);
+      if (next.has(node.path)) {
+        next.delete(node.path);
+      } else {
+        next.add(node.path);
+      }
+      return next;
+    });
+    if (!folderChildren[node.path] && node.has_children) {
+      setLoadingSubfolders((prev) => new Set(prev).add(node.path));
+      try {
+        const subs = await api.listSubfolders(node.path);
+        setFolderChildren((prev) => ({ ...prev, [node.path]: subs }));
+      } catch {
+        setFolderChildren((prev) => ({ ...prev, [node.path]: [] }));
+      } finally {
+        setLoadingSubfolders((prev) => {
+          const next = new Set(prev);
+          next.delete(node.path);
+          return next;
+        });
+      }
+    }
+  }, [folderChildren]);
+
+  const handleAddRootFolder = useCallback(async () => {
+    try {
+      const picked = await api.pickAudioFiles(true);
+      if (picked.length === 0) return;
+      const updated = await api.addLibraryFolder(picked[0]);
+      setFolders(updated);
+      const added = updated.find((f) => f.path === picked[0]) ?? updated[updated.length - 1];
+      if (added) {
+        setSource({ kind: "folder", path: added.path, name: added.name });
+      }
+    } catch (err) {
+      onNotify?.(`Could not add folder: ${String(err)}`);
+    }
+  }, [onNotify]);
+
+  // Load rows whenever picker opens or active source changes
   useEffect(() => {
     if (!open) return;
     let cancelled = false;
@@ -141,11 +453,16 @@ export const SamplePickerModal: React.FC<SamplePickerModalProps> = ({
     const load = async () => {
       try {
         let fetched: LibraryRowDto[];
-        if (scope === "all" || scope === "with_samples") {
+        if (source.kind === "recent") {
+          fetched = await api.listRecentLibraryRows(RECENT_TRACK_LIMIT);
+        } else if (source.kind === "pack") {
+          fetched = await api.listPackLibraryRows(source.packId);
+        } else if (source.kind === "folder") {
+          fetched = await api.scanFolderTracks(source.path, true);
+        } else {
           fetched = await api.listLibraryRows();
-          // Also include songs from root library folders if listLibraryRows only has DB tracks
           const rootFolders = await api.listLibraryFolders().catch(() => [] as FolderNodeDto[]);
-          if (rootFolders.length > 0 && scope === "all") {
+          if (rootFolders.length > 0 && source.kind === "all") {
             const folderBatches = await Promise.all(
               rootFolders.slice(0, 6).map((f) => api.scanFolderTracks(f.path, true).catch(() => []))
             );
@@ -159,19 +476,21 @@ export const SamplePickerModal: React.FC<SamplePickerModalProps> = ({
               }
             }
           }
-          if (scope === "with_samples") {
+          if (source.kind === "with_samples") {
             fetched = fetched.filter((r) => r.loop_count > 0);
           }
-        } else {
-          fetched = await api.scanFolderTracks(scope, true);
         }
-        // Sort songs with samples first, then alphabetically
-        fetched.sort((a, b) => {
-          const aHas = a.loop_count > 0 ? 0 : 1;
-          const bHas = b.loop_count > 0 ? 0 : 1;
-          if (aHas !== bHas) return aHas - bHas;
-          return a.title.localeCompare(b.title, undefined, { sensitivity: "base" });
-        });
+
+        // Preserve recency order for "recent" and pack order for "pack"; otherwise songs with samples first, then A–Z
+        if (source.kind !== "recent" && source.kind !== "pack") {
+          fetched.sort((a, b) => {
+            const aHas = a.loop_count > 0 ? 0 : 1;
+            const bHas = b.loop_count > 0 ? 0 : 1;
+            if (aHas !== bHas) return aHas - bHas;
+            return a.title.localeCompare(b.title, undefined, { sensitivity: "base" });
+          });
+        }
+
         if (!cancelled) {
           setRows(fetched);
           setSelectedRow((prev) => {
@@ -192,23 +511,39 @@ export const SamplePickerModal: React.FC<SamplePickerModalProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [open, scope]);
+  }, [open, source]);
 
-  // Load samples whenever the selected song changes
+  // Load samples + beatgrid + 4-stem waveforms whenever the selected song changes
   useEffect(() => {
     if (!open || !selectedRow) {
+      samplesForTrackIdRef.current = null;
       setSamples([]);
+      setTrackBeatTimes([]);
+      setTrackDurationSec(0);
+      setTrackWaveforms(null);
+      setExactLoopWaveforms({});
       return;
     }
     if (!selectedRow.track_id) {
+      samplesForTrackIdRef.current = null;
       setSamples([]);
+      setTrackBeatTimes([]);
+      setTrackDurationSec(selectedRow.duration_sec || 0);
+      setTrackWaveforms(null);
+      setExactLoopWaveforms({});
       setLoadingSamples(false);
       return;
     }
+    const targetTrackId = selectedRow.track_id;
     let cancelled = false;
+    samplesForTrackIdRef.current = null;
     setLoadingSamples(true);
+
+    const cachedWf = trackWaveformsCache.get(targetTrackId) ?? null;
+    setTrackWaveforms(cachedWf);
+
     api
-      .getTrackDetail(selectedRow.track_id)
+      .getTrackDetail(targetTrackId)
       .then((detail) => {
         if (!cancelled) {
           const visible = detail.loops.filter((l) => !l.is_hidden);
@@ -218,42 +553,302 @@ export const SamplePickerModal: React.FC<SamplePickerModalProps> = ({
             if (aSlot !== bSlot) return aSlot - bSlot;
             return a.slot_order - b.slot_order;
           });
+          samplesForTrackIdRef.current = targetTrackId;
           setSamples(visible);
+          setTrackBeatTimes(detail.beat_times);
+          setTrackDurationSec(detail.track.duration_sec || selectedRow.duration_sec || 0);
         }
       })
       .catch(() => {
-        if (!cancelled) setSamples([]);
+        if (!cancelled) {
+          samplesForTrackIdRef.current = targetTrackId;
+          setSamples([]);
+          setTrackBeatTimes([]);
+        }
       })
       .finally(() => {
         if (!cancelled) setLoadingSamples(false);
       });
+
+    if (!cachedWf) {
+      api
+        .getTrackWaveforms(targetTrackId, 600)
+        .then((wf) => {
+          trackWaveformsCache.set(targetTrackId, wf);
+          if (!cancelled) {
+            setTrackWaveforms(wf);
+            if (wf.duration_sec > 0) {
+              setTrackDurationSec((prev) => (prev > 0 ? prev : wf.duration_sec));
+            }
+          }
+        })
+        .catch(() => {});
+    }
+
     return () => {
       cancelled = true;
     };
   }, [open, selectedRow]);
 
-  // Stop cue preview only when closing a modal session that started an audition
-  // (never interfere with cue previews started in PrepEditorView or LibraryView while this modal is closed!)
+  // Fetch exact beat-aligned PCM loop waveforms from Rust so picker cards match Sample Bank 1:1
+  const pickerLoopWaveformSig = useMemo(() => {
+    const targetTrackId = selectedRow?.track_id;
+    if (!open || !targetTrackId || samples.length === 0) return null;
+    if (samplesForTrackIdRef.current !== targetTrackId) return null;
+    return buildLoopWaveformSignature(
+      targetTrackId,
+      trackBeatTimes,
+      samples,
+      trackWaveforms?.ready_stems?.length ?? 4
+    );
+  }, [open, selectedRow?.track_id, samples, trackBeatTimes, trackWaveforms?.ready_stems?.length]);
+
+  useEffect(() => {
+    const targetTrackId = selectedRow?.track_id;
+    if (!open || !targetTrackId || !pickerLoopWaveformSig) {
+      setExactLoopWaveforms({});
+      return;
+    }
+    const cached = trackLoopWaveformsCache.get(pickerLoopWaveformSig);
+    if (cached) {
+      setExactLoopWaveforms(cached);
+      return;
+    }
+    let cancelled = false;
+    api
+      .getTrackLoopWaveforms(targetTrackId, CARD_WAVEFORM_BINS)
+      .then((next) => {
+        if (cancelled) return;
+        if (trackLoopWaveformsCache.size >= 32) {
+          const oldest = trackLoopWaveformsCache.keys().next().value;
+          if (oldest !== undefined) trackLoopWaveformsCache.delete(oldest);
+        }
+        trackLoopWaveformsCache.set(pickerLoopWaveformSig, next);
+        setExactLoopWaveforms(next);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [open, selectedRow?.track_id, pickerLoopWaveformSig]);
+
+  // Slice real stem waveform envelopes for every sample card of the active song
+  const sampleVisualById = useMemo(() => {
+    const map = new Map<string, LoopCardVisual>();
+    const dur = trackWaveforms?.duration_sec || trackDurationSec || selectedRow?.duration_sec || 0;
+    const fallbackBpm = selectedRow?.bpm || masterBpm || 120;
+    for (const sample of samples) {
+      map.set(
+        sample.id,
+        extractLoopCardVisual(
+          trackWaveforms,
+          trackBeatTimes,
+          dur,
+          sample,
+          sample.bpm ?? sample.track_bpm ?? fallbackBpm,
+          CARD_WAVEFORM_BINS,
+          exactLoopWaveforms[sample.id]
+        )
+      );
+    }
+    return map;
+  }, [
+    samples,
+    trackWaveforms,
+    trackBeatTimes,
+    trackDurationSec,
+    selectedRow,
+    masterBpm,
+    exactLoopWaveforms,
+  ]);
+
+  // Stop cue preview & reset picker back to Recent when closing so the next open never starts on All Songs
   useEffect(() => {
     const wasOpen = wasOpenRef.current;
     wasOpenRef.current = open;
-    if (wasOpen && !open && didAuditionRef.current) {
-      didAuditionRef.current = false;
-      api.stopCuePreview().catch(() => {});
+    if (wasOpen && !open) {
+      autoAuditioningRef.current = false;
+      lastAutoAuditionSampleIdRef.current = null;
+      if (didAuditionRef.current) {
+        didAuditionRef.current = false;
+        api.stopCuePreview().catch(() => {});
+      }
+      setSource({ kind: "recent" });
+      setSearch("");
+      setKeyMatchOnly(false);
+      setBpmMatchOnly(false);
+      setSelectedRow(null);
     }
   }, [open]);
 
   const filteredRows = useMemo(() => {
     const q = search.trim().toLowerCase();
-    if (!q) return rows;
     return rows.filter((r) => {
+      if (keyMatchOnly && masterCamelot) {
+        if (!r.camelot_key || !isCamelotAdjacent(r.camelot_key, masterCamelot)) {
+          return false;
+        }
+      }
+      if (bpmMatchOnly && masterBpm > 0) {
+        if (!isBpmWithinTolerance(r.bpm, masterBpm, 10, true)) {
+          return false;
+        }
+      }
+      if (!q) return true;
       if (r.title.toLowerCase().includes(q)) return true;
       if (r.artist && r.artist.toLowerCase().includes(q)) return true;
       if (r.camelot_key && r.camelot_key.toLowerCase().includes(q)) return true;
       if (r.bpm && String(Math.round(r.bpm)).includes(q)) return true;
       return false;
     });
-  }, [rows, search]);
+  }, [rows, search, keyMatchOnly, bpmMatchOnly, masterCamelot, masterBpm]);
+
+  // Reset F1 browse step whenever picker opens or target changes
+  useEffect(() => {
+    if (open) {
+      pendingEnterSamplesRef.current = false;
+      setBrowseStep("songs");
+      setSelectedSampleIdx(0);
+    }
+  }, [open, target?.lane, target?.slot]);
+
+  // Keep selectedRow inside filteredRows when search/source changes
+  useEffect(() => {
+    if (!open) return;
+    if (filteredRows.length === 0) {
+      if (selectedRow !== null) setSelectedRow(null);
+      return;
+    }
+    if (!selectedRow || !filteredRows.some((r) => r.file_path === selectedRow.file_path)) {
+      setSelectedRow(filteredRows[0]);
+    }
+  }, [open, filteredRows, selectedRow]);
+
+  // Reset sample highlight when switching songs
+  useEffect(() => {
+    setSelectedSampleIdx(0);
+    if (browseStep === "samples" && !pendingEnterSamplesRef.current) {
+      setBrowseStep("songs");
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selectedRow?.file_path]);
+
+  // Resolve deferred entry into "samples" step if user pushed knob while samples were still loading
+  useEffect(() => {
+    if (!open || loadingSamples) return;
+    if (selectedRow?.track_id && samplesForTrackIdRef.current !== selectedRow.track_id) return;
+    if (pendingEnterSamplesRef.current) {
+      pendingEnterSamplesRef.current = false;
+      if (samples.length === 0) {
+        setBrowseStep("songs");
+        if (selectedRow) {
+          onNotify?.(`No samples prepared for “${selectedRow.title}” yet`);
+        }
+      } else {
+        setBrowseStep("samples");
+        setSelectedSampleIdx(0);
+      }
+    } else if (browseStep === "samples") {
+      if (samples.length === 0) {
+        setBrowseStep("songs");
+      } else if (selectedSampleIdx >= samples.length) {
+        setSelectedSampleIdx(Math.max(0, samples.length - 1));
+      }
+    }
+  }, [open, loadingSamples, samples, browseStep, selectedSampleIdx, selectedRow, onNotify]);
+
+  // Keep active song/sample scrolled into view during F1 hardware browsing
+  useEffect(() => {
+    if (!open || !f1BrowseActive || !selectedRow) return;
+    const el = songItemRefs.current.get(selectedRow.file_path);
+    el?.scrollIntoView({ block: "nearest" });
+  }, [open, f1BrowseActive, selectedRow]);
+
+  useEffect(() => {
+    if (!open || !f1BrowseActive || browseStep !== "samples") return;
+    const activeSample = samples[selectedSampleIdx];
+    if (!activeSample) return;
+    const el = sampleItemRefs.current.get(activeSample.id);
+    el?.scrollIntoView({ block: "nearest" });
+  }, [open, f1BrowseActive, browseStep, selectedSampleIdx, samples]);
+
+  // Auto-audition the focused sample in Headphone Cue while browsing samples with the F1 knob
+  useEffect(() => {
+    const shouldAutoAudition =
+      open &&
+      f1BrowseActive &&
+      browseStep === "samples" &&
+      !loadingSamples &&
+      !assigningId &&
+      !loadingAll &&
+      Boolean(selectedRow?.track_id) &&
+      samplesForTrackIdRef.current === selectedRow?.track_id;
+
+    if (!shouldAutoAudition) {
+      lastAutoAuditionSampleIdRef.current = null;
+      if (autoAuditioningRef.current) {
+        autoAuditioningRef.current = false;
+        didAuditionRef.current = false;
+        api.stopCuePreview().catch(() => {});
+      }
+      return;
+    }
+
+    const activeSample = samples[selectedSampleIdx];
+    if (!activeSample) {
+      lastAutoAuditionSampleIdRef.current = null;
+      if (autoAuditioningRef.current) {
+        autoAuditioningRef.current = false;
+        didAuditionRef.current = false;
+        api.stopCuePreview().catch(() => {});
+      }
+      return;
+    }
+
+    if (lastAutoAuditionSampleIdRef.current === activeSample.id) {
+      return;
+    }
+
+    const isInitialEntry = !autoAuditioningRef.current;
+    const sampleId = activeSample.id;
+    let cancelled = false;
+
+    const trigger = () => {
+      if (cancelled) return;
+      lastAutoAuditionSampleIdRef.current = sampleId;
+      autoAuditioningRef.current = true;
+      didAuditionRef.current = true;
+      api.startCuePreview(sampleId, false, true).catch(() => {
+        if (!cancelled && lastAutoAuditionSampleIdRef.current === sampleId) {
+          autoAuditioningRef.current = false;
+          didAuditionRef.current = false;
+        }
+      });
+    };
+
+    if (isInitialEntry) {
+      trigger();
+      return () => {
+        cancelled = true;
+      };
+    }
+
+    const timer = window.setTimeout(trigger, 45);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [
+    open,
+    f1BrowseActive,
+    browseStep,
+    selectedSampleIdx,
+    loadingSamples,
+    assigningId,
+    loadingAll,
+    samples,
+    selectedRow?.track_id,
+  ]);
 
   const loadAllPlan = useMemo<SongColorLoadPlan | null>(() => {
     if (!target || samples.length === 0) return null;
@@ -268,8 +863,8 @@ export const SamplePickerModal: React.FC<SamplePickerModalProps> = ({
     const sampleWord = count === 1 ? "sample" : "samples";
     if (loadAllPlan.lanesUsed.length === 1) {
       return `Load ${count} ${sampleWord} into Lane ${loadAllPlan.lanesUsed[0] + 1}${
-        loadAllPlan.skipped > 0 ? ` (${loadAllPlan.skipped} skipped — bank full)` : ""
-      }`;
+        loadAllPlan.expandToLaneCount ? ` (expands to ${loadAllPlan.expandToLaneCount} lanes)` : ""
+      }${loadAllPlan.skipped > 0 ? ` (${loadAllPlan.skipped} skipped — bank full)` : ""}`;
     }
     const laneList = loadAllPlan.lanesUsed.map((l) => l + 1).join(", ");
     return `Load ${count} ${sampleWord} grouped by color into Lanes ${laneList}${
@@ -279,6 +874,8 @@ export const SamplePickerModal: React.FC<SamplePickerModalProps> = ({
 
   const handleSelectSample = async (sample: LoopDto) => {
     if (!target || assigningId || loadingAll) return;
+    autoAuditioningRef.current = false;
+    lastAutoAuditionSampleIdRef.current = null;
     setAssigningId(sample.id);
     try {
       if (didAuditionRef.current || cuePreviewLoopId) {
@@ -292,9 +889,121 @@ export const SamplePickerModal: React.FC<SamplePickerModalProps> = ({
     }
   };
 
+  // Expose synchronous ref handle for Kontrol F1 encoder turns & pushes (immune to React batching drops)
+  const openRef = useRef(open);
+  openRef.current = open;
+  const filteredRowsRef = useRef(filteredRows);
+  filteredRowsRef.current = filteredRows;
+  const selectedRowRef = useRef(selectedRow);
+  selectedRowRef.current = selectedRow;
+  const samplesRef = useRef(samples);
+  samplesRef.current = samples;
+  const loadingRowsRef = useRef(loadingRows);
+  loadingRowsRef.current = loadingRows;
+  const loadingSamplesRef = useRef(loadingSamples);
+  loadingSamplesRef.current = loadingSamples;
+  const browseStepRef = useRef(browseStep);
+  browseStepRef.current = browseStep;
+  const selectedSampleIdxRef = useRef(selectedSampleIdx);
+  selectedSampleIdxRef.current = selectedSampleIdx;
+  const handleSelectSampleRef = useRef(handleSelectSample);
+  handleSelectSampleRef.current = handleSelectSample;
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+  const onNotifyRef = useRef(onNotify);
+  onNotifyRef.current = onNotify;
+
+  useEffect(() => {
+    if (!browseHandleRef) return;
+    if (!open) {
+      browseHandleRef.current = null;
+      return;
+    }
+    browseHandleRef.current = {
+      handleEncoderTurn: (delta: number) => {
+        if (!openRef.current || delta === 0) return;
+        if (browseStepRef.current === "songs") {
+          const list = filteredRowsRef.current;
+          if (list.length === 0) return;
+          const curIdx = selectedRowRef.current
+            ? list.findIndex((r) => r.file_path === selectedRowRef.current!.file_path)
+            : -1;
+          const base = curIdx >= 0 ? curIdx : 0;
+          const nextIdx = Math.max(0, Math.min(list.length - 1, base + delta));
+          const nextRow = list[nextIdx];
+          if (nextRow) {
+            selectedRowRef.current = nextRow;
+            setSelectedRow(nextRow);
+          }
+        } else {
+          const list = samplesRef.current;
+          if (list.length === 0) return;
+          const nextIdx = Math.max(0, Math.min(list.length - 1, selectedSampleIdxRef.current + delta));
+          selectedSampleIdxRef.current = nextIdx;
+          setSelectedSampleIdx(nextIdx);
+        }
+      },
+      handleEncoderPush: (shift: boolean) => {
+        if (!openRef.current) return;
+        if (browseStepRef.current === "songs") {
+          if (shift) {
+            onCloseRef.current();
+            return;
+          }
+          const row = selectedRowRef.current;
+          if (!row || loadingRowsRef.current) return;
+          if (!row.track_id) {
+            onNotifyRef.current?.(`No samples prepared for “${row.title}” yet`);
+            return;
+          }
+          if (loadingSamplesRef.current || samplesForTrackIdRef.current !== row.track_id) {
+            pendingEnterSamplesRef.current = true;
+            browseStepRef.current = "samples";
+            selectedSampleIdxRef.current = 0;
+            setBrowseStep("samples");
+            setSelectedSampleIdx(0);
+            return;
+          }
+          if (samplesRef.current.length === 0) {
+            onNotifyRef.current?.(`No samples prepared for “${row.title}” yet`);
+            return;
+          }
+          browseStepRef.current = "samples";
+          selectedSampleIdxRef.current = 0;
+          setBrowseStep("samples");
+          setSelectedSampleIdx(0);
+        } else {
+          if (shift) {
+            pendingEnterSamplesRef.current = false;
+            browseStepRef.current = "songs";
+            setBrowseStep("songs");
+            return;
+          }
+          const row = selectedRowRef.current;
+          if (
+            loadingSamplesRef.current ||
+            !row?.track_id ||
+            samplesForTrackIdRef.current !== row.track_id
+          ) {
+            return;
+          }
+          const sample = samplesRef.current[selectedSampleIdxRef.current];
+          if (sample) {
+            void handleSelectSampleRef.current(sample);
+          }
+        }
+      },
+    };
+    return () => {
+      browseHandleRef.current = null;
+    };
+  }, [browseHandleRef, open]);
+
   const handleLoadAllSamples = async () => {
     if (!target || !selectedRow || !loadAllPlan || loadAllPlan.placements.length === 0) return;
     if (assigningId || loadingAll) return;
+    autoAuditioningRef.current = false;
+    lastAutoAuditionSampleIdRef.current = null;
     setLoadingAll(true);
     try {
       if (didAuditionRef.current || cuePreviewLoopId) {
@@ -311,6 +1020,7 @@ export const SamplePickerModal: React.FC<SamplePickerModalProps> = ({
   const toggleAudition = (e: React.MouseEvent, sample: LoopDto) => {
     e.stopPropagation();
     if (cuePreviewLoopId === sample.id) {
+      autoAuditioningRef.current = false;
       didAuditionRef.current = false;
       api.stopCuePreview().catch(() => {});
     } else {
@@ -321,444 +1031,901 @@ export const SamplePickerModal: React.FC<SamplePickerModalProps> = ({
     }
   };
 
-  const laneLabel = target
-    ? lane?.label?.trim()
-      ? `Lane ${target.lane + 1} (${lane.label.trim()})`
-      : `Lane ${target.lane + 1}`
-    : "";
-  const slotLabel = target ? `Slot #${getBlockSlotNumber(target.lane, target.slot)}` : "";
+  if (!open || !target) return null;
+
+  const laneLabel = lane?.label?.trim()
+    ? `Lane ${target.lane + 1} (${lane.label.trim()})`
+    : `Lane ${target.lane + 1}`;
+  const slotLabel = `Slot #${getBlockSlotNumber(target.lane, target.slot)}`;
   const targetKey = masterCamelot || null;
   const targetBpm = masterBpm || null;
 
+  const sourceTitle =
+    source.kind === "recent"
+      ? "Recent"
+      : source.kind === "with_samples"
+        ? "With Samples"
+        : source.kind === "all"
+          ? "All Songs"
+          : source.kind === "pack"
+            ? source.name
+            : source.name;
+
   return (
-    <Dialog
-      open={open}
-      onOpenChange={(nextOpen) => {
-        if (!nextOpen) onClose();
-      }}
+    <div
+      role="region"
+      aria-label="Pick Sample from Library"
+      className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-lg border border-white/[0.09] bg-[#0b0b0d]"
     >
-      <DialogContent className="flex h-[min(82vh,680px)] max-w-[920px] flex-col gap-0 overflow-hidden border-border/80 bg-[#121318] p-0 sm:max-w-[920px]">
-        {/* Header */}
-        <DialogHeader className="shrink-0 border-b border-border/70 bg-background/50 px-4 py-3">
-          <div className="flex flex-wrap items-center justify-between gap-2 pr-6">
-            <div className="flex items-center gap-2">
-              <span className="inline-flex h-6 items-center rounded bg-primary/20 px-2 font-mono text-xs font-bold text-primary ring-1 ring-primary/40">
-                {laneLabel} · {slotLabel}
+      {/* Top Action Header */}
+      <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-white/[0.08] bg-[#101014] px-3.5 py-2">
+        <div className="flex min-w-0 items-center gap-2.5">
+          <Button
+            type="button"
+            size="xs"
+            variant="outline"
+            onClick={onClose}
+            className="h-7 gap-1.5 border-white/[0.12] bg-white/[0.04] px-2.5 text-xs font-medium text-zinc-200 hover:bg-white/[0.1] hover:text-white"
+          >
+            <ArrowLeft className="size-3.5" />
+            Back to Deck
+          </Button>
+          <span className="inline-flex h-6 items-center rounded bg-primary/20 px-2 font-mono text-xs font-bold text-primary ring-1 ring-primary/40">
+            {laneLabel} · {slotLabel}
+          </span>
+          <span className="truncate text-sm font-semibold text-foreground">
+            Pick Sample from Library
+          </span>
+        </div>
+
+        <div className="flex items-center gap-2">
+          {targetBpm && targetKey && (
+            <div className="flex items-center gap-1.5 rounded-md border border-white/[0.09] bg-background/70 px-2.5 py-1 font-mono text-[11px]">
+              <span className="text-muted-foreground">Master Sync:</span>
+              <span className="font-bold text-foreground">{targetBpm.toFixed(1)} BPM</span>
+              <span className="text-muted-foreground">·</span>
+              <span
+                className="font-bold"
+                style={{ color: CAMELOT_COLORS[targetKey] ?? undefined }}
+              >
+                {targetKey}
               </span>
-              <DialogTitle className="text-sm font-semibold">Pick Sample from Library</DialogTitle>
             </div>
-            {targetBpm && targetKey && (
-              <div className="flex items-center gap-1.5 rounded-md border border-border/70 bg-background/70 px-2 py-0.5 font-mono text-[11px]">
-                <span className="text-muted-foreground">Master Sync:</span>
-                <span className="font-bold text-foreground">{targetBpm.toFixed(1)} BPM</span>
-                <span className="text-muted-foreground">·</span>
-                <span
-                  className="font-bold"
-                  style={{ color: CAMELOT_COLORS[targetKey] ?? undefined }}
-                >
-                  {targetKey}
+          )}
+          <Button
+            type="button"
+            size="icon-xs"
+            variant="ghost"
+            onClick={onClose}
+            title="Close Library Picker (Esc)"
+            aria-label="Close Library Picker"
+            className="size-7 text-muted-foreground hover:bg-white/[0.08] hover:text-foreground"
+          >
+            <X className="size-4" />
+          </Button>
+        </div>
+      </div>
+
+      {/* Full 3-Pane Library Body: Sidebar | Songs | Sample Deck Cards */}
+      <div className="flex min-h-0 flex-1 divide-x divide-white/[0.08]">
+        {/* PANE 1: ACTUAL LIBRARY SIDEBAR (Collections + Sample Packs + My Files) */}
+        <aside className="flex w-[216px] shrink-0 flex-col bg-[#121215] select-none lg:w-[236px]">
+          {/* Collections (Recent FIRST — never All Songs!) */}
+          <div className="shrink-0 border-b border-white/[0.08] p-2">
+            <div className="mb-1 px-2 text-[10px] font-semibold tracking-wider text-zinc-500 uppercase">
+              Library
+            </div>
+            <div className="flex flex-col gap-0.5">
+              <button
+                type="button"
+                onClick={() => setSource({ kind: "recent" })}
+                title={`Show ${RECENT_TRACK_LIMIT} most recently touched songs & samples`}
+                className={cn(
+                  "flex h-[29px] items-center gap-2 rounded-[6px] px-2 text-[12.5px] font-medium transition-colors",
+                  source.kind === "recent"
+                    ? "bg-primary/22 text-primary ring-1 ring-primary/40"
+                    : "text-zinc-300 hover:bg-white/[0.06] hover:text-white"
+                )}
+              >
+                <Clock className="size-3.5 shrink-0" />
+                <span className="truncate text-left">Recent</span>
+                <span className="ml-auto font-mono text-[10.5px] opacity-70">
+                  {RECENT_TRACK_LIMIT}
                 </span>
-              </div>
-            )}
-          </div>
-          <DialogDescription className="text-xs text-muted-foreground">
-            Select a song on the left to browse its samples, audition in Cue, or prepare new samples on the fly.
-          </DialogDescription>
-        </DialogHeader>
+              </button>
 
-        {/* Two-Pane Songs -> Samples Body */}
-        <div className="grid min-h-0 flex-1 grid-cols-[minmax(280px,1.05fr)_minmax(320px,1.25fr)] divide-x divide-border/70">
-          {/* LEFT PANE: SONGS */}
-          <div className="flex min-h-0 flex-col bg-background/20">
-            <div className="shrink-0 space-y-2 border-b border-border/60 p-2.5">
-              <div className="relative">
-                <Search className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-muted-foreground" />
-                <Input
-                  value={search}
-                  onChange={(e) => setSearch(e.target.value)}
-                  placeholder="Search songs by title, artist, BPM, key..."
-                  className="h-8 bg-background/80 pl-8 text-xs"
-                  autoFocus
-                />
+              <button
+                type="button"
+                onClick={() => setSource({ kind: "with_samples" })}
+                className={cn(
+                  "flex h-[29px] items-center gap-2 rounded-[6px] px-2 text-[12.5px] font-medium transition-colors",
+                  source.kind === "with_samples"
+                    ? "bg-emerald-500/20 text-emerald-300 ring-1 ring-emerald-500/40"
+                    : "text-zinc-300 hover:bg-white/[0.06] hover:text-white"
+                )}
+              >
+                <Layers className="size-3.5 shrink-0 text-emerald-400" />
+                <span className="truncate text-left">With Samples</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setSource({ kind: "all" })}
+                className={cn(
+                  "flex h-[29px] items-center gap-2 rounded-[6px] px-2 text-[12.5px] font-medium transition-colors",
+                  source.kind === "all"
+                    ? "bg-[#3c3c41] text-white"
+                    : "text-zinc-300 hover:bg-white/[0.06] hover:text-white"
+                )}
+              >
+                <Library className="size-3.5 shrink-0 text-zinc-400" />
+                <span className="truncate text-left">All Songs</span>
+              </button>
+            </div>
+          </div>
+
+          {/* Sample Packs */}
+          {samplePacks.length > 0 && (
+            <div className="shrink-0 border-b border-white/[0.08] p-2">
+              <div className="mb-1 px-2 text-[10px] font-semibold tracking-wider text-zinc-500 uppercase">
+                Sample Packs
               </div>
-              <div className="flex flex-wrap items-center gap-1">
-                <button
-                  type="button"
-                  onClick={() => setScope("all")}
-                  className={cn(
-                    "rounded px-2 py-0.5 text-[10.5px] font-medium transition-colors",
-                    scope === "all"
-                      ? "bg-primary/20 text-primary ring-1 ring-primary/40"
-                      : "bg-white/[0.04] text-muted-foreground hover:bg-white/[0.08] hover:text-foreground"
-                  )}
-                >
-                  All Songs
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setScope("with_samples")}
-                  className={cn(
-                    "rounded px-2 py-0.5 text-[10.5px] font-medium transition-colors",
-                    scope === "with_samples"
-                      ? "bg-emerald-500/20 text-emerald-300 ring-1 ring-emerald-500/40"
-                      : "bg-white/[0.04] text-muted-foreground hover:bg-white/[0.08] hover:text-foreground"
-                  )}
-                >
-                  With Samples
-                </button>
-                {folders.map((f) => (
-                  <button
-                    key={f.path}
-                    type="button"
-                    onClick={() => setScope(f.path)}
-                    className={cn(
-                      "inline-flex max-w-[130px] items-center gap-1 truncate rounded px-2 py-0.5 text-[10.5px] font-medium transition-colors",
-                      scope === f.path
-                        ? "bg-sky-500/20 text-sky-300 ring-1 ring-sky-500/40"
-                        : "bg-white/[0.04] text-muted-foreground hover:bg-white/[0.08] hover:text-foreground"
-                    )}
-                    title={f.path}
-                  >
-                    <FolderOpen className="size-2.5 shrink-0" />
-                    <span className="truncate">{f.name}</span>
-                  </button>
-                ))}
+              <div className="flex max-h-36 flex-col gap-0.5 overflow-y-auto">
+                {samplePacks.map((pack) => {
+                  const active = source.kind === "pack" && source.packId === pack.id;
+                  return (
+                    <button
+                      key={pack.id}
+                      type="button"
+                      onClick={() =>
+                        setSource({ kind: "pack", packId: pack.id, name: pack.name })
+                      }
+                      title={`${pack.name} (${pack.track_count} tracks)`}
+                      className={cn(
+                        "flex h-[27px] items-center gap-2 rounded-[6px] px-2 text-[12px] transition-colors",
+                        active
+                          ? "bg-[#3c3c41] text-white"
+                          : "text-zinc-300 hover:bg-white/[0.06] hover:text-white"
+                      )}
+                    >
+                      <Package className="size-3.5 shrink-0 text-amber-400/85" />
+                      <span className="min-w-0 flex-1 truncate text-left">{pack.name}</span>
+                      <span className="shrink-0 font-mono text-[10.5px] text-zinc-500">
+                        {pack.track_count}
+                      </span>
+                    </button>
+                  );
+                })}
               </div>
             </div>
+          )}
 
-            <div className="min-h-0 flex-1 overflow-y-auto p-1.5">
-              {loadingRows ? (
-                <div className="flex h-36 items-center justify-center gap-2 text-xs text-muted-foreground">
-                  <Loader2 className="size-4 animate-spin" />
-                  <span>Loading library...</span>
-                </div>
-              ) : filteredRows.length === 0 ? (
-                <div className="flex h-36 flex-col items-center justify-center gap-1 text-center text-xs text-muted-foreground">
-                  <Music2 className="size-5 opacity-40" />
-                  <span>No matching songs found</span>
-                </div>
+          {/* My Files Expandable Folder Tree */}
+          <div className="flex min-h-0 flex-1 flex-col">
+            <div className="flex shrink-0 items-center justify-between px-3 pt-2.5 pb-1.5">
+              <span className="text-[11px] font-semibold tracking-wider text-zinc-400 uppercase">
+                My Files
+              </span>
+              <button
+                type="button"
+                onClick={() => void handleAddRootFolder()}
+                title="Add music folder to My Files"
+                aria-label="Add music folder to My Files"
+                className="flex size-5 items-center justify-center rounded text-[#3b82f6] transition-colors hover:bg-white/[0.08] hover:text-[#60a5fa]"
+              >
+                <Plus className="size-3.5 stroke-[2.2]" />
+              </button>
+            </div>
+            <div className="min-h-0 flex-1 overflow-y-auto px-1.5 pb-2">
+              {folders.length === 0 ? (
+                <button
+                  type="button"
+                  onClick={() => void handleAddRootFolder()}
+                  className="mt-1 flex w-full flex-col items-center gap-1.5 rounded-md border border-dashed border-white/15 px-3 py-4 text-center text-xs text-zinc-400 transition-colors hover:border-[#3b82f6]/60 hover:bg-white/[0.03] hover:text-zinc-200"
+                >
+                  <Plus className="size-4 text-[#3b82f6]" />
+                  <span>Add a music folder</span>
+                </button>
               ) : (
-                <div className="space-y-0.5">
-                  {filteredRows.map((row) => {
-                    const isSelected = selectedRow?.file_path === row.file_path;
-                    const camColor = row.camelot_key ? CAMELOT_COLORS[row.camelot_key] : undefined;
-                    return (
-                      <button
-                        key={row.file_path}
-                        type="button"
-                        onClick={() => setSelectedRow(row)}
-                        className={cn(
-                          "flex w-full items-center gap-2.5 rounded-md border px-2 py-1.5 text-left transition-colors",
-                          isSelected
-                            ? "border-primary/50 bg-primary/12 text-foreground"
-                            : "border-transparent hover:bg-white/[0.04]"
-                        )}
-                      >
-                        <SongThumb artworkKey={row.artwork_key} title={row.title} />
-                        <div className="min-w-0 flex-1">
-                          <div className="truncate text-xs font-medium text-foreground">
-                            {row.title}
-                          </div>
-                          <div className="flex items-center gap-1.5 truncate text-[10.5px] text-muted-foreground">
-                            {row.artist && <span className="truncate">{row.artist}</span>}
-                            {row.bpm && (
-                              <span className="shrink-0 font-mono text-[10px]">
-                                {Math.round(row.bpm)} BPM
-                              </span>
-                            )}
-                            {row.camelot_key && (
-                              <span
-                                className="shrink-0 font-mono text-[10px] font-bold"
-                                style={{ color: camColor }}
-                              >
-                                {row.camelot_key}
-                              </span>
-                            )}
-                          </div>
-                        </div>
-                        <Badge
-                          variant={row.loop_count > 0 ? "secondary" : "outline"}
-                          className={cn(
-                            "shrink-0 px-1.5 py-0 font-mono text-[10px]",
-                            row.loop_count > 0
-                              ? "border-emerald-500/40 bg-emerald-500/15 text-emerald-300"
-                              : "border-border/50 text-muted-foreground/60"
-                          )}
-                        >
-                          {row.loop_count}
-                        </Badge>
-                      </button>
-                    );
-                  })}
+                <div className="flex flex-col gap-0.5">
+                  {folders.map((folder) => (
+                    <PickerFolderNode
+                      key={folder.path}
+                      node={folder}
+                      depth={0}
+                      selectedPath={source.kind === "folder" ? source.path : null}
+                      expanded={expandedFolders}
+                      childrenMap={folderChildren}
+                      loadingPaths={loadingSubfolders}
+                      onSelect={(node) =>
+                        setSource({ kind: "folder", path: node.path, name: node.name })
+                      }
+                      onToggleExpand={(node) => void handleToggleFolderExpand(node)}
+                    />
+                  ))}
                 </div>
               )}
             </div>
           </div>
+        </aside>
 
-          {/* RIGHT PANE: SAMPLES FOR SELECTED SONG */}
-          <div className="flex min-h-0 flex-col bg-[#0e0f14]">
-            {selectedRow ? (
-              <>
-                <div className="flex shrink-0 items-center justify-between gap-2 border-b border-border/60 bg-background/30 px-3.5 py-2.5">
-                  <div className="flex min-w-0 items-center gap-2.5">
-                    <SongThumb artworkKey={selectedRow.artwork_key} title={selectedRow.title} />
-                    <div className="min-w-0">
-                      <div className="truncate text-xs font-semibold text-foreground">
-                        {selectedRow.title}
-                      </div>
-                      <div className="flex items-center gap-1.5 font-mono text-[10.5px] text-muted-foreground">
-                        {selectedRow.artist && (
-                          <span className="truncate font-sans">{selectedRow.artist}</span>
+        {/* PANE 2: SONGS LIST */}
+        <div
+          className={cn(
+            "flex min-h-0 w-[340px] shrink-0 flex-col bg-[#0d0e12] transition-colors lg:w-[390px] xl:w-[430px]",
+            f1BrowseActive &&
+              browseStep === "songs" &&
+              "ring-1 ring-inset ring-sky-400/50 bg-sky-500/[0.03]"
+          )}
+        >
+          <div className="shrink-0 space-y-2 border-b border-white/[0.08] bg-[#101116] p-2.5">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex min-w-0 items-center gap-2">
+                {f1BrowseActive ? (
+                  <span
+                    className={cn(
+                      "inline-flex items-center gap-1 rounded px-1.5 py-0.5 font-mono text-[10px] font-bold tracking-wider uppercase",
+                      browseStep === "songs"
+                        ? "bg-sky-500/20 text-sky-300 ring-1 ring-sky-400/50"
+                        : "bg-white/[0.04] text-muted-foreground"
+                    )}
+                  >
+                    1 · Select Song
+                  </span>
+                ) : (
+                  <span className="truncate text-xs font-semibold text-white">
+                    {sourceTitle}
+                  </span>
+                )}
+                <span className="shrink-0 font-mono text-[11px] text-zinc-400">
+                  {loadingRows ? "Loading…" : filteredRows.length}
+                </span>
+              </div>
+
+              {f1BrowseActive && browseStep === "songs" ? (
+                <span className="font-mono text-[10px] text-sky-300/85">
+                  Turn: Song · Push: Samples
+                </span>
+              ) : (
+                (targetKey || targetBpm) && (
+                  <div className="flex shrink-0 items-center gap-1">
+                    {targetKey && (
+                      <button
+                        type="button"
+                        onClick={() => setKeyMatchOnly((v) => !v)}
+                        title={`Filter songs matching Master Key (${targetKey}) or Camelot wheel neighbours (0st shift)`}
+                        className={cn(
+                          "h-6 shrink-0 rounded-md border px-2 font-mono text-[10.5px] font-medium transition-colors",
+                          keyMatchOnly
+                            ? "border-[#3b82f6] bg-[#3b82f6]/20 text-sky-200"
+                            : "border-white/[0.08] bg-white/[0.03] text-zinc-400 hover:bg-white/[0.07] hover:text-zinc-200"
                         )}
-                        {selectedRow.bpm && <span>· {selectedRow.bpm.toFixed(1)} BPM</span>}
-                        {selectedRow.camelot_key && (
-                          <span
-                            className="font-bold"
-                            style={{ color: CAMELOT_COLORS[selectedRow.camelot_key] }}
-                          >
-                            · {selectedRow.camelot_key}
-                          </span>
+                      >
+                        Key {targetKey} ±1
+                      </button>
+                    )}
+                    {targetBpm && (
+                      <button
+                        type="button"
+                        onClick={() => setBpmMatchOnly((v) => !v)}
+                        title={`Filter songs within ±10% of Master BPM (${formatBpmCompact(targetBpm)} BPM · ${formatBpmCompact(targetBpm * 0.9)}–${formatBpmCompact(targetBpm * 1.1)} BPM, plus half/double-time)`}
+                        className={cn(
+                          "h-6 shrink-0 rounded-md border px-2 font-mono text-[10.5px] font-medium transition-colors",
+                          bpmMatchOnly
+                            ? "border-[#3b82f6] bg-[#3b82f6]/20 text-sky-200"
+                            : "border-white/[0.08] bg-white/[0.03] text-zinc-400 hover:bg-white/[0.07] hover:text-zinc-200"
                         )}
+                      >
+                        BPM {formatBpmCompact(targetBpm)} ±10%
+                      </button>
+                    )}
+                  </div>
+                )
+              )}
+            </div>
+
+            <div className="relative">
+              <Search className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-muted-foreground" />
+              <Input
+                ref={searchInputRef}
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+                placeholder="Search songs by title, artist, BPM, key..."
+                className="h-8 bg-background/80 pr-7 pl-8 text-xs"
+              />
+              {search && (
+                <button
+                  type="button"
+                  onClick={() => setSearch("")}
+                  aria-label="Clear search"
+                  className="absolute top-1/2 right-2 -translate-y-1/2 text-zinc-500 hover:text-zinc-200"
+                >
+                  <X className="size-3.5" />
+                </button>
+              )}
+            </div>
+          </div>
+
+          <div className="min-h-0 flex-1 overflow-y-auto p-1.5">
+            {loadingRows ? (
+              <div className="flex h-44 items-center justify-center gap-2 text-xs text-muted-foreground">
+                <Loader2 className="size-4 animate-spin" />
+                <span>Loading library...</span>
+              </div>
+            ) : filteredRows.length === 0 ? (
+              <div className="flex h-44 flex-col items-center justify-center gap-2 text-center text-xs text-muted-foreground">
+                <Music2 className="size-5 opacity-40" />
+                <span>
+                  {source.kind === "recent"
+                    ? search.trim() || keyMatchOnly || bpmMatchOnly
+                      ? "No matching recent songs"
+                      : "No recently touched songs yet"
+                    : "No matching songs found"}
+                </span>
+                {source.kind === "recent" && (
+                  <button
+                    type="button"
+                    onClick={() => setSource({ kind: "all" })}
+                    className="rounded bg-white/[0.06] px-2.5 py-1 text-[11px] font-medium text-foreground transition-colors hover:bg-white/[0.12]"
+                  >
+                    {search.trim()
+                      ? `Search All Songs for “${search.trim()}”`
+                      : "Browse All Songs"}
+                  </button>
+                )}
+              </div>
+            ) : (
+              <div className="space-y-0.5">
+                {filteredRows.map((row) => {
+                  const isSelected = selectedRow?.file_path === row.file_path;
+                  const camColor = row.camelot_key ? CAMELOT_COLORS[row.camelot_key] : undefined;
+                  const durStr = formatDurationShort(row.duration_sec);
+                  return (
+                    <button
+                      key={row.file_path}
+                      ref={(el) => {
+                        if (el) {
+                          songItemRefs.current.set(row.file_path, el);
+                        } else {
+                          songItemRefs.current.delete(row.file_path);
+                        }
+                      }}
+                      type="button"
+                      onClick={() => {
+                        setSelectedRow(row);
+                        setBrowseStep("songs");
+                      }}
+                      className={cn(
+                        "flex w-full items-center gap-2.5 rounded-md border px-2 py-1.5 text-left transition-colors",
+                        isSelected
+                          ? f1BrowseActive && browseStep === "songs"
+                            ? "border-sky-400/80 bg-sky-500/15 text-foreground ring-1 ring-sky-400/45"
+                            : "border-primary/50 bg-primary/14 text-foreground"
+                          : "border-transparent hover:bg-white/[0.04]"
+                      )}
+                    >
+                      <SongThumb artworkKey={row.artwork_key} title={row.title} />
+                      <div className="min-w-0 flex-1">
+                        <div className="truncate text-[12.5px] font-medium text-foreground">
+                          {row.title}
+                        </div>
+                        <div className="flex items-center gap-1.5 truncate text-[10.5px] text-muted-foreground">
+                          {row.artist && <span className="truncate">{row.artist}</span>}
+                          {durStr && (
+                            <span className="shrink-0 font-mono text-[10px] opacity-70">
+                              {durStr}
+                            </span>
+                          )}
+                          {row.bpm && (
+                            <span className="shrink-0 font-mono text-[10px]">
+                              {Math.round(row.bpm)} BPM
+                            </span>
+                          )}
+                          {row.camelot_key && (
+                            <span
+                              className="shrink-0 font-mono text-[10px] font-bold"
+                              style={{ color: camColor }}
+                            >
+                              {row.camelot_key}
+                            </span>
+                          )}
+                        </div>
                       </div>
+                      <Badge
+                        variant={row.loop_count > 0 ? "secondary" : "outline"}
+                        className={cn(
+                          "shrink-0 px-1.5 py-0 font-mono text-[10px]",
+                          row.loop_count > 0
+                            ? "border-emerald-500/40 bg-emerald-500/15 text-emerald-300"
+                            : "border-border/50 text-muted-foreground/60"
+                        )}
+                      >
+                        {row.loop_count}
+                      </Badge>
+                    </button>
+                  );
+                })}
+                {source.kind === "recent" && search.trim().length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setSource({ kind: "all" })}
+                    className="mt-1 flex w-full items-center justify-center gap-1.5 rounded-md border border-dashed border-border/60 px-2 py-1.5 text-[11px] font-medium text-muted-foreground transition-colors hover:border-border hover:bg-white/[0.04] hover:text-foreground"
+                  >
+                    <Search className="size-3" />
+                    <span>Search all songs for “{search.trim()}”</span>
+                  </button>
+                )}
+              </div>
+            )}
+          </div>
+        </div>
+
+        {/* PANE 3: SAMPLE DECK CARDS FOR SELECTED SONG */}
+        <div
+          className={cn(
+            "flex min-h-0 min-w-0 flex-1 flex-col bg-[#090a0f] transition-colors",
+            f1BrowseActive &&
+              browseStep === "samples" &&
+              "ring-1 ring-inset ring-sky-400/55 bg-sky-500/[0.03]"
+          )}
+        >
+          {f1BrowseActive && (
+            <div className="flex shrink-0 items-center justify-between gap-2 border-b border-white/[0.08] bg-background/40 px-4 py-1.5">
+              <span
+                className={cn(
+                  "inline-flex items-center gap-1 rounded px-1.5 py-0.5 font-mono text-[10px] font-bold tracking-wider uppercase",
+                  browseStep === "samples"
+                    ? "bg-sky-500/20 text-sky-300 ring-1 ring-sky-400/50"
+                    : "bg-white/[0.04] text-muted-foreground"
+                )}
+              >
+                2 · Select Sample
+              </span>
+              {browseStep === "samples" && (
+                <span className="font-mono text-[10px] text-sky-300/85">
+                  Turn: Audition in Headphones · Push: Load · Shift+Push: Back
+                </span>
+              )}
+            </div>
+          )}
+
+          {selectedRow ? (
+            <>
+              {/* Selected Song Header */}
+              <div className="flex shrink-0 items-center justify-between gap-3 border-b border-white/[0.08] bg-[#101117] px-4 py-2.5">
+                <div className="flex min-w-0 items-center gap-3">
+                  <SongThumb
+                    artworkKey={selectedRow.artwork_key}
+                    title={selectedRow.title}
+                    size="md"
+                  />
+                  <div className="min-w-0">
+                    <div className="truncate text-sm font-semibold text-foreground">
+                      {selectedRow.title}
+                    </div>
+                    <div className="flex flex-wrap items-center gap-1.5 font-mono text-[11px] text-muted-foreground">
+                      {selectedRow.artist && (
+                        <span className="truncate font-sans">{selectedRow.artist}</span>
+                      )}
+                      {selectedRow.bpm && <span>· {selectedRow.bpm.toFixed(1)} BPM</span>}
+                      {selectedRow.camelot_key && (
+                        <span
+                          className="font-bold"
+                          style={{ color: CAMELOT_COLORS[selectedRow.camelot_key] }}
+                        >
+                          · {selectedRow.camelot_key}
+                        </span>
+                      )}
+                      {!loadingSamples && samples.length > 0 && (
+                        <span className="text-emerald-300/90">
+                          · {samples.length} {samples.length === 1 ? "sample" : "samples"}
+                        </span>
+                      )}
                     </div>
                   </div>
-                  {target && (
-                    <div className="flex shrink-0 items-center gap-1.5">
-                      {!loadingSamples && samples.length > 0 && (
-                        <Button
-                          type="button"
-                          size="xs"
-                          variant="outline"
-                          disabled={
-                            loadingAll ||
-                            assigningId !== null ||
-                            !loadAllPlan ||
-                            loadAllPlan.placements.length === 0
-                          }
-                          title={loadAllTooltip}
-                          className="h-7 shrink-0 gap-1 border-emerald-500/40 bg-emerald-500/15 px-2 text-[11px] font-semibold text-emerald-300 hover:bg-emerald-500/25"
-                          onClick={() => void handleLoadAllSamples()}
-                        >
-                          {loadingAll ? (
-                            <Loader2 className="size-3 animate-spin" />
-                          ) : (
-                            <Layers className="size-3" />
-                          )}
-                          Load All{samples.length > 1 ? ` (${samples.length})` : ""}
-                        </Button>
-                      )}
-                      <Button
-                        type="button"
-                        size="xs"
-                        variant="outline"
-                        disabled={loadingAll}
-                        className="h-7 shrink-0 gap-1 border-primary/40 bg-primary/10 px-2 text-[11px] font-semibold text-primary hover:bg-primary/20"
-                        onClick={() => {
-                          onPrepareSongForSlot(selectedRow.file_path, target);
-                          onClose();
-                        }}
-                      >
-                        <Wand2 className="size-3" />
-                        Prepare New
-                      </Button>
-                    </div>
-                  )}
                 </div>
 
-                <div className="min-h-0 flex-1 overflow-y-auto p-3">
-                  {loadingSamples ? (
-                    <div className="flex h-40 items-center justify-center gap-2 text-xs text-muted-foreground">
-                      <Loader2 className="size-4 animate-spin" />
-                      <span>Loading samples...</span>
-                    </div>
-                  ) : samples.length === 0 ? (
-                    <div className="flex h-full min-h-[240px] flex-col items-center justify-center gap-3 rounded-lg border border-dashed border-border/70 bg-background/20 p-6 text-center">
-                      <div className="flex size-10 items-center justify-center rounded-full bg-primary/15 text-primary">
-                        <Sparkles className="size-5" />
-                      </div>
-                      <div className="space-y-1">
-                        <p className="text-xs font-semibold text-foreground">
-                          No samples created for this song yet
-                        </p>
-                        <p className="max-w-xs text-[11px] text-muted-foreground">
-                          Open it in Prepare Mode to quickly separate the 4 stems, drag a timeframe, and drop it right into{" "}
-                          <span className="font-mono font-semibold text-foreground">
-                            {laneLabel} · {slotLabel}
-                          </span>
-                          .
-                        </p>
-                      </div>
-                      {target && (
-                        <Button
-                          size="sm"
-                          className="gap-1.5 text-xs font-semibold"
-                          onClick={() => {
-                            onPrepareSongForSlot(selectedRow.file_path, target);
-                            onClose();
-                          }}
-                        >
-                          <Plus className="size-3.5" />
-                          Prepare song &amp; add to {laneLabel} · {slotLabel}
-                        </Button>
+                <div className="flex shrink-0 items-center gap-2">
+                  {!loadingSamples && samples.length > 0 && (
+                    <Button
+                      type="button"
+                      size="xs"
+                      variant="outline"
+                      disabled={
+                        loadingAll ||
+                        assigningId !== null ||
+                        !loadAllPlan ||
+                        loadAllPlan.placements.length === 0
+                      }
+                      title={loadAllTooltip}
+                      className="h-7 shrink-0 gap-1.5 border-emerald-500/40 bg-emerald-500/15 px-2.5 text-xs font-semibold text-emerald-300 hover:bg-emerald-500/25"
+                      onClick={() => void handleLoadAllSamples()}
+                    >
+                      {loadingAll ? (
+                        <Loader2 className="size-3.5 animate-spin" />
+                      ) : (
+                        <Layers className="size-3.5" />
                       )}
+                      Load All{samples.length > 1 ? ` (${samples.length})` : ""}
+                    </Button>
+                  )}
+                  <Button
+                    type="button"
+                    size="xs"
+                    variant="outline"
+                    disabled={loadingAll}
+                    className="h-7 shrink-0 gap-1.5 border-primary/40 bg-primary/10 px-2.5 text-xs font-semibold text-primary hover:bg-primary/20"
+                    onClick={() => {
+                      onPrepareSongForSlot(selectedRow.file_path, target);
+                      onClose();
+                    }}
+                  >
+                    <Wand2 className="size-3.5" />
+                    Prepare New
+                  </Button>
+                </div>
+              </div>
+
+              {/* Sample Deck Cards Grid */}
+              <div className="@container min-h-0 flex-1 overflow-y-auto p-3.5">
+                {loadingSamples ? (
+                  <div className="flex h-48 items-center justify-center gap-2 text-xs text-muted-foreground">
+                    <Loader2 className="size-4 animate-spin" />
+                    <span>Loading samples...</span>
+                  </div>
+                ) : samples.length === 0 ? (
+                  <div className="flex h-full min-h-[260px] flex-col items-center justify-center gap-3 rounded-xl border border-dashed border-white/[0.1] bg-white/[0.015] p-6 text-center">
+                    <div className="flex size-11 items-center justify-center rounded-full bg-primary/15 text-primary">
+                      <Sparkles className="size-5" />
                     </div>
-                  ) : (
-                    <div className="space-y-1.5">
-                      {samples.map((sample) => {
-                        const activeStems = canonicalizeActiveStems(
-                          sample.stem_type,
-                          sample.active_stems
-                        );
-                        const accent = resolveSampleAccentColor(
-                          activeStems[0] ?? sample.stem_type,
-                          sample.color
-                        );
-                        const isAuditioning = cuePreviewLoopId === sample.id;
-                        const isOneShot = sample.play_mode === "one_shot";
-                        const sampleBpm = sample.bpm ?? sample.track_bpm;
-                        const sampleKey = sample.camelot_key ?? sample.track_camelot;
-                        const hasPitched =
-                          activeStems.some((s) => s !== "drums") && sample.key_sync !== false;
-                        const semiDiff =
-                          hasPitched && sampleKey && targetKey
-                            ? isCamelotAdjacent(sampleKey, targetKey)
-                              ? 0
-                              : camelotSemitoneDistance(sampleKey, targetKey)
-                            : 0;
-                        const isAssigning = assigningId === sample.id;
+                    <div className="space-y-1">
+                      <p className="text-sm font-semibold text-foreground">
+                        No samples created for this song yet
+                      </p>
+                      <p className="max-w-sm text-xs text-muted-foreground">
+                        Open it in Prepare Mode to separate the 4 stems, drag a region, and drop it directly into{" "}
+                        <span className="font-mono font-semibold text-foreground">
+                          {laneLabel} · {slotLabel}
+                        </span>
+                        .
+                      </p>
+                    </div>
+                    <Button
+                      size="sm"
+                      className="gap-1.5 text-xs font-semibold"
+                      onClick={() => {
+                        onPrepareSongForSlot(selectedRow.file_path, target);
+                        onClose();
+                      }}
+                    >
+                      <Plus className="size-3.5" />
+                      Prepare song &amp; add to {laneLabel} · {slotLabel}
+                    </Button>
+                  </div>
+                ) : (
+                  <div className="grid grid-cols-1 gap-2.5 @[560px]:grid-cols-2 @[980px]:grid-cols-3">
+                    {samples.map((sample, sampleIdx) => {
+                      const activeStems = canonicalizeActiveStems(
+                        sample.stem_type,
+                        sample.active_stems
+                      );
+                      const primaryStem = activeStems[0] ?? (sample.stem_type as StemType);
+                      const accent = resolveSampleAccentColor(primaryStem, sample.color);
+                      const displayLabel = stripTrailingBarTag(sample.label);
+                      const isAuditioning = cuePreviewLoopId === sample.id;
+                      const isF1FocusedSample =
+                        f1BrowseActive &&
+                        browseStep === "samples" &&
+                        sampleIdx === selectedSampleIdx;
+                      const isOneShot = sample.play_mode === "one_shot";
+                      const hasFreeBounds =
+                        typeof sample.start_sec === "number" &&
+                        Number.isFinite(sample.start_sec) &&
+                        typeof sample.end_sec === "number" &&
+                        Number.isFinite(sample.end_sec) &&
+                        sample.end_sec > sample.start_sec;
+                      const sampleBpm = sample.bpm ?? sample.track_bpm;
+                      const sampleKey = sample.camelot_key ?? sample.track_camelot;
+                      const tempoWarp = computeSlotTempoWarp(
+                        sampleBpm,
+                        masterBpm,
+                        sample.warp_enabled !== false && !hasFreeBounds
+                      );
+                      const hasPitched =
+                        activeStems.some((s) => s !== "drums") && sample.key_sync !== false;
+                      const semiDiff =
+                        hasPitched && sampleKey && targetKey
+                          ? isCamelotAdjacent(sampleKey, targetKey)
+                            ? 0
+                            : camelotSemitoneDistance(sampleKey, targetKey)
+                          : 0;
+                      const isAssigning = assigningId === sample.id;
+                      const beatCount =
+                        sample.end_beat > sample.start_beat
+                          ? sample.end_beat - sample.start_beat
+                          : Math.max(1, sample.bar_count) * 4;
+                      const lengthPillText = hasFreeBounds
+                        ? `${(sample.end_sec! - sample.start_sec!).toFixed(1)}s`
+                        : formatBarsShort(beatCount, sample.bar_count);
+                      const vis = sampleVisualById.get(sample.id);
+                      const cardStyle: React.CSSProperties = isAuditioning
+                        ? {
+                            backgroundImage: `linear-gradient(180deg, color-mix(in srgb, ${accent.color} 26%, #1c2435) 0%, color-mix(in srgb, ${accent.color} 16%, #131926) 100%)`,
+                            borderColor: `color-mix(in srgb, ${accent.color} 58%, rgba(255, 255, 255, 0.16))`,
+                            boxShadow: `inset 0 1px 0 color-mix(in srgb, ${accent.color} 35%, rgba(255, 255, 255, 0.14)), 0 0 18px -5px color-mix(in srgb, ${accent.color} 55%, transparent), 0 4px 12px -3px rgba(0, 0, 0, 0.65)`,
+                          }
+                        : sample.color
+                          ? {
+                              backgroundImage: `linear-gradient(180deg, color-mix(in srgb, ${accent.color} 13%, #212838) 0%, color-mix(in srgb, ${accent.color} 7%, #171c28) 100%)`,
+                              borderColor: `color-mix(in srgb, ${accent.color} 40%, rgba(255, 255, 255, 0.12))`,
+                              boxShadow:
+                                "inset 0 1px 0 rgba(255, 255, 255, 0.12), 0 4px 12px -3px rgba(0, 0, 0, 0.6)",
+                            }
+                          : {};
 
-                        return (
-                          <div
-                            key={sample.id}
-                            role="button"
-                            tabIndex={0}
-                            onClick={() => handleSelectSample(sample)}
-                            onKeyDown={(e) => {
-                              if (e.key === "Enter" || e.key === " ") {
-                                e.preventDefault();
-                                void handleSelectSample(sample);
-                              }
-                            }}
-                            className={cn(
-                              "group flex cursor-pointer items-center gap-2.5 rounded-lg border px-2.5 py-2 transition-all hover:bg-white/[0.06]",
-                              isAuditioning
-                                ? "border-sky-400/70 bg-sky-500/10"
-                                : "border-border/70 bg-background/45"
-                            )}
-                          >
-                            {/* Stem Color Accent Bar */}
-                            <div
-                              className="h-9 w-1 shrink-0 rounded-full"
-                              style={{ backgroundColor: accent.color }}
+                      return (
+                        <div
+                          key={sample.id}
+                          ref={(el) => {
+                            if (el) {
+                              sampleItemRefs.current.set(sample.id, el);
+                            } else {
+                              sampleItemRefs.current.delete(sample.id);
+                            }
+                          }}
+                          role="button"
+                          tabIndex={0}
+                          onClick={() => void handleSelectSample(sample)}
+                          onKeyDown={(e) => {
+                            if (e.key === "Enter" || e.key === " ") {
+                              e.preventDefault();
+                              void handleSelectSample(sample);
+                            }
+                          }}
+                          style={cardStyle}
+                          className={cn(
+                            "group/card @container relative flex cursor-pointer flex-col gap-2 overflow-hidden rounded-[12px] border px-2.5 py-2.5 select-none outline-none transition-all focus-visible:ring-1 focus-visible:ring-ring",
+                            !isAuditioning &&
+                              !sample.color &&
+                              "border-white/[0.12] bg-[linear-gradient(180deg,#212838_0%,#171c28_100%)] shadow-[inset_0_1px_0_rgba(255,255,255,0.12),0_4px_12px_-3px_rgba(0,0,0,0.6)] hover:border-white/[0.24] hover:bg-[linear-gradient(180deg,#262f42_0%,#1b2130_100%)]",
+                            isF1FocusedSample &&
+                              "!border-sky-400 ring-2 ring-sky-400/75 shadow-[0_0_22px_-3px_rgba(56,189,248,0.6)]"
+                          )}
+                        >
+                          {/* Row 1: Cover Art / Stem Glyph, Sample Title + Lyrics/Song Subtitle, Length/1-Shot Pill, Cue & Load */}
+                          <div className="flex shrink-0 items-center gap-2">
+                            <PickerCardCoverArt
+                              artworkKey={selectedRow.artwork_key}
+                              title={selectedRow.title}
+                              stem={primaryStem}
+                              accentColor={accent.color}
                             />
-
-                            {/* Cue Audition Button */}
-                            <Button
-                              type="button"
-                              size="icon-xs"
-                              variant={isAuditioning ? "default" : "outline"}
-                              className={cn(
-                                "size-7 shrink-0",
-                                isAuditioning && "bg-sky-500 text-slate-950 hover:bg-sky-400"
-                              )}
-                              onClick={(e) => toggleAudition(e, sample)}
-                              title={isAuditioning ? "Stop Cue Audition" : "Audition in Headphone Cue"}
-                            >
-                              {isAuditioning ? (
-                                <Square className="size-3 fill-current" />
-                              ) : (
-                                <Headphones className="size-3.5" />
-                              )}
-                            </Button>
-
-                            {/* Sample Info */}
-                            <div className="min-w-0 flex-1">
-                              <div className="flex items-center gap-1.5">
-                                <StemBadges stems={activeStems} mode="full" />
-                                <span className="truncate text-xs font-semibold text-foreground">
-                                  {sample.label}
-                                </span>
-                                {isOneShot && (
-                                  <span className="inline-flex shrink-0 items-center gap-0.5 rounded border border-amber-500/40 bg-amber-500/15 px-1 py-0.5 font-mono text-[9px] font-bold leading-none text-amber-300">
-                                    <Zap className="size-2.5" />
-                                    1-SHOT
-                                  </span>
-                                )}
+                            <div className="flex min-w-0 flex-1 flex-col gap-0.5">
+                              <div className="truncate text-[13px] font-bold leading-[1.15] tracking-[-0.01em] text-[#f8fafc]">
+                                {displayLabel}
                               </div>
-                              <div className="mt-0.5 flex flex-wrap items-center gap-1.5 font-mono text-[10px] text-muted-foreground">
-                                <span>
-                                  {sample.start_sec != null && sample.end_sec != null
-                                    ? `${(sample.end_sec - sample.start_sec).toFixed(1)}s`
-                                    : `${sample.bar_count}b`}
-                                </span>
-                                {sampleBpm && <span>· {sampleBpm.toFixed(1)} BPM</span>}
-                                {sampleKey && (
-                                  <span
-                                    className="font-bold"
-                                    style={{ color: CAMELOT_COLORS[sampleKey] }}
-                                  >
-                                    · {sampleKey}
-                                  </span>
+                              <div
+                                className={cn(
+                                  "truncate text-[10.5px] leading-[1.2]",
+                                  sample.lyrics_text
+                                    ? "italic text-[#a7b4c9]"
+                                    : "text-[#8e9db5]"
                                 )}
-                                {hasPitched && semiDiff !== null && semiDiff !== 0 && (
-                                  <span
-                                    className={cn(
-                                      "rounded px-1 text-[9.5px] font-semibold",
-                                      Math.abs(semiDiff) > 2
-                                        ? "bg-amber-500/15 text-amber-300"
-                                        : "bg-sky-500/15 text-sky-300"
-                                    )}
-                                  >
-                                    {semiDiff > 0 ? `+${semiDiff}st` : `${semiDiff}st`}
-                                  </span>
-                                )}
-                                {sample.key_sync === false && (
-                                  <span className="rounded bg-zinc-800 px-1 text-[9.5px] text-zinc-400">
-                                    KEY OFF
-                                  </span>
-                                )}
-                                {sample.lyrics_text && (
-                                  <span className="truncate font-sans text-[10.5px] italic text-muted-foreground/80">
-                                    “{sample.lyrics_text}”
-                                  </span>
-                                )}
+                              >
+                                {sample.lyrics_text
+                                  ? `“${sample.lyrics_text}”`
+                                  : selectedRow.title}
                               </div>
                             </div>
 
-                            {/* Load Button */}
-                            <Button
-                              type="button"
-                              size="xs"
-                              variant="secondary"
-                              disabled={isAssigning || loadingAll || assigningId !== null}
-                              className="h-7 shrink-0 gap-1 px-2 text-[11px] font-semibold opacity-85 group-hover:opacity-100"
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                void handleSelectSample(sample);
-                              }}
+                            <div className="flex shrink-0 items-center gap-1.5">
+                              {/* Bar / One-Shot Pill matching SampleBank */}
+                              {isOneShot ? (
+                                <span
+                                  className={cn(
+                                    "inline-flex h-6 shrink-0 items-center gap-1 rounded-full font-mono text-[9.5px] font-extrabold tracking-[0.05em] uppercase leading-none select-none px-2",
+                                    isAuditioning
+                                      ? "border border-amber-400/65 bg-amber-500/20 text-amber-200"
+                                      : "bg-[rgba(8,12,20,0.84)] text-amber-300 shadow-[inset_0_1px_3px_rgba(0,0,0,0.75),0_0_0_1px_rgba(251,191,36,0.36)]"
+                                  )}
+                                >
+                                  <Zap className="size-2.5 shrink-0" />
+                                  1-SHOT
+                                </span>
+                              ) : (
+                                <span className="inline-flex h-6 shrink-0 items-center rounded-full bg-[rgba(8,12,20,0.84)] px-2 font-mono text-[10.5px] font-bold leading-none text-[#e2e8f0] shadow-[inset_0_1px_3px_rgba(0,0,0,0.75),0_0_0_1px_rgba(255,255,255,0.12)]">
+                                  {lengthPillText}
+                                </span>
+                              )}
+
+                              {/* Cue Audition Button */}
+                              <button
+                                type="button"
+                                onClick={(e) => toggleAudition(e, sample)}
+                                title={
+                                  isAuditioning
+                                    ? "Stop Cue Audition"
+                                    : "Audition in Headphone Cue"
+                                }
+                                className={cn(
+                                  "inline-flex size-6 shrink-0 items-center justify-center rounded-[7px] border transition-colors",
+                                  isAuditioning
+                                    ? "border-sky-400 bg-sky-500 text-slate-950 hover:bg-sky-400"
+                                    : "border-white/[0.14] bg-white/[0.06] text-[#cbd5e1] hover:border-white/30 hover:bg-white/[0.14] hover:text-white"
+                                )}
+                              >
+                                {isAuditioning ? (
+                                  <Square className="size-2.5 fill-current" />
+                                ) : (
+                                  <Headphones className="size-3.5" />
+                                )}
+                              </button>
+                            </div>
+                          </div>
+
+                          {/* Crisp Full-Width Horizontal Divider (matching SampleBank) */}
+                          <div className="h-px w-full shrink-0 bg-white/[0.09]" />
+
+                          {/* Row 2: Stem Chip / Multi-Stem Badges (Left) + BPM/Warp, Key & Load CTA (Right) */}
+                          <div className="flex shrink-0 items-center justify-between gap-1.5 font-mono leading-none">
+                            <div className="flex min-w-0 items-center gap-1">
+                              {activeStems.length === 1 ? (
+                                (() => {
+                                  const stemMeta = STEM_META[activeStems[0]];
+                                  return (
+                                    <span
+                                      className="inline-flex shrink-0 items-center rounded-[5px] border px-2 py-[3.5px] font-mono text-[10px] font-extrabold leading-none tracking-[0.06em] uppercase"
+                                      style={{
+                                        color: `color-mix(in srgb, ${stemMeta.color} 78%, #ffffff)`,
+                                        backgroundColor: `color-mix(in srgb, ${stemMeta.color} 20%, rgba(10, 14, 24, 0.55))`,
+                                        borderColor: `color-mix(in srgb, ${stemMeta.color} 28%, transparent)`,
+                                      }}
+                                    >
+                                      {stemMeta.label}
+                                    </span>
+                                  );
+                                })()
+                              ) : (
+                                <StemBadges stems={activeStems} mode="full" />
+                              )}
+                            </div>
+
+                            <div className="flex shrink-0 items-center gap-1.5 text-[10.5px]">
+                              {tempoWarp && (
+                                <span
+                                  className="inline-flex items-center gap-1 rounded-[5px] border border-white/[0.1] bg-black/30 px-1.5 py-[3px] font-mono text-[10px] text-zinc-200"
+                                  title={
+                                    hasFreeBounds
+                                      ? `Original ${formatBpmCompact(tempoWarp.nativeBpm)} BPM (Free-bounds chop · native speed)`
+                                      : tempoWarp.isWarped
+                                        ? `${formatBpmCompact(tempoWarp.nativeBpm)} BPM → ${formatBpmCompact(tempoWarp.effectiveMasterBpm)} BPM (${tempoWarp.formattedDelta})`
+                                        : `${formatBpmCompact(tempoWarp.nativeBpm)} BPM (Warp OFF)`
+                                  }
+                                >
+                                  <span className="font-semibold">
+                                    {formatBpmCompact(tempoWarp.nativeBpm)}
+                                  </span>
+                                  {tempoWarp.isWarped && Math.abs(tempoWarp.percentDelta) >= 0.05 && (
+                                    <span
+                                      className={cn(
+                                        "text-[9.5px]",
+                                        Math.abs(tempoWarp.percentDelta) > 8
+                                          ? "text-amber-300"
+                                          : "text-zinc-400"
+                                      )}
+                                    >
+                                      {tempoWarp.formattedDelta}
+                                    </span>
+                                  )}
+                                  {!tempoWarp.isWarped && !hasFreeBounds && (
+                                    <span className="text-[9px] text-zinc-400">OFF</span>
+                                  )}
+                                </span>
+                              )}
+
+                              {sampleKey && (
+                                <span className="inline-flex items-center gap-1 rounded-[5px] border border-white/[0.1] bg-black/30 px-1.5 py-[3px] font-mono text-[10px]">
+                                  <span
+                                    className="font-bold"
+                                    style={{
+                                      color:
+                                        sample.key_sync === false
+                                          ? undefined
+                                          : CAMELOT_COLORS[sampleKey],
+                                    }}
+                                  >
+                                    {sampleKey}
+                                  </span>
+                                  {hasPitched && semiDiff !== null && semiDiff !== 0 && (
+                                    <span
+                                      className={cn(
+                                        "text-[9.5px] font-semibold",
+                                        Math.abs(semiDiff) > 2
+                                          ? "text-amber-300"
+                                          : "text-sky-300"
+                                      )}
+                                    >
+                                      {semiDiff > 0 ? `+${semiDiff}st` : `${semiDiff}st`}
+                                    </span>
+                                  )}
+                                  {sample.key_sync === false && (
+                                    <span className="text-[9px] text-zinc-400">OFF</span>
+                                  )}
+                                </span>
+                              )}
+                            </div>
+                          </div>
+
+                          {/* Row 3: Recessed Waveform Well (matching SampleBank) + Hover/F1 Load Badge */}
+                          <div className="relative">
+                            <SlotWaveform
+                              peaks={vis?.peaks}
+                              stemPeaks={vis?.stemPeaks}
+                              activeStems={activeStems}
+                              totalBeats={beatCount}
+                              introBeats={vis?.introBeats ?? sample.intro_beats ?? 0}
+                              outroBeats={vis?.outroBeats ?? sample.outro_beats ?? 0}
+                              effectiveBpm={masterBpm}
+                              playing={isAuditioning}
+                              color={accent.color}
+                              energyScore={sample.energy_score}
+                              prepPlayheadMode={isAuditioning ? "loop" : null}
+                              prepStartSec={vis?.startSec ?? 0}
+                              prepEndSec={vis?.endSec ?? trackDurationSec}
+                              prepLoopStartSec={vis?.loopStartSec}
+                              prepLoopEndSec={vis?.loopEndSec}
+                              prepOneShot={isOneShot}
+                              className="h-[42px] shrink-0 rounded-[7px] border border-white/[0.08] bg-[rgba(7,10,17,0.88)] shadow-[inset_0_2px_5px_rgba(0,0,0,0.75)] ring-0"
+                            />
+                            <span
+                              className={cn(
+                                "pointer-events-none absolute right-1.5 bottom-1.5 inline-flex items-center gap-1 rounded-md px-2 py-0.5 font-mono text-[10px] font-bold shadow-md transition-opacity",
+                                isAssigning
+                                  ? "bg-primary text-primary-foreground opacity-100"
+                                  : isF1FocusedSample
+                                    ? "bg-sky-400 text-slate-950 opacity-100"
+                                    : "bg-primary/90 text-primary-foreground opacity-0 group-hover/card:opacity-100"
+                              )}
                             >
                               {isAssigning ? (
                                 <Loader2 className="size-3 animate-spin" />
                               ) : (
                                 <Check className="size-3" />
                               )}
-                              Load
-                            </Button>
+                              {isAssigning
+                                ? "Loading…"
+                                : isF1FocusedSample
+                                  ? "Push to Load"
+                                  : "Load"}
+                            </span>
                           </div>
-                        );
-                      })}
-                    </div>
-                  )}
-                </div>
-              </>
-            ) : (
-              <div className="flex h-full items-center justify-center text-xs text-muted-foreground">
-                Select a song on the left
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
               </div>
-            )}
-          </div>
+            </>
+          ) : (
+            <div className="flex h-full items-center justify-center text-xs text-muted-foreground">
+              Select a song to browse its samples
+            </div>
+          )}
         </div>
-      </DialogContent>
-    </Dialog>
+      </div>
+
+      {f1BrowseActive && (
+        <div className="flex shrink-0 items-center justify-between gap-2 border-t border-sky-500/30 bg-sky-500/10 px-4 py-1.5 font-mono text-[10.5px] text-sky-200">
+          <span className="font-bold tracking-wider uppercase text-sky-300">
+            F1 Browse · {browseStep === "songs" ? "Step 1: Song" : "Step 2: Sample"}
+          </span>
+          <span className="text-sky-200/85">
+            {browseStep === "songs"
+              ? "Turn Knob: Scroll Songs · Push Knob: Choose Sample · Shift+Push: Back to Deck · Browse: Exit"
+              : "Turn Knob: Audition Sample (Headphone Cue) · Push Knob: Load Sample · Shift+Push: Back to Songs · Browse: Exit"}
+          </span>
+        </div>
+      )}
+    </div>
   );
 };

@@ -44,7 +44,10 @@ let latestPlayhead: PlayheadSnapshot = {
 const latestLaneProgress: number[] = Array.from({ length: NUM_LANES }, () => 0);
 const latestLaneProgressAtMs: number[] = Array.from({ length: NUM_LANES }, () => 0);
 
+let latestLimiterGrDb = 0;
+
 const clockListeners = new Set<(snap: ClockSnapshot) => void>();
+const limiterGrListeners = new Set<(grDb: number) => void>();
 const playheadListeners = new Set<(snap: PlayheadSnapshot) => void>();
 const laneProgressListeners: Set<(progress: number, atMs: number) => void>[] = Array.from(
   { length: NUM_LANES },
@@ -79,13 +82,18 @@ const levelChanged = (next: number, prev: number) =>
 function flushFrame(frame: LiveMeterFrame) {
   const now = performance.now();
 
-  // 1. Master L/R Meter (zero React render!)
+  // 1. Master L/R Meter + Lookahead Limiter GR (zero React render on MasterHeader!)
   const ml = linearToDb(frame.master_peak_l);
   const mr = linearToDb(frame.master_peak_r);
   if (levelChanged(ml, lastMasterDb[0]) || levelChanged(mr, lastMasterDb[1])) {
     lastMasterDb[0] = ml;
     lastMasterDb[1] = mr;
     masterSource.set({ levels: [ml, mr] });
+  }
+  const grDb = frame.master_limiter_gr_db ?? 0;
+  if (Math.abs(grDb - latestLimiterGrDb) >= 0.05 || (grDb === 0 && latestLimiterGrDb !== 0)) {
+    latestLimiterGrDb = grDb;
+    for (const cb of limiterGrListeners) cb(grDb);
   }
 
   // 2. Per-lane mono meters + progress playheads (zero React renders!)
@@ -163,6 +171,7 @@ export function syncMetersFromTelemetry(tel: EngineTelemetry) {
     recording_sec: tel.recording_sec,
     master_peak_l: tel.master_peak_l,
     master_peak_r: tel.master_peak_r,
+    master_limiter_gr_db: tel.master_limiter_gr_db ?? 0,
     cue_peak_l: tel.cue_peak_l,
     cue_peak_r: tel.cue_peak_r,
     lane_progress: Array.from({ length: NUM_LANES }, (_, i) => tel.lanes[i]?.progress ?? 0),
@@ -181,6 +190,12 @@ export const liveMeters = {
   subscribeClock(cb: (snap: ClockSnapshot) => void): () => void {
     clockListeners.add(cb);
     return () => clockListeners.delete(cb);
+  },
+
+  getLimiterGrDb: (): number => latestLimiterGrDb,
+  subscribeLimiterGr(cb: (grDb: number) => void): () => void {
+    limiterGrListeners.add(cb);
+    return () => limiterGrListeners.delete(cb);
   },
 
   getPlayheadSnapshot: (): PlayheadSnapshot => latestPlayhead,

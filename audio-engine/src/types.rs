@@ -142,6 +142,75 @@ impl SamplePlayMode {
     }
 }
 
+/// Per-sample effect triggered when a sample stops (manual stop, scene switch, or one-shot end).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum StopFxKind {
+    /// Standard 6 ms click-free hard cut (default).
+    #[default]
+    None,
+    /// Beat-synced stereo ping-pong dub echo out (100% dry while playing, echoes out on stop).
+    EchoOut,
+    /// Lush high-passed hall reverb wash out (100% dry while playing, blooms on stop).
+    ReverbOut,
+    /// Beat-synced dub echo feeding a lush high-passed hall reverb tail.
+    DubWash,
+    /// Musical beat-synced smooth volume fade out.
+    FadeOut,
+    /// Vinyl / tape slowdown brake synced to the configured beat length.
+    TapeStop,
+}
+
+impl StopFxKind {
+    pub const ALL: [StopFxKind; 6] = [
+        StopFxKind::None,
+        StopFxKind::EchoOut,
+        StopFxKind::ReverbOut,
+        StopFxKind::DubWash,
+        StopFxKind::FadeOut,
+        StopFxKind::TapeStop,
+    ];
+
+    pub fn from_str_name(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "echo_out" | "echo" | "echoout" => StopFxKind::EchoOut,
+            "reverb_out" | "reverb" | "reverbout" => StopFxKind::ReverbOut,
+            "dub_wash" | "dubwash" | "echo_reverb" => StopFxKind::DubWash,
+            "fade_out" | "fade" | "fadeout" => StopFxKind::FadeOut,
+            "tape_stop" | "tapestop" | "brake" => StopFxKind::TapeStop,
+            _ => StopFxKind::None,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            StopFxKind::None => "none",
+            StopFxKind::EchoOut => "echo_out",
+            StopFxKind::ReverbOut => "reverb_out",
+            StopFxKind::DubWash => "dub_wash",
+            StopFxKind::FadeOut => "fade_out",
+            StopFxKind::TapeStop => "tape_stop",
+        }
+    }
+
+    /// True for post-stop send/tail effects that can ring out independently after the dry voice stops
+    /// (including on one-shot natural endings and same-lane slot switches).
+    pub const fn is_tail_fx(self) -> bool {
+        matches!(
+            self,
+            StopFxKind::EchoOut | StopFxKind::ReverbOut | StopFxKind::DubWash
+        )
+    }
+}
+
+pub fn default_stop_fx_beats() -> f32 {
+    0.75
+}
+
+pub fn default_stop_fx_decay() -> f32 {
+    0.62
+}
+
 impl WarpMode {
     pub fn from_str_name(s: &str) -> Self {
         match s.trim().to_ascii_lowercase().as_str() {
@@ -389,7 +458,7 @@ impl FxUnitSnapshot {
                 wet: 0.55,
                 param: 0.58,
                 beat_div: BeatDivision::Beat3_4,
-                lane_mask: FX_FIRST_8_LANES_MASK,
+                lane_mask: 0,
                 master: false,
             },
             1 => Self {
@@ -399,7 +468,7 @@ impl FxUnitSnapshot {
                 wet: 1.0,
                 param: 0.75,
                 beat_div: BeatDivision::Beat1_4,
-                lane_mask: FX_FIRST_8_LANES_MASK,
+                lane_mask: 0,
                 master: false,
             },
             2 => Self {
@@ -409,8 +478,8 @@ impl FxUnitSnapshot {
                 wet: 0.55,
                 param: 0.62,
                 beat_div: BeatDivision::Beat1_2,
-                lane_mask: FX_ALL_LANES_MASK,
-                master: true,
+                lane_mask: 0,
+                master: false,
             },
             _ => Self {
                 unit: 3,
@@ -419,7 +488,7 @@ impl FxUnitSnapshot {
                 wet: 0.85,
                 param: 0.5,
                 beat_div: BeatDivision::Beat1_8,
-                lane_mask: FX_FIRST_8_LANES_MASK,
+                lane_mask: 0,
                 master: false,
             },
         }
@@ -444,6 +513,10 @@ pub struct AudioDeviceInfo {
     pub is_default: bool,
 }
 
+fn default_master_headroom_db() -> f32 {
+    -6.0
+}
+
 /// Multi-channel Master + Headphone Cue CoreAudio routing configuration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AudioRoutingConfig {
@@ -459,6 +532,13 @@ pub struct AudioRoutingConfig {
     pub split_cue: bool,
     pub sample_rate: u32,
     pub buffer_size: Option<u32>,
+    /// Master bus headroom trim in dB (`0.0`, `-3.0`, `-6.0`, `-9.0`; default `-6.0 dB`).
+    /// Gives layered beat-synced loops clean summing headroom before the master limiter.
+    #[serde(default = "default_master_headroom_db")]
+    pub master_headroom_db: f32,
+    /// Enable the stereo-linked 3 ms lookahead brickwall limiter on Master & Cue buses.
+    #[serde(default = "default_true_bool")]
+    pub master_limiter_enabled: bool,
 }
 
 impl Default for AudioRoutingConfig {
@@ -471,6 +551,8 @@ impl Default for AudioRoutingConfig {
             split_cue: false,
             sample_rate: 44100,
             buffer_size: Some(512),
+            master_headroom_db: default_master_headroom_db(),
+            master_limiter_enabled: true,
         }
     }
 }
@@ -556,6 +638,80 @@ impl BeatGridData {
         let t0 = self.beat_times[k];
         let t1 = self.beat_times[k + 1];
         t0 + (t1 - t0) * frac
+    }
+
+    /// Continuous inverse of `time_at_beat`: maps any source timestamp (seconds) to a fractional
+    /// beat coordinate on this beatgrid. Zero-allocation, O(log N).
+    pub fn beat_at_time(&self, sec: f64) -> f64 {
+        let n = self.beat_times.len();
+        let fallback_step = (60.0 / self.avg_bpm.max(1.0)).clamp(0.18, 2.0);
+        if n == 0 {
+            return sec / fallback_step;
+        }
+        if n == 1 {
+            return (sec - self.beat_times[0]) / fallback_step;
+        }
+        if sec <= self.beat_times[0] {
+            let step = (self.beat_times[1] - self.beat_times[0]).clamp(0.18, 2.0);
+            return (sec - self.beat_times[0]) / step;
+        }
+        if sec >= self.beat_times[n - 1] {
+            let step = (self.beat_times[n - 1] - self.beat_times[n - 2]).clamp(0.18, 2.0);
+            return (n - 1) as f64 + (sec - self.beat_times[n - 1]) / step;
+        }
+        // `partition_point` finds the first index with `t > sec`, so `k = idx - 1` has `beat_times[k] <= sec < beat_times[k + 1]`.
+        let idx = self.beat_times.partition_point(|&t| t <= sec);
+        let k = idx.saturating_sub(1).min(n - 2);
+        let t0 = self.beat_times[k];
+        let t1 = self.beat_times[k + 1];
+        let dt = (t1 - t0).max(1e-6);
+        k as f64 + ((sec - t0) / dt).clamp(0.0, 1.0)
+    }
+
+    /// Local beat duration (seconds per beat) at any continuous fractional beat coordinate.
+    pub fn beat_duration_at(&self, beat: f64) -> f64 {
+        let n = self.beat_times.len();
+        let fallback = (60.0 / self.avg_bpm.max(1.0)).clamp(0.18, 2.0);
+        if n < 2 {
+            return fallback;
+        }
+        if beat <= 0.0 {
+            return (self.beat_times[1] - self.beat_times[0]).clamp(0.18, 2.0);
+        }
+        let max_k = n - 2;
+        let k = (beat.floor() as usize).min(max_k);
+        (self.beat_times[k + 1] - self.beat_times[k]).clamp(0.18, 2.0)
+    }
+
+    /// Snap a free-bounds loop's raw beat span to a clean musical loop cycle length so repeating
+    /// loops stay beat-locked to the Master Clock without drifting across loop wraps:
+    /// - Sub-beat stutter loops (`< 0.75` beats) snap to clean binary beat divisions (`1/16`, `1/8`, `1/4`, `1/2`).
+    /// - Exact half-beat spans (within `±0.02` beats of `N + 0.5`, e.g. from Prep Editor `1/2`-beat snap) are preserved.
+    /// - All other loops `>= 0.75` beats snap to the nearest integer beat count (`1, 2, 3, 4, 8, ...`).
+    pub fn snap_free_loop_beats(raw_span_beats: f64) -> f64 {
+        if !raw_span_beats.is_finite() || raw_span_beats <= 0.0 {
+            return 1.0;
+        }
+        if raw_span_beats < 0.75 {
+            const SUB_DIVS: [f64; 4] = [0.0625, 0.125, 0.25, 0.5];
+            let mut best = 0.5;
+            let mut best_dist = f64::INFINITY;
+            for &d in &SUB_DIVS {
+                let dist = (raw_span_beats - d).abs();
+                if dist < best_dist {
+                    best_dist = dist;
+                    best = d;
+                }
+            }
+            return best;
+        }
+        let half_rounded = (raw_span_beats * 2.0).round() / 2.0;
+        if (half_rounded - half_rounded.round()).abs() > 0.25
+            && (raw_span_beats - half_rounded).abs() <= 0.02
+        {
+            return half_rounded.max(0.5);
+        }
+        raw_span_beats.round().max(1.0)
     }
 
     /// Exact source timestamp (seconds) for a loop-relative fractional beat position under `warp_mode`.
@@ -669,12 +825,22 @@ pub struct LoopSlotMeta {
     pub end_beat: usize,
     pub bar_count: usize,
     pub pickup_ms: f64,
+    /// Optional musical intro duration (in sample beats) played once before Beat 1 on start.
+    #[serde(default)]
+    pub intro_beats: f64,
+    /// Optional musical outro duration (in sample beats) played once after loop end on stop.
+    #[serde(default)]
+    pub outro_beats: f64,
     pub energy_score: f32,
     pub seam_score: f32,
     pub warp_mode: WarpMode,
     /// Sample's own native BPM (inherits track avg_bpm by default; can be overridden per sample).
     #[serde(default)]
     pub bpm: Option<f64>,
+    /// True when the source track has a genuinely dynamic/variable tempo (so per-loop BPM
+    /// should follow the local beatgrid span instead of the track's constant `avg_bpm`).
+    #[serde(default)]
+    pub is_variable_bpm: bool,
     pub camelot_key: Option<String>,
     pub musical_key: Option<String>,
     pub semitone_override: i32,
@@ -699,6 +865,15 @@ pub struct LoopSlotMeta {
     /// Optional custom color override (hex or palette id) for UI card & Kontrol F1 pad LED.
     #[serde(default)]
     pub color: Option<String>,
+    /// Per-sample stop transition effect (Echo Out, Reverb Out, Dub Wash, Fade Out, Tape Stop).
+    #[serde(default)]
+    pub stop_fx: StopFxKind,
+    /// Musical beat duration for Stop FX (`0.25..=8.0`; delay time for Echo/DubWash, length for Fade/TapeStop).
+    #[serde(default = "default_stop_fx_beats")]
+    pub stop_fx_beats: f32,
+    /// Stop FX tail intensity / decay (`0.0..=1.0`; feedback for Echo/DubWash, room decay for Reverb, curve for TapeStop).
+    #[serde(default = "default_stop_fx_decay")]
+    pub stop_fx_decay: f32,
     /// Track integrated loudness (LUFS) for automatic DJ volume matching (`None` = unity gain).
     #[serde(default)]
     pub integrated_lufs: Option<f32>,
@@ -718,6 +893,55 @@ pub enum SlotState {
     Playing,
 }
 
+/// Per-stem beat-aligned waveform envelopes (`0..=255`, normalized on the same scale as
+/// `SlotSnapshot::waveform_peaks`) for each currently active stem so card waveforms can render
+/// djay-style multi-stem color coding in real time.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SlotStemWaveforms {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub drums: Vec<u8>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bass: Vec<u8>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub melody: Vec<u8>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub vocals: Vec<u8>,
+}
+
+impl SlotStemWaveforms {
+    pub fn is_empty(&self) -> bool {
+        self.drums.is_empty()
+            && self.bass.is_empty()
+            && self.melody.is_empty()
+            && self.vocals.is_empty()
+    }
+
+    pub fn clear(&mut self) {
+        self.drums.clear();
+        self.bass.clear();
+        self.melody.clear();
+        self.vocals.clear();
+    }
+
+    pub fn set(&mut self, stem: StemType, peaks: Vec<u8>) {
+        match stem {
+            StemType::Drums => self.drums = peaks,
+            StemType::Bass => self.bass = peaks,
+            StemType::Melody => self.melody = peaks,
+            StemType::Vocals => self.vocals = peaks,
+        }
+    }
+
+    pub fn get(&self, stem: StemType) -> &[u8] {
+        match stem {
+            StemType::Drums => &self.drums,
+            StemType::Bass => &self.bass,
+            StemType::Melody => &self.melody,
+            StemType::Vocals => &self.vocals,
+        }
+    }
+}
+
 /// Snapshot of a single sample slot for UI rendering & Kontrol F1 pad LEDs.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SlotSnapshot {
@@ -732,9 +956,16 @@ pub struct SlotSnapshot {
     #[serde(default)]
     pub stem_type: Option<StemType>,
     pub active_stems: Vec<StemType>,
+    /// All separated stems available on disk for this slot's track (e.g. `[Drums, Bass, Melody, Vocals]`).
+    #[serde(default)]
+    pub available_stems: Vec<StemType>,
     pub bar_count: usize,
     pub beat_count: usize,
     pub pickup_ms: f64,
+    #[serde(default)]
+    pub intro_beats: f64,
+    #[serde(default)]
+    pub outro_beats: f64,
     pub energy_score: f32,
     pub seam_score: f32,
     pub warp_mode: WarpMode,
@@ -764,10 +995,21 @@ pub struct SlotSnapshot {
     pub end_sec: Option<f64>,
     #[serde(default)]
     pub color: Option<String>,
+    #[serde(default)]
+    pub stop_fx: StopFxKind,
+    #[serde(default = "default_stop_fx_beats")]
+    pub stop_fx_beats: f32,
+    #[serde(default = "default_stop_fx_decay")]
+    pub stop_fx_decay: f32,
     /// Downsampled beat-aligned waveform peak envelope (`0..=255`) across the loop span for card display.
     /// Omitted from incremental knob/FX telemetry frames when unchanged so IPC payloads stay tiny.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub waveform_peaks: Option<Vec<u8>>,
+    /// Per-stem beat-aligned waveform peak envelopes (`0..=255`) for active stems, enabling
+    /// djay-style stem-colored waveform rendering on Sample Bank cards.
+    /// Omitted from incremental knob/FX telemetry frames when unchanged so IPC payloads stay tiny.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stem_waveform_peaks: Option<SlotStemWaveforms>,
 }
 
 impl SlotSnapshot {
@@ -782,9 +1024,12 @@ impl SlotSnapshot {
             lyrics_text: None,
             stem_type: None,
             active_stems: Vec::new(),
+            available_stems: Vec::new(),
             bar_count: 0,
             beat_count: 0,
             pickup_ms: 0.0,
+            intro_beats: 0.0,
+            outro_beats: 0.0,
             energy_score: 0.0,
             seam_score: 0.0,
             warp_mode: WarpMode::BeatLock,
@@ -801,7 +1046,11 @@ impl SlotSnapshot {
             start_sec: None,
             end_sec: None,
             color: None,
+            stop_fx: StopFxKind::None,
+            stop_fx_beats: default_stop_fx_beats(),
+            stop_fx_decay: default_stop_fx_decay(),
             waveform_peaks: None,
+            stem_waveform_peaks: None,
         }
     }
 }
@@ -822,10 +1071,16 @@ pub struct LaneSnapshot {
     pub cue: bool,
     pub active_slot: Option<usize>,
     pub queued_slot: Option<usize>,
+    /// Slot currently finishing its loop / playing its musical outro before stopping.
+    #[serde(default)]
+    pub exiting_slot: Option<usize>,
+    /// Slot currently ringing out a Stop FX tail (Echo Out / Reverb Out / Dub Wash / Fade Out / Tape Stop).
+    #[serde(default)]
+    pub tailing_slot: Option<usize>,
     /// Loop playback progress `0.0..1.0` for live Canvas progress playhead.
     pub progress: f32,
     pub peak_level: f32,
-    pub slots: [SlotSnapshot; SLOTS_PER_LANE],
+    pub slots: Vec<SlotSnapshot>,
 }
 
 /// Complete structural snapshot emitted to UI & hardware controllers on state changes.
@@ -841,6 +1096,9 @@ pub struct EngineTelemetry {
     pub bar_count: u64,
     pub master_peak_l: f32,
     pub master_peak_r: f32,
+    /// Active Master Lookahead Limiter gain reduction in dB (`0.0` = idle, `> 0.0` = limiting).
+    #[serde(default)]
+    pub master_limiter_gr_db: f32,
     pub cue_peak_l: f32,
     pub cue_peak_r: f32,
     pub cue_mix: f32,
@@ -850,13 +1108,15 @@ pub struct EngineTelemetry {
     pub recording_path: Option<String>,
     pub cue_preview_loop_id: Option<String>,
     pub cue_preview_position_sec: f64,
+    #[serde(default)]
+    pub cue_preview_exiting: bool,
     pub track_preview_track_id: Option<String>,
     pub track_preview_playing: bool,
     pub track_preview_position_sec: f64,
     pub track_preview_duration_sec: f64,
     pub audio_running: bool,
     pub active_device: Option<String>,
-    pub lanes: [LaneSnapshot; NUM_LANES],
+    pub lanes: Vec<LaneSnapshot>,
     pub fx_units: [FxUnitSnapshot; 4],
 }
 
@@ -871,6 +1131,9 @@ pub struct LiveMeterFrame {
     pub recording_sec: f64,
     pub master_peak_l: f32,
     pub master_peak_r: f32,
+    /// Active Master Lookahead Limiter gain reduction in dB (`0.0` = idle, `> 0.0` = limiting).
+    #[serde(default)]
+    pub master_limiter_gr_db: f32,
     pub cue_peak_l: f32,
     pub cue_peak_r: f32,
     pub lane_progress: [f32; NUM_LANES],
@@ -924,5 +1187,21 @@ mod tests {
             d = d.next();
         }
         assert_eq!(d, BeatDivision::Beat1_16);
+    }
+
+    #[test]
+    fn telemetry_structs_stay_small_on_stack() {
+        // Guard against stack overflow on small-stack OS threads (e.g. CoreMIDI's 512 KB thread):
+        // EngineTelemetry and LaneSnapshot must store lanes/slots on the heap, not inline arrays.
+        assert!(
+            std::mem::size_of::<EngineTelemetry>() < 2048,
+            "EngineTelemetry stack size grew too large: {} bytes",
+            std::mem::size_of::<EngineTelemetry>()
+        );
+        assert!(
+            std::mem::size_of::<LaneSnapshot>() < 1024,
+            "LaneSnapshot stack size grew too large: {} bytes",
+            std::mem::size_of::<LaneSnapshot>()
+        );
     }
 }

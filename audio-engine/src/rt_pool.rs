@@ -8,10 +8,12 @@
 //!   Mach semaphores (`semaphore_signal`) so Decks A/B/C/D render in parallel across Performance cores!
 //! - When 0 or 1 deck is active, zero workers are woken (0% idle CPU, zero overhead).
 
-use std::ffi::{c_char, c_void, CString};
+use std::ffi::{c_char, c_void, CStr, CString};
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
+
+use crate::types::AudioDeviceInfo;
 
 pub const MAX_WORKERS: usize = 3;
 
@@ -21,7 +23,23 @@ const STATE_DONE: u32 = 2;
 const STATE_SHUTDOWN: u32 = 3;
 
 #[cfg(target_os = "macos")]
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct MashedupCoreAudioDeviceInfo {
+    name: [c_char; 256],
+    channels: u32,
+    sample_rate: u32,
+    is_default: u8,
+    _pad: [u8; 3],
+}
+
+#[cfg(target_os = "macos")]
 extern "C" {
+    fn mashedup_list_output_devices(
+        out_devices: *mut MashedupCoreAudioDeviceInfo,
+        max_devices: u32,
+    ) -> u32;
+    fn mashedup_get_device_buffer_frame_size(device_name: *const c_char) -> u32;
     fn mashedup_get_audio_workgroup(device_name: *const c_char) -> *mut c_void;
     fn mashedup_workgroup_retain(wg: *mut c_void) -> *mut c_void;
     fn mashedup_workgroup_release(wg: *mut c_void);
@@ -53,6 +71,54 @@ extern "C" {
         id: isize,
         n: usize,
     );
+}
+
+/// Pure read-only CoreAudio HAL enumeration of active output devices on macOS.
+/// Unlike `cpal::Host::output_devices()`, this NEVER instantiates AUHAL `AudioUnit`s or sends
+/// `HALC_ProxyIOContext::_TellServerAboutStreamUsage` IPCs into `coreaudiod` / `usbaudiod`.
+#[cfg(target_os = "macos")]
+pub fn list_macos_output_devices() -> Vec<AudioDeviceInfo> {
+    let mut raw = [MashedupCoreAudioDeviceInfo {
+        name: [0; 256],
+        channels: 0,
+        sample_rate: 0,
+        is_default: 0,
+        _pad: [0; 3],
+    }; 64];
+
+    let count = unsafe { mashedup_list_output_devices(raw.as_mut_ptr(), raw.len() as u32) } as usize;
+    let mut out = Vec::with_capacity(count);
+    for item in raw.iter().take(count.min(raw.len())) {
+        let name = unsafe { CStr::from_ptr(item.name.as_ptr()) }
+            .to_string_lossy()
+            .into_owned();
+        if name.is_empty() || item.channels == 0 || item.sample_rate == 0 {
+            continue;
+        }
+        out.push(AudioDeviceInfo {
+            name,
+            channels: item.channels as usize,
+            default_sample_rate: item.sample_rate,
+            is_default: item.is_default != 0,
+        });
+    }
+    out
+}
+
+/// Pure read-only query of a CoreAudio output device's live hardware IO buffer frame size on macOS.
+#[cfg(target_os = "macos")]
+pub fn get_macos_device_buffer_frame_size(device_name: Option<&str>) -> Option<u32> {
+    let c_name = device_name.and_then(|n| CString::new(n).ok());
+    let ptr = c_name
+        .as_ref()
+        .map(|s| s.as_ptr())
+        .unwrap_or(std::ptr::null());
+    let frames = unsafe { mashedup_get_device_buffer_frame_size(ptr) };
+    if frames > 0 {
+        Some(frames)
+    } else {
+        None
+    }
 }
 
 /// Fast vectorized `dst[i] += src[i]` using Apple `vDSP_vadd` on macOS (NEON/AMX) and
@@ -274,6 +340,13 @@ impl RtDeckPool {
             if !old.is_null() {
                 unsafe { mashedup_workgroup_release(old) };
             }
+            // Wake idle workers immediately (off-RT, before the new stream starts) so they join
+            // the new device's Audio Workgroup and refresh Mach real-time timing before the first callback!
+            for slot in &self.shared.slots {
+                if slot.state.load(Ordering::Acquire) == STATE_IDLE {
+                    slot.signal();
+                }
+            }
         }
         #[cfg(not(target_os = "macos"))]
         {
@@ -492,5 +565,24 @@ mod tests {
         assert_eq!(counters[1], 20 * (512 + 124 + 5));
         assert_eq!(counters[2], 20 * (512 + 128 + 10));
         assert_eq!(counters[3], 20 * (512 + 130));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_readonly_device_enumeration_is_fast_and_valid() {
+        let t0 = std::time::Instant::now();
+        let devices = list_macos_output_devices();
+        let elapsed = t0.elapsed();
+        for d in &devices {
+            assert!(!d.name.is_empty());
+            assert!(d.channels > 0);
+            assert!(d.default_sample_rate >= 8000);
+        }
+        eprintln!(
+            "list_macos_output_devices() found {} devices in {:?}: {:?}",
+            devices.len(),
+            elapsed,
+            devices
+        );
     }
 }

@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import gc
 import logging
 import re
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -66,6 +68,23 @@ def is_hallucination_phrase(text: str) -> bool:
     return False
 
 
+def unload_whisper_model() -> None:
+    """Release any cached `mlx-whisper` model (`ModelHolder`) and reclaim MLX Metal cache."""
+    mod = sys.modules.get("mlx_whisper.transcribe")
+    if mod is not None:
+        holder = getattr(mod, "ModelHolder", None)
+        if holder is not None:
+            holder.model = None
+            holder.model_path = None
+    gc.collect()
+    try:
+        from mashedup_ingest.mlx_stems import release_mlx_cache
+
+        release_mlx_cache()
+    except Exception:
+        pass
+
+
 def transcribe_vocals_mlx(
     vocals_path: Path,
     config: VocalLoopConfig | None = None,
@@ -81,6 +100,10 @@ def transcribe_vocals_mlx(
         logger.info("Vocal stem is silent (%.1f dBFS); skipping mlx-whisper", rms_dbfs(y))
         return []
 
+    from mashedup_ingest.mlx_stems import _configure_mlx_memory_limits, release_mlx_cache
+
+    _configure_mlx_memory_limits()
+
     import mlx_whisper
 
     kwargs: dict[str, Any] = {
@@ -95,7 +118,10 @@ def transcribe_vocals_mlx(
     if cfg.language:
         kwargs["language"] = cfg.language
 
-    result = mlx_whisper.transcribe(str(vocals_path), **kwargs)
+    try:
+        result = mlx_whisper.transcribe(str(vocals_path), **kwargs)
+    finally:
+        release_mlx_cache()
     return parse_whisper_words(
         result,
         audio=y,

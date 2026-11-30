@@ -48,8 +48,36 @@ from mashedup_ingest.pipeline import reselect_track_loops, run_ingest_pipeline
 logger = logging.getLogger(__name__)
 
 
+def reclaim_scratch_memory() -> None:
+    """Reclaim transient per-job Python, MLX Metal, and PyTorch MPS scratch buffers.
+
+    Keeps warm ML models (`demucs-mlx`, `beat-this`, `allin1`) resident so consecutive
+    queued tracks stay fast, while preventing MLX/MPS Metal allocator free-lists from
+    growing to 10+ GB across tracks of varying lengths.
+    """
+    gc.collect()
+
+    mx = sys.modules.get("mlx.core")
+    if mx is not None:
+        try:
+            if hasattr(mx, "clear_cache"):
+                mx.clear_cache()
+            elif hasattr(mx, "metal") and hasattr(mx.metal, "clear_cache"):
+                mx.metal.clear_cache()
+        except Exception:
+            pass
+
+    torch = sys.modules.get("torch")
+    if torch is not None and hasattr(torch, "mps") and torch.backends.mps.is_available():
+        try:
+            torch.mps.synchronize()
+            torch.mps.empty_cache()
+        except Exception:
+            pass
+
+
 def release_all_cached_models() -> None:
-    """Unload warm in-process ML models and reclaim Python + Apple Silicon MPS memory."""
+    """Unload warm in-process ML models and reclaim Python + Apple Silicon MLX/MPS memory."""
     try:
         from mashedup_ingest.beatgrid import unload_beat_this_model
 
@@ -78,14 +106,31 @@ def release_all_cached_models() -> None:
     except Exception:
         pass
 
-    gc.collect()
     try:
-        import torch
+        from mashedup_ingest.vocals import unload_whisper_model
 
-        if hasattr(torch, "mps") and torch.backends.mps.is_available():
-            torch.mps.empty_cache()
+        unload_whisper_model()
     except Exception:
         pass
+
+    try:
+        from mashedup_ingest.djay import clear_djay_index_cache
+
+        clear_djay_index_cache()
+    except Exception:
+        pass
+
+    torch = sys.modules.get("torch")
+    if torch is not None:
+        try:
+            if hasattr(torch, "compiler") and hasattr(torch.compiler, "reset"):
+                torch.compiler.reset()
+            elif hasattr(torch, "_dynamo") and hasattr(torch._dynamo, "reset"):
+                torch._dynamo.reset()
+        except Exception:
+            pass
+
+    reclaim_scratch_memory()
 
 
 def _is_pid_alive(pid: int) -> bool:
@@ -229,18 +274,20 @@ def run_worker_loop(
                             on_stem_written=_stem_written,
                             on_meta_ready=_meta_ready,
                         )
+                    summary = {
+                        "track_id": result.track.id,
+                        "title": result.track.title,
+                        "avg_bpm": result.beatgrid.avg_bpm,
+                        "camelot_key": result.key.camelot_key,
+                        "integrated_lufs": result.track.integrated_lufs,
+                        "loop_count": len(result.loops),
+                    }
+                    del result
                     _emit_json(
                         proto_out,
                         {
                             "type": "done",
-                            "result": {
-                                "track_id": result.track.id,
-                                "title": result.track.title,
-                                "avg_bpm": result.beatgrid.avg_bpm,
-                                "camelot_key": result.key.camelot_key,
-                                "integrated_lufs": result.track.integrated_lufs,
-                                "loop_count": len(result.loops),
-                            },
+                            "result": summary,
                         },
                     )
                 elif cmd == "reselect":
@@ -270,13 +317,16 @@ def run_worker_loop(
                             preserve_pinned=not replace_pinned,
                             progress_cb=_progress,
                         )
-                    _emit_json(proto_out, {"type": "done", "result": res.to_dict()})
+                    payload = res.to_dict()
+                    del res
+                    _emit_json(proto_out, {"type": "done", "result": payload})
                 else:
                     raise ValueError(f"Unknown worker command: {cmd!r}")
             except Exception as exc:
                 msg = " ".join(str(exc).split()).strip() or exc.__class__.__name__
                 _emit_json(proto_out, {"type": "error", "message": msg})
             finally:
+                reclaim_scratch_memory()
                 with state_lock:
                     busy = False
                     last_activity = time.monotonic()

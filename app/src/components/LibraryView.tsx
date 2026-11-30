@@ -12,6 +12,7 @@ import {
   ChevronDown,
   ChevronRight,
   ChevronUp,
+  CircleDot,
   Cpu,
   Disc3,
   FileAudio,
@@ -62,6 +63,7 @@ import { Toggle } from "@/components/ui/toggle";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { cn } from "@/lib/utils";
 import type { LibraryDragPayload } from "@/lib/libraryDrag";
+import { RecordingsView } from "./RecordingsView";
 import { SamplePacksView } from "./SamplePacksView";
 import {
   CAMELOT_COLORS,
@@ -71,13 +73,14 @@ import {
   canonicalizeActiveStems,
   formatActiveStemsShort,
   getBlockSlotNumber,
+  isBpmWithinTolerance,
   isCamelotAdjacent,
-  isCamelotCompatible,
   isMultiStemSelection,
   type FolderNodeDto,
   type IngestJobDto,
   type LibraryRowDto,
   type LoopDto,
+  type RecordingDto,
   type SamplePackDto,
   type StemType,
   type TrackDto,
@@ -89,13 +92,19 @@ export type LibraryDockMode = "collapsed" | "small" | "large";
 interface LibraryViewProps {
   tracks: TrackDto[];
   samplePacks?: SamplePackDto[];
+  recordings?: RecordingDto[];
+  recording?: boolean;
   ingestJobs: IngestJobDto[];
   visibleLaneCount: VisibleLaneCount;
+  masterBpm: number;
   masterCamelot: string;
   cuePreviewLoopId: string | null;
   trackPreviewTrackId: string | null;
   trackPreviewPlaying: boolean;
+  trackPreviewDurationSec?: number;
+  requestedSource?: { kind: "recordings"; seq: number } | null;
   onRefreshLibrary: () => void;
+  onRefreshRecordings?: () => Promise<void> | void;
   onOpenPrep: (trackId: string) => void;
   onOpenSongForPrepare?: (filePath: string) => void;
   onNotify: (msg: string) => void;
@@ -114,6 +123,7 @@ type LibrarySource =
   | { kind: "folder"; path: string; name: string }
   | { kind: "pack"; packId: string; name: string }
   | { kind: "packs" }
+  | { kind: "recordings" }
   | { kind: "analyzed" }
   | { kind: "all" }
   | { kind: "loops" };
@@ -144,6 +154,8 @@ function sourceCacheKey(source: LibrarySource): string {
       return `pack:${source.packId}`;
     case "packs":
       return "packs";
+    case "recordings":
+      return "recordings";
     case "analyzed":
       return "analyzed";
     case "all":
@@ -302,6 +314,11 @@ function formatDuration(sec: number): string {
   return `${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
 }
 
+function formatBpmCompact(bpm: number): string {
+  const rounded = Math.round(bpm * 10) / 10;
+  return Number.isInteger(rounded) ? String(rounded) : rounded.toFixed(1);
+}
+
 function formatAddedDate(iso: string | null): string {
   if (!iso) return "";
   const d = new Date(iso);
@@ -323,6 +340,7 @@ function readStoredSource(): LibrarySource | null {
         parsed.kind === "all" ||
         parsed.kind === "loops" ||
         parsed.kind === "packs" ||
+        parsed.kind === "recordings" ||
         (parsed.kind === "folder" && typeof parsed.path === "string") ||
         (parsed.kind === "pack" && typeof parsed.packId === "string"))
     ) {
@@ -851,13 +869,19 @@ export const LibraryView: React.FC<LibraryViewProps> = React.memo(
   ({
     tracks,
     samplePacks = [],
+    recordings = [],
+    recording = false,
     ingestJobs,
     visibleLaneCount,
+    masterBpm,
     masterCamelot,
     cuePreviewLoopId,
     trackPreviewTrackId,
     trackPreviewPlaying,
+    trackPreviewDurationSec = 0,
+    requestedSource,
     onRefreshLibrary,
+    onRefreshRecordings,
     onOpenPrep,
     onOpenSongForPrepare,
     onNotify,
@@ -895,12 +919,14 @@ export const LibraryView: React.FC<LibraryViewProps> = React.memo(
     const [trackSearch, setTrackSearch] = useState("");
     const deferredTrackSearch = useDeferredValue(trackSearch);
     const [keyMatchTracksOnly, setKeyMatchTracksOnly] = useState(false);
+    const [bpmMatchTracksOnly, setBpmMatchTracksOnly] = useState(false);
     const [sortField, setSortField] = useState<SortField>("title");
     const [sortDir, setSortDir] = useState<SortDir>("asc");
 
     // Loop & Lyric browser state (when source.kind === "loops")
     const [stemFilter, setStemFilter] = useState<string>("all");
     const [compatibleOnly, setCompatibleOnly] = useState(false);
+    const [bpmMatchLoopsOnly, setBpmMatchLoopsOnly] = useState(false);
     const [loopSearchText, setLoopSearchText] = useState("");
     const [minBpm, setMinBpm] = useState("");
     const [maxBpm, setMaxBpm] = useState("");
@@ -1023,8 +1049,39 @@ export const LibraryView: React.FC<LibraryViewProps> = React.memo(
     }, []);
 
     // Load rows for active source (folder scan OR MashedUp library rows) with shared cache + in-flight deduplication
+    const [loadingRecordings, setLoadingRecordings] = useState(false);
+
+    const handleRefreshRecordings = useCallback(async () => {
+      if (!onRefreshRecordings) return;
+      setLoadingRecordings(true);
+      try {
+        await onRefreshRecordings();
+      } finally {
+        setLoadingRecordings(false);
+      }
+    }, [onRefreshRecordings]);
+
+    useEffect(() => {
+      if (requestedSource?.kind === "recordings") {
+        setSource({ kind: "recordings" });
+      }
+    }, [requestedSource]);
+
+    useEffect(() => {
+      if (source.kind === "recordings" && isTauri()) {
+        void handleRefreshRecordings();
+      }
+    }, [source.kind, handleRefreshRecordings]);
+
     const refreshActiveRows = useCallback(async () => {
-      if (!isTauri() || source.kind === "loops" || source.kind === "packs") return;
+      if (
+        !isTauri() ||
+        source.kind === "loops" ||
+        source.kind === "packs" ||
+        source.kind === "recordings"
+      ) {
+        return;
+      }
       const key = sourceCacheKey(source);
       const cached = cachedRowsBySourceKey.get(key);
       if (cached) {
@@ -1440,7 +1497,13 @@ export const LibraryView: React.FC<LibraryViewProps> = React.memo(
 
       if (keyMatchTracksOnly) {
         list = list.filter((item) =>
-          isCamelotCompatible(item.row.camelot_key, masterCamelot, 2)
+          isCamelotAdjacent(item.row.camelot_key, masterCamelot)
+        );
+      }
+
+      if (bpmMatchTracksOnly && masterBpm > 0) {
+        list = list.filter((item) =>
+          isBpmWithinTolerance(item.row.bpm, masterBpm, 10, true)
         );
       }
 
@@ -1469,7 +1532,29 @@ export const LibraryView: React.FC<LibraryViewProps> = React.memo(
       });
 
       return sorted.map((item) => item.row);
-    }, [indexedRows, deferredTrackSearch, keyMatchTracksOnly, masterCamelot, sortField, sortDir]);
+    }, [
+      indexedRows,
+      deferredTrackSearch,
+      keyMatchTracksOnly,
+      bpmMatchTracksOnly,
+      masterCamelot,
+      masterBpm,
+      sortField,
+      sortDir,
+    ]);
+
+    const displayedLoops = useMemo(() => {
+      if (!bpmMatchLoopsOnly || masterBpm <= 0) return loops;
+      return loops.filter((lp) =>
+        isBpmWithinTolerance(lp.bpm ?? lp.track_bpm, masterBpm, 10, true)
+      );
+    }, [loops, bpmMatchLoopsOnly, masterBpm]);
+
+    const masterBpmLabel = formatBpmCompact(masterBpm);
+    const bpmMinLabel = formatBpmCompact(masterBpm * 0.9);
+    const bpmMaxLabel = formatBpmCompact(masterBpm * 1.1);
+    const bpmFilterTooltip = `Show tracks within ±10% of Master BPM (${masterBpmLabel} BPM · ${bpmMinLabel}–${bpmMaxLabel} BPM, plus half/double-time)`;
+    const keyFilterTooltip = `Show tracks matching Master Key (${masterCamelot}) or Camelot wheel neighbours (0st shift)`;
 
     const trackRowHeight = isSmallDock ? 34 : 46;
     const trackVirtual = useVirtualRange(
@@ -1477,13 +1562,16 @@ export const LibraryView: React.FC<LibraryViewProps> = React.memo(
       displayedRows.length,
       trackRowHeight,
       10,
-      !isCollapsedDock && source.kind !== "loops" && source.kind !== "packs",
+      !isCollapsedDock &&
+        source.kind !== "loops" &&
+        source.kind !== "packs" &&
+        source.kind !== "recordings",
       handleCloseFloatingMenusOnScroll
     );
 
     const loopVirtual = useVirtualRange(
       loopsScrollRef,
-      loops.length,
+      displayedLoops.length,
       52,
       8,
       !isCollapsedDock && source.kind === "loops"
@@ -1495,7 +1583,14 @@ export const LibraryView: React.FC<LibraryViewProps> = React.memo(
         tableScrollRef.current.scrollTop = 0;
       }
       setRowMenu(null);
-    }, [source, sortField, sortDir, deferredTrackSearch, keyMatchTracksOnly]);
+    }, [
+      source,
+      sortField,
+      sortDir,
+      deferredTrackSearch,
+      keyMatchTracksOnly,
+      bpmMatchTracksOnly,
+    ]);
 
     // Close floating row menu if dock collapses
     useEffect(() => {
@@ -1545,20 +1640,25 @@ export const LibraryView: React.FC<LibraryViewProps> = React.memo(
           ? samplePacks.find((p) => p.id === source.packId)?.name ?? source.name
           : source.kind === "packs"
             ? "Sample Packs"
-            : source.kind === "analyzed"
-              ? "Analyzed Stems"
-              : source.kind === "all"
-                ? "All Library"
-                : "Smart Loops & Lyrics";
+            : source.kind === "recordings"
+              ? "Recordings"
+              : source.kind === "analyzed"
+                ? "Analyzed Stems"
+                : source.kind === "all"
+                  ? "All Library"
+                  : "Smart Loops & Lyrics";
 
     const activeSearchValue = source.kind === "loops" ? loopSearchText : trackSearch;
     const activeKeyMatch = source.kind === "loops" ? compatibleOnly : keyMatchTracksOnly;
+    const activeBpmMatch = source.kind === "loops" ? bpmMatchLoopsOnly : bpmMatchTracksOnly;
     const activeItemCount =
       source.kind === "loops"
-        ? loops.length
+        ? displayedLoops.length
         : source.kind === "packs"
           ? samplePacks.length
-          : displayedRows.length;
+          : source.kind === "recordings"
+            ? recordings.length
+            : displayedRows.length;
 
     const handleOpenAndFocusSearch = () => {
       pendingFocusSearchRef.current = true;
@@ -1598,6 +1698,10 @@ export const LibraryView: React.FC<LibraryViewProps> = React.memo(
               <Layers className="size-3.5 shrink-0 text-emerald-400" />
             ) : source.kind === "pack" || source.kind === "packs" ? (
               <Package className="size-3.5 shrink-0 text-amber-400" />
+            ) : source.kind === "recordings" ? (
+              <CircleDot
+                className={cn("size-3.5 shrink-0 text-rose-400", recording && "animate-pulse")}
+              />
             ) : source.kind === "all" ? (
               <Library className="size-3.5 shrink-0 text-zinc-300" />
             ) : source.kind === "loops" ? (
@@ -1662,7 +1766,7 @@ export const LibraryView: React.FC<LibraryViewProps> = React.memo(
                 if (source.kind === "loops") setCompatibleOnly((v) => !v);
                 else setKeyMatchTracksOnly((v) => !v);
               }}
-              title={`Filter tracks adjacent on the Camelot wheel or within ±2 semitones of Master Key (${masterCamelot})`}
+              title={keyFilterTooltip}
               className={cn(
                 "hidden h-6.5 shrink-0 rounded-md border px-2 font-mono text-[11px] font-medium transition-colors md:inline-flex md:items-center",
                 activeKeyMatch
@@ -1670,7 +1774,24 @@ export const LibraryView: React.FC<LibraryViewProps> = React.memo(
                   : "border-white/[0.08] bg-white/[0.03] text-zinc-400 hover:bg-white/[0.07] hover:text-zinc-200"
               )}
             >
-              Key {masterCamelot} ±2st
+              Key {masterCamelot} ±1
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                if (source.kind === "loops") setBpmMatchLoopsOnly((v) => !v);
+                else setBpmMatchTracksOnly((v) => !v);
+              }}
+              title={bpmFilterTooltip}
+              className={cn(
+                "hidden h-6.5 shrink-0 rounded-md border px-2 font-mono text-[11px] font-medium transition-colors md:inline-flex md:items-center",
+                activeBpmMatch
+                  ? "border-[#3b82f6] bg-[#3b82f6]/20 text-sky-200"
+                  : "border-white/[0.08] bg-white/[0.03] text-zinc-400 hover:bg-white/[0.07] hover:text-zinc-200"
+              )}
+            >
+              BPM {masterBpmLabel} ±10%
             </button>
           </div>
 
@@ -1885,6 +2006,31 @@ export const LibraryView: React.FC<LibraryViewProps> = React.memo(
                   </span>
                 )}
               </button>
+
+              <button
+                type="button"
+                onClick={() => setSource({ kind: "recordings" })}
+                title="Recorded Live Sets (WAV / FLAC)"
+                className={cn(
+                  "flex items-center gap-1.5 rounded-[6px] transition-colors",
+                  isSmallDock
+                    ? "col-span-2 h-6 flex-1 justify-center px-1.5 text-[11px]"
+                    : "h-[28px] px-2 text-[12.5px]",
+                  source.kind === "recordings"
+                    ? "bg-[#3c3c41] text-white"
+                    : "text-zinc-300 hover:bg-white/[0.06]"
+                )}
+              >
+                <CircleDot
+                  className={cn("size-3 shrink-0 text-rose-400", recording && "animate-pulse")}
+                />
+                <span className="truncate text-left">{isSmallDock ? "Recordings" : "Recordings"}</span>
+                {!isSmallDock && (
+                  <span className="ml-auto font-mono text-[11px] text-zinc-400">
+                    {recordings.length}
+                  </span>
+                )}
+              </button>
             </div>
 
             {samplePacks.length > 0 && (
@@ -1968,7 +2114,20 @@ export const LibraryView: React.FC<LibraryViewProps> = React.memo(
 
         {/* Right Main Pane */}
         <section className="flex min-w-0 flex-1 flex-col bg-[#0b0b0d]">
-          {source.kind === "packs" ? (
+          {source.kind === "recordings" ? (
+            <RecordingsView
+              recordings={recordings}
+              loading={loadingRecordings}
+              recording={recording}
+              trackPreviewTrackId={trackPreviewTrackId}
+              trackPreviewPlaying={trackPreviewPlaying}
+              trackPreviewDurationSec={trackPreviewDurationSec}
+              onRefreshRecordings={() => void handleRefreshRecordings()}
+              onOpenSongForPrepare={onOpenSongForPrepare}
+              onNotify={onNotify}
+              dockControls={renderDockSizeControls()}
+            />
+          ) : source.kind === "packs" ? (
             <div className="flex min-h-0 flex-1 flex-col p-2">
               <SamplePacksView
                 tracks={tracks}
@@ -2021,7 +2180,7 @@ export const LibraryView: React.FC<LibraryViewProps> = React.memo(
                 <button
                   type="button"
                   onClick={() => setKeyMatchTracksOnly((v) => !v)}
-                  title={`Show tracks adjacent on the Camelot wheel or within ±2 semitones of Master Key (${masterCamelot})`}
+                  title={keyFilterTooltip}
                   className={cn(
                     "h-7 rounded-md border px-2 font-mono text-[11px] font-medium transition-colors",
                     keyMatchTracksOnly
@@ -2029,7 +2188,22 @@ export const LibraryView: React.FC<LibraryViewProps> = React.memo(
                       : "border-white/[0.09] bg-white/[0.03] text-zinc-300 hover:bg-white/[0.07]"
                   )}
                 >
-                  Key {masterCamelot} ±2st
+                  Key {masterCamelot} ±1
+                </button>
+
+                {/* BPM ±10% Match Toggle */}
+                <button
+                  type="button"
+                  onClick={() => setBpmMatchTracksOnly((v) => !v)}
+                  title={bpmFilterTooltip}
+                  className={cn(
+                    "h-7 rounded-md border px-2 font-mono text-[11px] font-medium transition-colors",
+                    bpmMatchTracksOnly
+                      ? "border-[#3b82f6] bg-[#3b82f6]/20 text-sky-200"
+                      : "border-white/[0.09] bg-white/[0.03] text-zinc-300 hover:bg-white/[0.07]"
+                  )}
+                >
+                  BPM {masterBpmLabel} ±10%
                 </button>
 
                 {/* Right-side Quick Actions */}
@@ -2465,7 +2639,7 @@ export const LibraryView: React.FC<LibraryViewProps> = React.memo(
                     Smart Loop &amp; Lyric Browser
                   </span>
                   <span className="font-mono text-[11px] text-zinc-400">
-                    {loops.length} matches
+                    {displayedLoops.length} matches
                   </span>
                 </div>
                 <div className="flex items-center gap-2">
@@ -2536,9 +2710,20 @@ export const LibraryView: React.FC<LibraryViewProps> = React.memo(
                   pressed={compatibleOnly}
                   onPressedChange={setCompatibleOnly}
                   className="h-7 gap-1.5 px-2.5 text-xs data-pressed:border-primary data-pressed:bg-primary data-pressed:text-primary-foreground"
-                  title={`Filter loops harmonically within 0..±2 semitones of Master Key (${masterCamelot})`}
+                  title={`Filter loops matching Master Key (${masterCamelot}) or Camelot wheel neighbours (0st shift)`}
                 >
-                  Key Match ({masterCamelot} ±2st)
+                  Key Match ({masterCamelot} ±1)
+                </Toggle>
+
+                <Toggle
+                  size="sm"
+                  variant="outline"
+                  pressed={bpmMatchLoopsOnly}
+                  onPressedChange={setBpmMatchLoopsOnly}
+                  className="h-7 gap-1.5 px-2.5 text-xs data-pressed:border-primary data-pressed:bg-primary data-pressed:text-primary-foreground"
+                  title={`Filter loops within ±10% of Master BPM (${masterBpmLabel} BPM · ${bpmMinLabel}–${bpmMaxLabel} BPM, plus half/double-time)`}
+                >
+                  BPM {masterBpmLabel} ±10%
                 </Toggle>
 
                 <Input
@@ -2598,7 +2783,7 @@ export const LibraryView: React.FC<LibraryViewProps> = React.memo(
                         />
                       </tr>
                     )}
-                    {loops.slice(loopVirtual.start, loopVirtual.end).map((lp, offset) => {
+                    {displayedLoops.slice(loopVirtual.start, loopVirtual.end).map((lp, offset) => {
                       const idx = loopVirtual.start + offset;
                       const meta = STEM_META[lp.stem_type as StemType] ?? STEM_META.melody;
                       const lpActiveStems = canonicalizeActiveStems(lp.stem_type, lp.active_stems);

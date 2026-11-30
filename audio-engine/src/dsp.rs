@@ -8,9 +8,9 @@
 //! - Click-free exponential gain smoother
 //! - Equal-power crossfader law & Peak Meter
 
-use std::f32::consts::{FRAC_PI_2, PI, TAU};
+use std::f32::consts::{FRAC_1_SQRT_2, FRAC_PI_2, PI, TAU};
 
-use crate::types::{BeatDivision, BeatFxKind, ColorFxKind};
+use crate::types::{BeatDivision, BeatFxKind, ColorFxKind, StopFxKind};
 
 /// Smooth exponential 1-pole gain ramper (~5ms time constant) to avoid clicks.
 #[derive(Debug, Clone, Copy)]
@@ -273,6 +273,28 @@ impl StereoBiquad {
         self.apply_norm(b0, b1, b2, a0, a1, a2);
     }
 
+    fn set_high_pass(&mut self, sr: f32, freq: f32, q: f32) {
+        let fc = freq.clamp(5.0, sr * 0.45);
+        let w0 = 2.0 * PI * fc / sr;
+        let cos_w0 = w0.cos();
+        let alpha = w0.sin() / (2.0 * q.max(0.1));
+
+        let b0 = (1.0 + cos_w0) * 0.5;
+        let b1 = -(1.0 + cos_w0);
+        let b2 = (1.0 + cos_w0) * 0.5;
+        let a0 = 1.0 + alpha;
+        let a1 = -2.0 * cos_w0;
+        let a2 = 1.0 - alpha;
+        self.apply_norm(b0, b1, b2, a0, a1, a2);
+    }
+
+    fn reset(&mut self) {
+        self.z1_l = 0.0;
+        self.z2_l = 0.0;
+        self.z1_r = 0.0;
+        self.z2_r = 0.0;
+    }
+
     fn apply_norm(&mut self, b0: f32, b1: f32, b2: f32, a0: f32, a1: f32, a2: f32) {
         let inv = 1.0 / a0.max(1e-9);
         self.b0 = b0 * inv;
@@ -465,6 +487,272 @@ pub fn fast_tanh(x: f32) -> f32 {
     let c = x.clamp(-3.0, 3.0);
     let c2 = c * c;
     c * (27.0 + c2) / (27.0 + 9.0 * c2)
+}
+
+/// C1-continuous safety soft clipper: bit-transparent below `0.95` (-0.45 dBFS),
+/// smoothly saturating asymptotically to `0.995` with continuous value and slope at the knee.
+#[inline]
+pub fn soft_clip(x: f32) -> f32 {
+    if !x.is_finite() {
+        return 0.0;
+    }
+    const KNEE: f32 = 0.95;
+    const CEIL: f32 = 0.995;
+    const HEADROOM: f32 = CEIL - KNEE;
+    let ax = x.abs();
+    if ax <= KNEE {
+        x
+    } else {
+        let excess = (ax - KNEE) / HEADROOM;
+        let y = KNEE + HEADROOM * fast_tanh(excess);
+        y.copysign(x)
+    }
+}
+
+/// 28 Hz 2nd-order Butterworth stereo subsonic high-pass filter / DC blocker.
+/// Strips inaudible DC offset and sub-25 Hz rumble before the Master Limiter so stacked beats
+/// don't waste headroom or trigger false gain reduction.
+#[derive(Debug, Clone, Copy)]
+pub struct SubsonicFilter {
+    biquad: StereoBiquad,
+    cutoff_hz: f32,
+}
+
+impl SubsonicFilter {
+    pub fn new(sample_rate: f32) -> Self {
+        let mut s = Self {
+            biquad: StereoBiquad::identity(),
+            cutoff_hz: 28.0,
+        };
+        s.set_sample_rate(sample_rate);
+        s
+    }
+
+    pub fn set_sample_rate(&mut self, sample_rate: f32) {
+        let sr = sample_rate.max(8000.0);
+        self.biquad.set_high_pass(sr, self.cutoff_hz, FRAC_1_SQRT_2);
+        self.biquad.reset();
+    }
+
+    pub fn reset(&mut self) {
+        self.biquad.reset();
+    }
+
+    #[inline]
+    pub fn process_stereo(&mut self, in_l: f32, in_r: f32) -> (f32, f32) {
+        self.biquad.process_stereo(in_l, in_r)
+    }
+}
+
+/// Zero-allocation, stereo-linked 3 ms lookahead brickwall limiter with exact O(1) sliding-window
+/// peak detection, dual-stage musical release, and moving-average attack envelope.
+///
+/// Guarantees **zero overshoot** above `ceiling` (`-0.5 dBFS` by default) for any transient or
+/// multi-beat stacked overload while keeping kicks punchy and distortion-free.
+#[derive(Debug, Clone)]
+pub struct LookaheadLimiter {
+    ceiling: f32,
+    lookahead: usize,
+
+    delay_l: Vec<f32>,
+    delay_r: Vec<f32>,
+    delay_mask: usize,
+    delay_write: usize,
+
+    deque_pos: Vec<u64>,
+    deque_val: Vec<f32>,
+    deque_mask: usize,
+    deque_head: usize,
+    deque_tail: usize,
+    tick: u64,
+
+    held_gain: f32,
+    slow_gain: f32,
+    slow_attack_coeff: f32,
+    fast_release_coeff: f32,
+    slow_release_coeff: f32,
+
+    ma_buf: Vec<f32>,
+    ma_idx: usize,
+    ma_sum: f64,
+
+    gr_db_env: f32,
+    gr_release_coeff: f32,
+}
+
+impl LookaheadLimiter {
+    /// Create a new stereo-linked 3 ms lookahead brickwall limiter with `ceiling_db` (e.g. `-0.5`).
+    pub fn new(sample_rate: f32, ceiling_db: f32) -> Self {
+        let sr = sample_rate.max(8000.0);
+        let ceiling = 10.0_f32.powf(ceiling_db.clamp(-12.0, -0.05) / 20.0);
+        let lookahead = (0.003 * sr).round().clamp(16.0, 512.0) as usize;
+        let cap = (lookahead + 1).next_power_of_two();
+        let mask = cap - 1;
+
+        Self {
+            ceiling,
+            lookahead,
+            delay_l: vec![0.0; cap],
+            delay_r: vec![0.0; cap],
+            delay_mask: mask,
+            delay_write: 0,
+            deque_pos: vec![0; cap],
+            deque_val: vec![0.0; cap],
+            deque_mask: mask,
+            deque_head: 0,
+            deque_tail: 0,
+            tick: 0,
+            held_gain: 1.0,
+            slow_gain: 1.0,
+            slow_attack_coeff: (-1.0 / (0.015 * sr).max(1.0)).exp(),
+            fast_release_coeff: (-1.0 / (0.045 * sr).max(1.0)).exp(),
+            slow_release_coeff: (-1.0 / (0.180 * sr).max(1.0)).exp(),
+            ma_buf: vec![1.0; lookahead],
+            ma_idx: 0,
+            ma_sum: lookahead as f64,
+            gr_db_env: 0.0,
+            gr_release_coeff: (-1.0 / (0.180 * sr).max(1.0)).exp(),
+        }
+    }
+
+    pub fn set_sample_rate(&mut self, sample_rate: f32) {
+        let ceiling_db = 20.0 * self.ceiling.log10();
+        *self = Self::new(sample_rate, ceiling_db);
+    }
+
+    pub fn reset(&mut self) {
+        self.delay_l.fill(0.0);
+        self.delay_r.fill(0.0);
+        self.delay_write = 0;
+        self.deque_head = 0;
+        self.deque_tail = 0;
+        self.tick = 0;
+        self.held_gain = 1.0;
+        self.slow_gain = 1.0;
+        self.ma_buf.fill(1.0);
+        self.ma_idx = 0;
+        self.ma_sum = self.lookahead as f64;
+        self.gr_db_env = 0.0;
+    }
+
+    #[inline]
+    pub fn ceiling(&self) -> f32 {
+        self.ceiling
+    }
+
+    /// Delay introduced in samples (`lookahead - 1`, ~3 ms).
+    #[inline]
+    pub fn latency_frames(&self) -> usize {
+        self.lookahead.saturating_sub(1)
+    }
+
+    /// Smoothed active gain reduction in dB (`0.0` = idle, positive dB = attenuation).
+    #[inline]
+    pub fn gr_db(&self) -> f32 {
+        self.gr_db_env
+    }
+
+    /// Decay the GR meter across `frames` silent/bypassed samples in O(1) time.
+    #[inline]
+    pub fn decay_gr(&mut self, frames: usize) {
+        if self.gr_db_env > 0.0 && frames > 0 {
+            let next = flush_denormal(self.gr_db_env * self.gr_release_coeff.powi(frames as i32));
+            self.gr_db_env = if next < 1e-3 { 0.0 } else { next };
+        }
+    }
+
+    #[inline]
+    pub fn process_stereo(&mut self, in_l: f32, in_r: f32) -> (f32, f32) {
+        let safe_l = if in_l.is_finite() { in_l } else { 0.0 };
+        let safe_r = if in_r.is_finite() { in_r } else { 0.0 };
+
+        // 1. Push into lookahead delay line and read the sample exiting after `lookahead - 1` frames
+        self.delay_l[self.delay_write] = safe_l;
+        self.delay_r[self.delay_write] = safe_r;
+        let read_idx = self.delay_write.wrapping_sub(self.lookahead - 1) & self.delay_mask;
+        let del_l = self.delay_l[read_idx];
+        let del_r = self.delay_r[read_idx];
+        self.delay_write = (self.delay_write + 1) & self.delay_mask;
+
+        // 2. Stereo-linked exact sliding-window peak over `[tick - lookahead + 1 ..= tick]`
+        let peak = safe_l.abs().max(safe_r.abs());
+        let t = self.tick;
+        let min_valid_tick = t.saturating_sub((self.lookahead - 1) as u64);
+        while self.deque_head != self.deque_tail && self.deque_pos[self.deque_head] < min_valid_tick
+        {
+            self.deque_head = (self.deque_head + 1) & self.deque_mask;
+        }
+        while self.deque_head != self.deque_tail {
+            let back = self.deque_tail.wrapping_sub(1) & self.deque_mask;
+            if self.deque_val[back] <= peak {
+                self.deque_tail = back;
+            } else {
+                break;
+            }
+        }
+        self.deque_pos[self.deque_tail] = t;
+        self.deque_val[self.deque_tail] = peak;
+        self.deque_tail = (self.deque_tail + 1) & self.deque_mask;
+        self.tick = t + 1;
+
+        let win_peak = self.deque_val[self.deque_head];
+        let target_gain = if win_peak > self.ceiling {
+            (self.ceiling / win_peak).clamp(1e-4, 1.0)
+        } else {
+            1.0
+        };
+
+        // 3. Dual-stage adaptive release (fast on isolated transients, smooth on sustained stacked beats)
+        if target_gain < self.slow_gain {
+            self.slow_gain = target_gain + (self.slow_gain - target_gain) * self.slow_attack_coeff;
+        } else {
+            self.slow_gain =
+                target_gain + (self.slow_gain - target_gain) * self.slow_release_coeff;
+        }
+
+        if target_gain < self.held_gain {
+            self.held_gain = target_gain;
+        } else {
+            let fast_target = target_gain.min(self.slow_gain);
+            if self.held_gain < fast_target {
+                self.held_gain =
+                    fast_target + (self.held_gain - fast_target) * self.fast_release_coeff;
+            } else {
+                self.held_gain =
+                    target_gain + (self.held_gain - target_gain) * self.slow_release_coeff;
+            }
+        }
+
+        // 4. Exact `lookahead`-sample moving-average gain ramp -> guarantees zero overshoot at peak exit!
+        let old = self.ma_buf[self.ma_idx];
+        self.ma_buf[self.ma_idx] = self.held_gain;
+        self.ma_sum += (self.held_gain - old) as f64;
+        self.ma_idx += 1;
+        if self.ma_idx >= self.lookahead {
+            self.ma_idx = 0;
+            let mut sum = 0.0_f64;
+            for &v in &self.ma_buf {
+                sum += v as f64;
+            }
+            self.ma_sum = sum;
+        }
+        let env_gain = ((self.ma_sum / self.lookahead as f64) as f32).clamp(0.0, 1.0);
+
+        // 5. Track peak-held gain reduction in dB (skip log10 when idle)
+        if env_gain < 0.9995 {
+            let inst_gr_db = (-20.0 * env_gain.max(1e-4).log10()).clamp(0.0, 24.0);
+            if inst_gr_db > self.gr_db_env {
+                self.gr_db_env = inst_gr_db;
+            } else {
+                self.gr_db_env = flush_denormal(self.gr_db_env * self.gr_release_coeff);
+            }
+        } else if self.gr_db_env > 0.0 {
+            let next = flush_denormal(self.gr_db_env * self.gr_release_coeff);
+            self.gr_db_env = if next < 1e-3 { 0.0 } else { next };
+        }
+
+        (del_l * env_gain, del_r * env_gain)
+    }
 }
 
 /// Fast smooth sine approximation for phase in `[0.0, 1.0)` turns (~0.001 max error, zero libm calls).
@@ -1590,6 +1878,617 @@ impl BeatFxUnit {
     }
 }
 
+// ============================================================================
+// Layer 3: Per-Sample Stop Transition FX (`StopTailFx`)
+// ============================================================================
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TailBankState {
+    Idle,
+    /// Silently pre-capturing dry audio from the currently playing slot (0% wet output).
+    Armed,
+    /// Ringing out a post-stop EchoOut / ReverbOut / DubWash tail.
+    Tailing,
+    /// Rapid 6 ms click-free mute ramp (triggered by panic / double-stop).
+    Killing,
+}
+
+/// One pre-allocated Stop FX bank (2 banks per `StopTailFx` allow overlapping same-lane tails
+/// with zero real-time allocations and zero buffer copies).
+#[derive(Debug, Clone)]
+struct StopTailBank {
+    sample_rate: f32,
+    state: TailBankState,
+    kind: StopFxKind,
+    slot_idx: Option<usize>,
+    beats: f32,
+    decay: f32,
+    dirty: bool,
+
+    delay: StereoDelayLine,
+    delay_smooth_samples: f32,
+    fb_hp: StereoOnePole,
+    fb_lp: StereoOnePole,
+    delay_tail_env: f32,
+    delay_tail_hold: usize,
+
+    reverb: StereoReverb,
+
+    wet_env: f32,
+    wet_step: f32,
+    kill_env: f32,
+    kill_step: f32,
+    /// True while the stopped voice is still executing its ~20 ms dry fade-out into this bank.
+    accepting_fade_feed: bool,
+}
+
+impl StopTailBank {
+    fn new(sample_rate: f32) -> Self {
+        let sr = sample_rate.max(8000.0);
+        // 2.6 s ring buffer covers up to 2 beats down to 46 BPM and 4 beats down to 92 BPM
+        let delay_cap = (sr * 2.6).ceil() as usize;
+        Self {
+            sample_rate: sr,
+            state: TailBankState::Idle,
+            kind: StopFxKind::None,
+            slot_idx: None,
+            beats: 0.75,
+            decay: 0.62,
+            dirty: false,
+            delay: StereoDelayLine::new(delay_cap),
+            delay_smooth_samples: (sr * 0.36).min((delay_cap - 16) as f32),
+            fb_hp: StereoOnePole::new(sr, 280.0),
+            fb_lp: StereoOnePole::new(sr, 4800.0),
+            delay_tail_env: 0.0,
+            delay_tail_hold: 0,
+            reverb: StereoReverb::new(sr),
+            wet_env: 0.0,
+            wet_step: 1.0 / (0.020 * sr).max(32.0),
+            kill_env: 1.0,
+            kill_step: 1.0 / (0.006 * sr).max(32.0),
+            accepting_fade_feed: false,
+        }
+    }
+
+    fn reset_buffers(&mut self) {
+        if self.dirty {
+            self.delay.reset();
+            self.reverb.reset();
+            self.fb_hp.reset();
+            self.fb_lp.reset();
+            self.dirty = false;
+        }
+        self.delay_tail_env = 0.0;
+        self.delay_tail_hold = 0;
+        self.wet_env = 0.0;
+        self.kill_env = 1.0;
+        self.accepting_fade_feed = false;
+    }
+
+    fn arm(&mut self, slot_idx: usize, kind: StopFxKind, beats: f32, decay: f32, bpm: f64) {
+        if !kind.is_tail_fx() {
+            self.state = TailBankState::Idle;
+            self.kind = StopFxKind::None;
+            self.slot_idx = None;
+            return;
+        }
+        let same_slot_armed = self.state == TailBankState::Armed && self.slot_idx == Some(slot_idx);
+        if !same_slot_armed {
+            self.reset_buffers();
+        } else if self.kind != kind {
+            // Switching between Echo / Reverb / DubWash on the live slot clears stale tank state cleanly
+            self.reset_buffers();
+        }
+        self.state = TailBankState::Armed;
+        self.kind = kind;
+        self.slot_idx = Some(slot_idx);
+        self.beats = beats.clamp(0.25, 8.0);
+        self.decay = decay.clamp(0.0, 1.0);
+        let safe_bpm = bpm.clamp(40.0, 240.0) as f32;
+        let max_d = (self.delay.capacity().saturating_sub(16)) as f32;
+        self.delay_smooth_samples = ((60.0 / safe_bpm) * self.beats * self.sample_rate).clamp(64.0, max_d);
+    }
+
+    #[inline]
+    fn capture_block(&mut self, buf: &[f32], frames: usize) {
+        if self.state != TailBankState::Armed || frames == 0 {
+            return;
+        }
+        let n = frames.min(buf.len() / 2);
+        match self.kind {
+            StopFxKind::EchoOut => {
+                for i in 0..n {
+                    let l = buf[i * 2];
+                    let r = buf[i * 2 + 1];
+                    if l.abs().max(r.abs()) > 1e-6 {
+                        self.dirty = true;
+                    }
+                    self.delay.write(l, r);
+                }
+            }
+            StopFxKind::ReverbOut => {
+                let room = 0.74 + self.decay * 0.21;
+                let damp = 0.48 - self.decay * 0.30;
+                let hp_hz = 260.0 + (1.0 - self.decay) * 180.0;
+                for i in 0..n {
+                    let l = buf[i * 2];
+                    let r = buf[i * 2 + 1];
+                    if l.abs().max(r.abs()) > 1e-6 {
+                        self.dirty = true;
+                    }
+                    let _ = self.reverb.process_wet(l, r, room, damp, hp_hz);
+                }
+            }
+            StopFxKind::DubWash => {
+                let room = 0.74 + self.decay * 0.20;
+                let damp = 0.45 - self.decay * 0.28;
+                let hp_hz = 280.0;
+                for i in 0..n {
+                    let l = buf[i * 2];
+                    let r = buf[i * 2 + 1];
+                    if l.abs().max(r.abs()) > 1e-6 {
+                        self.dirty = true;
+                    }
+                    self.delay.write(l, r);
+                    let _ = self.reverb.process_wet(l * 0.55, r * 0.55, room, damp, hp_hz);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn trigger_tail(&mut self, bpm: f64, accepting_fade_feed: bool) -> bool {
+        if self.state != TailBankState::Armed || !self.kind.is_tail_fx() || !self.dirty {
+            self.state = TailBankState::Idle;
+            self.slot_idx = None;
+            return false;
+        }
+        let safe_bpm = bpm.clamp(40.0, 240.0) as f32;
+        let max_d = (self.delay.capacity().saturating_sub(16)) as f32;
+        let target_d = ((60.0 / safe_bpm) * self.beats * self.sample_rate).clamp(64.0, max_d);
+        self.delay_smooth_samples = target_d;
+        self.state = TailBankState::Tailing;
+        self.wet_env = 0.0;
+        self.kill_env = 1.0;
+        self.accepting_fade_feed = accepting_fade_feed;
+        if matches!(self.kind, StopFxKind::EchoOut | StopFxKind::DubWash) {
+            // Hold at least one full delay cycle + safety margin so echoes at the end of the ring buffer
+            // are guaranteed to emerge even if the last ~0.5 beats had silence before a vocal stab.
+            self.delay_tail_hold = (target_d.ceil() as usize).saturating_add(2048);
+            self.delay_tail_env = self.delay_tail_env.max(0.05);
+        }
+        true
+    }
+
+    fn finish_fade_feed(&mut self) {
+        self.accepting_fade_feed = false;
+    }
+
+    fn kill(&mut self) {
+        match self.state {
+            TailBankState::Tailing => {
+                self.state = TailBankState::Killing;
+                self.accepting_fade_feed = false;
+            }
+            TailBankState::Armed => {
+                self.state = TailBankState::Idle;
+                self.slot_idx = None;
+                self.reset_buffers();
+            }
+            TailBankState::Idle | TailBankState::Killing => {}
+        }
+    }
+
+    #[inline]
+    fn is_tailing(&self) -> bool {
+        matches!(self.state, TailBankState::Tailing | TailBankState::Killing)
+    }
+
+    /// Process `frames` stereo samples of this tailing bank, optionally feeding `fade_feed`
+    /// (the fading dry signal during the 20 ms dry-to-tail crossfade), and adding wet tail into `out`.
+    fn mix_tail_into(
+        &mut self,
+        fade_feed: Option<&[f32]>,
+        out: &mut [f32],
+        frames: usize,
+        bpm: f64,
+    ) {
+        if !self.is_tailing() || frames == 0 {
+            return;
+        }
+        let n = frames.min(out.len() / 2);
+        let safe_bpm = bpm.clamp(40.0, 240.0) as f32;
+        let max_d = (self.delay.capacity().saturating_sub(16)) as f32;
+        let target_d = ((60.0 / safe_bpm) * self.beats * self.sample_rate).clamp(64.0, max_d);
+        let feed_slice = if self.accepting_fade_feed {
+            fade_feed
+        } else {
+            None
+        };
+
+        let is_killing = self.state == TailBankState::Killing;
+        match self.kind {
+            StopFxKind::EchoOut => {
+                let fb = (0.28 + self.decay * 0.56).clamp(0.25, 0.85);
+                let hp_hz = 260.0 + (1.0 - self.decay) * 180.0;
+                let lp_hz = 3200.0 + self.decay * 2600.0;
+                self.fb_hp.set_cutoff(self.sample_rate, hp_hz);
+                self.fb_lp.set_cutoff(self.sample_rate, lp_hz);
+
+                for i in 0..n {
+                    self.wet_env = (self.wet_env + self.wet_step).min(1.0);
+                    let env = if is_killing {
+                        self.kill_env = (self.kill_env - self.kill_step).max(0.0);
+                        self.wet_env * self.kill_env
+                    } else {
+                        self.wet_env
+                    };
+
+                    self.delay_smooth_samples += (target_d - self.delay_smooth_samples) * 0.002;
+                    let (tap_l, _) = self.delay.read_lerp(self.delay_smooth_samples);
+                    let r_d = (self.delay_smooth_samples * 1.016).min(max_d);
+                    let (_, tap_r) = self.delay.read_lerp(r_d);
+
+                    let (f_l, f_r) = self.fb_hp.process_hp(tap_l, tap_r);
+                    let (f_l, f_r) = self.fb_lp.process_lp(f_l, f_r);
+
+                    let (in_l, in_r) = match feed_slice {
+                        Some(s) => (s[i * 2], s[i * 2 + 1]),
+                        None => (0.0, 0.0),
+                    };
+                    // Ping-pong cross-coupled dub feedback with gentle tape saturation
+                    let write_l = fast_tanh(in_l + f_r * fb);
+                    let write_r = fast_tanh(in_r + f_l * fb);
+                    self.delay.write(write_l, write_r);
+
+                    let peak = tap_l.abs().max(tap_r.abs());
+                    let write_peak = write_l.abs().max(write_r.abs());
+                    if write_peak > 1e-4 {
+                        self.delay_tail_hold =
+                            (self.delay_smooth_samples.ceil() as usize).saturating_add(1024);
+                    } else {
+                        self.delay_tail_hold = self.delay_tail_hold.saturating_sub(1);
+                    }
+                    if peak > self.delay_tail_env {
+                        self.delay_tail_env = peak;
+                    } else {
+                        self.delay_tail_env = flush_denormal(self.delay_tail_env * 0.9995);
+                        if self.delay_tail_env < 1e-6 {
+                            self.delay_tail_env = 0.0;
+                        }
+                    }
+
+                    // Filtered first-tap tone sits slightly behind dry for musical vocal separation
+                    let wet_gain = env * 0.80;
+                    out[i * 2] += f_l * wet_gain;
+                    out[i * 2 + 1] += f_r * wet_gain;
+                }
+
+                if (is_killing && self.kill_env <= 1e-5)
+                    || (!self.accepting_fade_feed
+                        && self.delay_tail_env <= 1e-4
+                        && self.delay_tail_hold == 0)
+                {
+                    self.state = TailBankState::Idle;
+                    self.slot_idx = None;
+                    self.accepting_fade_feed = false;
+                }
+            }
+
+            StopFxKind::ReverbOut => {
+                let room = 0.74 + self.decay * 0.21;
+                let damp = 0.48 - self.decay * 0.30;
+                let hp_hz = 260.0 + (1.0 - self.decay) * 180.0;
+
+                for i in 0..n {
+                    self.wet_env = (self.wet_env + self.wet_step).min(1.0);
+                    let env = if is_killing {
+                        self.kill_env = (self.kill_env - self.kill_step).max(0.0);
+                        self.wet_env * self.kill_env
+                    } else {
+                        self.wet_env
+                    };
+
+                    let (in_l, in_r) = match feed_slice {
+                        Some(s) => (s[i * 2], s[i * 2 + 1]),
+                        None => (0.0, 0.0),
+                    };
+                    let (rv_l, rv_r) = self.reverb.process_wet(in_l, in_r, room, damp, hp_hz);
+                    let wet_gain = env * 0.95;
+                    out[i * 2] += rv_l * wet_gain;
+                    out[i * 2 + 1] += rv_r * wet_gain;
+                }
+
+                if (is_killing && self.kill_env <= 1e-5)
+                    || (!self.accepting_fade_feed && !self.reverb.has_tail())
+                {
+                    self.state = TailBankState::Idle;
+                    self.slot_idx = None;
+                    self.accepting_fade_feed = false;
+                }
+            }
+
+            StopFxKind::DubWash => {
+                let fb = (0.26 + self.decay * 0.54).clamp(0.24, 0.82);
+                let hp_hz = 280.0 + (1.0 - self.decay) * 160.0;
+                let lp_hz = 3200.0 + self.decay * 2600.0;
+                let room = 0.74 + self.decay * 0.20;
+                let damp = 0.45 - self.decay * 0.28;
+                self.fb_hp.set_cutoff(self.sample_rate, hp_hz);
+                self.fb_lp.set_cutoff(self.sample_rate, lp_hz);
+
+                for i in 0..n {
+                    self.wet_env = (self.wet_env + self.wet_step).min(1.0);
+                    let env = if is_killing {
+                        self.kill_env = (self.kill_env - self.kill_step).max(0.0);
+                        self.wet_env * self.kill_env
+                    } else {
+                        self.wet_env
+                    };
+
+                    self.delay_smooth_samples += (target_d - self.delay_smooth_samples) * 0.002;
+                    let (tap_l, _) = self.delay.read_lerp(self.delay_smooth_samples);
+                    let r_d = (self.delay_smooth_samples * 1.016).min(max_d);
+                    let (_, tap_r) = self.delay.read_lerp(r_d);
+
+                    let (f_l, f_r) = self.fb_hp.process_hp(tap_l, tap_r);
+                    let (f_l, f_r) = self.fb_lp.process_lp(f_l, f_r);
+
+                    let (in_l, in_r) = match feed_slice {
+                        Some(s) => (s[i * 2], s[i * 2 + 1]),
+                        None => (0.0, 0.0),
+                    };
+                    let write_l = fast_tanh(in_l + f_r * fb);
+                    let write_r = fast_tanh(in_r + f_l * fb);
+                    self.delay.write(write_l, write_r);
+
+                    // Feed both fading dry and each decaying echo tap into the hall reverb tank
+                    let (rv_l, rv_r) = self.reverb.process_wet(
+                        in_l * 0.55 + f_l * 0.55,
+                        in_r * 0.55 + f_r * 0.55,
+                        room,
+                        damp,
+                        280.0,
+                    );
+
+                    let peak = tap_l.abs().max(tap_r.abs());
+                    let write_peak = write_l.abs().max(write_r.abs());
+                    if write_peak > 1e-4 {
+                        self.delay_tail_hold =
+                            (self.delay_smooth_samples.ceil() as usize).saturating_add(1024);
+                    } else {
+                        self.delay_tail_hold = self.delay_tail_hold.saturating_sub(1);
+                    }
+                    if peak > self.delay_tail_env {
+                        self.delay_tail_env = peak;
+                    } else {
+                        self.delay_tail_env = flush_denormal(self.delay_tail_env * 0.9995);
+                        if self.delay_tail_env < 1e-6 {
+                            self.delay_tail_env = 0.0;
+                        }
+                    }
+
+                    out[i * 2] += (f_l * 0.62 + rv_l * 0.72) * env;
+                    out[i * 2 + 1] += (f_r * 0.62 + rv_r * 0.72) * env;
+                }
+
+                if (is_killing && self.kill_env <= 1e-5)
+                    || (!self.accepting_fade_feed
+                        && self.delay_tail_env <= 1e-4
+                        && self.delay_tail_hold == 0
+                        && !self.reverb.has_tail())
+                {
+                    self.state = TailBankState::Idle;
+                    self.slot_idx = None;
+                    self.accepting_fade_feed = false;
+                }
+            }
+
+            _ => {
+                self.state = TailBankState::Idle;
+                self.slot_idx = None;
+            }
+        }
+    }
+}
+
+/// Zero-allocation per-voice Stop Transition FX processor.
+///
+/// - Uses 2 ping-pong tail banks so a stopped vocal's Echo Out / Reverb Out / Dub Wash tail
+///   keeps ringing out seamlessly even if another sample starts playing on the same lane.
+/// - Also owns a lightweight vinyl/tape brake (`TapeStop`) that decelerates continuing audio to 0.
+#[derive(Debug, Clone)]
+pub struct StopTailFx {
+    sample_rate: f32,
+    banks: [StopTailBank; 2],
+    capture_idx: usize,
+    most_recent_tail_idx: Option<usize>,
+
+    // Vinyl/Tape Stop brake state (uses its own compact 1.8s ring buffer for crisp pitch-down)
+    tape_ring: StereoDelayLine,
+    tape_active: bool,
+    tape_read_pos: f64,
+    tape_speed: f64,
+    tape_elapsed: f64,
+    tape_duration: f64,
+    tape_curve: f32,
+}
+
+impl StopTailFx {
+    pub fn new(sample_rate: f32) -> Self {
+        let sr = sample_rate.max(8000.0);
+        // Average speed during deceleration is ~0.35..0.5, so 2.5s easily holds a 4-beat brake at 60 BPM
+        let tape_cap = (sr * 2.5).ceil() as usize;
+        Self {
+            sample_rate: sr,
+            banks: [StopTailBank::new(sr), StopTailBank::new(sr)],
+            capture_idx: 0,
+            most_recent_tail_idx: None,
+            tape_ring: StereoDelayLine::new(tape_cap),
+            tape_active: false,
+            tape_read_pos: 0.0,
+            tape_speed: 1.0,
+            tape_elapsed: 0.0,
+            tape_duration: (sr * 0.5) as f64,
+            tape_curve: 2.0,
+        }
+    }
+
+    pub fn set_sample_rate(&mut self, sample_rate: f32) {
+        *self = Self::new(sample_rate);
+    }
+
+    /// Arm the capture bank for the currently playing slot (zero work if `kind` is not a tail FX).
+    pub fn arm(&mut self, slot_idx: usize, kind: StopFxKind, beats: f32, decay: f32, bpm: f64) {
+        if !kind.is_tail_fx() {
+            if self.banks[self.capture_idx].state == TailBankState::Armed {
+                self.banks[self.capture_idx].state = TailBankState::Idle;
+                self.banks[self.capture_idx].slot_idx = None;
+            }
+            return;
+        }
+        // If current capture bank is busy tailing, switch to the other bank
+        if self.banks[self.capture_idx].is_tailing() {
+            self.capture_idx = 1 - self.capture_idx;
+        }
+        self.banks[self.capture_idx].arm(slot_idx, kind, beats, decay, bpm);
+    }
+
+    /// Live-update parameters of the currently armed bank without dropping captured audio when kind matches.
+    pub fn update_armed(&mut self, slot_idx: usize, kind: StopFxKind, beats: f32, decay: f32, bpm: f64) {
+        self.arm(slot_idx, kind, beats, decay, bpm);
+    }
+
+    /// Silently capture dry post-fader audio from the active playing slot into the armed bank.
+    #[inline]
+    pub fn capture_block(&mut self, buf: &[f32], frames: usize) {
+        self.banks[self.capture_idx].capture_block(buf, frames);
+    }
+
+    /// Trigger the armed bank to begin ringing out its stop tail, and rotate `capture_idx` to the
+    /// alternate bank so a newly launched sample on this lane can arm without disturbing this tail!
+    pub fn trigger_tail(&mut self, bpm: f64, accepting_fade_feed: bool) -> bool {
+        let idx = self.capture_idx;
+        let started = self.banks[idx].trigger_tail(bpm, accepting_fade_feed);
+        if started {
+            self.most_recent_tail_idx = Some(idx);
+            self.capture_idx = 1 - idx;
+        }
+        started
+    }
+
+    /// End the initial ~20 ms dry fade feed into the tailing bank(s).
+    pub fn finish_fade_feed(&mut self) {
+        for bank in &mut self.banks {
+            bank.finish_fade_feed();
+        }
+    }
+
+    /// Engage a beat-synced Vinyl / Tape Stop brake in-place.
+    pub fn start_tape_stop(&mut self, beats: f32, decay: f32, bpm: f64) {
+        let safe_bpm = bpm.clamp(40.0, 240.0);
+        let dur_samples = ((60.0 / safe_bpm) * beats.clamp(0.25, 8.0) as f64 * self.sample_rate as f64)
+            .clamp((self.sample_rate * 0.08) as f64, (self.sample_rate * 6.0) as f64);
+        self.tape_ring.reset();
+        self.tape_active = true;
+        self.tape_read_pos = self.tape_ring.write_pos as f64;
+        self.tape_speed = 1.0;
+        self.tape_elapsed = 0.0;
+        self.tape_duration = dur_samples;
+        // `decay` shapes deceleration curve: 0.0 = smooth linear drag, 1.0 = snappy exponential brake
+        self.tape_curve = 1.0 + decay.clamp(0.0, 1.0) * 2.2;
+    }
+
+    pub fn cancel_tape_stop(&mut self) {
+        self.tape_active = false;
+    }
+
+    #[inline]
+    pub fn is_tape_stopping(&self) -> bool {
+        self.tape_active
+    }
+
+    /// Process `buf` in-place through the active TapeStop brake. Returns `true` when brake finished.
+    pub fn process_tape_stop_block(&mut self, buf: &mut [f32], frames: usize) -> bool {
+        if !self.tape_active || frames == 0 {
+            return true;
+        }
+        let n = frames.min(buf.len() / 2);
+        for i in 0..n {
+            let in_l = buf[i * 2];
+            let in_r = buf[i * 2 + 1];
+            self.tape_ring.write(in_l, in_r);
+
+            let progress = (self.tape_elapsed / self.tape_duration.max(1.0)).clamp(0.0, 1.0);
+            self.tape_speed = (1.0_f32 - progress as f32).powf(self.tape_curve) as f64;
+            self.tape_elapsed += 1.0;
+
+            if progress < 1.0 && self.tape_speed > 1e-4 {
+                let (s_l, s_r) = self.tape_ring.read_abs_lerp(self.tape_read_pos);
+                self.tape_read_pos += self.tape_speed;
+                // Gentle fade-out over the final 8% of spin-down so stop ends dead silent
+                let stop_env = ((1.0 - progress) / 0.08).clamp(0.0, 1.0) as f32;
+                buf[i * 2] = s_l * stop_env;
+                buf[i * 2 + 1] = s_r * stop_env;
+            } else {
+                buf[i * 2] = 0.0;
+                buf[i * 2 + 1] = 0.0;
+                self.tape_active = false;
+            }
+        }
+        !self.tape_active
+    }
+
+    /// Rapidly silence all ringing tails (6 ms click-free kill) and cancel any tape brake.
+    pub fn kill_tails(&mut self) {
+        self.tape_active = false;
+        for bank in &mut self.banks {
+            bank.kill();
+        }
+    }
+
+    /// True when any EchoOut / ReverbOut / DubWash tail is currently ringing out.
+    #[inline]
+    pub fn has_tail(&self) -> bool {
+        self.banks[0].is_tailing() || self.banks[1].is_tailing()
+    }
+
+    /// Returns the most recently triggered tailing slot index (if any bank is currently tailing).
+    #[inline]
+    pub fn tailing_slot(&self) -> Option<usize> {
+        if let Some(idx) = self.most_recent_tail_idx {
+            if self.banks[idx].is_tailing() {
+                return self.banks[idx].slot_idx;
+            }
+        }
+        for bank in &self.banks {
+            if bank.is_tailing() {
+                return bank.slot_idx;
+            }
+        }
+        None
+    }
+
+    /// Mix all active ringing tail banks into `out`, optionally passing `fade_feed` for the
+    /// initial 20 ms dry-to-tail crossfade.
+    pub fn mix_tails_into(
+        &mut self,
+        fade_feed: Option<&[f32]>,
+        out: &mut [f32],
+        frames: usize,
+        bpm: f64,
+    ) {
+        if !self.has_tail() || frames == 0 {
+            return;
+        }
+        for bank in &mut self.banks {
+            if bank.is_tailing() {
+                bank.mix_tail_into(fade_feed, out, frames, bpm);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1797,5 +2696,225 @@ mod tests {
                 assert!(tail_peak > 0.01, "{kind:?} lost ring-out tail after disable: {tail_peak}");
             }
         }
+    }
+
+    #[test]
+    fn soft_clip_is_c1_continuous_and_bounded() {
+        // Exact identity below knee (0.95)
+        for &v in &[0.0_f32, 0.25, -0.5, 0.85, -0.94, 0.95, -0.95] {
+            assert!((soft_clip(v) - v).abs() < 1e-6, "Expected identity at {v}");
+        }
+        // Strictly monotonic & C1 continuous across knee (no step discontinuity!)
+        let mut prev = soft_clip(-5.0);
+        for i in -4999..=5000 {
+            let x = i as f32 * 0.001;
+            let y = soft_clip(x);
+            assert!(y.is_finite() && y.abs() < 1.0, "soft_clip({x})={y} out of bounds");
+            assert!(y >= prev - 1e-6, "soft_clip not monotonic at {x}: {prev} -> {y}");
+            assert!(
+                (y - prev).abs() < 0.0015,
+                "Step discontinuity in soft_clip around {x}: {prev} -> {y}"
+            );
+            prev = y;
+        }
+        assert_eq!(soft_clip(f32::NAN), 0.0);
+        assert_eq!(soft_clip(f32::INFINITY), 0.0);
+    }
+
+    #[test]
+    fn subsonic_filter_blocks_dc_and_preserves_kick_fundamental() {
+        let sr = 44100.0;
+        let mut hpf = SubsonicFilter::new(sr);
+
+        // Constant DC offset should be completely stripped after settling
+        let mut dc_out = 0.0_f32;
+        for i in 0..8000 {
+            let (l, _) = hpf.process_stereo(0.5, 0.5);
+            if i > 6000 {
+                dc_out = dc_out.max(l.abs());
+            }
+        }
+        assert!(dc_out < 0.002, "SubsonicFilter failed to block DC: {dc_out}");
+
+        // 60 Hz kick fundamental should pass nearly untouched (> -1 dB)
+        hpf.reset();
+        let mut kick_peak = 0.0_f32;
+        for i in 0..8000 {
+            let x = (2.0 * PI * 60.0 * i as f32 / sr).sin();
+            let (l, _) = hpf.process_stereo(x, x);
+            if i > 4000 {
+                kick_peak = kick_peak.max(l.abs());
+            }
+        }
+        assert!(
+            kick_peak > 0.95,
+            "SubsonicFilter attenuated 60 Hz kick too much: {kick_peak}"
+        );
+    }
+
+    #[test]
+    fn lookahead_limiter_guarantees_zero_overshoot_on_stacked_beats() {
+        let sr = 44100.0;
+        let mut lim = LookaheadLimiter::new(sr, -0.5);
+        let ceiling = lim.ceiling();
+        let lat = lim.latency_frames();
+
+        // 1. Clean unity passthrough below ceiling (with exact `latency_frames()` delay)
+        let mut max_err = 0.0_f32;
+        let mut history = Vec::new();
+        for i in 0..2000 {
+            let x = (2.0 * PI * 220.0 * i as f32 / sr).sin() * 0.5;
+            history.push(x);
+            let (yl, yr) = lim.process_stereo(x, -x);
+            if i >= lat {
+                let expected = history[i - lat];
+                max_err = max_err.max((yl - expected).abs()).max((yr + expected).abs());
+            }
+        }
+        assert!(max_err < 1e-5, "Limiter altered sub-ceiling audio: max_err={max_err}");
+        assert!(lim.gr_db() < 1e-3, "Limiter reported GR on quiet signal: {}", lim.gr_db());
+
+        // 2. Sudden extreme +12 dB (4.0x full scale!) transient impulse -> ZERO overshoot!
+        let mut peak_out = 0.0_f32;
+        for i in 0..4000 {
+            let x = if i == 500 {
+                4.0
+            } else if i == 503 {
+                -3.5
+            } else if i >= 1200 && i < 2400 {
+                // Sustained 4x stacked 80 Hz kick wave
+                (2.0 * PI * 80.0 * i as f32 / sr).sin() * 3.2
+            } else {
+                0.0
+            };
+            let (yl, yr) = lim.process_stereo(x, x * 0.5);
+            assert!(yl.is_finite() && yr.is_finite());
+            peak_out = peak_out.max(yl.abs()).max(yr.abs());
+            assert!(
+                yl.abs() <= ceiling + 1e-4 && yr.abs() <= ceiling + 1e-4,
+                "Limiter overshoot at sample {i}: yl={yl}, yr={yr}, ceiling={ceiling}"
+            );
+        }
+        assert!(peak_out > ceiling * 0.9, "Limiter over-attenuated signal: {peak_out}");
+        assert!(lim.gr_db() > 6.0, "Expected substantial GR dB after +10 dB overload, got {}", lim.gr_db());
+
+        // 3. Silence releases GR smoothly back to 0.0
+        for _ in 0..88200 {
+            let _ = lim.process_stereo(0.0, 0.0);
+        }
+        assert_eq!(lim.gr_db(), 0.0, "GR meter should decay cleanly to 0.0 on silence");
+    }
+
+    #[test]
+    fn stop_tail_fx_is_dry_while_armed_and_rings_out_after_stop() {
+        let sr = 44100.0;
+        let bpm = 120.0;
+        let frames = 512;
+        let mut dry = vec![0.0_f32; frames * 2];
+        let mut out = vec![0.0_f32; frames * 2];
+
+        for kind in [StopFxKind::EchoOut, StopFxKind::ReverbOut, StopFxKind::DubWash] {
+            let mut fx = StopTailFx::new(sr);
+            fx.arm(2, kind, 0.5, 0.65, bpm);
+            assert!(!fx.has_tail());
+            assert_eq!(fx.tailing_slot(), None);
+
+            // Feed 0.6s of dry vocal-range sine wave while armed -> zero wet output!
+            let mut sample_i = 0usize;
+            for _ in 0..52 {
+                for i in 0..frames {
+                    let x = (2.0 * PI * 520.0 * sample_i as f32 / sr).sin() * 0.6;
+                    dry[i * 2] = x;
+                    dry[i * 2 + 1] = x * 0.85;
+                    sample_i += 1;
+                }
+                fx.capture_block(&dry, frames);
+                out.fill(0.0);
+                fx.mix_tails_into(None, &mut out, frames, bpm);
+                assert!(
+                    out.iter().all(|&v| v == 0.0),
+                    "{kind:?} leaked wet audio while still playing!"
+                );
+            }
+
+            // Trigger stop tail
+            assert!(fx.trigger_tail(bpm, false), "{kind:?} failed to trigger tail");
+            assert!(fx.has_tail());
+            assert_eq!(fx.tailing_slot(), Some(2));
+
+            // Render 1.2s of tail and verify audible, finite, bounded ring-out
+            let mut peak = 0.0_f32;
+            for _ in 0..104 {
+                out.fill(0.0);
+                fx.mix_tails_into(None, &mut out, frames, bpm);
+                for &s in &out {
+                    assert!(s.is_finite() && s.abs() < 3.0, "{kind:?} unstable tail: {s}");
+                    peak = peak.max(s.abs());
+                }
+            }
+            assert!(peak > 0.05, "{kind:?} stop tail was too quiet: peak={peak}");
+
+            // Panic kill should rapidly silence the tail within a few blocks (~20ms)
+            fx.kill_tails();
+            for _ in 0..4 {
+                out.fill(0.0);
+                fx.mix_tails_into(None, &mut out, frames, bpm);
+            }
+            assert!(!fx.has_tail(), "{kind:?} did not silence after kill_tails()");
+        }
+    }
+
+    #[test]
+    fn stop_tail_fx_overlapping_banks_and_tape_stop() {
+        let sr = 44100.0;
+        let bpm = 120.0;
+        let frames = 512;
+        let mut buf = vec![0.0_f32; frames * 2];
+
+        // 1. Overlapping same-lane tails (Slot 0 EchoOut keeps ringing while Slot 1 arms & stops)
+        let mut fx = StopTailFx::new(sr);
+        fx.arm(0, StopFxKind::EchoOut, 0.5, 0.7, bpm);
+        for i in 0..frames {
+            let x = (2.0 * PI * 440.0 * i as f32 / sr).sin() * 0.6;
+            buf[i * 2] = x;
+            buf[i * 2 + 1] = x;
+        }
+        for _ in 0..30 {
+            fx.capture_block(&buf, frames);
+        }
+        assert!(fx.trigger_tail(bpm, false));
+        assert_eq!(fx.tailing_slot(), Some(0));
+
+        // Slot 1 arms into alternate bank while Slot 0 is still tailing
+        fx.arm(1, StopFxKind::ReverbOut, 0.5, 0.7, bpm);
+        for _ in 0..15 {
+            fx.capture_block(&buf, frames);
+        }
+        assert!(fx.has_tail());
+        assert!(fx.trigger_tail(bpm, false));
+        assert_eq!(fx.tailing_slot(), Some(1));
+
+        // 2. TapeStop decelerates smoothly to silence
+        let mut tape = StopTailFx::new(sr);
+        tape.start_tape_stop(0.5, 0.6, bpm);
+        assert!(tape.is_tape_stopping());
+        let mut finished = false;
+        let mut non_zero = false;
+        for _ in 0..40 {
+            for i in 0..frames {
+                let x = (2.0 * PI * 440.0 * i as f32 / sr).sin() * 0.5;
+                buf[i * 2] = x;
+                buf[i * 2 + 1] = x;
+            }
+            finished = tape.process_tape_stop_block(&mut buf, frames);
+            if buf.iter().any(|&v| v.abs() > 0.05) {
+                non_zero = true;
+            }
+            if finished {
+                break;
+            }
+        }
+        assert!(non_zero, "TapeStop produced no audio");
+        assert!(finished && !tape.is_tape_stopping(), "TapeStop did not finish within expected duration");
     }
 }

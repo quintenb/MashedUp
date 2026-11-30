@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
-use anyhow::Result;
+use anyhow::{anyhow, Result};
 use chrono::{DateTime, Utc};
 use mashedup_audio_engine::camelot::{camelot_to_musical_key, parse_key_to_camelot};
 use mashedup_audio_engine::decoder::probe_audio_file;
@@ -37,6 +37,9 @@ pub struct LibraryRowDto {
     pub is_variable_bpm: bool,
     pub color: Option<String>,
     pub added_at: Option<String>,
+    /// Most recent time this song or any of its samples was touched (falls back to `created_at`).
+    #[serde(default)]
+    pub last_touched_at: Option<String>,
     /// `"ready" | "pending" | "processing" | "error" | "unimported"`
     pub analysis_status: String,
     pub loop_count: usize,
@@ -44,6 +47,25 @@ pub struct LibraryRowDto {
     pub has_beatgrid: bool,
     /// Filename inside `data/artwork_cache/` (served via `mashedup-art://localhost/<artwork_key>`).
     pub artwork_key: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RecordingDto {
+    pub file_path: String,
+    pub file_name: String,
+    pub title: String,
+    /// Uppercase format label, e.g. `"WAV"` or `"FLAC"`.
+    pub format: String,
+    pub duration_sec: f64,
+    pub file_size_bytes: u64,
+    /// ISO-8601 timestamp (file created or modified time).
+    pub created_at: Option<String>,
+    /// True while the live recorder is actively writing to this file.
+    pub is_recording: bool,
+    pub track_id: Option<String>,
+    /// `"ready" | "pending" | "processing" | "error" | "unimported"`
+    pub analysis_status: String,
+    pub loop_count: usize,
 }
 
 fn is_audio_file(path: &Path) -> bool {
@@ -435,6 +457,9 @@ fn build_row_from_parts(
         .and_then(|m| m.added_at.clone())
         .or_else(|| db_track.and_then(|t| t.created_at.clone()));
 
+    let last_touched_at = db_track
+        .and_then(|t| t.last_touched_at.clone().or_else(|| t.created_at.clone()));
+
     let artwork_key = meta.and_then(|m| {
         if m.has_artwork {
             m.artwork_key.clone()
@@ -465,6 +490,7 @@ fn build_row_from_parts(
         is_variable_bpm,
         color,
         added_at,
+        last_touched_at,
         analysis_status: db_track
             .map(|t| t.analysis_status.clone())
             .unwrap_or_else(|| "unimported".to_string()),
@@ -511,7 +537,11 @@ fn ensure_file_metas_cached(
                     .as_deref()
                     .map(|k| existing_artworks.contains(k))
                     .unwrap_or(false);
-            if cached.file_size == size && cached.mtime_sec == mtime && art_ok {
+            if cached.file_size == size
+                && cached.mtime_sec == mtime
+                && art_ok
+                && cached.duration_sec > 0.0
+            {
                 result.insert(p_str, cached.clone());
                 continue;
             }
@@ -738,6 +768,17 @@ pub fn list_library_rows(
     build_rows_for_tracks(store, artwork_cache_dir, &tracks)
 }
 
+/// Return up to `limit` most recently touched tracks (newest first), enriched with album artwork,
+/// djay cache, color tags, and file metadata.
+pub fn list_recent_library_rows(
+    store: &LibraryStore,
+    artwork_cache_dir: &Path,
+    limit: usize,
+) -> Result<Vec<LibraryRowDto>> {
+    let tracks = store.list_recent_tracks(limit)?;
+    build_rows_for_tracks(store, artwork_cache_dir, &tracks)
+}
+
 /// Return tracks belonging to a specific Sample Pack in pack order, enriched with artwork & color tags.
 pub fn list_pack_library_rows(
     store: &LibraryStore,
@@ -795,6 +836,283 @@ fn build_rows_for_tracks(
     Ok(rows)
 }
 
+fn format_from_path(path: &Path) -> String {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_uppercase())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "AUDIO".to_string())
+}
+
+fn title_from_recording_path(path: &Path) -> String {
+    path.file_stem()
+        .and_then(|s| s.to_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "Untitled Recording".to_string())
+}
+
+fn file_name_from_path(path: &Path) -> String {
+    path.file_name()
+        .and_then(|s| s.to_str())
+        .map(str::to_string)
+        .unwrap_or_else(|| path.to_string_lossy().to_string())
+}
+
+fn validate_recording_path(recordings_dir: &Path, file_path: &str) -> Result<PathBuf> {
+    let canon_dir = recordings_dir
+        .canonicalize()
+        .map_err(|_| anyhow!("Recordings folder not found"))?;
+    let candidate = PathBuf::from(file_path);
+    let canon_file = candidate
+        .canonicalize()
+        .map_err(|_| anyhow!("Recording file not found"))?;
+    if !canon_file.starts_with(&canon_dir) {
+        return Err(anyhow!("File is outside the recordings folder"));
+    }
+    if !canon_file.is_file() {
+        return Err(anyhow!("Recording path is not a file"));
+    }
+    Ok(canon_file)
+}
+
+fn same_path(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    match (a.canonicalize(), b.canonicalize()) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => false,
+    }
+}
+
+/// List all audio recordings saved in `recordings_dir`, newest first, enriched with duration,
+/// file size, live recording state, and MashedUp DB analysis status if already prepared.
+pub fn list_recordings(
+    store: &LibraryStore,
+    artwork_cache_dir: &Path,
+    recordings_dir: &Path,
+    active_recording: Option<(&str, f64)>,
+) -> Result<Vec<RecordingDto>> {
+    let _ = std::fs::create_dir_all(recordings_dir);
+    let mut files = Vec::new();
+    collect_audio_files(recordings_dir, true, 0, &mut files);
+
+    let active_path_opt = active_recording.map(|(p, _)| PathBuf::from(p));
+    let active_sec = active_recording.map(|(_, s)| s).unwrap_or(0.0);
+
+    // Probe only finalized recordings so we never cache a 0-duration header for an active WAV write.
+    let probe_files: Vec<PathBuf> = files
+        .iter()
+        .filter(|p| {
+            active_path_opt
+                .as_deref()
+                .map(|ap| !same_path(p, ap))
+                .unwrap_or(true)
+        })
+        .cloned()
+        .collect();
+    let metas = ensure_file_metas_cached(store, artwork_cache_dir, &probe_files);
+
+    let tracks_vec = store.list_tracks().unwrap_or_default();
+    let mut tracks_by_path: HashMap<String, TrackDto> = HashMap::with_capacity(tracks_vec.len() * 2);
+    for t in tracks_vec {
+        tracks_by_path.insert(t.file_path.clone(), t.clone());
+        if let Ok(canon) = Path::new(&t.file_path).canonicalize() {
+            tracks_by_path.insert(canon.to_string_lossy().to_string(), t);
+        }
+    }
+
+    let mut items: Vec<(u64, RecordingDto)> = Vec::with_capacity(files.len() + 1);
+    let mut active_seen = false;
+
+    for p in &files {
+        let p_str = p.to_string_lossy().to_string();
+        let (size, mtime_sec, added_at) = file_stat_info(p);
+        let is_active = active_path_opt
+            .as_deref()
+            .map(|ap| same_path(p, ap))
+            .unwrap_or(false);
+        if is_active {
+            active_seen = true;
+        }
+
+        let cached_meta = if is_active { None } else { metas.get(&p_str) };
+        let db_track = tracks_by_path.get(&p_str).or_else(|| {
+            p.canonicalize()
+                .ok()
+                .and_then(|c| tracks_by_path.get(&c.to_string_lossy().to_string()))
+        });
+
+        let duration_sec = if is_active {
+            active_sec
+        } else {
+            cached_meta
+                .map(|m| m.duration_sec)
+                .filter(|&d| d > 0.0)
+                .or_else(|| db_track.map(|t| t.duration_sec).filter(|&d| d > 0.0))
+                .unwrap_or(0.0)
+        };
+
+        let created_at = added_at
+            .or_else(|| cached_meta.and_then(|m| m.added_at.clone()))
+            .or_else(|| db_track.and_then(|t| t.created_at.clone()));
+
+        items.push((
+            mtime_sec,
+            RecordingDto {
+                file_path: p_str,
+                file_name: file_name_from_path(p),
+                title: title_from_recording_path(p),
+                format: format_from_path(p),
+                duration_sec,
+                file_size_bytes: size,
+                created_at,
+                is_recording: is_active,
+                track_id: db_track.map(|t| t.id.clone()),
+                analysis_status: db_track
+                    .map(|t| t.analysis_status.clone())
+                    .unwrap_or_else(|| "unimported".to_string()),
+                loop_count: db_track.map(|t| t.loop_count).unwrap_or(0),
+            },
+        ));
+    }
+
+    // Include in-progress FLAC recordings (written to disk only when stopped) at the top.
+    if let Some((active_str, elapsed)) = active_recording {
+        if !active_seen {
+            let p = Path::new(active_str);
+            items.push((
+                u64::MAX,
+                RecordingDto {
+                    file_path: active_str.to_string(),
+                    file_name: file_name_from_path(p),
+                    title: title_from_recording_path(p),
+                    format: format_from_path(p),
+                    duration_sec: elapsed,
+                    file_size_bytes: 0,
+                    created_at: Some(Utc::now().to_rfc3339()),
+                    is_recording: true,
+                    track_id: None,
+                    analysis_status: "unimported".to_string(),
+                    loop_count: 0,
+                },
+            ));
+        }
+    }
+
+    // Active recording first, then newest modified timestamp first, then name descending.
+    items.sort_by(|(mt_a, a), (mt_b, b)| {
+        b.is_recording
+            .cmp(&a.is_recording)
+            .then_with(|| mt_b.cmp(mt_a))
+            .then_with(|| b.file_name.to_ascii_lowercase().cmp(&a.file_name.to_ascii_lowercase()))
+    });
+
+    Ok(items.into_iter().map(|(_, dto)| dto).collect())
+}
+
+/// Rename a recording inside `recordings_dir`, preserving its audio file extension.
+pub fn rename_recording(
+    store: &LibraryStore,
+    artwork_cache_dir: &Path,
+    recordings_dir: &Path,
+    file_path: &str,
+    new_name: &str,
+    active_recording_path: Option<&str>,
+) -> Result<RecordingDto> {
+    let canon_old = validate_recording_path(recordings_dir, file_path)?;
+    if let Some(active) = active_recording_path {
+        if same_path(&canon_old, Path::new(active)) {
+            return Err(anyhow!("Cannot rename a recording while it is still active"));
+        }
+    }
+
+    let trimmed = new_name.trim();
+    if trimmed.is_empty() {
+        return Err(anyhow!("Recording name cannot be empty"));
+    }
+    if trimmed.contains('/') || trimmed.contains('\\') || trimmed.contains('\0') || trimmed == "." || trimmed == ".." || trimmed.contains("..") {
+        return Err(anyhow!("Recording name contains invalid characters"));
+    }
+
+    let orig_ext = canon_old
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_string();
+
+    // Strip matching trailing extension if the user typed it, then re-attach original extension.
+    let clean_stem = if !orig_ext.is_empty() {
+        let suffix = format!(".{orig_ext}");
+        if trimmed.len() > suffix.len()
+            && trimmed[trimmed.len() - suffix.len()..].eq_ignore_ascii_case(&suffix)
+        {
+            trimmed[..trimmed.len() - suffix.len()].trim()
+        } else {
+            trimmed
+        }
+    } else {
+        trimmed
+    };
+
+    if clean_stem.is_empty() {
+        return Err(anyhow!("Recording name cannot be empty"));
+    }
+
+    let new_file_name = if orig_ext.is_empty() {
+        clean_stem.to_string()
+    } else {
+        format!("{clean_stem}.{orig_ext}")
+    };
+
+    let parent = canon_old
+        .parent()
+        .ok_or_else(|| anyhow!("Invalid recording path"))?;
+    let target_path = parent.join(&new_file_name);
+
+    if target_path != canon_old {
+        if target_path.exists() {
+            return Err(anyhow!("A recording named \"{new_file_name}\" already exists"));
+        }
+        std::fs::rename(&canon_old, &target_path)?;
+        let old_str = canon_old.to_string_lossy().to_string();
+        let new_str = target_path.to_string_lossy().to_string();
+        let _ = store.rename_file_path_records(file_path, &new_str, clean_stem);
+        if old_str != file_path {
+            let _ = store.rename_file_path_records(&old_str, &new_str, clean_stem);
+        }
+    }
+
+    let list = list_recordings(store, artwork_cache_dir, recordings_dir, None)?;
+    list.into_iter()
+        .find(|r| same_path(Path::new(&r.file_path), &target_path))
+        .ok_or_else(|| anyhow!("Renamed recording could not be reloaded"))
+}
+
+/// Permanently delete a recording inside `recordings_dir`.
+pub fn delete_recording(
+    store: &LibraryStore,
+    recordings_dir: &Path,
+    file_path: &str,
+    active_recording_path: Option<&str>,
+) -> Result<()> {
+    let canon = validate_recording_path(recordings_dir, file_path)?;
+    if let Some(active) = active_recording_path {
+        if same_path(&canon, Path::new(active)) {
+            return Err(anyhow!("Cannot delete a recording while it is still active"));
+        }
+    }
+
+    std::fs::remove_file(&canon)?;
+    let canon_str = canon.to_string_lossy().to_string();
+    let _ = store.delete_file_path_records(file_path);
+    if canon_str != file_path {
+        let _ = store.delete_file_path_records(&canon_str);
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -809,5 +1127,73 @@ mod tests {
             fallback_title_artist_from_filename(Path::new("07 Disco's Revenge.m4a")),
             ("Disco's Revenge".to_string(), None)
         );
+    }
+
+    #[test]
+    fn lists_renames_and_deletes_recordings_safely() {
+        let tmp = std::env::temp_dir().join(format!("mashedup_rec_lib_test_{}", uuid::Uuid::new_v4()));
+        let rec_dir = tmp.join("recordings");
+        let art_dir = tmp.join("artwork");
+        std::fs::create_dir_all(&rec_dir).unwrap();
+        std::fs::create_dir_all(&art_dir).unwrap();
+
+        let store = LibraryStore::open(tmp.join("test.db")).unwrap();
+
+        // Create a real tiny WAV file so probing succeeds with non-zero duration.
+        let wav_path = rec_dir.join("mashedup_set_20261129_210440.wav");
+        {
+            let spec = hound::WavSpec {
+                channels: 2,
+                sample_rate: 44100,
+                bits_per_sample: 16,
+                sample_format: hound::SampleFormat::Int,
+            };
+            let mut w = hound::WavWriter::create(&wav_path, spec).unwrap();
+            for _ in 0..44100 {
+                w.write_sample(0i16).unwrap();
+                w.write_sample(0i16).unwrap();
+            }
+            w.finalize().unwrap();
+        }
+
+        let listed = list_recordings(&store, &art_dir, &rec_dir, None).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].title, "mashedup_set_20261129_210440");
+        assert_eq!(listed[0].format, "WAV");
+        assert!((listed[0].duration_sec - 1.0).abs() < 0.05);
+        assert!(!listed[0].is_recording);
+
+        // Reject path traversal on rename
+        assert!(rename_recording(
+            &store,
+            &art_dir,
+            &rec_dir,
+            &listed[0].file_path,
+            "../escape",
+            None
+        )
+        .is_err());
+
+        // Rename cleanly preserving extension
+        let renamed = rename_recording(
+            &store,
+            &art_dir,
+            &rec_dir,
+            &listed[0].file_path,
+            "Friday Warmup Set",
+            None,
+        )
+        .unwrap();
+        assert_eq!(renamed.file_name, "Friday Warmup Set.wav");
+        assert_eq!(renamed.title, "Friday Warmup Set");
+        assert!(Path::new(&renamed.file_path).is_file());
+
+        // Delete recording
+        delete_recording(&store, &rec_dir, &renamed.file_path, None).unwrap();
+        assert!(list_recordings(&store, &art_dir, &rec_dir, None)
+            .unwrap()
+            .is_empty());
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

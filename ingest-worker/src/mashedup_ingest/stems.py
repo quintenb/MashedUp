@@ -96,6 +96,7 @@ def separate_stems_two_stage(
         gc.collect()
         if mps_active:
             try:
+                torch.mps.synchronize()
                 torch.mps.empty_cache()
             except Exception:
                 pass
@@ -160,12 +161,14 @@ def separate_stems_two_stage(
             if progress_cb:
                 progress_cb(f"Separating 4 stems in single pass ({stage2_model})...")
             sep2 = _make_separator(stage2_dir)
-            _load_separator_model(sep2, stage2_model, cfg.model_cache_dir)
-            stage2_outputs = [
-                _resolve_output_path(stage2_dir, p) for p in sep2.separate(str(headroom_wav))
-            ]
-            del sep2
-            _release_mps()
+            try:
+                _load_separator_model(sep2, stage2_model, cfg.model_cache_dir)
+                stage2_outputs = [
+                    _resolve_output_path(stage2_dir, p) for p in sep2.separate(str(headroom_wav))
+                ]
+            finally:
+                del sep2
+                _release_mps()
             vocals_src = _match_stem_file(stage2_outputs, ("(vocals)", "_vocals", "vocals"))
             if vocals_src is None:
                 raise RuntimeError(
@@ -179,13 +182,15 @@ def separate_stems_two_stage(
             if progress_cb:
                 progress_cb(f"Stage 1/2: Isolating vocals & clean instrumental ({stage1_model})...")
             sep1 = _make_separator(stage1_dir)
-            _load_separator_model(sep1, stage1_model, cfg.model_cache_dir)
-            stage1_outputs = [
-                _resolve_output_path(stage1_dir, p) for p in sep1.separate(str(headroom_wav))
-            ]
-            # Free Stage 1 weights from MPS memory before loading Stage 2
-            del sep1
-            _release_mps()
+            try:
+                _load_separator_model(sep1, stage1_model, cfg.model_cache_dir)
+                stage1_outputs = [
+                    _resolve_output_path(stage1_dir, p) for p in sep1.separate(str(headroom_wav))
+                ]
+            finally:
+                # Free Stage 1 weights from MPS memory before loading Stage 2
+                del sep1
+                _release_mps()
 
             vocals_src = _match_stem_file(stage1_outputs, ("(vocals)", "_vocals", "vocals"))
             inst_src = _match_stem_file(
@@ -218,12 +223,14 @@ def separate_stems_two_stage(
                     f"Stage 2/2: Splitting clean instrumental into drums/bass/melody ({stage2_model})..."
                 )
             sep2 = _make_separator(stage2_dir)
-            _load_separator_model(sep2, stage2_model, cfg.model_cache_dir)
-            stage2_outputs = [
-                _resolve_output_path(stage2_dir, p) for p in sep2.separate(str(inst_src))
-            ]
-            del sep2
-            _release_mps()
+            try:
+                _load_separator_model(sep2, stage2_model, cfg.model_cache_dir)
+                stage2_outputs = [
+                    _resolve_output_path(stage2_dir, p) for p in sep2.separate(str(inst_src))
+                ]
+            finally:
+                del sep2
+                _release_mps()
 
         drums_src = _match_stem_file(stage2_outputs, ("(drums)", "_drums", "drums"))
         bass_src = _match_stem_file(stage2_outputs, ("(bass)", "_bass", "bass"))
@@ -358,17 +365,24 @@ def _write_unified_flacs(
 
     min_len = min(a.shape[0] for a in loaded.values())
     global_peak = 0.0
-    for stem_name, arr in loaded.items():
-        trimmed = arr[:min_len] * np.float32(restore_gain)
-        loaded[stem_name] = trimmed
-        if trimmed.size:
-            global_peak = max(global_peak, float(np.max(np.abs(trimmed))))
+    gain_f32 = np.float32(restore_gain)
+    for stem_name in list(loaded.keys()):
+        arr = loaded[stem_name][:min_len]
+        if abs(restore_gain - 1.0) > 1e-7:
+            arr *= gain_f32
+        loaded[stem_name] = arr
+        if arr.size:
+            global_peak = max(global_peak, float(np.max(np.abs(arr))))
 
     shared_scale = (max_peak / global_peak) if global_peak > max_peak else 1.0
+    scale_f32 = np.float32(shared_scale)
     paths.stems_dir.mkdir(parents=True, exist_ok=True)
-    for stem_name, arr in loaded.items():
-        out_arr = arr if shared_scale == 1.0 else (arr * np.float32(shared_scale))
-        sf.write(str(paths.path_for(stem_name)), out_arr, sr_out, format="FLAC", subtype="PCM_24")
+    while loaded:
+        stem_name, arr = loaded.popitem()
+        if shared_scale != 1.0:
+            arr *= scale_f32
+        sf.write(str(paths.path_for(stem_name)), arr, sr_out, format="FLAC", subtype="PCM_24")
+        del arr
 
 
 def _resolve_output_path(base_dir: Path, raw_path: str | Path) -> Path:
@@ -440,16 +454,31 @@ def split_lead_backing_vocals(
             kwargs["model_file_dir"] = str(model_cache_dir)
 
         sep = Separator(**kwargs)  # type: ignore[arg-type]
-        _load_separator_model(sep, karaoke_model, model_cache_dir)
-        raw_outputs = [
-            _resolve_output_path(sep_dir, p)
-            for p in sep.separate(
-                str(headroom_wav),
-                {"Vocals": "lead_vocals", "Instrumental": "backing_vocals"},
-            )
-        ]
-        del sep
-        gc.collect()
+        try:
+            _load_separator_model(sep, karaoke_model, model_cache_dir)
+            raw_outputs = [
+                _resolve_output_path(sep_dir, p)
+                for p in sep.separate(
+                    str(headroom_wav),
+                    {"Vocals": "lead_vocals", "Instrumental": "backing_vocals"},
+                )
+            ]
+        finally:
+            del sep
+            gc.collect()
+            try:
+                import sys
+
+                torch_mod = sys.modules.get("torch")
+                if (
+                    torch_mod is not None
+                    and hasattr(torch_mod, "mps")
+                    and torch_mod.backends.mps.is_available()
+                ):
+                    torch_mod.mps.synchronize()
+                    torch_mod.mps.empty_cache()
+            except Exception:
+                pass
 
         lead_src = _match_stem_file(raw_outputs, ("lead_vocals", "(vocals)", "_vocals", "vocals"))
         backing_src = _match_stem_file(

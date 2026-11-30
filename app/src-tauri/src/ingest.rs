@@ -669,6 +669,12 @@ impl IngestManager {
                     }
                 }
 
+                // Re-check generation after potentially slow worker spawn so rapid track
+                // switching never wastes a full separation on an abandoned song.
+                if prepare_gen.load(Ordering::SeqCst) != gen {
+                    return;
+                }
+
                 let pid = guard.as_ref().map(|w| w.pid());
                 *active_prepare_pid.lock().unwrap() = pid;
 
@@ -1646,6 +1652,9 @@ pub fn seed_demo_tracks(store: &LibraryStore, stems_cache_dir: &Path) -> Result<
             start_sec: None,
             end_sec: None,
             color: None,
+            stop_fx: "none".into(),
+            stop_fx_beats: 0.75,
+            stop_fx_decay: 0.62,
             stem_type: stem.into(),
             active_stems: vec![stem.into()],
             slot_order: slot,
@@ -1656,6 +1665,8 @@ pub fn seed_demo_tracks(store: &LibraryStore, stems_cache_dir: &Path) -> Result<
             end_beat: eb,
             bar_count: (eb - sb) / 4,
             pickup_ms,
+            intro_beats: 0.0,
+            outro_beats: 0.0,
             energy_score: energy,
             seam_score: seam,
             warp_mode: "beat_lock".into(),

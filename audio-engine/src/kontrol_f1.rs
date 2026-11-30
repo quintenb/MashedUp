@@ -54,6 +54,12 @@ pub struct KontrolF1UnitState {
     pub bank: u8,
     pub shift_held: bool,
     pub connected: bool,
+    /// True when Browse Mode is active (Browse button toggled on).
+    #[serde(default)]
+    pub browse_mode: bool,
+    /// Currently highlighted `(lane, slot)` in Browse Mode, synced from UI for pad LED feedback.
+    #[serde(default)]
+    pub browse_cursor: Option<(usize, usize)>,
 }
 
 impl KontrolF1UnitState {
@@ -65,6 +71,8 @@ impl KontrolF1UnitState {
             bank: 0,
             shift_held: false,
             connected: true,
+            browse_mode: false,
+            browse_cursor: None,
         }
     }
 
@@ -84,6 +92,9 @@ impl KontrolF1UnitState {
 
     pub fn toggle_block(&mut self) {
         self.secondary_active = !self.secondary_active;
+        if self.browse_mode && self.browse_cursor.is_some() {
+            self.browse_cursor = Some((self.active_lane_offset(), (self.bank as usize) * 4));
+        }
     }
 
     pub fn toggle_bank(&mut self) {
@@ -93,14 +104,32 @@ impl KontrolF1UnitState {
     pub fn set_bank(&mut self, bank: u8) {
         self.bank = bank.min(1);
     }
+
+    pub fn set_browse_mode(&mut self, active: bool) {
+        self.browse_mode = active;
+        if !active {
+            self.browse_cursor = None;
+        }
+    }
+
+    pub fn set_browse_cursor(&mut self, cursor: Option<(usize, usize)>) {
+        self.browse_cursor = if self.browse_mode {
+            cursor.filter(|&(lane, _)| {
+                let base = self.active_lane_offset();
+                lane >= base && lane < base + 4
+            })
+        } else {
+            None
+        };
+    }
 }
 
 /// Semantic events decoded from a Kontrol F1 HID input report.
 #[derive(Debug, Clone, PartialEq)]
 pub enum F1Event {
     /// 4×4 RGB Pad press: `(lane 0..15, slot 0..7)`.
-    /// When `Shift` is held (`immediate == true`), loops launch directly without waiting,
-    /// and one-shots stop (or cancel if queued).
+    /// When `Shift` is held (`immediate == true`), non-playing loops launch directly without waiting,
+    /// and playing samples (loops or one-shots) stop immediately.
     PadPressed {
         lane: usize,
         slot: usize,
@@ -119,6 +148,19 @@ pub enum F1Event {
     BlockToggled { lane_offset: usize },
     /// Bank switched between Page 1 (Slots 1–4) and Page 2 (Slots 5–8).
     BankChanged { lane_offset: usize, bank: u8 },
+    /// Plain `Browse` button toggled Browse Mode on/off.
+    BrowseModeToggled {
+        active: bool,
+        lane_offset: usize,
+        bank: u8,
+    },
+    /// Browse encoder rotated while in Browse Mode (`delta > 0` = CW, `delta < 0` = CCW).
+    BrowseEncoderTurn { delta: i8, lane_offset: usize },
+    /// Browse encoder pushed while in Browse Mode (`shift == true` acts as Back/Exit).
+    BrowseEncoderPush { shift: bool },
+    /// Bottom Stop/Mute button (columns 0..3 -> Drums/Bass/Melody/Vocals) pressed in Browse Mode
+    /// to toggle that stem on/off on the currently selected sample.
+    BrowseStemToggle { stem: StemType },
     QuantToggle,
     /// Plain `Sync` toggles Master Clock Play/Pause.
     TogglePlay,
@@ -223,8 +265,38 @@ impl F1InputDecoder {
             (btns[byte_idx] & mask) != 0 && (self.prev_buttons[byte_idx] & mask) == 0
         };
 
-        // Browse encoder push (0x04), Browse button (0x08), or Shift + Reverse toggles 4-lane block
-        if pressed(2, 0x04) || pressed(2, 0x08) || (unit.shift_held && pressed(2, 0x40)) {
+        // Plain Browse button (0x08 without Shift) toggles Browse Mode.
+        if !unit.shift_held && pressed(2, 0x08) {
+            let next_browse = !unit.browse_mode;
+            unit.set_browse_mode(next_browse);
+            events.push(F1Event::BrowseModeToggled {
+                active: next_browse,
+                lane_offset: unit.active_lane_offset(),
+                bank: unit.bank,
+            });
+        }
+
+        // Browse encoder push (0x04):
+        // - In Browse Mode: confirms current step (open sample picker -> enter samples -> load; Shift = back).
+        // - Outside Browse Mode: toggles 4-lane block (Lanes 1–4 <-> 9–12 or 5–8 <-> 13–16).
+        // Shift + Browse (0x08) or Shift + Reverse (0x40) also toggle 4-lane block.
+        let mut block_toggled = false;
+        if pressed(2, 0x04) {
+            if unit.browse_mode {
+                events.push(F1Event::BrowseEncoderPush {
+                    shift: unit.shift_held,
+                });
+            } else {
+                unit.toggle_block();
+                block_toggled = true;
+                events.push(F1Event::BlockToggled {
+                    lane_offset: unit.active_lane_offset(),
+                });
+            }
+        }
+        if !block_toggled
+            && ((unit.shift_held && pressed(2, 0x08)) || (unit.shift_held && pressed(2, 0x40)))
+        {
             unit.toggle_block();
             events.push(F1Event::BlockToggled {
                 lane_offset: unit.active_lane_offset(),
@@ -249,21 +321,30 @@ impl F1InputDecoder {
             });
         }
 
-        // Browse encoder rotation switches Page 1 (Slots 1–4) <-> Page 2 (Slots 5–8)
+        // Browse encoder rotation:
+        // - In Browse Mode: emits relative detent delta to step through slots -> songs -> samples.
+        // - Outside Browse Mode: switches Page 1 (Slots 1–4) <-> Page 2 (Slots 5–8).
         if let Some(prev_e) = self.prev_encoder {
             let delta = enc.wrapping_sub(prev_e) as i8;
-            if delta > 0 && unit.bank != 1 {
-                unit.set_bank(1);
-                events.push(F1Event::BankChanged {
-                    lane_offset: unit.active_lane_offset(),
-                    bank: unit.bank,
-                });
-            } else if delta < 0 && unit.bank != 0 {
-                unit.set_bank(0);
-                events.push(F1Event::BankChanged {
-                    lane_offset: unit.active_lane_offset(),
-                    bank: unit.bank,
-                });
+            if delta != 0 {
+                if unit.browse_mode {
+                    events.push(F1Event::BrowseEncoderTurn {
+                        delta,
+                        lane_offset: unit.active_lane_offset(),
+                    });
+                } else if delta > 0 && unit.bank != 1 {
+                    unit.set_bank(1);
+                    events.push(F1Event::BankChanged {
+                        lane_offset: unit.active_lane_offset(),
+                        bank: unit.bank,
+                    });
+                } else if delta < 0 && unit.bank != 0 {
+                    unit.set_bank(0);
+                    events.push(F1Event::BankChanged {
+                        lane_offset: unit.active_lane_offset(),
+                        bank: unit.bank,
+                    });
+                }
             }
         }
 
@@ -306,15 +387,24 @@ impl F1InputDecoder {
         }
 
         // 4 Bottom Stop/Mute buttons (report[4] bits 7..4 -> columns 0..3)
-        // Plain press toggles lane mute; Shift + Stop cycles that lane's Color FX mode.
+        // - Shift + Stop: cycles that lane's Color FX mode.
+        // - In Browse Mode (plain press): toggles Drums/Bass/Melody/Vocals stem on the selected sample.
+        // - Outside Browse Mode (plain press): toggles lane mute.
         for col in 0..4usize {
             let mask = 1u8 << (7 - col);
             if pressed(3, mask) {
-                let lane = base_lane + col;
-                if lane < NUM_LANES {
-                    if unit.shift_held {
+                if unit.shift_held {
+                    let lane = base_lane + col;
+                    if lane < NUM_LANES {
                         events.push(F1Event::LaneCycleColorFx { lane });
-                    } else {
+                    }
+                } else if unit.browse_mode {
+                    events.push(F1Event::BrowseStemToggle {
+                        stem: StemType::ALL[col],
+                    });
+                } else {
+                    let lane = base_lane + col;
+                    if lane < NUM_LANES {
                         events.push(F1Event::LaneMuteToggle { lane });
                     }
                 }
@@ -424,10 +514,11 @@ pub fn custom_color_led_rgb(color: &str) -> Option<(u8, u8, u8)> {
 /// - 7-segment display (`1.`/`2.`/`3.`/`4.` 4-lane block + Page `1`/`2`)
 /// - Control button LEDs (Browse, Size, Type, Reverse, Shift, Capture, Quant, Sync)
 /// - 16 RGB Pads (dim = loaded, bright = playing, blinking = queued)
-/// - 4 Bottom Stop/Mute dual-LED buttons (bright = muted, dim = active, off = idle)
+/// - 4 Bottom Stop/Mute dual-LED buttons (Normal: bright = muted, dim = active, off = idle;
+///   Browse Mode: bright = stem active, dim = stem available/off, off = unavailable/empty)
 pub fn build_f1_led_report(
     unit: &KontrolF1UnitState,
-    lanes: &[LaneSnapshot; NUM_LANES],
+    lanes: &[LaneSnapshot],
     fx_units: &[FxUnitSnapshot; 4],
     master_playing: bool,
     quantize_active: bool,
@@ -438,7 +529,9 @@ pub fn build_f1_led_report(
 
     let base_lane = unit.active_lane_offset();
     let block_idx = unit.active_block_index();
-    let focused = &lanes[base_lane..base_lane + 4];
+    let Some(focused) = lanes.get(base_lane..base_lane + 4) else {
+        return out;
+    };
 
     // Bytes 1..9: RIGHT 7-segment digit = Pad Page ('1' = Slots 1–4, '2' = Slots 5–8)
     let bank_char = if unit.bank == 0 { '1' } else { '2' };
@@ -459,7 +552,13 @@ pub fn build_f1_led_report(
     let any_lane_fx = focused.iter().any(|l| l.color_fx != ColorFxKind::Filter);
     let fx_on = fx_units[block_idx].enabled;
     let any_playing = focused.iter().any(|l| l.active_slot.is_some());
-    out[17] = if unit.secondary_active { 0x7F } else { 0x14 }; // Browse (bright on secondary lanes 9–16)
+    out[17] = if unit.browse_mode {
+        0x7F
+    } else if unit.secondary_active {
+        0x38
+    } else {
+        0x14
+    }; // Browse (bright when Browse Mode active)
     out[18] = if fx_on { 0x7F } else { 0x10 }; // Size (Beat FX division)
     out[19] = if any_lane_fx { 0x7F } else { 0x10 }; // Type (Lane Color FX mode)
     out[20] = if fx_on { 0x7F } else { 0x10 }; // Reverse (Beat FX toggle)
@@ -479,8 +578,30 @@ pub fn build_f1_led_report(
         for col in 0..4usize {
             let pad_idx = row * 4 + col;
             let offset = 25 + pad_idx * 3;
+            let lane_idx = base_lane + col;
+            let slot_idx = base_slot + row;
             let lane_snap = &focused[col];
-            let slot_snap = &lane_snap.slots[base_slot + row];
+            let Some(slot_snap) = lane_snap.slots.get(slot_idx) else {
+                continue;
+            };
+            let is_browse_cursor =
+                unit.browse_mode && unit.browse_cursor == Some((lane_idx, slot_idx));
+
+            if is_browse_cursor && blink_on {
+                // Bright white pulse marks the selected slot in Browse Mode
+                out[offset] = 0x7F;
+                out[offset + 1] = 0x7F;
+                out[offset + 2] = 0x7F;
+                continue;
+            }
+            if is_browse_cursor && slot_snap.state == SlotState::Empty {
+                // Soft cyan glow on off-phase so empty cursor pad stays visible
+                out[offset] = 0x48;
+                out[offset + 1] = 0x10;
+                out[offset + 2] = 0x38;
+                continue;
+            }
+
             let fallback_stem = StemType::ALL[col];
             let (r, g, b) = slot_snap
                 .color
@@ -488,12 +609,19 @@ pub fn build_f1_led_report(
                 .and_then(custom_color_led_rgb)
                 .unwrap_or_else(|| stem_led_rgb(slot_snap.stem_type.unwrap_or(fallback_stem)));
 
+            let is_exiting = lane_snap.exiting_slot == Some(slot_idx);
             let scale: f32 = match slot_snap.state {
                 SlotState::Empty => 0.0,
                 SlotState::Loaded => 0.10,
                 SlotState::Playing => {
                     if lane_snap.muted {
                         0.28
+                    } else if is_exiting {
+                        if blink_on {
+                            1.0
+                        } else {
+                            0.25
+                        }
                     } else {
                         1.0
                     }
@@ -523,6 +651,16 @@ pub fn build_f1_led_report(
 
     // Bytes 73..81: 4 Bottom Stop/Mute button LEDs (2 LEDs per button, reversed column order:
     // col 3 = 73..75, col 2 = 75..77, col 1 = 77..79, col 0 = 79..81)
+    let browse_slot = if unit.browse_mode {
+        unit.browse_cursor.and_then(|(cursor_lane, cursor_slot)| {
+            lanes
+                .get(cursor_lane)
+                .and_then(|l| l.slots.get(cursor_slot))
+                .filter(|s| s.state != SlotState::Empty)
+        })
+    } else {
+        None
+    };
     for col in 0..4usize {
         let off = 73 + (3 - col) * 2;
         let brightness = if unit.shift_held {
@@ -530,6 +668,24 @@ pub fn build_f1_led_report(
                 0x7F
             } else {
                 0x18
+            }
+        } else if unit.browse_mode {
+            if let Some(slot_snap) = browse_slot {
+                let stem = StemType::ALL[col];
+                let is_active = if slot_snap.active_stems.is_empty() {
+                    slot_snap.stem_type == Some(stem)
+                } else {
+                    slot_snap.active_stems.contains(&stem)
+                };
+                if is_active {
+                    0x7F
+                } else if slot_snap.available_stems.contains(&stem) {
+                    0x14
+                } else {
+                    0x00
+                }
+            } else {
+                0x00
             }
         } else {
             let muted = focused[col].muted;
@@ -571,32 +727,37 @@ pub fn discover_kontrol_f1_serials() -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::SlotSnapshot;
+    use crate::types::{SlotSnapshot, SLOTS_PER_LANE};
 
-    fn dummy_lanes() -> [LaneSnapshot; NUM_LANES] {
-        std::array::from_fn(|lane| {
-            let mut slots = std::array::from_fn(SlotSnapshot::empty);
-            slots[0].state = SlotState::Playing;
-            slots[0].stem_type = Some(StemType::ALL[lane % 4]);
-            slots[1].state = SlotState::Queued;
-            slots[1].stem_type = Some(StemType::ALL[lane % 4]);
-            slots[2].state = SlotState::Loaded;
-            slots[2].stem_type = Some(StemType::ALL[lane % 4]);
-            LaneSnapshot {
-                lane,
-                label: None,
-                volume: 0.9,
-                filter: 0.0,
-                color_fx: ColorFxKind::Filter,
-                muted: false,
-                cue: false,
-                active_slot: Some(0),
-                queued_slot: Some(1),
-                progress: 0.25,
-                peak_level: 0.5,
-                slots,
-            }
-        })
+    fn dummy_lanes() -> Vec<LaneSnapshot> {
+        (0..NUM_LANES)
+            .map(|lane| {
+                let mut slots: Vec<SlotSnapshot> =
+                    (0..SLOTS_PER_LANE).map(SlotSnapshot::empty).collect();
+                slots[0].state = SlotState::Playing;
+                slots[0].stem_type = Some(StemType::ALL[lane % 4]);
+                slots[1].state = SlotState::Queued;
+                slots[1].stem_type = Some(StemType::ALL[lane % 4]);
+                slots[2].state = SlotState::Loaded;
+                slots[2].stem_type = Some(StemType::ALL[lane % 4]);
+                LaneSnapshot {
+                    lane,
+                    label: None,
+                    volume: 0.9,
+                    filter: 0.0,
+                    color_fx: ColorFxKind::Filter,
+                    muted: false,
+                    cue: false,
+                    active_slot: Some(0),
+                    queued_slot: Some(1),
+                    exiting_slot: None,
+                    tailing_slot: None,
+                    progress: 0.25,
+                    peak_level: 0.5,
+                    slots,
+                }
+            })
+            .collect()
     }
 
     #[test]
@@ -816,5 +977,211 @@ mod tests {
 
         let (gr, gg, gb) = custom_color_led_rgb("green").unwrap();
         assert_eq!([report[28], report[29], report[30]], [gb, gr, gg]);
+    }
+
+    #[test]
+    fn f1_browse_mode_routes_encoder_turns_and_push_and_highlights_cursor_led() {
+        let mut unit = KontrolF1UnitState::new("F1-SN001".into(), F1LanePair::L1_4);
+        let mut dec = F1InputDecoder::default();
+
+        // Prime initial encoder reading at 255 to also test wrapping
+        let mut rep = [0u8; 22];
+        rep[0] = 0x01;
+        rep[5] = 255;
+        let _ = dec.decode(&rep, &mut unit);
+
+        // Press Browse button (0x08) -> enters Browse Mode
+        rep[3] = 0x08;
+        let ev_enter = dec.decode(&rep, &mut unit);
+        assert!(unit.browse_mode);
+        assert!(ev_enter.contains(&F1Event::BrowseModeToggled {
+            active: true,
+            lane_offset: 0,
+            bank: 0,
+        }));
+
+        // Release Browse and turn encoder CW across 255 -> 1 (+2)
+        rep[3] = 0x00;
+        rep[5] = 1;
+        let ev_cw = dec.decode(&rep, &mut unit);
+        assert_eq!(unit.bank, 0, "bank must not change directly in browse mode");
+        assert!(ev_cw.contains(&F1Event::BrowseEncoderTurn {
+            delta: 2,
+            lane_offset: 0,
+        }));
+
+        // Turn encoder CCW across 1 -> 254 (-3)
+        rep[5] = 254;
+        let ev_ccw = dec.decode(&rep, &mut unit);
+        assert!(ev_ccw.contains(&F1Event::BrowseEncoderTurn {
+            delta: -3,
+            lane_offset: 0,
+        }));
+
+        // Out-of-block cursor assignment is rejected (unit controls lanes 0..4, not lane 5)
+        unit.set_browse_cursor(Some((5, 0)));
+        assert_eq!(unit.browse_cursor, None);
+        unit.set_browse_cursor(Some((2, 1)));
+        assert_eq!(unit.browse_cursor, Some((2, 1)));
+
+        // Push Browse encoder (0x04) in Browse Mode -> BrowseEncoderPush (not BlockToggled)
+        rep[3] = 0x04;
+        let ev_push = dec.decode(&rep, &mut unit);
+        assert!(!unit.secondary_active);
+        assert!(ev_push.contains(&F1Event::BrowseEncoderPush { shift: false }));
+
+        // Release push, then Shift + Push -> BrowseEncoderPush { shift: true }
+        rep[3] = 0x80;
+        let _ = dec.decode(&rep, &mut unit);
+        rep[3] = 0x84;
+        let ev_shift_push = dec.decode(&rep, &mut unit);
+        assert!(ev_shift_push.contains(&F1Event::BrowseEncoderPush { shift: true }));
+
+        // Shift + Browse button (0x08) -> still toggles 4-lane block without exiting browse mode
+        rep[3] = 0x80;
+        let _ = dec.decode(&rep, &mut unit);
+        rep[3] = 0x88;
+        let ev_block = dec.decode(&rep, &mut unit);
+        assert!(unit.browse_mode);
+        assert!(unit.secondary_active);
+        assert!(ev_block.contains(&F1Event::BlockToggled { lane_offset: 8 }));
+        assert_eq!(unit.browse_cursor, Some((8, 0)));
+
+        // Encoder turn in secondary block reports lane_offset: 8
+        rep[3] = 0x00;
+        rep[5] = 255;
+        let ev_sec_turn = dec.decode(&rep, &mut unit);
+        assert!(ev_sec_turn.contains(&F1Event::BrowseEncoderTurn {
+            delta: 1,
+            lane_offset: 8,
+        }));
+
+        // Cursor pad LED feedback on empty slot (Lane 8, slot 3 -> row=3, col=0 -> pad 12 -> byte 25 + 36 = 61)
+        unit.set_browse_cursor(Some((8, 3)));
+        let lanes = dummy_lanes();
+        let fx_units: [FxUnitSnapshot; 4] = std::array::from_fn(FxUnitSnapshot::default_unit);
+        let r_on = build_f1_led_report(&unit, &lanes, &fx_units, true, false, true);
+        let r_off = build_f1_led_report(&unit, &lanes, &fx_units, true, false, false);
+        assert_eq!(r_on[17], 0x7F, "Browse LED bright in browse mode");
+        assert_eq!([r_on[61], r_on[62], r_on[63]], [0x7F, 0x7F, 0x7F]);
+        assert!(r_off[61] > 0, "Empty cursor pad keeps soft glow on blink off");
+
+        // Plain Browse button again -> exits Browse Mode and clears cursor
+        rep[3] = 0x00;
+        let _ = dec.decode(&rep, &mut unit);
+        rep[3] = 0x08;
+        let ev_exit = dec.decode(&rep, &mut unit);
+        assert!(!unit.browse_mode);
+        assert_eq!(unit.browse_cursor, None);
+        assert!(ev_exit.contains(&F1Event::BrowseModeToggled {
+            active: false,
+            lane_offset: 8,
+            bank: 0,
+        }));
+
+        // Outside Browse Mode, Browse encoder push toggles 4-lane block again
+        rep[3] = 0x00;
+        let _ = dec.decode(&rep, &mut unit);
+        rep[3] = 0x04;
+        let ev_normal_push = dec.decode(&rep, &mut unit);
+        assert!(!unit.secondary_active);
+        assert!(ev_normal_push.contains(&F1Event::BlockToggled { lane_offset: 0 }));
+    }
+
+    #[test]
+    fn f1_browse_mode_stop_buttons_toggle_stems_and_drive_stem_leds() {
+        let mut unit = KontrolF1UnitState::new("F1-SN001".into(), F1LanePair::L1_4);
+        let mut dec = F1InputDecoder::default();
+        let mut rep = [0u8; 22];
+        rep[0] = 0x01;
+
+        // Enter Browse Mode
+        rep[3] = 0x08;
+        let _ = dec.decode(&rep, &mut unit);
+        assert!(unit.browse_mode);
+        rep[3] = 0x00;
+        let _ = dec.decode(&rep, &mut unit);
+
+        // Press each bottom Stop button (cols 0..3 -> bits 7..4 of report[4]) -> D, B, M, V
+        for (col, expected_stem) in StemType::ALL.into_iter().enumerate() {
+            rep[4] = 1u8 << (7 - col);
+            let ev = dec.decode(&rep, &mut unit);
+            assert!(
+                ev.contains(&F1Event::BrowseStemToggle {
+                    stem: expected_stem
+                }),
+                "expected BrowseStemToggle({expected_stem:?}) for col {col}, got {ev:?}"
+            );
+            assert!(
+                !ev.iter().any(|e| matches!(e, F1Event::LaneMuteToggle { .. })),
+                "must not toggle lane mute while in browse mode"
+            );
+            rep[4] = 0x00;
+            let _ = dec.decode(&rep, &mut unit);
+        }
+
+        // Pressing two Stop buttons simultaneously emits both stem toggles
+        rep[4] = 0x80 | 0x20; // col 0 (Drums) + col 2 (Melody)
+        let ev_both = dec.decode(&rep, &mut unit);
+        assert!(ev_both.contains(&F1Event::BrowseStemToggle {
+            stem: StemType::Drums
+        }));
+        assert!(ev_both.contains(&F1Event::BrowseStemToggle {
+            stem: StemType::Melody
+        }));
+
+        // Shift + Stop in Browse Mode still cycles lane Color FX
+        rep[3] = 0x80;
+        rep[4] = 0x00;
+        let _ = dec.decode(&rep, &mut unit);
+        rep[4] = 0x40; // col 1 -> Lane 1
+        let ev_shift_stop = dec.decode(&rep, &mut unit);
+        assert!(ev_shift_stop.contains(&F1Event::LaneCycleColorFx { lane: 1 }));
+
+        // LED feedback in Browse Mode reflects selected slot's stems (M + V active, D + B available/off)
+        unit.shift_held = false;
+        unit.set_browse_cursor(Some((1, 0)));
+        let mut lanes = dummy_lanes();
+        lanes[1].slots[0].active_stems = vec![StemType::Melody, StemType::Vocals];
+        lanes[1].slots[0].available_stems = vec![
+            StemType::Drums,
+            StemType::Bass,
+            StemType::Melody,
+            StemType::Vocals,
+        ];
+        let fx_units: [FxUnitSnapshot; 4] = std::array::from_fn(FxUnitSnapshot::default_unit);
+
+        let r_browse = build_f1_led_report(&unit, &lanes, &fx_units, true, false, false);
+        // Reversed LED column order: col 0 (Drums) = 79..81, col 1 (Bass) = 77..79, col 2 (Melody) = 75..77, col 3 (Vocals) = 73..75
+        assert_eq!([r_browse[79], r_browse[80]], [0x14, 0x14], "Drums available/off = dim");
+        assert_eq!([r_browse[77], r_browse[78]], [0x14, 0x14], "Bass available/off = dim");
+        assert_eq!([r_browse[75], r_browse[76]], [0x7F, 0x7F], "Melody active = bright");
+        assert_eq!([r_browse[73], r_browse[74]], [0x7F, 0x7F], "Vocals active = bright");
+
+        // Unavailable stems are off (0x00)
+        lanes[1].slots[0].active_stems = vec![StemType::Vocals];
+        lanes[1].slots[0].available_stems = vec![StemType::Vocals];
+        let r_single = build_f1_led_report(&unit, &lanes, &fx_units, true, false, false);
+        assert_eq!([r_single[79], r_single[80]], [0x00, 0x00]);
+        assert_eq!([r_single[77], r_single[78]], [0x00, 0x00]);
+        assert_eq!([r_single[75], r_single[76]], [0x00, 0x00]);
+        assert_eq!([r_single[73], r_single[74]], [0x7F, 0x7F]);
+
+        // Empty cursor slot turns all 4 Stop LEDs off
+        unit.set_browse_cursor(Some((1, 3)));
+        let r_empty = build_f1_led_report(&unit, &lanes, &fx_units, true, false, false);
+        assert_eq!(&r_empty[73..81], &[0x00; 8]);
+
+        // Exiting Browse Mode restores plain Stop -> LaneMuteToggle
+        rep[3] = 0x00;
+        rep[4] = 0x00;
+        let _ = dec.decode(&rep, &mut unit);
+        rep[3] = 0x08;
+        let _ = dec.decode(&rep, &mut unit);
+        assert!(!unit.browse_mode);
+        rep[3] = 0x00;
+        rep[4] = 0x80; // col 0 -> Lane 0
+        let ev_mute = dec.decode(&rep, &mut unit);
+        assert!(ev_mute.contains(&F1Event::LaneMuteToggle { lane: 0 }));
     }
 }

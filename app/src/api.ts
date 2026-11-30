@@ -12,6 +12,7 @@ import type {
   CreateSamplePackInput,
   DjayImportSummaryDto,
   EngineTelemetry,
+  F1BrowseEvent,
   FolderNodeDto,
   HardwareStatusDto,
   HubPackDetailDto,
@@ -21,6 +22,7 @@ import type {
   LibraryRowDto,
   LiveMeterFrame,
   LoopDto,
+  LoopWaveformDataDto,
   MashupSceneDto,
   MashupSetDto,
   MidiBinding,
@@ -33,6 +35,7 @@ import type {
   PublishPackResultDto,
   QuantizeMode,
   RecorderFormat,
+  RecordingDto,
   ReselectTrackResultDto,
   SamplePackDto,
   SamplePlayMode,
@@ -42,6 +45,7 @@ import type {
   StemSeparatorSettingsInput,
   StemType,
   StemWaveformsDto,
+  StopFxKind,
   TrackDetailDto,
   TrackDto,
   UpdateSamplePackInput,
@@ -114,7 +118,8 @@ export const api = {
   triggerSlot: (lane: number, slot: number) => invoke<void>("trigger_slot", { lane, slot }),
   toggleSlot: (lane: number, slot: number, immediate = false) =>
     invoke<void>("toggle_slot", { lane, slot, immediate }),
-  stopLane: (lane: number) => invoke<void>("stop_lane", { lane }),
+  stopLane: (lane: number, immediate = false) =>
+    invoke<void>("stop_lane", { lane, immediate }),
   setLaneVolume: (lane: number, volume: number) =>
     invokeCoalesced(`lane:vol:${lane}`, "set_lane_volume", { lane, volume }),
   setLaneFilter: (lane: number, filter: number) =>
@@ -137,6 +142,22 @@ export const api = {
     invoke<void>("set_slot_quantize_oneshot", { lane, slot, quantizeOneshot }),
   setSlotWarpEnabled: (lane: number, slot: number, warpEnabled: boolean) =>
     invoke<void>("set_slot_warp_enabled", { lane, slot, warpEnabled }),
+  setSlotStopFx: (
+    lane: number,
+    slot: number,
+    stopFx: StopFxKind,
+    stopFxBeats: number,
+    stopFxDecay: number
+  ) =>
+    invoke<void>("set_slot_stop_fx", {
+      lane,
+      slot,
+      stopFx,
+      stopFxBeats,
+      stopFxDecay,
+    }),
+  setSlotActiveStems: (lane: number, slot: number, activeStems: StemType[]) =>
+    invoke<StemType[]>("set_slot_active_stems", { lane, slot, activeStems }),
 
   // Global Beat FX Rack
   setFxUnitEnabled: (unit: number, enabled: boolean) =>
@@ -157,7 +178,8 @@ export const api = {
     invoke<void>("start_cue_preview", { loopId, preloadAllStems, syncToMaster }),
   setCuePreviewStems: (activeStems: StemType[]) =>
     invoke<boolean>("set_cue_preview_stems", { activeStems }),
-  stopCuePreview: () => invoke<void>("stop_cue_preview"),
+  stopCuePreview: (allowOutro = false) =>
+    invoke<void>("stop_cue_preview", { allowOutro }),
   playTrackPreview: (trackId: string, startSec?: number, activeStems?: StemType[]) =>
     invoke<void>("play_track_preview", {
       trackId,
@@ -180,6 +202,12 @@ export const api = {
   // Recorder & Routing
   startRecording: (format: RecorderFormat) => invoke<string>("start_recording", { format }),
   stopRecording: () => invoke<string | null>("stop_recording"),
+  listRecordings: () => invoke<RecordingDto[]>("list_recordings"),
+  renameRecording: (filePath: string, newName: string) =>
+    invoke<RecordingDto>("rename_recording", { filePath, newName }),
+  deleteRecording: (filePath: string) => invoke<void>("delete_recording", { filePath }),
+  revealInFinder: (path?: string | null) =>
+    invoke<void>("reveal_in_finder", { path: path ?? null }),
   listAudioDevices: () => invoke<AudioDeviceInfo[]>("list_audio_devices"),
   getAudioRouting: () => invoke<AudioRoutingConfig>("get_audio_routing"),
   setAudioRouting: (routing: AudioRoutingConfig) => invoke<void>("set_audio_routing", { routing }),
@@ -205,6 +233,8 @@ export const api = {
   scanFolderTracks: (folderPath: string, recursive = true) =>
     invoke<LibraryRowDto[]>("scan_folder_tracks", { folderPath, recursive }),
   listLibraryRows: () => invoke<LibraryRowDto[]>("list_library_rows"),
+  listRecentLibraryRows: (limit = 30) =>
+    invoke<LibraryRowDto[]>("list_recent_library_rows", { limit }),
   listPackLibraryRows: (packId: string) =>
     invoke<LibraryRowDto[]>("list_pack_library_rows", { packId }),
   setTrackColor: (filePath: string, color: string | null) =>
@@ -282,6 +312,11 @@ export const api = {
   cancelPrepare: () => invoke<void>("cancel_prepare"),
   getTrackWaveforms: (trackId: string, bins = 600) =>
     invoke<StemWaveformsDto>("get_track_waveforms", { trackId, bins }),
+  getTrackLoopWaveforms: (trackId: string, bins?: number) =>
+    invoke<Record<string, LoopWaveformDataDto>>("get_track_loop_waveforms", {
+      trackId,
+      bins: bins ?? null,
+    }),
   prefetchTrackStems: (trackId: string) =>
     invoke<void>("prefetch_track_stems", { trackId }),
   updateBeatgrid: (
@@ -307,6 +342,8 @@ export const api = {
     end_beat?: number;
     bar_count?: number;
     pickup_ms?: number;
+    intro_beats?: number;
+    outro_beats?: number;
     warp_mode?: WarpMode;
     is_pinned?: boolean;
     is_hidden?: boolean;
@@ -325,6 +362,9 @@ export const api = {
     clear_free_bounds?: boolean;
     color?: string;
     clear_color?: boolean;
+    stop_fx?: StopFxKind;
+    stop_fx_beats?: number;
+    stop_fx_decay?: number;
   }) => invoke<void>("update_loop", { input }),
   createCustomLoop: (input: {
     track_id: string;
@@ -334,6 +374,8 @@ export const api = {
     end_beat: number;
     bar_count: number;
     pickup_ms: number;
+    intro_beats?: number;
+    outro_beats?: number;
     lyrics_text?: string | null;
     active_stems?: StemType[];
     bpm_override?: number | null;
@@ -346,6 +388,9 @@ export const api = {
     end_sec?: number | null;
     color?: string | null;
     prep_slot?: number | null;
+    stop_fx?: StopFxKind;
+    stop_fx_beats?: number;
+    stop_fx_decay?: number;
   }) => invoke<string>("create_custom_loop", { input }),
   duplicateLoop: (loopId: string, prepSlot?: number | null) =>
     invoke<string>("duplicate_loop", { loopId, prepSlot: prepSlot ?? null }),
@@ -361,6 +406,20 @@ export const api = {
   swapF1LanePairs: () => invoke<HardwareStatusDto>("swap_f1_lane_pairs"),
   setF1Bank: (bank: 0 | 1, block?: number | null) =>
     invoke<HardwareStatusDto>("set_f1_bank", { block: block ?? null, bank }),
+  setF1BrowseState: (opts: {
+    serial?: string | null;
+    browseMode?: boolean | null;
+    cursorLane?: number | null;
+    cursorSlot?: number | null;
+    clearCursor?: boolean;
+  }) =>
+    invoke<HardwareStatusDto>("set_f1_browse_state", {
+      serial: opts.serial ?? null,
+      browseMode: opts.browseMode ?? null,
+      cursorLane: opts.cursorLane ?? null,
+      cursorSlot: opts.cursorSlot ?? null,
+      clearCursor: opts.clearCursor ?? false,
+    }),
   connectMidiPort: (portName: string) => invoke<HardwareStatusDto>("connect_midi_port", { portName }),
   disconnectMidi: () => invoke<HardwareStatusDto>("disconnect_midi"),
   armMidiLearn: (target: Record<string, unknown>, label: string) =>
@@ -458,12 +517,16 @@ export const api = {
     listen<IngestJobDto[]>("mashedup://ingest-update", (e) => cb(e.payload)),
   onLibraryUpdated: (cb: () => void): Promise<UnlistenFn> =>
     listen<boolean>("mashedup://library-updated", () => cb()),
+  onRecordingsUpdated: (cb: () => void): Promise<UnlistenFn> =>
+    listen<boolean>("mashedup://recordings-updated", () => cb()),
   onScenesUpdated: (cb: (s: MashupSceneDto[]) => void): Promise<UnlistenFn> =>
     listen<MashupSceneDto[]>("mashedup://scenes-updated", (e) => cb(e.payload)),
   onMidiLearned: (cb: (b: MidiBinding) => void): Promise<UnlistenFn> =>
     listen<MidiBinding>("mashedup://midi-learned", (e) => cb(e.payload)),
   onHardwareUpdated: (cb: () => void): Promise<UnlistenFn> =>
     listen<boolean>("mashedup://hardware-updated", () => cb()),
+  onF1Browse: (cb: (ev: F1BrowseEvent) => void): Promise<UnlistenFn> =>
+    listen<F1BrowseEvent>("mashedup://f1-browse", (e) => cb(e.payload)),
   onPackProgress: (cb: (p: PackProgressEvent) => void): Promise<UnlistenFn> =>
     listen<PackProgressEvent>("mashedup://pack-progress", (e) => cb(e.payload)),
   onPrepareProgress: (cb: (p: PrepareProgressEvent) => void): Promise<UnlistenFn> =>

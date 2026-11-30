@@ -214,6 +214,110 @@ export function findNearestBeat(beatTimes: readonly number[], targetSec: number)
     : nextIdx;
 }
 
+/**
+ * Convert a continuous beat position (which may be fractional, `< 0` before beat 0,
+ * or `>= beatTimes.length` past the last beat) to seconds using piecewise-linear
+ * interpolation & edge extrapolation — mirroring `BeatGridData::time_at_beat` in Rust.
+ */
+export function timeAtBeat(
+  beatTimes: readonly number[],
+  beatPos: number,
+  fallbackBpm = 120
+): number {
+  const safeBpm = Number.isFinite(fallbackBpm) && fallbackBpm > 10 ? fallbackBpm : 120;
+  const fallbackBeatDur = 60 / safeBpm;
+  const n = beatTimes.length;
+  if (n === 0) {
+    return Math.max(0, beatPos * fallbackBeatDur);
+  }
+  if (n === 1) {
+    return Math.max(0, beatTimes[0] + beatPos * fallbackBeatDur);
+  }
+  if (beatPos <= 0) {
+    const firstStep = clampBeatStepSec(beatTimes[1] - beatTimes[0]);
+    return Math.max(0, beatTimes[0] + beatPos * firstStep);
+  }
+  const lastIdx = n - 1;
+  if (beatPos >= lastIdx) {
+    const lastStep = clampBeatStepSec(beatTimes[lastIdx] - beatTimes[lastIdx - 1]);
+    return Math.max(0, beatTimes[lastIdx] + (beatPos - lastIdx) * lastStep);
+  }
+  const idx = Math.floor(beatPos);
+  const frac = beatPos - idx;
+  return Math.max(0, beatTimes[idx] + frac * (beatTimes[idx + 1] - beatTimes[idx]));
+}
+
+/**
+ * Inverse of `timeAtBeat`: convert a timestamp in seconds to a continuous beat position
+ * (may be fractional, `< 0` before beat 0, or `>= beatTimes.length - 1` past the last beat).
+ */
+export function beatAtTime(
+  beatTimes: readonly number[],
+  sec: number,
+  fallbackBpm = 120
+): number {
+  const safeBpm = Number.isFinite(fallbackBpm) && fallbackBpm > 10 ? fallbackBpm : 120;
+  const fallbackBeatDur = 60 / safeBpm;
+  const safeSec = Math.max(0, Number.isFinite(sec) ? sec : 0);
+  const n = beatTimes.length;
+  if (n === 0) {
+    return safeSec / fallbackBeatDur;
+  }
+  if (n === 1) {
+    return (safeSec - beatTimes[0]) / fallbackBeatDur;
+  }
+  if (safeSec <= beatTimes[0]) {
+    const firstStep = clampBeatStepSec(beatTimes[1] - beatTimes[0]);
+    return (safeSec - beatTimes[0]) / firstStep;
+  }
+  const lastIdx = n - 1;
+  if (safeSec >= beatTimes[lastIdx]) {
+    const lastStep = clampBeatStepSec(beatTimes[lastIdx] - beatTimes[lastIdx - 1]);
+    return lastIdx + (safeSec - beatTimes[lastIdx]) / lastStep;
+  }
+  let lo = 0;
+  let hi = n - 2;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    if (beatTimes[mid + 1] < safeSec) {
+      lo = mid + 1;
+    } else if (beatTimes[mid] > safeSec) {
+      hi = mid - 1;
+    } else {
+      lo = mid;
+      break;
+    }
+  }
+  const idx = Math.max(0, Math.min(n - 2, lo));
+  const span = beatTimes[idx + 1] - beatTimes[idx];
+  if (span <= 1e-6) return idx;
+  return idx + (safeSec - beatTimes[idx]) / span;
+}
+
+/** Format a beat duration compactly for UI badges & drag HUDs (e.g. "1/2 bt", "1 bt", "2 bt", "1 bar"). */
+export function formatBeatSpanCompact(beats: number): string {
+  if (!Number.isFinite(beats) || beats <= 0.001) return "0";
+  const quarter = Math.round(beats * 4);
+  if (Math.abs(beats - quarter / 4) < 0.02) {
+    if (quarter % 16 === 0) {
+      const bars = quarter / 16;
+      return bars === 1 ? "1 bar" : `${bars} bars`;
+    }
+    if (quarter === 1) return "1/4 bt";
+    if (quarter === 2) return "1/2 bt";
+    if (quarter === 3) return "3/4 bt";
+    if (quarter % 4 === 0) {
+      const whole = quarter / 4;
+      return whole === 1 ? "1 bt" : `${whole} bt`;
+    }
+    const whole = Math.floor(quarter / 4);
+    const rem = quarter % 4;
+    const frac = rem === 2 ? "½" : rem === 1 ? "¼" : "¾";
+    return whole > 0 ? `${whole}${frac} bt` : `${frac} bt`;
+  }
+  return `${Number(beats.toFixed(2))} bt`;
+}
+
 export function remapLoopsForBeatgrid(
   loops: readonly LoopDto[],
   oldBeatTimes: readonly number[],
@@ -230,11 +334,19 @@ export function remapLoopsForBeatgrid(
     const nextStart = Math.min(maxNew - 1, findNearestBeat(newBeatTimes, startSec));
     const nextEnd = Math.min(maxNew, Math.max(nextStart + 1, findNearestBeat(newBeatTimes, endSec)));
     const nextBars = Math.max(1, Math.round((nextEnd - nextStart) / 4));
+    const oldSpan = Math.max(1, lp.end_beat - lp.start_beat);
+    const wingScale = (nextEnd - nextStart) / oldSpan;
+    const nextIntro =
+      (lp.intro_beats ?? 0) > 1e-4 ? round5((lp.intro_beats ?? 0) * wingScale) : 0;
+    const nextOutro =
+      (lp.outro_beats ?? 0) > 1e-4 ? round5((lp.outro_beats ?? 0) * wingScale) : 0;
     return {
       ...lp,
       start_beat: nextStart,
       end_beat: nextEnd,
       bar_count: nextBars,
+      intro_beats: nextIntro,
+      outro_beats: nextOutro,
       track_bpm: newBpm ?? lp.track_bpm,
     };
   });

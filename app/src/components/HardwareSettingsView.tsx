@@ -113,23 +113,30 @@ const LEARNABLE_TARGETS: { label: string; target: Record<string, unknown> }[] = 
   { label: "FX 1 Dry / Wet", target: { type: "fx_unit_wet", unit: 0 } },
   { label: "FX 1 Parameter (Fbk/Decay/Gate)", target: { type: "fx_unit_param", unit: 0 } },
   { label: "FX 1 Cycle Effect", target: { type: "fx_unit_kind_next", unit: 0 } },
-  { label: "FX 1 Cycle Beat Division", target: { type: "fx_unit_beat_div_next", unit: 0 } },
+  { label: "FX 1 Beat Division Prev", target: { type: "fx_unit_beat_div_prev", unit: 0 } },
+  { label: "FX 1 Beat Division Next", target: { type: "fx_unit_beat_div_next", unit: 0 } },
   { label: "FX 2 On / Off Toggle", target: { type: "fx_unit_toggle", unit: 1 } },
   { label: "FX 2 Dry / Wet", target: { type: "fx_unit_wet", unit: 1 } },
   { label: "FX 2 Parameter (Fbk/Decay/Gate)", target: { type: "fx_unit_param", unit: 1 } },
   { label: "FX 2 Cycle Effect", target: { type: "fx_unit_kind_next", unit: 1 } },
-  { label: "FX 2 Cycle Beat Division", target: { type: "fx_unit_beat_div_next", unit: 1 } },
+  { label: "FX 2 Beat Division Prev", target: { type: "fx_unit_beat_div_prev", unit: 1 } },
+  { label: "FX 2 Beat Division Next", target: { type: "fx_unit_beat_div_next", unit: 1 } },
   { label: "FX 3 On / Off Toggle", target: { type: "fx_unit_toggle", unit: 2 } },
   { label: "FX 3 Dry / Wet", target: { type: "fx_unit_wet", unit: 2 } },
   { label: "FX 3 Parameter (Fbk/Decay/Gate)", target: { type: "fx_unit_param", unit: 2 } },
   { label: "Master Clock Tempo", target: { type: "master_tempo" } },
   { label: "Master Clock Play / Pause", target: { type: "play_pause" } },
   { label: "Stop All Lanes", target: { type: "stop_all" } },
+  { label: "Cycle Global Quantize", target: { type: "quantize_next" } },
   { label: "Headphone Cue/Master Mix", target: { type: "cue_mix" } },
   { label: "Recorder Start / Stop", target: { type: "record_toggle" } },
   ...Array.from({ length: 8 }, (_, i) => ({
     label: `Global Scene ${i + 1} Trigger`,
     target: { type: "trigger_scene", scene_index: i },
+  })),
+  ...Array.from({ length: 8 }, (_, i) => ({
+    label: `Capture Global Scene ${i + 1}`,
+    target: { type: "capture_scene", scene_index: i },
   })),
 ];
 
@@ -158,21 +165,215 @@ const LALALAI_EXTRACTION_LEVELS: { id: LalalAiExtractionLevel; label: string }[]
   { id: "clear_cut", label: "Clear Cut (Minimal bleed)" },
 ];
 
-const F1_MAPPING_ITEMS: { control: string; action: string }[] = [
+interface F1MappingRow {
+  control: string;
+  entries: {
+    label?: string;
+    action: string;
+    shift?: string;
+  }[];
+}
+
+interface F1MappingGroup {
+  title: string;
+  items: F1MappingRow[];
+}
+
+const F1_MAPPING_GROUPS: F1MappingGroup[] = [
   {
-    control: "4×4 RGB Pads",
-    action: "Loops: queue / stop (Shift + Pad starts directly) · One-Shots: trigger / restart (Shift + Pad stops)",
+    title: "Pads & Navigation",
+    items: [
+      {
+        control: "4×4 RGB Pads",
+        entries: [
+          { label: "Loops", action: "Queue / stop", shift: "Start directly" },
+          { label: "One-Shots", action: "Trigger / restart", shift: "Stop" },
+        ],
+      },
+      {
+        control: "Browse",
+        entries: [
+          {
+            action: "Toggle Browse Mode (pick slots, songs & samples with knob)",
+            shift: "Switch 4-lane block (Lanes 1–4 ↔ 9–12 or 5–8 ↔ 13–16)",
+          },
+        ],
+      },
+      {
+        control: "Browse Encoder",
+        entries: [
+          { label: "Normal", action: "Switch Page 1 (Slots 1–4) / Page 2 (Slots 5–8)" },
+          { label: "Browse", action: "Scroll this F1's 4-lane slots → songs → samples" },
+        ],
+      },
+      {
+        control: "Browse Push",
+        entries: [
+          { label: "Normal", action: "Switch 4-lane block (Lanes 1–4 ↔ 9–12 or 5–8 ↔ 13–16)" },
+          {
+            label: "Browse",
+            action: "Open Load Sample → pick song → load sample",
+            shift: "Go back / exit",
+          },
+        ],
+      },
+    ],
   },
-  { control: "Browse Encoder", action: "Switch Page 1 (Slots 1–4) / Page 2 (Slots 5–8)" },
-  { control: "Browse Push", action: "Switch 4-lane block (Lanes 1–4 ↔ 9–12 or 5–8 ↔ 13–16)" },
-  { control: "4 Faders", action: "Direct lane volumes for the focused 4-lane block" },
-  { control: "4 Knobs", action: "Direct bipolar Color FX (Filter / Space / Dub / Crush / Jet)" },
-  { control: "4 Stop Buttons", action: "Toggle lane mute (Shift + Stop cycles that lane's Color FX)" },
-  { control: "Type", action: "Cycle Color FX across the focused 4-lane block" },
-  { control: "Size / Shift + Size", action: "Cycle FX 1 / FX 2 Beat Division" },
-  { control: "Reverse / Shift + Reverse", action: "Toggle FX 1 / FX 2 On / Off" },
-  { control: "Quant / Capture", action: "Cycle global Quantize & capture active lanes into Scene" },
-  { control: "Sync / Shift + Sync", action: "Toggle Master Play / Stop focused 4-lane block" },
+  {
+    title: "Mixer & Color FX",
+    items: [
+      {
+        control: "4 Faders",
+        entries: [{ action: "Direct lane volumes for the focused 4-lane block" }],
+      },
+      {
+        control: "4 Knobs",
+        entries: [{ action: "Direct bipolar Color FX (Filter / Space / Dub / Crush / Jet)" }],
+      },
+      {
+        control: "4 Stop Buttons",
+        entries: [
+          { label: "Normal", action: "Toggle lane mute", shift: "Cycle lane's Color FX" },
+          { label: "Browse", action: "Toggle selected sample stems (D / B / M / V)" },
+        ],
+      },
+      {
+        control: "Type",
+        entries: [{ action: "Cycle Color FX across the focused 4-lane block" }],
+      },
+    ],
+  },
+  {
+    title: "Beat FX & Transport",
+    items: [
+      {
+        control: "Size",
+        entries: [{ action: "Cycle FX 1 Beat Division", shift: "FX 2 Beat Division" }],
+      },
+      {
+        control: "Reverse",
+        entries: [{ action: "Toggle FX 1 On / Off", shift: "FX 2 On / Off" }],
+      },
+      {
+        control: "Sync",
+        entries: [{ action: "Toggle Master Play", shift: "Stop focused 4-lane block" }],
+      },
+      {
+        control: "Quant",
+        entries: [{ action: "Cycle global Quantize" }],
+      },
+      {
+        control: "Capture",
+        entries: [{ action: "Capture active lanes into Scene" }],
+      },
+    ],
+  },
+];
+
+const FLX10_MAPPING_GROUPS: F1MappingGroup[] = [
+  {
+    title: "4-Channel Mixer (Lanes 1–4)",
+    items: [
+      {
+        control: "CH 1–4 Faders",
+        entries: [{ action: "14-bit Lane 1–4 Volume (with live Channel VU meters)" }],
+      },
+      {
+        control: "CH 1–4 Color",
+        entries: [{ action: "14-bit bipolar Color FX / Filter for Lanes 1–4" }],
+      },
+      {
+        control: "Color FX Btns",
+        entries: [
+          { action: "Select Space / Dub Echo / Crush / Noise (Jet) / Filter across Lanes 1–4" },
+        ],
+      },
+      {
+        control: "CH 1–4 Cue",
+        entries: [{ action: "Toggle Headphone Cue (Lane 1–4)", shift: "Toggle Lane Mute" }],
+      },
+      {
+        control: "Phones Mix",
+        entries: [{ action: "14-bit Headphone Cue / Master Mix" }],
+      },
+    ],
+  },
+  {
+    title: "Transport & Beat FX",
+    items: [
+      {
+        control: "Play / Pause",
+        entries: [{ action: "Toggle Master Clock Play / Pause (Deck 1 or Deck 2)" }],
+      },
+      {
+        control: "Cue (Deck 1/2)",
+        entries: [{ action: "Stop All Lanes" }],
+      },
+      {
+        control: "Quantize",
+        entries: [{ action: "Cycle global Quantize (Off → 1 Beat → 1 Bar → 4 Bars → Phrase)" }],
+      },
+      {
+        control: "D1 Tempo",
+        entries: [{ action: "14-bit Master Clock BPM (85–165 BPM, 0.1 BPM steps)" }],
+      },
+      {
+        control: "Beat FX Strip",
+        entries: [
+          { label: "On / Off", action: "Toggle FX 1 On / Off", shift: "Toggle FX 2 On / Off" },
+          { label: "Level / Depth", action: "14-bit FX 1 Dry / Wet mix" },
+          { label: "Beat ◄ / ►", action: "Step FX 1 Beat Division shorter / longer" },
+          { label: "FX & Ch Select", action: "Pick FX 1 effect type & route (Ch 1–4 / Master / Sampler → L1–4)" },
+        ],
+      },
+    ],
+  },
+  {
+    title: "Performance Pads (Vertical Lanes · Matches F1 #1 & F1 #2)",
+    items: [
+      {
+        control: "Hot Cue Pads",
+        entries: [
+          {
+            label: "Deck 1 (Left)",
+            action: "Vertical Lanes 1–4 (Top row = Slot 1, Bottom row = Slot 2)",
+            shift: "Immediate trigger / stop",
+          },
+          {
+            label: "Deck 2 (Right)",
+            action: "Vertical Lanes 5–8 (Top row = Slot 1, Bottom row = Slot 2)",
+            shift: "Immediate trigger / stop",
+          },
+          {
+            label: "Page ◄ / ►",
+            action: "Switch between Slots 1–2 (Page 1) and Slots 3–4 (Page 2)",
+          },
+          {
+            label: "Deck 3 / 4",
+            action: "Switch decks to trigger Lanes 9–12 (Left) & Lanes 13–16 (Right)",
+          },
+        ],
+      },
+      {
+        control: "Pad FX 1 Pads",
+        entries: [
+          {
+            action: "Sample Bank Page 2 — Slots 5–6 (Page 1) & Slots 7–8 (Page 2) for Lanes 1–8",
+            shift: "Immediate trigger / stop",
+          },
+        ],
+      },
+      {
+        control: "Sampler Pads",
+        entries: [
+          {
+            action: "Pads 1–8 trigger Global Mashup Scenes 1–8 (Deck 1 or Deck 2)",
+            shift: "Capture Scene 1–8 (Deck 1)",
+          },
+        ],
+      },
+    ],
+  },
 ];
 
 const STEM_PROVIDERS: {
@@ -311,6 +512,7 @@ export const HardwareSettingsView: React.FC<HardwareSettingsViewProps> = React.m
     const [routing, setRouting] = useState<AudioRoutingConfig | null>(null);
     const [selectedLearnIdx, setSelectedLearnIdx] = useState(0);
     const [showF1Reference, setShowF1Reference] = useState(false);
+    const [showFlx10Reference, setShowFlx10Reference] = useState(true);
 
     const [aiSettings, setAiSettings] = useState<AiSelectorSettingsDto | null>(null);
     const [savedAiSettings, setSavedAiSettings] = useState<AiSelectorSettingsDto | null>(null);
@@ -965,6 +1167,82 @@ export const HardwareSettingsView: React.FC<HardwareSettingsViewProps> = React.m
                               checked={routing.split_cue}
                               onCheckedChange={(checked) =>
                                 applyRouting({ ...routing, split_cue: checked })
+                              }
+                            />
+                          </div>
+                        </SettingRow>
+                      </CardContent>
+                    </Card>
+
+                    <Card className="border-border/80 bg-card/80">
+                      <CardHeader className="border-b border-border/60 pb-3">
+                        <CardTitle className="flex items-center gap-2 text-sm">
+                          <Gauge className="size-4 text-primary" />
+                          Master Bus Headroom &amp; Limiter
+                        </CardTitle>
+                        <CardDescription>
+                          Prevent digital clipping and harsh distortion when stacking multiple
+                          beat-synced loops, stems, and FX sends simultaneously.
+                        </CardDescription>
+                      </CardHeader>
+                      <CardContent className="divide-y divide-border/50 px-4 py-0">
+                        <SettingRow
+                          label="Master Headroom"
+                          description="Pre-limiter summing trim applied to Master & synced Cue buses. -6 dB leaves clean room for 2+ simultaneous beats."
+                        >
+                          <Select
+                            value={String(Math.round(routing.master_headroom_db ?? -6))}
+                            onValueChange={(val) => {
+                              if (!val) return;
+                              applyRouting({
+                                ...routing,
+                                master_headroom_db: Number(val),
+                              });
+                            }}
+                          >
+                            <SelectTrigger size="sm" className="h-8 w-full bg-background/80 text-xs">
+                              <SelectValue>
+                                {Math.round(routing.master_headroom_db ?? -6) === 0
+                                  ? "0 dB (Off)"
+                                  : Math.round(routing.master_headroom_db ?? -6) === -6
+                                    ? "-6 dB (Recommended)"
+                                    : `${Math.round(routing.master_headroom_db ?? -6)} dB`}
+                              </SelectValue>
+                            </SelectTrigger>
+                            <SelectContent align="end">
+                              <SelectItem value="0" className="text-xs">
+                                0 dB (Off — loudest single loop)
+                              </SelectItem>
+                              <SelectItem value="-3" className="text-xs">
+                                -3 dB (Light headroom)
+                              </SelectItem>
+                              <SelectItem value="-6" className="text-xs">
+                                -6 dB (Recommended for multi-beat mashups)
+                              </SelectItem>
+                              <SelectItem value="-9" className="text-xs">
+                                -9 dB (Extra headroom for 4+ layered loops)
+                              </SelectItem>
+                            </SelectContent>
+                          </Select>
+                        </SettingRow>
+
+                        <SettingRow
+                          label="Lookahead Brickwall Limiter"
+                          description="Stereo-linked 3 ms zero-overshoot limiter (-0.5 dBFS ceiling) + 28 Hz subsonic filter on Master & Cue."
+                        >
+                          <div className="flex items-center justify-end gap-2.5">
+                            <span className="font-mono text-[11px] text-muted-foreground">
+                              {routing.master_limiter_enabled !== false ? "Active (-0.5 dBFS)" : "Bypassed"}
+                            </span>
+                            <RockerSwitch
+                              aria-label="Master Lookahead Limiter"
+                              orientation="horizontal"
+                              size="sm"
+                              offLabel="OFF"
+                              onLabel="ON"
+                              checked={routing.master_limiter_enabled !== false}
+                              onCheckedChange={(checked) =>
+                                applyRouting({ ...routing, master_limiter_enabled: checked })
                               }
                             />
                           </div>
@@ -2033,6 +2311,14 @@ export const HardwareSettingsView: React.FC<HardwareSettingsViewProps> = React.m
                                   <span className="font-mono text-[11px] text-muted-foreground">
                                     {u.serial}
                                   </span>
+                                  {u.browse_mode && (
+                                    <Badge
+                                      variant="outline"
+                                      className="h-4 border-sky-400/50 bg-sky-500/15 px-1.5 font-mono text-[9.5px] font-bold text-sky-300"
+                                    >
+                                      BROWSE
+                                    </Badge>
+                                  )}
                                 </div>
                                 <div className="text-[11px] text-muted-foreground">
                                   Focused:{" "}
@@ -2058,11 +2344,12 @@ export const HardwareSettingsView: React.FC<HardwareSettingsViewProps> = React.m
                     )}
 
                     {/* Collapsible Hardware Mapping Reference */}
-                    <div className="rounded-lg border border-border/70 bg-background/40">
+                    <div className="overflow-hidden rounded-lg border border-border/70 bg-background/40">
                       <button
                         type="button"
+                        aria-expanded={showF1Reference}
                         onClick={() => setShowF1Reference((v) => !v)}
-                        className="flex w-full items-center justify-between px-3 py-2 text-xs font-medium text-muted-foreground transition-colors hover:text-foreground"
+                        className="flex w-full items-center justify-between px-3 py-2 text-xs font-medium text-muted-foreground transition-colors hover:bg-muted/20 hover:text-foreground"
                       >
                         <span>Kontrol F1 Control Reference</span>
                         {showF1Reference ? (
@@ -2072,16 +2359,63 @@ export const HardwareSettingsView: React.FC<HardwareSettingsViewProps> = React.m
                         )}
                       </button>
                       {showF1Reference && (
-                        <div className="grid grid-cols-1 gap-x-6 gap-y-1.5 border-t border-border/60 px-3 py-2.5 text-xs sm:grid-cols-2">
-                          {F1_MAPPING_ITEMS.map((item) => (
-                            <div
-                              key={item.control}
-                              className="flex items-baseline justify-between gap-2"
-                            >
-                              <span className="font-medium text-foreground">{item.control}</span>
-                              <span className="text-right text-[11px] text-muted-foreground">
-                                {item.action}
-                              </span>
+                        <div className="divide-y divide-border/50 border-t border-border/60">
+                          {F1_MAPPING_GROUPS.map((group) => (
+                            <div key={group.title} className="px-3 py-2.5">
+                              <div className="mb-1.5 text-[10px] font-semibold tracking-wider text-muted-foreground/75 uppercase">
+                                {group.title}
+                              </div>
+                              <div className="divide-y divide-border/30">
+                                {group.items.map((item) => (
+                                  <div
+                                    key={item.control}
+                                    className="grid grid-cols-1 gap-1.5 py-1.5 first:pt-0 last:pb-0 sm:grid-cols-[8.5rem_minmax(0,1fr)] sm:items-start sm:gap-3"
+                                  >
+                                    <div className="flex items-center">
+                                      <kbd className="inline-flex h-5 items-center rounded border border-border/80 bg-muted/50 px-1.5 font-mono text-[11px] font-medium whitespace-nowrap text-foreground">
+                                        {item.control}
+                                      </kbd>
+                                    </div>
+                                    <div className="flex flex-col gap-1">
+                                      {item.entries.map((entry, entryIdx) =>
+                                        entry.shift ? (
+                                          <div
+                                            key={entry.label ?? entryIdx}
+                                            className="grid grid-cols-1 gap-1 sm:grid-cols-[minmax(0,1fr)_13.5rem] sm:items-start sm:gap-3"
+                                          >
+                                            <div className="text-xs leading-5 text-muted-foreground">
+                                              {entry.label && (
+                                                <span className="mr-1.5 font-medium text-foreground/90">
+                                                  {entry.label}:
+                                                </span>
+                                              )}
+                                              {entry.action}
+                                            </div>
+                                            <div className="flex items-center gap-1.5 text-[11px] leading-5 text-muted-foreground">
+                                              <kbd className="inline-flex h-[18px] shrink-0 items-center rounded border border-purple-500/35 bg-purple-500/10 px-1 font-mono text-[10px] font-medium text-purple-300">
+                                                Shift
+                                              </kbd>
+                                              <span>{entry.shift}</span>
+                                            </div>
+                                          </div>
+                                        ) : (
+                                          <div
+                                            key={entry.label ?? entryIdx}
+                                            className="text-xs leading-5 text-muted-foreground"
+                                          >
+                                            {entry.label && (
+                                              <span className="mr-1.5 font-medium text-foreground/90">
+                                                {entry.label}:
+                                              </span>
+                                            )}
+                                            {entry.action}
+                                          </div>
+                                        )
+                                      )}
+                                    </div>
+                                  </div>
+                                ))}
+                              </div>
                             </div>
                           ))}
                         </div>
@@ -2117,7 +2451,9 @@ export const HardwareSettingsView: React.FC<HardwareSettingsViewProps> = React.m
                           await api.resetDdjFlx10Preset();
                           const st = await api.getHardwareStatus();
                           onHardwareChanged(st);
-                          onNotify("Restored Pioneer DDJ-FLX10 4-channel + Scenes preset");
+                          onNotify(
+                            "Restored Pioneer DDJ-FLX10 preset (Mixer, Color FX, Beat FX, Transport & Pads)"
+                          );
                         }}
                         className="gap-1.5"
                       >
@@ -2223,6 +2559,85 @@ export const HardwareSettingsView: React.FC<HardwareSettingsViewProps> = React.m
                           )}
                         </div>
                       </SettingRow>
+                    </div>
+
+                    {/* Collapsible Pioneer DDJ-FLX10 Control Reference */}
+                    <div className="overflow-hidden rounded-lg border border-border/70 bg-background/40">
+                      <button
+                        type="button"
+                        aria-expanded={showFlx10Reference}
+                        onClick={() => setShowFlx10Reference((v) => !v)}
+                        className="flex w-full items-center justify-between px-3 py-2 text-xs font-medium text-muted-foreground transition-colors hover:bg-muted/20 hover:text-foreground"
+                      >
+                        <span>Pioneer DDJ-FLX10 Control Reference</span>
+                        {showFlx10Reference ? (
+                          <ChevronDown className="size-3.5" />
+                        ) : (
+                          <ChevronRight className="size-3.5" />
+                        )}
+                      </button>
+                      {showFlx10Reference && (
+                        <div className="divide-y divide-border/50 border-t border-border/60">
+                          {FLX10_MAPPING_GROUPS.map((group) => (
+                            <div key={group.title} className="px-3 py-2.5">
+                              <div className="mb-1.5 text-[10px] font-semibold tracking-wider text-muted-foreground/75 uppercase">
+                                {group.title}
+                              </div>
+                              <div className="divide-y divide-border/30">
+                                {group.items.map((item) => (
+                                  <div
+                                    key={item.control}
+                                    className="grid grid-cols-1 gap-1.5 py-1.5 first:pt-0 last:pb-0 sm:grid-cols-[8.5rem_minmax(0,1fr)] sm:items-start sm:gap-3"
+                                  >
+                                    <div className="flex items-center">
+                                      <kbd className="inline-flex h-5 items-center rounded border border-border/80 bg-muted/50 px-1.5 font-mono text-[11px] font-medium whitespace-nowrap text-foreground">
+                                        {item.control}
+                                      </kbd>
+                                    </div>
+                                    <div className="flex flex-col gap-1">
+                                      {item.entries.map((entry, entryIdx) =>
+                                        entry.shift ? (
+                                          <div
+                                            key={entry.label ?? entryIdx}
+                                            className="grid grid-cols-1 gap-1 sm:grid-cols-[minmax(0,1fr)_13.5rem] sm:items-start sm:gap-3"
+                                          >
+                                            <div className="text-xs leading-5 text-muted-foreground">
+                                              {entry.label && (
+                                                <span className="mr-1.5 font-medium text-foreground/90">
+                                                  {entry.label}:
+                                                </span>
+                                              )}
+                                              {entry.action}
+                                            </div>
+                                            <div className="flex items-center gap-1.5 text-[11px] leading-5 text-muted-foreground">
+                                              <kbd className="inline-flex h-[18px] shrink-0 items-center rounded border border-amber-500/35 bg-amber-500/10 px-1 font-mono text-[10px] font-medium text-amber-300">
+                                                Shift
+                                              </kbd>
+                                              <span>{entry.shift}</span>
+                                            </div>
+                                          </div>
+                                        ) : (
+                                          <div
+                                            key={entry.label ?? entryIdx}
+                                            className="text-xs leading-5 text-muted-foreground"
+                                          >
+                                            {entry.label && (
+                                              <span className="mr-1.5 font-medium text-foreground/90">
+                                                {entry.label}:
+                                              </span>
+                                            )}
+                                            {entry.action}
+                                          </div>
+                                        )
+                                      )}
+                                    </div>
+                                  </div>
+                                ))}
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      )}
                     </div>
 
                     {/* Active Mappings Table */}

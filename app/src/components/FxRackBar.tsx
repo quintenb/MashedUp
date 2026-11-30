@@ -17,7 +17,6 @@ import {
   BEAT_DIVISIONS,
   BEAT_FX_LIST,
   BEAT_FX_META,
-  FX_FIRST_8_LANES_MASK,
   NUM_LANES,
   type BeatDivision,
   type BeatFxKind,
@@ -169,12 +168,7 @@ const FxModuleCard: React.FC<{
   };
 
   const toggleMaster = () => {
-    if (isMaster) {
-      const restored = unit.lane_mask !== 0 ? unit.lane_mask : FX_FIRST_8_LANES_MASK;
-      api.setFxUnitRouting(unit.unit, restored, false);
-    } else {
-      api.setFxUnitRouting(unit.unit, unit.lane_mask, true);
-    }
+    api.setFxUnitRouting(unit.unit, unit.lane_mask, !isMaster);
   };
 
   const clearLanes = () => {
@@ -228,7 +222,7 @@ const FxModuleCard: React.FC<{
           >
             <SelectTrigger
               size="sm"
-              className="h-6 min-w-[98px] bg-background/85 px-1.5 text-[11px] font-semibold"
+              className="h-6 w-[124px] bg-background/85 px-1.5 text-[11px] font-semibold"
               aria-label={`${style.label} Effect`}
               title={meta.description}
             >
@@ -273,10 +267,10 @@ const FxModuleCard: React.FC<{
             >
               <SelectTrigger
                 size="sm"
-                className="h-5 min-w-[34px] justify-center border-0 bg-transparent px-0.5 font-mono text-[10.5px] font-bold shadow-none focus-visible:ring-0"
+                className="h-5 w-[54px] justify-center border-0 bg-transparent px-0.5 font-mono text-[10.5px] font-bold shadow-none focus-visible:ring-0"
                 aria-label={`${style.label} Beat Division`}
               >
-                <SelectValue>{divLabel}</SelectValue>
+                <SelectValue className="justify-center">{divLabel}</SelectValue>
               </SelectTrigger>
               <SelectContent align="center">
                 {BEAT_DIVISIONS.map((d) => (
@@ -394,7 +388,18 @@ const FxModuleCard: React.FC<{
               formatValue={formatPercent}
               onValueChange={(v) => api.setFxUnitParam(unit.unit, v)}
             />
-            <span className="audio-print text-[8.5px]">{meta.paramLabel}</span>
+            <span className="audio-print inline-grid place-items-center text-[8.5px]">
+              {BEAT_FX_LIST.map((fxId) => (
+                <span
+                  key={fxId}
+                  aria-hidden="true"
+                  className="invisible col-start-1 row-start-1"
+                >
+                  {BEAT_FX_META[fxId].paramLabel}
+                </span>
+              ))}
+              <span className="col-start-1 row-start-1">{meta.paramLabel}</span>
+            </span>
           </div>
         </div>
 

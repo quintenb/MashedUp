@@ -58,10 +58,12 @@ import { Toggle } from "@/components/ui/toggle";
 import { liveMeters } from "@/lib/liveMeters";
 import {
   SELECTION_SNAP_OPTIONS,
+  beatAtTime,
   canDoubleBeatgrid,
   canHalveBeatgrid,
   computeSnappedRange,
   doubleBeatgrid,
+  formatBeatSpanCompact,
   getSelectionSnapLabel,
   getSelectionSnapSubdivision,
   halveBeatgrid,
@@ -73,6 +75,8 @@ import {
   shiftDownbeats,
   shiftSectionsByBeats,
   snapSelectionEdge,
+  snapTimeToBeatgrid,
+  timeAtBeat,
   type SelectionSnapMode,
   type SnappedSelectionRange,
 } from "@/lib/beatgrid";
@@ -97,7 +101,13 @@ import {
   isTrackAnalyzed,
   partitionTracksByAnalysis,
 } from "@/lib/tracks";
+import {
+  buildLoopWaveformSignature,
+  extractLoopCardVisual,
+  type LoopCardVisual,
+} from "@/lib/loopWaveform";
 import { cn } from "@/lib/utils";
+import { DragDeleteMorphOverlay, isPointerOverDeleteDropzone } from "./DragDeleteMorphOverlay";
 import { SlotWaveform } from "./SlotWaveform";
 import { StemBadges } from "./StemBadges";
 import {
@@ -105,6 +115,10 @@ import {
   CAMELOT_KEYS,
   STEM_META,
   STEM_TYPES,
+  STOP_FX_BEAT_OPTIONS,
+  STOP_FX_DECAY_PRESETS,
+  STOP_FX_LIST,
+  STOP_FX_META,
   TRACK_COLOR_PALETTE,
   canonicalizeActiveStems,
   formatActiveStemsShort,
@@ -112,12 +126,14 @@ import {
   resolveSampleAccentColor,
   type IngestJobDto,
   type LoopDto,
+  type LoopWaveformDataDto,
   type PrepareProgressEvent,
   type SamplePlayMode,
   type SectionDto,
   type SlotPickerTarget,
   type StemType,
   type StemWaveformsDto,
+  type StopFxKind,
   type TrackDetailDto,
   type TrackDto,
   type WarpMode,
@@ -130,6 +146,7 @@ interface PrepEditorViewProps {
   selectedTrackId: string | null;
   masterBpm: number;
   cuePreviewLoopId: string | null;
+  cuePreviewExiting?: boolean;
   trackPreviewTrackId: string | null;
   trackPreviewPlaying: boolean;
   trackPreviewDurationSec: number;
@@ -149,6 +166,7 @@ interface PrepEditorViewProps {
  */
 const detailCache = new Map<string, TrackDetailDto>();
 const waveformCache = new Map<string, StemWaveformsDto>();
+const loopWaveformCache = new Map<string, Record<string, LoopWaveformDataDto>>();
 
 function cacheSetBounded<K, V>(map: Map<K, V>, key: K, val: V, limit = 12) {
   if (map.has(key)) map.delete(key);
@@ -247,18 +265,27 @@ function formatLoopLengthLong(beatSpan: number, fallbackBarCount: number): strin
   return `${formatQuarterNumber(rounded)} beats`;
 }
 
-type DraftRange = SnappedSelectionRange;
+interface DraftRange extends SnappedSelectionRange {
+  introBeats?: number;
+  outroBeats?: number;
+}
+
+type SelectionEdgeKind = "start" | "end" | "intro" | "outro";
 
 interface LoopEdgeDragState {
   loopId: string;
-  edge: "start" | "end";
+  edge: SelectionEdgeKind;
   origRange: SnappedSelectionRange;
   range: SnappedSelectionRange;
+  origIntroBeats: number;
+  origOutroBeats: number;
+  introBeats: number;
+  outroBeats: number;
   snapMode: SelectionSnapMode;
 }
 
 interface DraftEdgeDragState {
-  edge: "start" | "end";
+  edge: SelectionEdgeKind;
   origRange: DraftRange;
   range: DraftRange;
   snapMode: SelectionSnapMode;
@@ -298,16 +325,10 @@ const LANE_HEIGHT = (CANVAS_HEIGHT - CANVAS_HEADER_H) / 4;
 const MIN_ZOOM = 1;
 const MAX_ZOOM = 32;
 const ZOOM_PRESETS = [1, 2, 4, 8, 16, 32] as const;
-const HI_RES_WAVEFORM_BINS = 8192;
-const PREP_CARD_WAVEFORM_BINS = 96;
+const HI_RES_WAVEFORM_BINS = 16384;
+const PREP_CARD_WAVEFORM_BINS = 384;
 const CENTER_PLAYHEAD_STORAGE_KEY = "mashedup.prepCenterPlayhead";
 const SELECTION_SNAP_STORAGE_KEY = "mashedup.prepSelectionSnap";
-
-interface LoopCardVisual {
-  peaks?: number[];
-  startSec: number;
-  endSec: number;
-}
 
 function getBeatTimeSec(beatTimes: number[], beatIdx: number, fallbackBpm = 120): number {
   if (beatTimes.length === 0) {
@@ -326,11 +347,14 @@ function getBeatTimeSec(beatTimes: number[], beatIdx: number, fallbackBpm = 120)
 
 /**
  * Resolve a sample's playback & timeline bounds in seconds (matching `audio-engine`'s `LoopWarper`):
- * prefers explicit free-time `start_sec`/`end_sec` when present, otherwise maps `start_beat`/`end_beat`
- * through `beatTimes` (extrapolating via `fallbackBpm` if beatgrid is incomplete).
+ * - `startSec` / `endSec` are the core looping region bounds (incorporating legacy `pickup_ms` when `intro_beats === 0`)
+ * - `introStartSec` / `outroEndSec` include any explicit Intro/Outro wings
  */
 function getLoopTimeBounds(
-  loop: Pick<LoopDto, "start_beat" | "end_beat" | "pickup_ms" | "start_sec" | "end_sec">,
+  loop: Pick<
+    LoopDto,
+    "start_beat" | "end_beat" | "pickup_ms" | "start_sec" | "end_sec" | "intro_beats" | "outro_beats"
+  >,
   beatTimes: number[],
   durationSec: number,
   fallbackBpm = 120,
@@ -339,9 +363,31 @@ function getLoopTimeBounds(
     endBeat: number;
     startSec?: number | null;
     endSec?: number | null;
+    introBeats?: number | null;
+    outroBeats?: number | null;
   } | null
-): { startSec: number; endSec: number; isFreeTime: boolean } {
-  const pickupSec = (loop.pickup_ms ?? 0) / 1000;
+): {
+  startSec: number;
+  endSec: number;
+  introStartSec: number;
+  outroEndSec: number;
+  introBeats: number;
+  outroBeats: number;
+  isFreeTime: boolean;
+} {
+  const introBeats = Math.max(
+    0,
+    Number.isFinite(override?.introBeats ?? loop.intro_beats)
+      ? (override?.introBeats ?? loop.intro_beats ?? 0)
+      : 0
+  );
+  const outroBeats = Math.max(
+    0,
+    Number.isFinite(override?.outroBeats ?? loop.outro_beats)
+      ? (override?.outroBeats ?? loop.outro_beats ?? 0)
+      : 0
+  );
+  const pickupSec = introBeats > 1e-4 ? 0 : Math.max(0, (loop.pickup_ms ?? 0) / 1000);
   const overrideStartSec = override?.startSec;
   const overrideEndSec = override?.endSec;
   const hasOverrideExactBounds =
@@ -359,108 +405,145 @@ function getLoopTimeBounds(
     Number.isFinite(loop.end_sec) &&
     loop.end_sec > loop.start_sec;
   const hasFreeBounds = hasOverrideExactBounds || hasLoopFreeBounds;
-  const rawStartSec = hasOverrideExactBounds
-    ? Math.max(0, overrideStartSec - pickupSec)
+  const startBeat = override ? override.startBeat : loop.start_beat;
+  const endBeat = override ? override.endBeat : loop.end_beat;
+
+  const rawLoopStartSec = hasOverrideExactBounds
+    ? Math.max(0, overrideStartSec)
     : hasLoopFreeBounds
-      ? Math.max(0, loop.start_sec! - pickupSec)
-      : Math.max(
-          0,
-          getBeatTimeSec(
-            beatTimes,
-            override ? override.startBeat : loop.start_beat,
-            fallbackBpm
-          ) - pickupSec
-        );
-  const rawEndSec = hasOverrideExactBounds
+      ? Math.max(0, loop.start_sec!)
+      : Math.max(0, timeAtBeat(beatTimes, startBeat, fallbackBpm));
+  const rawLoopEndSec = hasOverrideExactBounds
     ? overrideEndSec
     : hasLoopFreeBounds
       ? loop.end_sec!
-      : getBeatTimeSec(
-          beatTimes,
-          override ? override.endBeat : loop.end_beat,
-          fallbackBpm
-        );
-  const maxDur = Math.max(durationSec, rawEndSec);
-  const startSec = Math.max(0, Math.min(maxDur, rawStartSec));
-  const endSec = Math.min(maxDur, Math.max(startSec + 0.01, rawEndSec));
-  return { startSec, endSec, isFreeTime: hasFreeBounds };
+      : timeAtBeat(beatTimes, endBeat, fallbackBpm);
+
+  let rawIntroStartSec: number;
+  let rawOutroEndSec: number;
+  if (hasFreeBounds) {
+    if (beatTimes.length >= 2) {
+      const sBeatPos = beatAtTime(beatTimes, rawLoopStartSec, fallbackBpm);
+      const eBeatPos = beatAtTime(beatTimes, rawLoopEndSec, fallbackBpm);
+      rawIntroStartSec =
+        introBeats > 1e-4
+          ? Math.max(0, timeAtBeat(beatTimes, sBeatPos - introBeats, fallbackBpm))
+          : Math.max(0, rawLoopStartSec - pickupSec);
+      rawOutroEndSec =
+        outroBeats > 1e-4
+          ? timeAtBeat(beatTimes, eBeatPos + outroBeats, fallbackBpm)
+          : rawLoopEndSec;
+    } else {
+      const beatDur = 60 / Math.max(30, fallbackBpm);
+      rawIntroStartSec =
+        introBeats > 1e-4
+          ? Math.max(0, rawLoopStartSec - introBeats * beatDur)
+          : Math.max(0, rawLoopStartSec - pickupSec);
+      rawOutroEndSec =
+        outroBeats > 1e-4 ? rawLoopEndSec + outroBeats * beatDur : rawLoopEndSec;
+    }
+  } else {
+    rawIntroStartSec =
+      introBeats > 1e-4
+        ? Math.max(0, timeAtBeat(beatTimes, startBeat - introBeats, fallbackBpm))
+        : Math.max(0, rawLoopStartSec - pickupSec);
+    rawOutroEndSec =
+      outroBeats > 1e-4
+        ? timeAtBeat(beatTimes, endBeat + outroBeats, fallbackBpm)
+        : rawLoopEndSec;
+  }
+
+  const maxDur = Math.max(durationSec, rawLoopEndSec, rawOutroEndSec);
+  const startSec = Math.max(
+    0,
+    Math.min(maxDur, introBeats > 1e-4 ? rawLoopStartSec : Math.max(0, rawLoopStartSec - pickupSec))
+  );
+  const endSec = Math.min(maxDur, Math.max(startSec + 0.01, rawLoopEndSec));
+  const introStartSec = Math.max(0, Math.min(startSec, rawIntroStartSec));
+  const outroEndSec = Math.min(maxDur, Math.max(endSec, rawOutroEndSec));
+  return {
+    startSec,
+    endSec,
+    introStartSec,
+    outroEndSec,
+    introBeats,
+    outroBeats,
+    isFreeTime: hasFreeBounds,
+  };
 }
 
 /**
- * Slice a `0..=255` waveform peak envelope for a Prep loop card directly from the loaded
- * 4-stem track waveforms, combining any active multi-stem tracks cleanly.
+ * Snap an Intro or Outro wing drag timestamp and return the non-negative wing beat length.
+ * Uses at least 1/2-beat granularity when snap is 1 beat so 1/2-beat vocal/drum intros feel effortless.
  */
-function extractLoopCardVisual(
-  waveforms: StemWaveformsDto | null,
-  beatTimes: number[],
+function computeWingBeatsFromSec(
+  kind: "intro" | "outro",
+  pointerSec: number,
+  anchorSec: number,
+  anchorBeatPos: number,
+  beatTimes: readonly number[],
+  downbeatIndices: readonly number[],
   durationSec: number,
-  loop: LoopDto,
-  fallbackBpm = 120,
-  numBins = PREP_CARD_WAVEFORM_BINS
-): LoopCardVisual {
-  const { startSec, endSec } = getLoopTimeBounds(loop, beatTimes, durationSec, fallbackBpm);
+  fallbackBpm: number,
+  activeSnap: SelectionSnapMode
+): { beats: number; effectiveSnap: SelectionSnapMode } {
+  const effectiveSnap: SelectionSnapMode =
+    activeSnap === "off" || beatTimes.length < 2
+      ? "off"
+      : activeSnap === "1/4"
+        ? "1/4"
+        : activeSnap === "bar"
+          ? "1"
+          : "1/2";
 
-  if (!waveforms || durationSec <= 0 || numBins <= 0) {
-    return { peaks: undefined, startSec, endSec };
-  }
-
-  const activeStems = canonicalizeActiveStems(loop.stem_type, loop.active_stems);
-  const stemArrays = activeStems
-    .map((st) => waveforms[st])
-    .filter((arr): arr is number[] => Array.isArray(arr) && arr.length > 0);
-  if (stemArrays.length === 0) {
-    return { peaks: undefined, startSec, endSec };
-  }
-
-  const spanSec = endSec - startSec;
-  if (spanSec <= 0.01) {
-    return { peaks: undefined, startSec, endSec };
-  }
-
-  const raw = new Array<number>(numBins);
-  let maxPeak = 0;
-
-  for (let i = 0; i < numBins; i++) {
-    const t0 = startSec + (i / numBins) * spanSec;
-    const t1 = startSec + ((i + 1) / numBins) * spanSec;
-    let binPeak = 0;
-
-    for (let s = 0; s < stemArrays.length; s++) {
-      const arr = stemArrays[s];
-      const n = arr.length;
-      const f0 = (t0 / durationSec) * n;
-      const f1 = (t1 / durationSec) * n;
-      const b0 = Math.max(0, Math.min(n - 1, Math.floor(f0)));
-      const b1 = Math.max(b0 + 1, Math.min(n, Math.ceil(f1)));
-
-      let stemMax = 0;
-      if (b1 - b0 === 1 && b0 + 1 < n && f1 - f0 < 1) {
-        const mid = (f0 + f1) * 0.5;
-        const lo = Math.max(0, Math.min(n - 1, Math.floor(mid)));
-        const hi = Math.min(n - 1, lo + 1);
-        const frac = mid - lo;
-        stemMax = arr[lo] * (1 - frac) + arr[hi] * frac;
-      } else {
-        for (let b = b0; b < b1; b++) {
-          if (arr[b] > stemMax) stemMax = arr[b];
-        }
-      }
-      if (stemMax > binPeak) binPeak = stemMax;
+  const clampedPointer = Math.max(0, Math.min(durationSec, pointerSec));
+  if (kind === "intro") {
+    if (clampedPointer >= anchorSec - 0.015) {
+      return { beats: 0, effectiveSnap };
     }
-
-    raw[i] = binPeak;
-    if (binPeak > maxPeak) maxPeak = binPeak;
+    const snapped = snapTimeToBeatgrid(
+      clampedPointer,
+      beatTimes,
+      downbeatIndices,
+      durationSec,
+      effectiveSnap
+    );
+    if (snapped.sec >= anchorSec - 0.01) {
+      return { beats: 0, effectiveSnap };
+    }
+    const snappedBeatPos =
+      snapped.beatPos !== null ? snapped.beatPos : beatAtTime(beatTimes, snapped.sec, fallbackBpm);
+    let beats = Math.max(0, anchorBeatPos - snappedBeatPos);
+    if (effectiveSnap !== "off") {
+      const q = Math.round(beats * 4) / 4;
+      if (Math.abs(beats - q) < 0.015) beats = q;
+    }
+    beats = Math.min(32, Number(beats.toFixed(4)));
+    return { beats: beats < 0.04 ? 0 : beats, effectiveSnap };
   }
 
-  if (maxPeak <= 0.002) {
-    return { peaks: new Array<number>(numBins).fill(0), startSec, endSec };
+  if (clampedPointer <= anchorSec + 0.015) {
+    return { beats: 0, effectiveSnap };
   }
-
-  const gain = Math.min(3.5, 1.0 / Math.max(maxPeak, 0.28));
-  for (let i = 0; i < numBins; i++) {
-    raw[i] = Math.round(Math.max(0, Math.min(1, raw[i] * gain)) * 255);
+  const snapped = snapTimeToBeatgrid(
+    clampedPointer,
+    beatTimes,
+    downbeatIndices,
+    durationSec,
+    effectiveSnap
+  );
+  if (snapped.sec <= anchorSec + 0.01) {
+    return { beats: 0, effectiveSnap };
   }
-  return { peaks: raw, startSec, endSec };
+  const snappedBeatPos =
+    snapped.beatPos !== null ? snapped.beatPos : beatAtTime(beatTimes, snapped.sec, fallbackBpm);
+  let beats = Math.max(0, snappedBeatPos - anchorBeatPos);
+  if (effectiveSnap !== "off") {
+    const q = Math.round(beats * 4) / 4;
+    if (Math.abs(beats - q) < 0.015) beats = q;
+  }
+  beats = Math.min(32, Number(beats.toFixed(4)));
+  return { beats: beats < 0.04 ? 0 : beats, effectiveSnap };
 }
 
 function readInitialCenterPlayhead(): boolean {
@@ -507,7 +590,7 @@ function computeHandleLayout(
   vStart: number,
   vDur: number,
   width: number,
-  activeEdge: "start" | "end" | null
+  activeEdge: SelectionEdgeKind | null
 ) {
   const leftPx = ((sSec - vStart) / vDur) * width;
   const rightPx = ((eSec - vStart) / vDur) * width;
@@ -545,6 +628,39 @@ function computeHandleLayout(
   };
 }
 
+function computeWingHandleLayout(
+  wingSec: number,
+  side: "intro" | "outro",
+  anchorPx: number,
+  vStart: number,
+  vDur: number,
+  width: number,
+  isActive: boolean
+) {
+  const px = ((wingSec - vStart) / vDur) * width;
+  const outerReach = 10;
+  const show = isActive || (px >= -outerReach && px <= width + outerReach);
+  const spanPx = Math.max(2, Math.abs(anchorPx - px));
+  const innerReach = Math.min(6, Math.floor(spanPx / 2));
+  let hitStart: number;
+  let hitEnd: number;
+  if (side === "intro") {
+    hitStart = Math.max(0, Math.min(width - 10, px - outerReach));
+    hitEnd = Math.min(width, Math.max(hitStart + 10, px + innerReach));
+  } else {
+    hitEnd = Math.max(10, Math.min(width, px + outerReach));
+    hitStart = Math.max(0, Math.min(px - innerReach, hitEnd - 10));
+  }
+  const handleW = Math.max(10, hitEnd - hitStart);
+  return {
+    px,
+    show,
+    hitStart,
+    handleW,
+    visualOffset: Math.max(1, Math.min(handleW - 1, px - hitStart)),
+  };
+}
+
 function formatZoomLabel(zoom: number): string {
   if (Math.abs(zoom - 1) < 0.01) return "1x";
   const roundedInt = Math.round(zoom);
@@ -578,6 +694,7 @@ interface SlotDragState {
   loopId: string;
   targetSlot: number | null;
   isSwap: boolean;
+  isDelete: boolean;
   pointerX: number;
   pointerY: number;
 }
@@ -726,6 +843,7 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
     selectedTrackId,
     masterBpm,
     cuePreviewLoopId,
+    cuePreviewExiting = false,
     trackPreviewTrackId,
     trackPreviewPlaying,
     trackPreviewDurationSec,
@@ -755,6 +873,17 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
     const [waveforms, setWaveforms] = useState<StemWaveformsDto | null>(() =>
       activeTrackId ? waveformCache.get(activeTrackId) ?? null : null
     );
+    const [exactLoopWaveforms, setExactLoopWaveforms] = useState<
+      Record<string, LoopWaveformDataDto>
+    >({});
+    const [loopWaveformRefreshNonce, setLoopWaveformRefreshNonce] = useState(0);
+    const invalidateTrackLoopWaveforms = useCallback((trackId: string) => {
+      const prefix = `${trackId}|`;
+      for (const k of Array.from(loopWaveformCache.keys())) {
+        if (k.startsWith(prefix)) loopWaveformCache.delete(k);
+      }
+      setLoopWaveformRefreshNonce((n) => n + 1);
+    }, []);
     const [loadingWaveforms, setLoadingWaveforms] = useState(false);
     const [waveformError, setWaveformError] = useState<string | null>(null);
     const [selectedLoopId, setSelectedLoopId] = useState<string | null>(() => {
@@ -801,6 +930,7 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
     const prepSlotGhostRef = useRef<HTMLDivElement | null>(null);
     const cleanupSlotDragRef = useRef<(() => void) | null>(null);
     const lastSlotDragEndAtRef = useRef(0);
+    const handleDeleteLoopRef = useRef<((targetLoop: LoopDto) => Promise<void>) | null>(null);
 
     // Drag-to-select timeframe draft for creating a new sample (Loop or One-Shot)
     const [draftRange, setDraftRange] = useState<DraftRange | null>(null);
@@ -864,9 +994,15 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
     const minimapEndLabelRef = useRef<HTMLSpanElement | null>(null);
     const leftHandleRef = useRef<HTMLDivElement | null>(null);
     const rightHandleRef = useRef<HTMLDivElement | null>(null);
+    const introHandleRef = useRef<HTMLDivElement | null>(null);
+    const outroHandleRef = useRef<HTMLDivElement | null>(null);
     const draftOverlayRef = useRef<HTMLDivElement | null>(null);
+    const draftIntroOverlayRef = useRef<HTMLDivElement | null>(null);
+    const draftOutroOverlayRef = useRef<HTMLDivElement | null>(null);
     const draftLeftHandleRef = useRef<HTMLDivElement | null>(null);
     const draftRightHandleRef = useRef<HTMLDivElement | null>(null);
+    const draftIntroHandleRef = useRef<HTMLDivElement | null>(null);
+    const draftOutroHandleRef = useRef<HTMLDivElement | null>(null);
     const sectionOverlayRef = useRef<HTMLDivElement | null>(null);
     const timeReadoutRef = useRef<HTMLSpanElement | null>(null);
     const beatReadoutRef = useRef<HTMLSpanElement | null>(null);
@@ -877,12 +1013,20 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
     const selectionBoundsRef = useRef<{
       sSec: number;
       eSec: number;
-      activeEdge: "start" | "end" | null;
+      introStartSec: number;
+      outroEndSec: number;
+      hasIntro: boolean;
+      hasOutro: boolean;
+      activeEdge: SelectionEdgeKind | null;
     } | null>(null);
     const draftBoundsRef = useRef<{
       sSec: number;
       eSec: number;
-      activeEdge: "start" | "end" | null;
+      introStartSec: number;
+      outroEndSec: number;
+      hasIntro: boolean;
+      hasOutro: boolean;
+      activeEdge: SelectionEdgeKind | null;
     } | null>(null);
 
     const detailReqRef = useRef(0);
@@ -896,6 +1040,8 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
     detailRef.current = detail;
     const cuePreviewLoopIdRef = useRef<string | null>(cuePreviewLoopId);
     cuePreviewLoopIdRef.current = cuePreviewLoopId;
+    const cuePreviewExitingRef = useRef<boolean>(cuePreviewExiting);
+    cuePreviewExitingRef.current = cuePreviewExiting;
     const beatgridSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
     const gridBadgeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
     const gridNudgeAccumRef = useRef(0);
@@ -1034,7 +1180,9 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
       const bounds = selectionBoundsRef.current;
       const leftEl = leftHandleRef.current;
       const rightEl = rightHandleRef.current;
-      if (!bounds || (!leftEl && !rightEl)) return;
+      const introEl = introHandleRef.current;
+      const outroEl = outroHandleRef.current;
+      if (!bounds || (!leftEl && !rightEl && !introEl && !outroEl)) return;
       const dur = trackDurationRef.current;
       const vDur = dur / zoomLevelRef.current;
       const width = canvasRef.current?.clientWidth || canvasWidthRef.current || 1000;
@@ -1058,13 +1206,47 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
         rightEl.style.width = `${layout.rightHandleW}px`;
         rightEl.style.setProperty("--handle-offset", `${layout.rightVisualOffset}px`);
       }
+      if (introEl && bounds.hasIntro) {
+        const w = computeWingHandleLayout(
+          bounds.introStartSec,
+          "intro",
+          layout.leftPx,
+          vStart,
+          vDur,
+          width,
+          bounds.activeEdge === "intro"
+        );
+        introEl.style.display = w.show ? "" : "none";
+        introEl.style.left = `${w.hitStart}px`;
+        introEl.style.width = `${w.handleW}px`;
+        introEl.style.setProperty("--handle-offset", `${w.visualOffset}px`);
+      }
+      if (outroEl && bounds.hasOutro) {
+        const w = computeWingHandleLayout(
+          bounds.outroEndSec,
+          "outro",
+          layout.rightPx,
+          vStart,
+          vDur,
+          width,
+          bounds.activeEdge === "outro"
+        );
+        outroEl.style.display = w.show ? "" : "none";
+        outroEl.style.left = `${w.hitStart}px`;
+        outroEl.style.width = `${w.handleW}px`;
+        outroEl.style.setProperty("--handle-offset", `${w.visualOffset}px`);
+      }
     }, []);
 
     const positionDraftHandlesDom = useCallback((vStart: number) => {
       const bounds = draftBoundsRef.current;
       const boxEl = draftOverlayRef.current;
+      const introBoxEl = draftIntroOverlayRef.current;
+      const outroBoxEl = draftOutroOverlayRef.current;
       const leftEl = draftLeftHandleRef.current;
       const rightEl = draftRightHandleRef.current;
+      const introEl = draftIntroHandleRef.current;
+      const outroEl = draftOutroHandleRef.current;
       if (!bounds || (!boxEl && !leftEl && !rightEl)) return;
       const dur = trackDurationRef.current;
       const vDur = dur / zoomLevelRef.current;
@@ -1088,6 +1270,30 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
           boxEl.style.width = `${Math.max(2, clampedR - clampedL)}px`;
         }
       }
+      if (introBoxEl && bounds.hasIntro) {
+        const introPx = ((bounds.introStartSec - vStart) / vDur) * width;
+        const cL = Math.max(0, introPx);
+        const cR = Math.min(width, layout.leftPx);
+        if (cR <= cL) {
+          introBoxEl.style.display = "none";
+        } else {
+          introBoxEl.style.display = "";
+          introBoxEl.style.left = `${cL}px`;
+          introBoxEl.style.width = `${Math.max(2, cR - cL)}px`;
+        }
+      }
+      if (outroBoxEl && bounds.hasOutro) {
+        const outroPx = ((bounds.outroEndSec - vStart) / vDur) * width;
+        const cL = Math.max(0, layout.rightPx);
+        const cR = Math.min(width, outroPx);
+        if (cR <= cL) {
+          outroBoxEl.style.display = "none";
+        } else {
+          outroBoxEl.style.display = "";
+          outroBoxEl.style.left = `${cL}px`;
+          outroBoxEl.style.width = `${Math.max(2, cR - cL)}px`;
+        }
+      }
       if (leftEl) {
         leftEl.style.display = layout.showLeftHandle ? "" : "none";
         leftEl.style.left = `${layout.leftHitStart}px`;
@@ -1099,6 +1305,36 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
         rightEl.style.left = `${layout.rightHitStart}px`;
         rightEl.style.width = `${layout.rightHandleW}px`;
         rightEl.style.setProperty("--handle-offset", `${layout.rightVisualOffset}px`);
+      }
+      if (introEl && bounds.hasIntro) {
+        const w = computeWingHandleLayout(
+          bounds.introStartSec,
+          "intro",
+          layout.leftPx,
+          vStart,
+          vDur,
+          width,
+          bounds.activeEdge === "intro"
+        );
+        introEl.style.display = w.show ? "" : "none";
+        introEl.style.left = `${w.hitStart}px`;
+        introEl.style.width = `${w.handleW}px`;
+        introEl.style.setProperty("--handle-offset", `${w.visualOffset}px`);
+      }
+      if (outroEl && bounds.hasOutro) {
+        const w = computeWingHandleLayout(
+          bounds.outroEndSec,
+          "outro",
+          layout.rightPx,
+          vStart,
+          vDur,
+          width,
+          bounds.activeEdge === "outro"
+        );
+        outroEl.style.display = w.show ? "" : "none";
+        outroEl.style.left = `${w.hitStart}px`;
+        outroEl.style.width = `${w.handleW}px`;
+        outroEl.style.setProperty("--handle-offset", `${w.visualOffset}px`);
       }
     }, []);
 
@@ -1222,6 +1458,45 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
     );
     activeAuditionLoopRef.current = activeAuditionLoop;
 
+    // Fetch exact beat-aligned PCM waveforms per loop from Rust so Prep loop cards match the
+    // real audio & Sample Bank 1:1 (avoiding whole-track coarse bin smear across beat markers).
+    const readyStemsCount = waveforms?.ready_stems?.length ?? 4;
+    const loopWaveformSig = useMemo(() => {
+      if (!activeTrackId || !detail || detail.track.id !== activeTrackId || detail.loops.length === 0) {
+        return null;
+      }
+      return buildLoopWaveformSignature(
+        activeTrackId,
+        detail.beat_times,
+        detail.loops,
+        readyStemsCount
+      );
+    }, [activeTrackId, detail, readyStemsCount]);
+
+    useEffect(() => {
+      if (!activeTrackId || !loopWaveformSig) {
+        setExactLoopWaveforms({});
+        return;
+      }
+      const cached = loopWaveformCache.get(loopWaveformSig);
+      if (cached) {
+        setExactLoopWaveforms(cached);
+        return;
+      }
+      let cancelled = false;
+      api
+        .getTrackLoopWaveforms(activeTrackId, PREP_CARD_WAVEFORM_BINS)
+        .then((next) => {
+          if (cancelled) return;
+          cacheSetBounded(loopWaveformCache, loopWaveformSig, next, 24);
+          setExactLoopWaveforms(next);
+        })
+        .catch(() => {});
+      return () => {
+        cancelled = true;
+      };
+    }, [activeTrackId, loopWaveformSig, loopWaveformRefreshNonce]);
+
     // Precompute compact waveform envelopes & time bounds for every Prep loop card
     const loopCardVisuals = useMemo(() => {
       const map = new Map<string, LoopCardVisual>();
@@ -1230,11 +1505,19 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
       for (const lp of detail.loops) {
         map.set(
           lp.id,
-          extractLoopCardVisual(waveforms, detail.beat_times, trackDurationSec, lp, fallbackBpm)
+          extractLoopCardVisual(
+            waveforms,
+            detail.beat_times,
+            trackDurationSec,
+            lp,
+            fallbackBpm,
+            PREP_CARD_WAVEFORM_BINS,
+            exactLoopWaveforms[lp.id]
+          )
         );
       }
       return map;
-    }, [detail, waveforms, trackDurationSec]);
+    }, [detail, waveforms, trackDurationSec, exactLoopWaveforms]);
 
     // Sync local label input draft & waveform stem checkboxes whenever the selected loop changes
     const selectedLoopActiveStemsKey = selectedLoop
@@ -1728,7 +2011,7 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
       if (activeAuditionLoop) {
         const nowInit = performance.now();
         const fallbackBpm = detail?.track.avg_bpm ?? 120;
-        const { startSec: initStart, endSec: initEnd } = getLoopTimeBounds(
+        const { introStartSec: initStart, outroEndSec: initEnd } = getLoopTimeBounds(
           activeAuditionLoop,
           detail?.beat_times ?? [],
           trackDurationSec,
@@ -1805,7 +2088,11 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
         }
         if (activeAuditionLoop && detail) {
           const dt = Math.min(0.12, Math.max(0, (now - loopAnchorRef.current.atMs) / 1000));
-          const { startSec: loopStart, endSec: loopEnd } = getLoopTimeBounds(
+          const {
+            startSec: loopStart,
+            endSec: loopEnd,
+            outroEndSec,
+          } = getLoopTimeBounds(
             activeAuditionLoop,
             detail.beat_times,
             trackDurationSec,
@@ -1813,9 +2100,12 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
           );
           const span = Math.max(0.05, loopEnd - loopStart);
           const isOneShot = activeAuditionLoop.play_mode === "one_shot";
+          const isExiting = cuePreviewExitingRef.current;
           let pred = loopAnchorRef.current.sec + dt;
-          if (pred > loopEnd) {
-            pred = isOneShot ? loopEnd : loopStart + ((pred - loopStart) % span);
+          if (isOneShot || isExiting) {
+            if (pred > outroEndSec) pred = outroEndSec;
+          } else if (pred > loopEnd && loopAnchorRef.current.sec <= loopEnd + 0.05) {
+            pred = loopStart + ((pred - loopStart) % span);
           }
           if (
             zoomLevelRef.current > 1.005 &&
@@ -1974,7 +2264,7 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
                 detail.track.avg_bpm ?? 120
               )
             : null;
-        const startSec = startSecOverride ?? loopBounds?.startSec;
+        const startSec = startSecOverride ?? loopBounds?.introStartSec;
         const ensureStartInViewport = (sec: number) => {
           if (zoomLevelRef.current <= 1.005) return;
           const vDur = trackDurationRef.current / zoomLevelRef.current;
@@ -2024,19 +2314,25 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
       [detail, paintReadoutDom, positionPlayheadEl, setViewport, onNotify]
     );
 
-    const stopAudition = useCallback(async () => {
-      auditionReqRef.current += 1;
-      setPendingAuditionId(null);
-      if (centerPlayheadRef.current && zoomLevelRef.current > 1.005) {
-        const vDur = trackDurationRef.current / zoomLevelRef.current;
-        setViewport(zoomLevelRef.current, lastTrackSecRef.current - vDur * 0.5, true);
-      }
-      try {
-        await api.stopCuePreview();
-      } catch (e) {
-        onNotify(`Failed to stop audition: ${String(e)}`);
-      }
-    }, [onNotify, setViewport]);
+    const stopAudition = useCallback(
+      async (allowOutro = false) => {
+        const useOutro = allowOutro && !cuePreviewExitingRef.current;
+        if (!useOutro) {
+          auditionReqRef.current += 1;
+          setPendingAuditionId(null);
+          if (centerPlayheadRef.current && zoomLevelRef.current > 1.005) {
+            const vDur = trackDurationRef.current / zoomLevelRef.current;
+            setViewport(zoomLevelRef.current, lastTrackSecRef.current - vDur * 0.5, true);
+          }
+        }
+        try {
+          await api.stopCuePreview(useOutro);
+        } catch (e) {
+          onNotify(`Failed to stop audition: ${String(e)}`);
+        }
+      },
+      [onNotify, setViewport]
+    );
 
     const handleSelectLoop = useCallback(
       (loopId: string) => {
@@ -2048,7 +2344,12 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
         const isCurrentlyPlaying =
           cuePreviewLoopId === loopId || pendingAuditionId === loopId;
         if (isCurrentlyPlaying) {
-          void stopAudition();
+          const lp = detailRef.current?.loops.find((l) => l.id === loopId);
+          const hasOutroLoop =
+            Boolean(lp) &&
+            (lp?.play_mode ?? "loop") === "loop" &&
+            (lp?.outro_beats ?? 0) > 1e-4;
+          void stopAudition(hasOutroLoop);
         } else {
           void startAudition(loopId);
         }
@@ -2125,7 +2426,12 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
         if (isTrackPlaying || pendingTrackPlay) {
           void pauseTrack();
         } else if (cuePreviewLoopId || pendingAuditionId) {
-          void stopAudition();
+          const playingLp = activeAuditionLoopRef.current;
+          const hasOutroLoop =
+            Boolean(playingLp) &&
+            (playingLp?.play_mode ?? "loop") === "loop" &&
+            (playingLp?.outro_beats ?? 0) > 1e-4;
+          void stopAudition(hasOutroLoop);
         } else if (lastPlaybackModeRef.current === "loop" && selectedLoop) {
           void startAudition(selectedLoop.id);
         } else {
@@ -2689,7 +2995,7 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
           }
         });
 
-        // 3. Highlight currently selected loop window per active stem lane (live-tracks loop edge drag)
+        // 3. Highlight currently selected loop window + Intro/Outro wings per active stem lane
         if (
           selectedLoop &&
           (detail.beat_times.length > 0 ||
@@ -2698,7 +3004,14 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
         ) {
           const activeDrag =
             edgeDrag && edgeDrag.loopId === selectedLoop.id ? edgeDrag : null;
-          const { startSec: rawSSec, endSec: rawESec } = getLoopTimeBounds(
+          const {
+            startSec: rawSSec,
+            endSec: rawESec,
+            introStartSec: rawIntroSec,
+            outroEndSec: rawOutroSec,
+            introBeats: curIntroBeats,
+            outroBeats: curOutroBeats,
+          } = getLoopTimeBounds(
             selectedLoop,
             detail.beat_times,
             dur,
@@ -2709,18 +3022,124 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
                   endBeat: activeDrag.range.endBeat,
                   startSec: activeDrag.range.usesExactBounds ? activeDrag.range.startSec : null,
                   endSec: activeDrag.range.usesExactBounds ? activeDrag.range.endSec : null,
+                  introBeats: activeDrag.introBeats,
+                  outroBeats: activeDrag.outroBeats,
                 }
               : null
           );
           const sSec = Math.max(0, Math.min(dur, rawSSec));
           const eSec = Math.min(dur, Math.max(sSec, rawESec));
+          const introSec = Math.max(0, Math.min(sSec, rawIntroSec));
+          const outroSec = Math.min(dur, Math.max(eSec, rawOutroSec));
+          const hasIntroWing = curIntroBeats > 1e-4 && sSec - introSec > 0.005;
+          const hasOutroWing = curOutroBeats > 1e-4 && outroSec - eSec > 0.005;
+          const laneH = (height - CANVAS_HEADER_H) / 4;
+
+          const drawWingRegion = (
+            wingStartSec: number,
+            wingEndSec: number,
+            kind: "intro" | "outro",
+            isDraggingWing: boolean
+          ) => {
+            if (wingEndSec <= vStart || wingStartSec >= vEnd) return;
+            const wx0 = secToX(wingStartSec);
+            const wx1 = secToX(wingEndSec);
+            const c0 = Math.max(0, wx0);
+            const c1 = Math.min(width, wx1);
+            const rw = c1 - c0;
+            if (rw <= 0.5) return;
+            const strokeColor = kind === "intro" ? "#38bdf8" : "#fb923c";
+            const fillTop =
+              kind === "intro" ? "rgba(56, 189, 248, 0.17)" : "rgba(251, 146, 60, 0.22)";
+            const fillFade =
+              kind === "intro" ? "rgba(56, 189, 248, 0.08)" : "rgba(251, 146, 60, 0.06)";
+
+            STEM_TYPES.forEach((stem, laneIdx) => {
+              if (!activeStemSet.has(stem)) return;
+              const yTop = Math.round(CANVAS_HEADER_H + laneIdx * laneH);
+              const yBot = Math.round(CANVAS_HEADER_H + (laneIdx + 1) * laneH);
+              const h = yBot - yTop;
+
+              ctx.save();
+              const grad = ctx.createLinearGradient(wx0, 0, wx1, 0);
+              if (kind === "intro") {
+                grad.addColorStop(0, fillFade);
+                grad.addColorStop(1, fillTop);
+              } else {
+                grad.addColorStop(0, fillTop);
+                grad.addColorStop(1, fillFade);
+              }
+              ctx.fillStyle = grad;
+              ctx.fillRect(c0, yTop, rw, h);
+
+              // Subtle diagonal stripe texture so Intro/Outro clearly reads as non-looping wing
+              ctx.beginPath();
+              ctx.rect(c0, yTop, rw, h);
+              ctx.clip();
+              ctx.strokeStyle =
+                kind === "intro" ? "rgba(56, 189, 248, 0.16)" : "rgba(251, 146, 60, 0.16)";
+              ctx.lineWidth = 1;
+              const step = 9;
+              ctx.beginPath();
+              for (let sx = c0 - h; sx < c1 + h; sx += step) {
+                ctx.moveTo(sx, yBot);
+                ctx.lineTo(sx + h, yTop);
+              }
+              ctx.stroke();
+
+              // Crisp dashed border on top, bottom & outer edge
+              ctx.strokeStyle = strokeColor;
+              ctx.lineWidth = isDraggingWing ? 2 : 1.25;
+              ctx.setLineDash([4, 3]);
+              ctx.beginPath();
+              ctx.moveTo(c0, yTop + 0.75);
+              ctx.lineTo(c1, yTop + 0.75);
+              ctx.moveTo(c0, yBot - 0.75);
+              ctx.lineTo(c1, yBot - 0.75);
+              const outerX = kind === "intro" ? wx0 : wx1;
+              if (outerX >= 0 && outerX <= width) {
+                ctx.moveTo(outerX, yTop);
+                ctx.lineTo(outerX, yBot);
+              }
+              ctx.stroke();
+              ctx.restore();
+            });
+
+            // Small wing label pill near the top of the waveform body when wide enough
+            if (rw >= 26) {
+              ctx.save();
+              const tag = kind === "intro" ? "INTRO" : "OUTRO";
+              ctx.font = "700 9px ui-monospace, SFMono-Regular, Menlo, monospace";
+              const textW = ctx.measureText(tag).width;
+              const pillW = textW + 8;
+              if (rw >= pillW + 4) {
+                const pillX = kind === "intro" ? c0 + 3 : Math.max(c0 + 3, c1 - pillW - 3);
+                const pillY = CANVAS_HEADER_H + 4;
+                ctx.fillStyle = "rgba(9, 12, 18, 0.85)";
+                ctx.fillRect(pillX, pillY, pillW, 13);
+                ctx.strokeStyle = strokeColor;
+                ctx.lineWidth = 1;
+                ctx.strokeRect(pillX + 0.5, pillY + 0.5, pillW - 1, 12);
+                ctx.fillStyle = kind === "intro" ? "#7dd3fc" : "#fdba74";
+                ctx.fillText(tag, pillX + 4, pillY + 9.5);
+              }
+              ctx.restore();
+            }
+          };
+
+          if (hasIntroWing) {
+            drawWingRegion(introSec, sSec, "intro", activeDrag?.edge === "intro");
+          }
+          if (hasOutroWing) {
+            drawWingRegion(eSec, outroSec, "outro", activeDrag?.edge === "outro");
+          }
+
           if (eSec > vStart && sSec < vEnd) {
             const x0 = secToX(sSec);
             const x1 = secToX(eSec);
             const clipX0 = Math.max(0, x0);
             const clipX1 = Math.min(width, x1);
             const rectW = Math.max(2, clipX1 - clipX0);
-            const laneH = (height - CANVAS_HEADER_H) / 4;
 
             // Subtle full-height vertical boundary guides so beat alignment stays clear across all 4 lanes
             ctx.save();
@@ -2765,19 +3184,31 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
               }
               ctx.stroke();
             });
+          }
 
-            if (activeDrag) {
-              const activeX = activeDrag.edge === "start" ? x0 : x1;
-              if (activeX >= 0 && activeX <= width) {
-                ctx.save();
-                ctx.strokeStyle = "#ffffff";
-                ctx.lineWidth = 2;
-                ctx.beginPath();
-                ctx.moveTo(activeX, CANVAS_HEADER_H);
-                ctx.lineTo(activeX, height);
-                ctx.stroke();
-                ctx.restore();
-              }
+          if (activeDrag) {
+            const activeX =
+              activeDrag.edge === "start"
+                ? secToX(sSec)
+                : activeDrag.edge === "end"
+                  ? secToX(eSec)
+                  : activeDrag.edge === "intro"
+                    ? secToX(introSec)
+                    : secToX(outroSec);
+            if (activeX >= 0 && activeX <= width) {
+              ctx.save();
+              ctx.strokeStyle =
+                activeDrag.edge === "intro"
+                  ? "#38bdf8"
+                  : activeDrag.edge === "outro"
+                    ? "#fb923c"
+                    : "#ffffff";
+              ctx.lineWidth = 2;
+              ctx.beginPath();
+              ctx.moveTo(activeX, CANVAS_HEADER_H);
+              ctx.lineTo(activeX, height);
+              ctx.stroke();
+              ctx.restore();
             }
           }
         }
@@ -2922,6 +3353,7 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
               pending.downbeatIndices,
               { sections: latestSections }
             );
+            invalidateTrackLoopWaveforms(pending.trackId);
             const activeCueId = cuePreviewLoopIdRef.current;
             if (
               pending.affectsAudio &&
@@ -2938,7 +3370,7 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
             }
           }
         });
-    }, [onNotify, refreshDetailOnly, startAudition]);
+    }, [onNotify, refreshDetailOnly, startAudition, invalidateTrackLoopWaveforms]);
 
     const scheduleBeatgridSave = useCallback(
       (
@@ -3122,6 +3554,7 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
                 cacheSetBounded(detailCache, trackId, saved);
                 setDetail(saved);
               }
+              invalidateTrackLoopWaveforms(trackId);
               onRefreshLibrary();
               const bpmText = scaled.avgBpm !== null ? `${scaled.avgBpm.toFixed(1)} BPM` : "";
               onNotify(
@@ -3216,7 +3649,7 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
           ...(detachesSection ? { section_index: null } : {}),
           ...(clearsFreeBounds ? { start_sec: null, end_sec: null } : {}),
         };
-        const { startSec: newStartSec } = getLoopTimeBounds(
+        const { introStartSec: newStartSec } = getLoopTimeBounds(
           mergedLoop,
           detail.beat_times,
           trackDurationSec,
@@ -3269,6 +3702,8 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
             end_beat: patch.end_beat,
             bar_count: patch.bar_count,
             pickup_ms: patch.pickup_ms,
+            intro_beats: patch.intro_beats,
+            outro_beats: patch.outro_beats,
             warp_mode: patch.warp_mode as WarpMode | undefined,
             is_pinned: patch.is_pinned,
             lyrics_text: patch.lyrics_text ?? undefined,
@@ -3282,12 +3717,30 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
             start_sec: patch.start_sec ?? undefined,
             end_sec: patch.end_sec ?? undefined,
             clear_free_bounds: clearsFreeBounds ? true : undefined,
+            stop_fx: patch.stop_fx,
+            stop_fx_beats: patch.stop_fx_beats,
+            stop_fx_decay: patch.stop_fx_decay,
           });
+          const affectsWaveform =
+            patch.start_beat !== undefined ||
+            patch.end_beat !== undefined ||
+            patch.bar_count !== undefined ||
+            patch.intro_beats !== undefined ||
+            patch.outro_beats !== undefined ||
+            patch.active_stems !== undefined ||
+            patch.start_sec !== undefined ||
+            patch.end_sec !== undefined ||
+            clearsFreeBounds;
+          if (affectsWaveform) {
+            invalidateTrackLoopWaveforms(detail.track.id);
+          }
           const affectsAudio =
             patch.start_beat !== undefined ||
             patch.end_beat !== undefined ||
             patch.bar_count !== undefined ||
             patch.pickup_ms !== undefined ||
+            patch.intro_beats !== undefined ||
+            patch.outro_beats !== undefined ||
             patch.warp_mode !== undefined ||
             patch.play_mode !== undefined ||
             patch.start_sec !== undefined ||
@@ -3313,6 +3766,7 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
         startAudition,
         onNotify,
         refreshDetailOnly,
+        invalidateTrackLoopWaveforms,
       ]
     );
 
@@ -3426,7 +3880,15 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
         edgeDrag && edgeDrag.loopId === selectedLoop.id ? edgeDrag : null;
       const startBeat = activeDrag ? activeDrag.range.startBeat : selectedLoop.start_beat;
       const endBeat = activeDrag ? activeDrag.range.endBeat : selectedLoop.end_beat;
-      const { startSec: rawSSec, endSec: rawESec, isFreeTime } = getLoopTimeBounds(
+      const {
+        startSec: rawSSec,
+        endSec: rawESec,
+        introStartSec: rawIntroSec,
+        outroEndSec: rawOutroSec,
+        introBeats,
+        outroBeats,
+        isFreeTime,
+      } = getLoopTimeBounds(
         selectedLoop,
         detail.beat_times,
         trackDurationSec,
@@ -3437,11 +3899,17 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
               endBeat,
               startSec: activeDrag.range.usesExactBounds ? activeDrag.range.startSec : null,
               endSec: activeDrag.range.usesExactBounds ? activeDrag.range.endSec : null,
+              introBeats: activeDrag.introBeats,
+              outroBeats: activeDrag.outroBeats,
             }
           : null
       );
       const sSec = Math.max(0, Math.min(trackDurationSec, rawSSec));
       const eSec = Math.max(sSec, Math.min(trackDurationSec, rawESec));
+      const introStartSec = Math.max(0, Math.min(sSec, rawIntroSec));
+      const outroEndSec = Math.min(trackDurationSec, Math.max(eSec, rawOutroSec));
+      const hasIntro = introBeats > 1e-4 && sSec - introStartSec > 0.005;
+      const hasOutro = outroBeats > 1e-4 && outroEndSec - eSec > 0.005;
       const activeEdge = activeDrag?.edge ?? null;
       const layout = computeHandleLayout(
         sSec,
@@ -3450,6 +3918,24 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
         visibleDurationSec,
         canvasWidth,
         activeEdge
+      );
+      const introHandle = computeWingHandleLayout(
+        introStartSec,
+        "intro",
+        layout.leftPx,
+        clampedViewStartSec,
+        visibleDurationSec,
+        canvasWidth,
+        activeEdge === "intro"
+      );
+      const outroHandle = computeWingHandleLayout(
+        outroEndSec,
+        "outro",
+        layout.rightPx,
+        clampedViewStartSec,
+        visibleDurationSec,
+        canvasWidth,
+        activeEdge === "outro"
       );
       const startBeatPos = activeDrag
         ? activeDrag.range.startBeatPos
@@ -3474,6 +3960,14 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
         beatSpan,
         sSec,
         eSec,
+        introStartSec,
+        outroEndSec,
+        introBeats,
+        outroBeats,
+        hasIntro,
+        hasOutro,
+        introHandle,
+        outroHandle,
         usesExactBounds: activeDrag ? activeDrag.range.usesExactBounds : isFreeTime,
         snapMode: activeDrag ? activeDrag.snapMode : selectionSnap,
         ...layout,
@@ -3494,19 +3988,44 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
       ? {
           sSec: selectionGeometry.sSec,
           eSec: selectionGeometry.eSec,
+          introStartSec: selectionGeometry.introStartSec,
+          outroEndSec: selectionGeometry.outroEndSec,
+          hasIntro: selectionGeometry.hasIntro,
+          hasOutro: selectionGeometry.hasOutro,
           activeEdge: selectionGeometry.activeEdge,
         }
       : null;
 
     const effectiveDraftRange = draftEdgeDrag ? draftEdgeDrag.range : draftRange;
 
-    // Geometry for draggable left/right draft timeframe selection handles
+    // Geometry for draggable left/right draft timeframe selection handles (+ optional Intro/Outro wings)
     const draftSelectionGeometry = useMemo(() => {
       if (!effectiveDraftRange || !detail || !waveforms) {
         return null;
       }
+      const fallbackBpm = detail.track.avg_bpm ?? 120;
       const sSec = Math.max(0, Math.min(trackDurationSec, effectiveDraftRange.startSec));
       const eSec = Math.max(sSec, Math.min(trackDurationSec, effectiveDraftRange.endSec));
+      const introBeats = Math.max(0, effectiveDraftRange.introBeats ?? 0);
+      const outroBeats = Math.max(0, effectiveDraftRange.outroBeats ?? 0);
+      const anchorStartBeatPos =
+        effectiveDraftRange.startBeatPos !== null
+          ? effectiveDraftRange.startBeatPos
+          : beatAtTime(detail.beat_times, sSec, fallbackBpm);
+      const anchorEndBeatPos =
+        effectiveDraftRange.endBeatPos !== null
+          ? effectiveDraftRange.endBeatPos
+          : beatAtTime(detail.beat_times, eSec, fallbackBpm);
+      const introStartSec =
+        introBeats > 1e-4
+          ? Math.max(0, Math.min(sSec, timeAtBeat(detail.beat_times, anchorStartBeatPos - introBeats, fallbackBpm)))
+          : sSec;
+      const outroEndSec =
+        outroBeats > 1e-4
+          ? Math.min(trackDurationSec, Math.max(eSec, timeAtBeat(detail.beat_times, anchorEndBeatPos + outroBeats, fallbackBpm)))
+          : eSec;
+      const hasIntro = introBeats > 1e-4 && sSec - introStartSec > 0.005;
+      const hasOutro = outroBeats > 1e-4 && outroEndSec - eSec > 0.005;
       const activeEdge = draftEdgeDrag?.edge ?? null;
       const layout = computeHandleLayout(
         sSec,
@@ -3516,8 +4035,30 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
         canvasWidth,
         activeEdge
       );
+      const introHandle = computeWingHandleLayout(
+        introStartSec,
+        "intro",
+        layout.leftPx,
+        clampedViewStartSec,
+        visibleDurationSec,
+        canvasWidth,
+        activeEdge === "intro"
+      );
+      const outroHandle = computeWingHandleLayout(
+        outroEndSec,
+        "outro",
+        layout.rightPx,
+        clampedViewStartSec,
+        visibleDurationSec,
+        canvasWidth,
+        activeEdge === "outro"
+      );
       const clampedL = Math.max(0, layout.leftPx);
       const clampedR = Math.min(canvasWidth, layout.rightPx);
+      const introClampedL = Math.max(0, introHandle.px);
+      const introClampedR = Math.min(canvasWidth, layout.leftPx);
+      const outroClampedL = Math.max(0, layout.rightPx);
+      const outroClampedR = Math.min(canvasWidth, outroHandle.px);
       const effectiveSnap = draftEdgeDrag ? draftEdgeDrag.snapMode : selectionSnap;
       const hasGridPositions =
         effectiveDraftRange.startBeatPos !== null &&
@@ -3537,6 +4078,20 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
         beatSpan,
         sSec,
         eSec,
+        introStartSec,
+        outroEndSec,
+        introBeats,
+        outroBeats,
+        hasIntro,
+        hasOutro,
+        introHandle,
+        outroHandle,
+        introClampedL,
+        introClampedR,
+        showIntroBox: hasIntro && introClampedR > introClampedL,
+        outroClampedL,
+        outroClampedR,
+        showOutroBox: hasOutro && outroClampedR > outroClampedL,
         clampedL,
         clampedR,
         showBox: clampedR > clampedL,
@@ -3560,12 +4115,16 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
       ? {
           sSec: draftSelectionGeometry.sSec,
           eSec: draftSelectionGeometry.eSec,
+          introStartSec: draftSelectionGeometry.introStartSec,
+          outroEndSec: draftSelectionGeometry.outroEndSec,
+          hasIntro: draftSelectionGeometry.hasIntro,
+          hasOutro: draftSelectionGeometry.hasOutro,
           activeEdge: draftSelectionGeometry.activeEdge,
         }
       : null;
 
     const handleDraftEdgePointerDown = (
-      edge: "start" | "end",
+      edge: SelectionEdgeKind,
       e: React.PointerEvent<HTMLDivElement>
     ) => {
       const currentDraft = draftRangeRef.current;
@@ -3584,8 +4143,15 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
       e.preventDefault();
       e.currentTarget.setPointerCapture(e.pointerId);
       paintHoverDom(null);
+      // Shift+drag on left/right selection edge pulls out a separate Intro (left) or Outro (right)!
+      const resolvedEdge: SelectionEdgeKind =
+        e.shiftKey && edge === "start"
+          ? "intro"
+          : e.shiftKey && edge === "end"
+            ? "outro"
+            : edge;
       const nextDrag: DraftEdgeDragState = {
-        edge,
+        edge: resolvedEdge,
         origRange: currentDraft,
         range: currentDraft,
         snapMode: e.altKey ? "off" : selectionSnapRef.current,
@@ -3614,7 +4180,44 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
       }
       const sec = clientXToSec(e.clientX);
       const activeSnap: SelectionSnapMode = e.altKey ? "off" : selectionSnapRef.current;
-      const nextRange = snapSelectionEdge(
+      const fallbackBpm = detail.track.avg_bpm ?? 120;
+
+      if (drag.edge === "intro" || drag.edge === "outro") {
+        const anchorSec = drag.edge === "intro" ? drag.range.startSec : drag.range.endSec;
+        const anchorBeatPos =
+          drag.edge === "intro"
+            ? (drag.range.startBeatPos ?? beatAtTime(detail.beat_times, anchorSec, fallbackBpm))
+            : (drag.range.endBeatPos ?? beatAtTime(detail.beat_times, anchorSec, fallbackBpm));
+        const { beats, effectiveSnap } = computeWingBeatsFromSec(
+          drag.edge,
+          sec,
+          anchorSec,
+          anchorBeatPos,
+          detail.beat_times,
+          detail.downbeat_indices,
+          trackDurationSec,
+          fallbackBpm,
+          activeSnap
+        );
+        const curBeats =
+          drag.edge === "intro" ? (drag.range.introBeats ?? 0) : (drag.range.outroBeats ?? 0);
+        if (Math.abs(beats - curBeats) > 1e-4 || effectiveSnap !== drag.snapMode) {
+          const nextRange: DraftRange = {
+            ...drag.range,
+            ...(drag.edge === "intro" ? { introBeats: beats } : { outroBeats: beats }),
+          };
+          const updated: DraftEdgeDragState = {
+            ...drag,
+            range: nextRange,
+            snapMode: effectiveSnap,
+          };
+          draftEdgeDragRef.current = updated;
+          setDraftEdgeDrag(updated);
+        }
+        return;
+      }
+
+      const nextBase = snapSelectionEdge(
         drag.edge,
         sec,
         drag.range,
@@ -3623,6 +4226,11 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
         trackDurationSec,
         activeSnap
       );
+      const nextRange: DraftRange = {
+        ...nextBase,
+        introBeats: drag.range.introBeats,
+        outroBeats: drag.range.outroBeats,
+      };
 
       if (
         nextRange.startBeat !== drag.range.startBeat ||
@@ -3655,14 +4263,16 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
       if (commit) {
         draftRangeRef.current = drag.range;
         setDraftRange(drag.range);
-        setDraftName((prev) => {
-          if (prev === "" || prev === lastAutoDraftNameRef.current) {
-            const nextAuto = buildDefaultDraftName(drag.range, drag.snapMode === "off");
-            lastAutoDraftNameRef.current = nextAuto;
-            return nextAuto;
-          }
-          return prev;
-        });
+        if (drag.edge === "start" || drag.edge === "end") {
+          setDraftName((prev) => {
+            if (prev === "" || prev === lastAutoDraftNameRef.current) {
+              const nextAuto = buildDefaultDraftName(drag.range, drag.snapMode === "off");
+              lastAutoDraftNameRef.current = nextAuto;
+              return nextAuto;
+            }
+            return prev;
+          });
+        }
         if (
           detail &&
           drag.edge === "start" &&
@@ -3682,7 +4292,7 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
     };
 
     const handleEdgePointerDown = (
-      edge: "start" | "end",
+      edge: SelectionEdgeKind,
       e: React.PointerEvent<HTMLDivElement>
     ) => {
       if (!detail || !waveforms || !selectedLoop || e.button !== 0 || e.ctrlKey || !e.isPrimary) {
@@ -3706,13 +4316,21 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
       draftRangeRef.current = null;
       setDraftRange(null);
 
+      // Shift+drag on the left or right loop handle pulls out a separate Intro (left) or Outro (right)!
+      const resolvedEdge: SelectionEdgeKind =
+        e.shiftKey && edge === "start"
+          ? "intro"
+          : e.shiftKey && edge === "end"
+            ? "outro"
+            : edge;
+
       const fallbackBpm = detail.track.avg_bpm ?? 120;
       const origStartSec = hasLoopFreeBounds
         ? selectedLoop.start_sec!
-        : getBeatTimeSec(detail.beat_times, selectedLoop.start_beat, fallbackBpm);
+        : timeAtBeat(detail.beat_times, selectedLoop.start_beat, fallbackBpm);
       const origEndSec = hasLoopFreeBounds
         ? selectedLoop.end_sec!
-        : getBeatTimeSec(detail.beat_times, selectedLoop.end_beat, fallbackBpm);
+        : timeAtBeat(detail.beat_times, selectedLoop.end_beat, fallbackBpm);
       const origRange: SnappedSelectionRange = {
         startSec: Math.max(0, Math.min(trackDurationSec, origStartSec)),
         endSec: Math.min(trackDurationSec, Math.max(origStartSec + 0.01, origEndSec)),
@@ -3722,11 +4340,17 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
         endBeatPos: hasLoopFreeBounds ? null : selectedLoop.end_beat,
         usesExactBounds: hasLoopFreeBounds,
       };
+      const origIntroBeats = Math.max(0, selectedLoop.intro_beats ?? 0);
+      const origOutroBeats = Math.max(0, selectedLoop.outro_beats ?? 0);
       const nextDrag: LoopEdgeDragState = {
         loopId: selectedLoop.id,
-        edge,
+        edge: resolvedEdge,
         origRange,
         range: origRange,
+        origIntroBeats,
+        origOutroBeats,
+        introBeats: origIntroBeats,
+        outroBeats: origOutroBeats,
         snapMode: e.altKey ? "off" : selectionSnapRef.current,
       };
       edgeDragRef.current = nextDrag;
@@ -3752,8 +4376,42 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
         }
       }
       const sec = clientXToSec(e.clientX);
-      const pickupSec = drag.edge === "start" ? selectedLoop.pickup_ms / 1000 : 0;
       const activeSnap: SelectionSnapMode = e.altKey ? "off" : selectionSnapRef.current;
+      const fallbackBpm = detail.track.avg_bpm ?? 120;
+
+      if (drag.edge === "intro" || drag.edge === "outro") {
+        const anchorSec = drag.edge === "intro" ? drag.range.startSec : drag.range.endSec;
+        const anchorBeatPos =
+          drag.edge === "intro"
+            ? (drag.range.startBeatPos ?? beatAtTime(detail.beat_times, anchorSec, fallbackBpm))
+            : (drag.range.endBeatPos ?? beatAtTime(detail.beat_times, anchorSec, fallbackBpm));
+        const { beats, effectiveSnap } = computeWingBeatsFromSec(
+          drag.edge,
+          sec,
+          anchorSec,
+          anchorBeatPos,
+          detail.beat_times,
+          detail.downbeat_indices,
+          trackDurationSec,
+          fallbackBpm,
+          activeSnap
+        );
+        const curBeats = drag.edge === "intro" ? drag.introBeats : drag.outroBeats;
+        if (Math.abs(beats - curBeats) > 1e-4 || effectiveSnap !== drag.snapMode) {
+          const updated: LoopEdgeDragState = {
+            ...drag,
+            introBeats: drag.edge === "intro" ? beats : drag.introBeats,
+            outroBeats: drag.edge === "outro" ? beats : drag.outroBeats,
+            snapMode: effectiveSnap,
+          };
+          edgeDragRef.current = updated;
+          setEdgeDrag(updated);
+        }
+        return;
+      }
+
+      const pickupSec =
+        drag.edge === "start" && drag.introBeats <= 1e-4 ? selectedLoop.pickup_ms / 1000 : 0;
       const nextRange = snapSelectionEdge(
         drag.edge,
         sec + pickupSec,
@@ -3791,6 +4449,29 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
       }
       edgeDragRef.current = null;
       setEdgeDrag(null);
+
+      if (drag.edge === "intro" || drag.edge === "outro") {
+        const wingChanged =
+          drag.edge === "intro"
+            ? Math.abs(drag.introBeats - drag.origIntroBeats) > 1e-4
+            : Math.abs(drag.outroBeats - drag.origOutroBeats) > 1e-4;
+        if (commit && wingChanged) {
+          if (drag.edge === "intro") {
+            void handleUpdateSelectedLoop(
+              drag.introBeats > 1e-4
+                ? { intro_beats: drag.introBeats, pickup_ms: 0 }
+                : { intro_beats: 0 },
+              { playFromStart: true }
+            );
+          } else {
+            void handleUpdateSelectedLoop(
+              { outro_beats: drag.outroBeats },
+              { playFromStart: false }
+            );
+          }
+        }
+        return;
+      }
 
       const changed =
         drag.range.startBeat !== drag.origRange.startBeat ||
@@ -4312,6 +4993,9 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
 
         void api
           .updateLoop({ id: targetId, active_stems: canonical })
+          .then(() => {
+            invalidateTrackLoopWaveforms(detail.track.id);
+          })
           .catch((e) => {
             onNotify(`Failed to update loop stems: ${String(e)}`);
             void refreshDetailOnly(detail.track.id);
@@ -4325,6 +5009,7 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
         startAudition,
         onNotify,
         refreshDetailOnly,
+        invalidateTrackLoopWaveforms,
       ]
     );
 
@@ -4578,6 +5263,8 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
           end_beat: Math.max(draftRange.startBeat + 1, draftRange.endBeat),
           bar_count: barCount,
           pickup_ms: 0,
+          intro_beats: draftRange.introBeats && draftRange.introBeats > 1e-4 ? draftRange.introBeats : 0,
+          outro_beats: draftRange.outroBeats && draftRange.outroBeats > 1e-4 ? draftRange.outroBeats : 0,
           lyrics_text: null,
           active_stems: finalStems,
           key_sync: finalStems.every((s) => s === "drums") ? false : draftKeySync,
@@ -4705,6 +5392,7 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
         let activated = false;
         let currentTargetSlot: number | null = null;
         let currentIsSwap = false;
+        let currentIsDelete = false;
         let lastClientX = startX;
         let lastClientY = startY;
         let autoScrollRaf: number | null = null;
@@ -4726,21 +5414,25 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
 
         const updateDragVisuals = (clientX: number, clientY: number) => {
           positionPrepGhost(prepSlotGhostRef.current, clientX, clientY);
-          const hit = hitTestSlot(clientX, clientY);
+          const overDelete = isPointerOverDeleteDropzone(clientX, clientY);
+          const hit = overDelete ? null : hitTestSlot(clientX, clientY);
           const nextSlot = hit?.slot ?? null;
           const nextSwap = hit?.isSwap ?? false;
           if (
             nextSlot !== currentTargetSlot ||
             nextSwap !== currentIsSwap ||
+            overDelete !== currentIsDelete ||
             !prepSlotGhostRef.current
           ) {
             currentTargetSlot = nextSlot;
             currentIsSwap = nextSwap;
+            currentIsDelete = overDelete;
             setSlotDrag({
               sourceSlot,
               loopId,
               targetSlot: nextSlot,
               isSwap: nextSwap,
+              isDelete: overDelete,
               pointerX: clientX,
               pointerY: clientY,
             });
@@ -4755,16 +5447,16 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
         };
 
         const tickAutoScroll = () => {
-          if (!activated || !scrollEl) {
+          if (!activated || !scrollEl || currentIsDelete) {
             autoScrollRaf = null;
             return;
           }
           const rect = scrollEl.getBoundingClientRect();
           const edgeZone = 32;
           let delta = 0;
-          if (lastClientY < rect.top + edgeZone) {
+          if (lastClientY >= rect.top && lastClientY < rect.top + edgeZone) {
             delta = -Math.ceil(((rect.top + edgeZone - lastClientY) / edgeZone) * 8);
-          } else if (lastClientY > rect.bottom - edgeZone) {
+          } else if (lastClientY <= rect.bottom && lastClientY > rect.bottom - edgeZone) {
             delta = Math.ceil(((lastClientY - (rect.bottom - edgeZone)) / edgeZone) * 8);
           }
           if (delta !== 0) {
@@ -4831,20 +5523,24 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
             const hit = hitTestSlot(ev.clientX, ev.clientY);
             currentTargetSlot = hit?.slot ?? null;
             currentIsSwap = hit?.isSwap ?? false;
+            currentIsDelete = false;
             setSlotDrag({
               sourceSlot,
               loopId,
               targetSlot: currentTargetSlot,
               isSwap: currentIsSwap,
+              isDelete: false,
               pointerX: ev.clientX,
               pointerY: ev.clientY,
             });
             return;
           }
           updateDragVisuals(ev.clientX, ev.clientY);
-          if (scrollEl && autoScrollRaf === null) {
+          if (scrollEl && autoScrollRaf === null && !currentIsDelete) {
             const rect = scrollEl.getBoundingClientRect();
-            if (ev.clientY < rect.top + 32 || ev.clientY > rect.bottom - 32) {
+            const inTopEdge = ev.clientY >= rect.top && ev.clientY < rect.top + 32;
+            const inBottomEdge = ev.clientY <= rect.bottom && ev.clientY > rect.bottom - 32;
+            if (inTopEdge || inBottomEdge) {
               autoScrollRaf = window.requestAnimationFrame(tickAutoScroll);
             }
           }
@@ -4855,9 +5551,19 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
           if (!activated) return;
 
           suppressNextClick();
-          const finalHit = hitTestSlot(ev.clientX, ev.clientY);
-          const finalTargetSlot = finalHit?.slot ?? currentTargetSlot;
+          const droppedOnDelete = isPointerOverDeleteDropzone(ev.clientX, ev.clientY);
+          const finalHit = droppedOnDelete ? null : hitTestSlot(ev.clientX, ev.clientY);
+          const finalTargetSlot = droppedOnDelete ? null : (finalHit?.slot ?? currentTargetSlot);
           setSlotDrag(null);
+
+          if (droppedOnDelete) {
+            const targetLoop = detailRef.current?.loops.find((l) => l.id === loopId);
+            if (targetLoop) {
+              void handleDeleteLoopRef.current?.(targetLoop);
+              onNotify(`Deleted “${targetLoop.label}”`);
+            }
+            return;
+          }
 
           if (finalTargetSlot !== null && finalTargetSlot !== sourceSlot) {
             void handleMoveOrSwapPrepSlot(sourceSlot, finalTargetSlot);
@@ -4875,7 +5581,7 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
         window.addEventListener("keydown", onKeyDown);
         window.addEventListener("blur", cancelDrag);
       },
-      [handleMoveOrSwapPrepSlot]
+      [handleMoveOrSwapPrepSlot, onNotify]
     );
 
     const handleDuplicateLoop = async (targetLoop: LoopDto) => {
@@ -4993,6 +5699,7 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
         void refreshDetailOnly(detail.track.id);
       }
     };
+    handleDeleteLoopRef.current = handleDeleteLoop;
 
     const handleDeleteSelectedLoop = async () => {
       if (!selectedLoop) return;
@@ -5517,39 +6224,41 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
                     <ChevronDown className="size-3 text-muted-foreground" />
                   </DropdownMenuTrigger>
                   <DropdownMenuContent align="end" className="min-w-[230px]">
-                    <DropdownMenuLabel>Re-separate Stems</DropdownMenuLabel>
-                    <DropdownMenuItem
-                      onClick={() => onUpgradeStems(detail.track.file_path, "local_mlx_fast")}
-                    >
-                      <Zap className="text-emerald-400" />
-                      <span className="flex-1">Fast MLX</span>
-                      <span className="font-mono text-[10px] text-muted-foreground">~4s</span>
-                    </DropdownMenuItem>
-                    <DropdownMenuItem
-                      onClick={() => onUpgradeStems(detail.track.file_path, "local_mlx_high")}
-                    >
-                      <Sparkles className="text-sky-400" />
-                      <span className="flex-1">High MLX</span>
-                      <span className="font-mono text-[10px] text-muted-foreground">htdemucs_ft</span>
-                    </DropdownMenuItem>
-                    <DropdownMenuItem
-                      onClick={() => onUpgradeStems(detail.track.file_path, "local")}
-                    >
-                      <Cpu className="text-amber-400" />
-                      <span className="flex-1">Studio RoFormer</span>
-                      <span className="font-mono text-[10px] text-muted-foreground">Best</span>
-                    </DropdownMenuItem>
-                    <DropdownMenuSeparator />
-                    <DropdownMenuItem
-                      onClick={() => onUpgradeStems(detail.track.file_path, "lalal")}
-                    >
-                      LALAL.AI Cloud
-                    </DropdownMenuItem>
-                    <DropdownMenuItem
-                      onClick={() => onUpgradeStems(detail.track.file_path, "musicai")}
-                    >
-                      Music.ai Cloud
-                    </DropdownMenuItem>
+                    <DropdownMenuGroup>
+                      <DropdownMenuLabel>Re-separate Stems</DropdownMenuLabel>
+                      <DropdownMenuItem
+                        onClick={() => onUpgradeStems(detail.track.file_path, "local_mlx_fast")}
+                      >
+                        <Zap className="text-emerald-400" />
+                        <span className="flex-1">Fast MLX</span>
+                        <span className="font-mono text-[10px] text-muted-foreground">~4s</span>
+                      </DropdownMenuItem>
+                      <DropdownMenuItem
+                        onClick={() => onUpgradeStems(detail.track.file_path, "local_mlx_high")}
+                      >
+                        <Sparkles className="text-sky-400" />
+                        <span className="flex-1">High MLX</span>
+                        <span className="font-mono text-[10px] text-muted-foreground">htdemucs_ft</span>
+                      </DropdownMenuItem>
+                      <DropdownMenuItem
+                        onClick={() => onUpgradeStems(detail.track.file_path, "local")}
+                      >
+                        <Cpu className="text-amber-400" />
+                        <span className="flex-1">Studio RoFormer</span>
+                        <span className="font-mono text-[10px] text-muted-foreground">Best</span>
+                      </DropdownMenuItem>
+                      <DropdownMenuSeparator />
+                      <DropdownMenuItem
+                        onClick={() => onUpgradeStems(detail.track.file_path, "lalal")}
+                      >
+                        LALAL.AI Cloud
+                      </DropdownMenuItem>
+                      <DropdownMenuItem
+                        onClick={() => onUpgradeStems(detail.track.file_path, "musicai")}
+                      >
+                        Music.ai Cloud
+                      </DropdownMenuItem>
+                    </DropdownMenuGroup>
                   </DropdownMenuContent>
                 </DropdownMenu>
               )}
@@ -6349,9 +7058,55 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
                       })}
                     </div>
 
-                    {/* Active Dragged Timeframe Draft Selection Highlight + Left/Right Drag Handles */}
+                    {/* Active Dragged Timeframe Draft Selection Highlight + Intro/Outro Wings + Drag Handles */}
                     {draftSelectionGeometry && (
                       <>
+                        {draftSelectionGeometry.hasIntro && (
+                          <div
+                            ref={draftIntroOverlayRef}
+                            style={{
+                              display: draftSelectionGeometry.showIntroBox ? undefined : "none",
+                              left: `${draftSelectionGeometry.introClampedL}px`,
+                              width: `${Math.max(2, draftSelectionGeometry.introClampedR - draftSelectionGeometry.introClampedL)}px`,
+                              top: `${CANVAS_HEADER_H}px`,
+                              bottom: 0,
+                              backgroundImage:
+                                "repeating-linear-gradient(-45deg, rgba(56,189,248,0.18) 0 4px, rgba(56,189,248,0.06) 4px 8px)",
+                            }}
+                            className="pointer-events-none absolute z-[24] border-y border-l border-dashed border-sky-400/80"
+                          >
+                            {draftSelectionGeometry.introClampedR -
+                              draftSelectionGeometry.introClampedL >=
+                              30 && (
+                              <span className="absolute top-1 left-1 rounded bg-slate-950/90 px-1 py-px font-mono text-[9px] font-bold text-sky-300 ring-1 ring-sky-400/60">
+                                INTRO
+                              </span>
+                            )}
+                          </div>
+                        )}
+                        {draftSelectionGeometry.hasOutro && (
+                          <div
+                            ref={draftOutroOverlayRef}
+                            style={{
+                              display: draftSelectionGeometry.showOutroBox ? undefined : "none",
+                              left: `${draftSelectionGeometry.outroClampedL}px`,
+                              width: `${Math.max(2, draftSelectionGeometry.outroClampedR - draftSelectionGeometry.outroClampedL)}px`,
+                              top: `${CANVAS_HEADER_H}px`,
+                              bottom: 0,
+                              backgroundImage:
+                                "repeating-linear-gradient(-45deg, rgba(251,146,60,0.20) 0 4px, rgba(251,146,60,0.06) 4px 8px)",
+                            }}
+                            className="pointer-events-none absolute z-[24] border-y border-r border-dashed border-orange-400/80"
+                          >
+                            {draftSelectionGeometry.outroClampedR -
+                              draftSelectionGeometry.outroClampedL >=
+                              32 && (
+                              <span className="absolute top-1 right-1 rounded bg-slate-950/90 px-1 py-px font-mono text-[9px] font-bold text-orange-300 ring-1 ring-orange-400/60">
+                                OUTRO
+                              </span>
+                            )}
+                          </div>
+                        )}
                         <div
                           ref={draftOverlayRef}
                           style={{
@@ -6373,6 +7128,118 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
                           </div>
                         </div>
 
+                        {/* Draft Outer Intro Handle (when draft has Intro wing) */}
+                        {draftSelectionGeometry.hasIntro && (
+                          <div
+                            ref={draftIntroHandleRef}
+                            role="slider"
+                            aria-label="Resize draft intro"
+                            title="Drag to resize Intro (drag right to loop start to clear · Option for free-time)"
+                            onPointerEnter={(e) => {
+                              e.stopPropagation();
+                              paintHoverDom(null);
+                            }}
+                            onPointerDown={(e) => handleDraftEdgePointerDown("intro", e)}
+                            onPointerMove={handleDraftEdgePointerMove}
+                            onPointerUp={(e) => finishDraftEdgeDrag(e, true)}
+                            onPointerCancel={(e) => finishDraftEdgeDrag(e, false)}
+                            style={
+                              {
+                                display: draftSelectionGeometry.introHandle.show
+                                  ? undefined
+                                  : "none",
+                                left: `${draftSelectionGeometry.introHandle.hitStart}px`,
+                                width: `${draftSelectionGeometry.introHandle.handleW}px`,
+                                top: `${CANVAS_HEADER_H}px`,
+                                bottom: 0,
+                                "--handle-offset": `${draftSelectionGeometry.introHandle.visualOffset}px`,
+                              } as React.CSSProperties
+                            }
+                            className="group/draft-intro absolute z-[27] cursor-ew-resize touch-none"
+                          >
+                            <div
+                              style={{
+                                left: "var(--handle-offset)",
+                                backgroundColor: "#38bdf8",
+                                boxShadow:
+                                  draftSelectionGeometry.activeEdge === "intro"
+                                    ? "0 0 10px #38bdf8"
+                                    : undefined,
+                              }}
+                              className={cn(
+                                "pointer-events-none absolute inset-y-0 -translate-x-1/2 transition-all",
+                                draftSelectionGeometry.activeEdge === "intro"
+                                  ? "w-[3px] opacity-100"
+                                  : "w-[2px] opacity-85 group-hover/draft-intro:w-[3px] group-hover/draft-intro:opacity-100"
+                              )}
+                            />
+                            <div
+                              style={{
+                                left: "clamp(3px, var(--handle-offset), calc(100% - 3px))",
+                                backgroundColor: "#38bdf8",
+                                boxShadow: "0 0 8px rgba(56, 189, 248, 0.85)",
+                              }}
+                              className="pointer-events-none absolute top-1/2 flex h-5 w-[5px] -translate-x-1/2 -translate-y-1/2 items-center justify-center rounded-full ring-1 ring-slate-950/85"
+                            />
+                          </div>
+                        )}
+
+                        {/* Draft Outer Outro Handle (when draft has Outro wing) */}
+                        {draftSelectionGeometry.hasOutro && (
+                          <div
+                            ref={draftOutroHandleRef}
+                            role="slider"
+                            aria-label="Resize draft outro"
+                            title="Drag to resize Outro (drag left to loop end to clear · Option for free-time)"
+                            onPointerEnter={(e) => {
+                              e.stopPropagation();
+                              paintHoverDom(null);
+                            }}
+                            onPointerDown={(e) => handleDraftEdgePointerDown("outro", e)}
+                            onPointerMove={handleDraftEdgePointerMove}
+                            onPointerUp={(e) => finishDraftEdgeDrag(e, true)}
+                            onPointerCancel={(e) => finishDraftEdgeDrag(e, false)}
+                            style={
+                              {
+                                display: draftSelectionGeometry.outroHandle.show
+                                  ? undefined
+                                  : "none",
+                                left: `${draftSelectionGeometry.outroHandle.hitStart}px`,
+                                width: `${draftSelectionGeometry.outroHandle.handleW}px`,
+                                top: `${CANVAS_HEADER_H}px`,
+                                bottom: 0,
+                                "--handle-offset": `${draftSelectionGeometry.outroHandle.visualOffset}px`,
+                              } as React.CSSProperties
+                            }
+                            className="group/draft-outro absolute z-[27] cursor-ew-resize touch-none"
+                          >
+                            <div
+                              style={{
+                                left: "var(--handle-offset)",
+                                backgroundColor: "#fb923c",
+                                boxShadow:
+                                  draftSelectionGeometry.activeEdge === "outro"
+                                    ? "0 0 10px #fb923c"
+                                    : undefined,
+                              }}
+                              className={cn(
+                                "pointer-events-none absolute inset-y-0 -translate-x-1/2 transition-all",
+                                draftSelectionGeometry.activeEdge === "outro"
+                                  ? "w-[3px] opacity-100"
+                                  : "w-[2px] opacity-85 group-hover/draft-outro:w-[3px] group-hover/draft-outro:opacity-100"
+                              )}
+                            />
+                            <div
+                              style={{
+                                left: "clamp(3px, var(--handle-offset), calc(100% - 3px))",
+                                backgroundColor: "#fb923c",
+                                boxShadow: "0 0 8px rgba(251, 146, 60, 0.85)",
+                              }}
+                              className="pointer-events-none absolute top-1/2 flex h-5 w-[5px] -translate-x-1/2 -translate-y-1/2 items-center justify-center rounded-full ring-1 ring-slate-950/85"
+                            />
+                          </div>
+                        )}
+
                         {/* Left Edge (Selection Start) Handle */}
                         <div
                           ref={draftLeftHandleRef}
@@ -6383,8 +7250,8 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
                           aria-valuenow={draftSelectionGeometry.startBeat}
                           title={
                             isFreeTimeSnap
-                              ? "Drag left edge to resize selection start (Snap: Off)"
-                              : `Drag left edge to resize selection start (Snap: ${getSelectionSnapLabel(selectionSnap)} · hold Option for free-time)`
+                              ? "Drag left edge to resize start · Shift+drag left for Intro (Snap: Off)"
+                              : `Drag left edge to resize start · Shift+drag left for Intro (Snap: ${getSelectionSnapLabel(selectionSnap)} · Option for free-time)`
                           }
                           onPointerEnter={(e) => {
                             e.stopPropagation();
@@ -6449,8 +7316,8 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
                           aria-valuenow={draftSelectionGeometry.endBeat}
                           title={
                             isFreeTimeSnap
-                              ? "Drag right edge to resize selection end (Snap: Off)"
-                              : `Drag right edge to resize selection end (Snap: ${getSelectionSnapLabel(selectionSnap)} · hold Option for free-time)`
+                              ? "Drag right edge to resize end · Shift+drag right for Outro (Snap: Off)"
+                              : `Drag right edge to resize end · Shift+drag right for Outro (Snap: ${getSelectionSnapLabel(selectionSnap)} · Option for free-time)`
                           }
                           onPointerEnter={(e) => {
                             e.stopPropagation();
@@ -6505,7 +7372,7 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
                           </div>
                         </div>
 
-                        {/* Live Range HUD while dragging a selection edge */}
+                        {/* Live Range HUD while dragging a selection edge or Intro/Outro wing */}
                         {draftSelectionGeometry.activeEdge && (
                           <div
                             style={{
@@ -6515,17 +7382,54 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
                                   canvasWidth - 230,
                                   (draftSelectionGeometry.activeEdge === "start"
                                     ? draftSelectionGeometry.leftPx
-                                    : draftSelectionGeometry.rightPx) - 95
+                                    : draftSelectionGeometry.activeEdge === "end"
+                                      ? draftSelectionGeometry.rightPx
+                                      : draftSelectionGeometry.activeEdge === "intro"
+                                        ? draftSelectionGeometry.introHandle.px
+                                        : draftSelectionGeometry.outroHandle.px) - 95
                                 )
                               )}px`,
                               top: `${CANVAS_HEADER_H + 5}px`,
                             }}
-                            className="pointer-events-none absolute z-40 flex items-center gap-1.5 rounded border border-cyan-400/70 bg-slate-950/95 px-2 py-0.5 font-mono text-[11px] font-semibold whitespace-nowrap text-slate-100 shadow-lg"
+                            className={cn(
+                              "pointer-events-none absolute z-40 flex items-center gap-1.5 rounded border bg-slate-950/95 px-2 py-0.5 font-mono text-[11px] font-semibold whitespace-nowrap text-slate-100 shadow-lg",
+                              draftSelectionGeometry.activeEdge === "intro"
+                                ? "border-sky-400/80"
+                                : draftSelectionGeometry.activeEdge === "outro"
+                                  ? "border-orange-400/80"
+                                  : "border-cyan-400/70"
+                            )}
                           >
-                            <span className="text-cyan-300">
-                              {draftSelectionGeometry.activeEdge === "start" ? "START" : "END"}
+                            <span
+                              className={
+                                draftSelectionGeometry.activeEdge === "intro"
+                                  ? "text-sky-300"
+                                  : draftSelectionGeometry.activeEdge === "outro"
+                                    ? "text-orange-300"
+                                    : "text-cyan-300"
+                              }
+                            >
+                              {draftSelectionGeometry.activeEdge === "start"
+                                ? "START"
+                                : draftSelectionGeometry.activeEdge === "end"
+                                  ? "END"
+                                  : draftSelectionGeometry.activeEdge === "intro"
+                                    ? "INTRO"
+                                    : "OUTRO"}
                             </span>
-                            {draftSelectionGeometry.freeTime ? (
+                            {draftSelectionGeometry.activeEdge === "intro" ? (
+                              <span>
+                                {draftSelectionGeometry.introBeats > 1e-4
+                                  ? `${formatBeatSpanCompact(draftSelectionGeometry.introBeats)} (${(draftSelectionGeometry.sSec - draftSelectionGeometry.introStartSec).toFixed(2)}s)`
+                                  : "None"}
+                              </span>
+                            ) : draftSelectionGeometry.activeEdge === "outro" ? (
+                              <span>
+                                {draftSelectionGeometry.outroBeats > 1e-4
+                                  ? `${formatBeatSpanCompact(draftSelectionGeometry.outroBeats)} (${(draftSelectionGeometry.outroEndSec - draftSelectionGeometry.eSec).toFixed(2)}s)`
+                                  : "None"}
+                              </span>
+                            ) : draftSelectionGeometry.freeTime ? (
                               <span>
                                 {formatTrackTime(draftSelectionGeometry.sSec, true)}–
                                 {formatTrackTime(draftSelectionGeometry.eSec, true)} ·{" "}
@@ -6549,9 +7453,127 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
                       </>
                     )}
 
-                    {/* Draggable Left & Right Selection Resize Handles (follow active snap grid) */}
+                    {/* Draggable Left/Right Loop Handles + Dedicated Outer Intro/Outro Handles */}
                     {selectedLoop && selectionGeometry && (
                       <>
+                        {/* Outer Intro Wing Handle */}
+                        {selectionGeometry.hasIntro && (
+                          <div
+                            ref={introHandleRef}
+                            role="slider"
+                            aria-label="Resize sample intro"
+                            title="Drag to resize Intro (drag right to loop start to clear · Option for free-time)"
+                            onPointerEnter={(e) => {
+                              e.stopPropagation();
+                              paintHoverDom(null);
+                            }}
+                            onPointerDown={(e) => handleEdgePointerDown("intro", e)}
+                            onPointerMove={handleEdgePointerMove}
+                            onPointerUp={(e) => finishEdgeDrag(e, true)}
+                            onPointerCancel={(e) => finishEdgeDrag(e, false)}
+                            style={
+                              {
+                                display: selectionGeometry.introHandle.show ? undefined : "none",
+                                left: `${selectionGeometry.introHandle.hitStart}px`,
+                                width: `${selectionGeometry.introHandle.handleW}px`,
+                                top: `${CANVAS_HEADER_H}px`,
+                                bottom: 0,
+                                "--handle-offset": `${selectionGeometry.introHandle.visualOffset}px`,
+                              } as React.CSSProperties
+                            }
+                            className="group/intro-handle absolute z-[27] cursor-ew-resize touch-none"
+                          >
+                            <div
+                              style={{
+                                left: "var(--handle-offset)",
+                                backgroundColor: "#38bdf8",
+                                boxShadow:
+                                  selectionGeometry.activeEdge === "intro"
+                                    ? "0 0 10px #38bdf8"
+                                    : undefined,
+                              }}
+                              className={cn(
+                                "pointer-events-none absolute inset-y-0 -translate-x-1/2 transition-all",
+                                selectionGeometry.activeEdge === "intro"
+                                  ? "w-[3px] opacity-100"
+                                  : "w-[2px] opacity-85 group-hover/intro-handle:w-[3px] group-hover/intro-handle:opacity-100"
+                              )}
+                            />
+                            <div
+                              style={{
+                                left: "clamp(3px, var(--handle-offset), calc(100% - 3px))",
+                                backgroundColor: "#38bdf8",
+                                boxShadow: "0 0 8px rgba(56, 189, 248, 0.85)",
+                              }}
+                              className={cn(
+                                "pointer-events-none absolute top-1/2 flex h-5 w-[5px] -translate-x-1/2 -translate-y-1/2 items-center justify-center rounded-full ring-1 ring-slate-950/80 transition-transform",
+                                selectionGeometry.activeEdge === "intro"
+                                  ? "scale-115 opacity-100"
+                                  : "opacity-90 group-hover/intro-handle:scale-115 group-hover/intro-handle:opacity-100"
+                              )}
+                            />
+                          </div>
+                        )}
+
+                        {/* Outer Outro Wing Handle */}
+                        {selectionGeometry.hasOutro && (
+                          <div
+                            ref={outroHandleRef}
+                            role="slider"
+                            aria-label="Resize sample outro"
+                            title="Drag to resize Outro (drag left to loop end to clear · Option for free-time)"
+                            onPointerEnter={(e) => {
+                              e.stopPropagation();
+                              paintHoverDom(null);
+                            }}
+                            onPointerDown={(e) => handleEdgePointerDown("outro", e)}
+                            onPointerMove={handleEdgePointerMove}
+                            onPointerUp={(e) => finishEdgeDrag(e, true)}
+                            onPointerCancel={(e) => finishEdgeDrag(e, false)}
+                            style={
+                              {
+                                display: selectionGeometry.outroHandle.show ? undefined : "none",
+                                left: `${selectionGeometry.outroHandle.hitStart}px`,
+                                width: `${selectionGeometry.outroHandle.handleW}px`,
+                                top: `${CANVAS_HEADER_H}px`,
+                                bottom: 0,
+                                "--handle-offset": `${selectionGeometry.outroHandle.visualOffset}px`,
+                              } as React.CSSProperties
+                            }
+                            className="group/outro-handle absolute z-[27] cursor-ew-resize touch-none"
+                          >
+                            <div
+                              style={{
+                                left: "var(--handle-offset)",
+                                backgroundColor: "#fb923c",
+                                boxShadow:
+                                  selectionGeometry.activeEdge === "outro"
+                                    ? "0 0 10px #fb923c"
+                                    : undefined,
+                              }}
+                              className={cn(
+                                "pointer-events-none absolute inset-y-0 -translate-x-1/2 transition-all",
+                                selectionGeometry.activeEdge === "outro"
+                                  ? "w-[3px] opacity-100"
+                                  : "w-[2px] opacity-85 group-hover/outro-handle:w-[3px] group-hover/outro-handle:opacity-100"
+                              )}
+                            />
+                            <div
+                              style={{
+                                left: "clamp(3px, var(--handle-offset), calc(100% - 3px))",
+                                backgroundColor: "#fb923c",
+                                boxShadow: "0 0 8px rgba(251, 146, 60, 0.85)",
+                              }}
+                              className={cn(
+                                "pointer-events-none absolute top-1/2 flex h-5 w-[5px] -translate-x-1/2 -translate-y-1/2 items-center justify-center rounded-full ring-1 ring-slate-950/80 transition-transform",
+                                selectionGeometry.activeEdge === "outro"
+                                  ? "scale-115 opacity-100"
+                                  : "opacity-90 group-hover/outro-handle:scale-115 group-hover/outro-handle:opacity-100"
+                              )}
+                            />
+                          </div>
+                        )}
+
                         {/* Left Edge (Start Beat) Handle */}
                         <div
                           ref={leftHandleRef}
@@ -6562,8 +7584,8 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
                           aria-valuenow={selectionGeometry.startBeat}
                           title={
                             isFreeTimeSnap
-                              ? "Drag left edge to resize start (Snap: Off)"
-                              : `Drag left edge to resize start (Snap: ${getSelectionSnapLabel(selectionSnap)} · hold Option for free-time)`
+                              ? "Drag left edge to resize start · Shift+drag left to add/resize Intro (Snap: Off)"
+                              : `Drag left edge to resize start · Shift+drag left to add/resize Intro (Snap: ${getSelectionSnapLabel(selectionSnap)} · Option for free-time)`
                           }
                           onPointerEnter={(e) => {
                             e.stopPropagation();
@@ -6630,8 +7652,8 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
                           aria-valuenow={selectionGeometry.endBeat}
                           title={
                             isFreeTimeSnap
-                              ? "Drag right edge to resize end (Snap: Off)"
-                              : `Drag right edge to resize end (Snap: ${getSelectionSnapLabel(selectionSnap)} · hold Option for free-time)`
+                              ? "Drag right edge to resize end · Shift+drag right to add/resize Outro (Snap: Off)"
+                              : `Drag right edge to resize end · Shift+drag right to add/resize Outro (Snap: ${getSelectionSnapLabel(selectionSnap)} · Option for free-time)`
                           }
                           onPointerEnter={(e) => {
                             e.stopPropagation();
@@ -6688,7 +7710,7 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
                           </div>
                         </div>
 
-                        {/* Live Snapped Beat Range HUD while dragging an edge */}
+                        {/* Live Snapped Beat Range HUD while dragging an edge or Intro/Outro wing */}
                         {selectionGeometry.activeEdge && (
                           <div
                             style={{
@@ -6698,27 +7720,58 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
                                   canvasWidth - 220,
                                   (selectionGeometry.activeEdge === "start"
                                     ? selectionGeometry.leftPx
-                                    : selectionGeometry.rightPx) - 85
+                                    : selectionGeometry.activeEdge === "end"
+                                      ? selectionGeometry.rightPx
+                                      : selectionGeometry.activeEdge === "intro"
+                                        ? selectionGeometry.introHandle.px
+                                        : selectionGeometry.outroHandle.px) - 85
                                 )
                               )}px`,
                               top: `${CANVAS_HEADER_H + 5}px`,
                               borderColor:
-                                selectedLoopAccent?.border ?? STEM_META[selectedLoop.stem_type].border,
+                                selectionGeometry.activeEdge === "intro"
+                                  ? "rgba(56, 189, 248, 0.8)"
+                                  : selectionGeometry.activeEdge === "outro"
+                                    ? "rgba(251, 146, 60, 0.8)"
+                                    : (selectedLoopAccent?.border ??
+                                      STEM_META[selectedLoop.stem_type].border),
                             }}
                             className="pointer-events-none absolute z-40 flex items-center gap-1.5 rounded border bg-slate-950/95 px-2 py-0.5 font-mono text-[11px] font-semibold whitespace-nowrap text-slate-100 shadow-lg"
                           >
                             <span
                               style={{
                                 color:
-                                  selectedLoopAccent?.color ??
-                                  STEM_META[selectedLoop.stem_type].color,
+                                  selectionGeometry.activeEdge === "intro"
+                                    ? "#7dd3fc"
+                                    : selectionGeometry.activeEdge === "outro"
+                                      ? "#fdba74"
+                                      : (selectedLoopAccent?.color ??
+                                        STEM_META[selectedLoop.stem_type].color),
                               }}
                             >
-                              {selectionGeometry.activeEdge === "start" ? "START" : "END"}
+                              {selectionGeometry.activeEdge === "start"
+                                ? "START"
+                                : selectionGeometry.activeEdge === "end"
+                                  ? "END"
+                                  : selectionGeometry.activeEdge === "intro"
+                                    ? "INTRO"
+                                    : "OUTRO"}
                             </span>
-                            {selectionGeometry.snapMode === "off" ||
-                            selectionGeometry.startBeatPos === null ||
-                            selectionGeometry.endBeatPos === null ? (
+                            {selectionGeometry.activeEdge === "intro" ? (
+                              <span>
+                                {selectionGeometry.introBeats > 1e-4
+                                  ? `${formatBeatSpanCompact(selectionGeometry.introBeats)} (${(selectionGeometry.sSec - selectionGeometry.introStartSec).toFixed(2)}s)`
+                                  : "None (cleared)"}
+                              </span>
+                            ) : selectionGeometry.activeEdge === "outro" ? (
+                              <span>
+                                {selectionGeometry.outroBeats > 1e-4
+                                  ? `${formatBeatSpanCompact(selectionGeometry.outroBeats)} (${(selectionGeometry.outroEndSec - selectionGeometry.eSec).toFixed(2)}s)`
+                                  : "None (cleared)"}
+                              </span>
+                            ) : selectionGeometry.snapMode === "off" ||
+                              selectionGeometry.startBeatPos === null ||
+                              selectionGeometry.endBeatPos === null ? (
                               <span>
                                 {formatTrackTime(selectionGeometry.sSec, true)}–
                                 {formatTrackTime(selectionGeometry.eSec, true)} ·{" "}
@@ -6956,6 +8009,41 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
                   )}
               )
             </span>
+
+            {(effectiveDraftRange.introBeats ?? 0) > 1e-4 && (
+              <span className="inline-flex items-center gap-1 rounded border border-sky-400/50 bg-sky-500/15 px-1.5 py-0.5 font-mono text-[10px] font-bold text-sky-200">
+                IN {formatBeatSpanCompact(effectiveDraftRange.introBeats!)}
+                <button
+                  type="button"
+                  onClick={() => {
+                    const next = { ...effectiveDraftRange, introBeats: 0 };
+                    draftRangeRef.current = next;
+                    setDraftRange(next);
+                  }}
+                  className="ml-0.5 text-sky-300/80 hover:text-white"
+                  title="Clear draft Intro"
+                >
+                  ×
+                </button>
+              </span>
+            )}
+            {(effectiveDraftRange.outroBeats ?? 0) > 1e-4 && (
+              <span className="inline-flex items-center gap-1 rounded border border-orange-400/50 bg-orange-500/15 px-1.5 py-0.5 font-mono text-[10px] font-bold text-orange-200">
+                OUT {formatBeatSpanCompact(effectiveDraftRange.outroBeats!)}
+                <button
+                  type="button"
+                  onClick={() => {
+                    const next = { ...effectiveDraftRange, outroBeats: 0 };
+                    draftRangeRef.current = next;
+                    setDraftRange(next);
+                  }}
+                  className="ml-0.5 text-orange-300/80 hover:text-white"
+                  title="Clear draft Outro"
+                >
+                  ×
+                </button>
+              </span>
+            )}
 
             <Input
               className="h-7 w-44 bg-background/80 text-xs"
@@ -7263,7 +8351,7 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
               )}
             </div>
 
-            {activeStems.includes("vocals") && (
+            {activeStems.includes("vocals") && (selectedLoop.intro_beats ?? 0) <= 1e-4 && (
               <ParameterField
                 label="Vocal Pickup"
                 shortLabel="PICKUP"
@@ -7278,6 +8366,53 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
                 onValueChange={(v) => void handleUpdateSelectedLoop({ pickup_ms: v })}
                 className="w-36 bg-background/80"
               />
+            )}
+
+            {/* Intro & Outro Wing Chips (Shift+drag loop left/right edges on waveform) */}
+            {(selectedLoop.intro_beats ?? 0) > 1e-4 || (selectedLoop.outro_beats ?? 0) > 1e-4 ? (
+              <div className="flex items-center gap-1">
+                {(selectedLoop.intro_beats ?? 0) > 1e-4 && (
+                  <span
+                    className="inline-flex h-7 items-center gap-1 rounded-md border border-sky-400/50 bg-sky-500/15 px-2 font-mono text-[10px] font-bold text-sky-200"
+                    title="Intro plays once before Beat 1 (quantized auto-start launches early so Beat 1 lands on the grid). Drag cyan handle to resize."
+                  >
+                    IN {formatBeatSpanCompact(selectedLoop.intro_beats!)}
+                    <button
+                      type="button"
+                      onClick={() =>
+                        void handleUpdateSelectedLoop({ intro_beats: 0 }, { playFromStart: true })
+                      }
+                      className="ml-0.5 cursor-pointer rounded px-0.5 text-sky-300/80 hover:bg-sky-400/20 hover:text-white"
+                      title="Remove Intro"
+                    >
+                      ×
+                    </button>
+                  </span>
+                )}
+                {(selectedLoop.outro_beats ?? 0) > 1e-4 && (
+                  <span
+                    className="inline-flex h-7 items-center gap-1 rounded-md border border-orange-400/50 bg-orange-500/15 px-2 font-mono text-[10px] font-bold text-orange-200"
+                    title="Outro plays smoothly when stopping the loop (press Stop twice to cut immediately). Drag orange handle to resize."
+                  >
+                    OUT {formatBeatSpanCompact(selectedLoop.outro_beats!)}
+                    <button
+                      type="button"
+                      onClick={() => void handleUpdateSelectedLoop({ outro_beats: 0 })}
+                      className="ml-0.5 cursor-pointer rounded px-0.5 text-orange-300/80 hover:bg-orange-400/20 hover:text-white"
+                      title="Remove Outro"
+                    >
+                      ×
+                    </button>
+                  </span>
+                )}
+              </div>
+            ) : (
+              <span
+                className="inline-flex h-7 items-center rounded-md border border-dashed border-border/70 bg-background/40 px-2 font-mono text-[10px] text-muted-foreground/80"
+                title="Hold Shift and drag the left loop edge for an Intro, or the right loop edge for an Outro"
+              >
+                ⇧+drag edge: Intro / Outro
+              </span>
             )}
 
             {/* Loop vs One-Shot toggle */}
@@ -7392,6 +8527,130 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
               Warp: {selectedLoop.warp_mode === "beat_lock" ? "Beat-Lock" : "Bar-Lock"}
             </Toggle>
 
+            {/* Per-sample Stop FX (Echo Out / Reverb Out / Dub Wash / Soft Fade / Tape Stop) */}
+            {(() => {
+              const stopFxKind: StopFxKind = selectedLoop.stop_fx ?? "none";
+              const stopMeta = STOP_FX_META[stopFxKind];
+              const stopBeats = selectedLoop.stop_fx_beats ?? stopMeta.defaultBeats;
+              const stopDecay = selectedLoop.stop_fx_decay ?? stopMeta.defaultDecay;
+              const nearestDecay = STOP_FX_DECAY_PRESETS.reduce((best, p) =>
+                Math.abs(p.value - stopDecay) < Math.abs(best.value - stopDecay) ? p : best
+              );
+              const nearestBeat = STOP_FX_BEAT_OPTIONS.reduce((best, o) =>
+                Math.abs(o.value - stopBeats) < Math.abs(best.value - stopBeats) ? o : best
+              );
+              return (
+                <div className="inline-flex items-center gap-1">
+                  <Select
+                    value={stopFxKind}
+                    onValueChange={(val) => {
+                      const next = (val ?? "none") as StopFxKind;
+                      const m = STOP_FX_META[next];
+                      void handleUpdateSelectedLoop({
+                        stop_fx: next,
+                        stop_fx_beats: next === stopFxKind ? stopBeats : m.defaultBeats,
+                        stop_fx_decay: next === stopFxKind ? stopDecay : m.defaultDecay,
+                      });
+                    }}
+                  >
+                    <SelectTrigger
+                      size="sm"
+                      className="h-7 w-[112px] bg-background/80 font-mono text-[10.5px]"
+                      style={
+                        stopFxKind !== "none"
+                          ? {
+                              borderColor: `color-mix(in srgb, ${stopMeta.accent} 60%, transparent)`,
+                              color: `color-mix(in srgb, ${stopMeta.accent} 85%, #ffffff)`,
+                            }
+                          : undefined
+                      }
+                      title={`Stop FX: ${stopMeta.description}`}
+                    >
+                      <SelectValue>
+                        {stopFxKind === "none" ? "Stop: Cut" : `Stop: ${stopMeta.short}`}
+                      </SelectValue>
+                    </SelectTrigger>
+                    <SelectContent>
+                      {STOP_FX_LIST.map((kind) => {
+                        const m = STOP_FX_META[kind];
+                        return (
+                          <SelectItem key={kind} value={kind} className="font-mono text-xs">
+                            <span
+                              className="inline-block size-2 rounded-full"
+                              style={{ backgroundColor: m.accent }}
+                            />
+                            <span>{m.label}</span>
+                          </SelectItem>
+                        );
+                      })}
+                    </SelectContent>
+                  </Select>
+
+                  {stopMeta.showsBeats && (
+                    <Select
+                      value={String(nearestBeat.value)}
+                      onValueChange={(val) => {
+                        const parsed = Number(val);
+                        if (Number.isFinite(parsed)) {
+                          void handleUpdateSelectedLoop({ stop_fx_beats: parsed });
+                        }
+                      }}
+                    >
+                      <SelectTrigger
+                        size="sm"
+                        className="h-7 w-[64px] bg-background/80 font-mono text-[10.5px]"
+                        title={`${stopMeta.beatsLabel} (beats)`}
+                      >
+                        <SelectValue>{nearestBeat.label}b</SelectValue>
+                      </SelectTrigger>
+                      <SelectContent>
+                        {STOP_FX_BEAT_OPTIONS.map((opt) => (
+                          <SelectItem
+                            key={opt.value}
+                            value={String(opt.value)}
+                            className="font-mono text-xs"
+                          >
+                            {opt.label} beat{opt.value === 1 ? "" : "s"}
+                          </SelectItem>
+                        ))}
+                      </SelectContent>
+                    </Select>
+                  )}
+
+                  {stopMeta.showsDecay && (
+                    <Select
+                      value={String(nearestDecay.value)}
+                      onValueChange={(val) => {
+                        const parsed = Number(val);
+                        if (Number.isFinite(parsed)) {
+                          void handleUpdateSelectedLoop({ stop_fx_decay: parsed });
+                        }
+                      }}
+                    >
+                      <SelectTrigger
+                        size="sm"
+                        className="h-7 w-[72px] bg-background/80 font-mono text-[10.5px]"
+                        title={stopMeta.decayLabel}
+                      >
+                        <SelectValue>{nearestDecay.label}</SelectValue>
+                      </SelectTrigger>
+                      <SelectContent>
+                        {STOP_FX_DECAY_PRESETS.map((p) => (
+                          <SelectItem
+                            key={p.label}
+                            value={String(p.value)}
+                            className="font-mono text-xs"
+                          >
+                            {p.label}
+                          </SelectItem>
+                        ))}
+                      </SelectContent>
+                    </Select>
+                  )}
+                </div>
+              );
+            })()}
+
             <div className="ml-auto flex items-center gap-1.5">
               {targetSlot && (
                 <Button
@@ -7417,16 +8676,36 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
         )}
 
         {/* Unified 8–16 Sample Slots Grid (Performance-style pads: click empty slot to start a 16-beat sample, drag to move/swap) */}
-        {detail && (
+        {detail && (() => {
+          const draggedPrepLoop = slotDrag
+            ? detail.loops.find((l) => l.id === slotDrag.loopId) ?? null
+            : null;
+          return (
           <div className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-xl border border-border bg-card">
-            <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border/80 px-3 py-1.5">
+            <div
+              className={cn(
+                "relative shrink-0 overflow-hidden border-b px-3 py-1.5 transition-colors duration-150",
+                slotDrag?.isDelete
+                  ? "border-b-destructive"
+                  : slotDrag
+                    ? "border-b-destructive/50"
+                    : "border-b-border/80"
+              )}
+            >
+              <div
+                className={cn(
+                  "flex w-full flex-wrap items-center justify-between gap-2 transition-opacity duration-150",
+                  slotDrag !== null && "pointer-events-none opacity-0"
+                )}
+                aria-hidden={slotDrag !== null || undefined}
+              >
               <div className="flex items-center gap-2">
                 <span className="audio-print font-bold">SAMPLE SLOTS</span>
                 <span className="rounded border border-border/80 bg-background/70 px-1.5 py-0.5 font-mono text-[10px] font-semibold tabular-nums text-foreground/85">
                   {prepSlotLayout.occupiedCount}/{prepSlotLayout.visibleSlotCount}
                 </span>
                 <span className="hidden text-[11px] text-muted-foreground lg:inline">
-                  Click any empty slot to start a 16-beat sample · Drag pads to move or swap
+                  Click any empty slot to start a 16-beat sample · Drag pads to move, swap, or delete
                 </span>
               </div>
 
@@ -7482,6 +8761,19 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
                   Add 16-Beat
                 </Button>
               </div>
+              </div>
+
+              <DragDeleteMorphOverlay
+                active={slotDrag !== null}
+                armed={Boolean(slotDrag?.isDelete)}
+                badge="DELETE"
+                idleLabel="Drag here to delete sample"
+                armedLabel={
+                  draggedPrepLoop
+                    ? `Release to delete “${draggedPrepLoop.label}”`
+                    : "Release to delete sample"
+                }
+              />
             </div>
 
             <ScrollArea className="min-h-0 flex-1">
@@ -7657,7 +8949,7 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
                         </span>
                       )}
 
-                      {/* Top metadata row: Slot #, Stem badge, 1S, Key, Menu */}
+                      {/* Top metadata row: Slot #, Stem badge, 1-SHOT, Key, Menu */}
                       <div className="flex shrink-0 items-center justify-between gap-1">
                         <div className="flex min-w-0 items-center gap-1 overflow-hidden">
                           <span className="inline-flex shrink-0 items-center gap-1 font-mono text-[10px] font-bold text-muted-foreground">
@@ -7678,8 +8970,12 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
                           />
 
                           {isOneShot && (
-                            <span className="inline-flex shrink-0 items-center rounded bg-amber-500/20 px-1 py-[1px] font-mono text-[8.5px] font-bold leading-none text-amber-300">
-                              1S
+                            <span
+                              className="inline-flex shrink-0 items-center gap-0.5 rounded border border-amber-500/40 bg-amber-500/15 px-1 py-[1px] font-mono text-[8.5px] font-bold leading-none text-amber-300"
+                              title="One-Shot sample"
+                            >
+                              <Zap className="size-2.5 shrink-0" aria-hidden="true" />
+                              1-SHOT
                             </span>
                           )}
 
@@ -7809,19 +9105,72 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
                               ? `${formatTrackTime(lp.start_sec!, true)}–${formatTrackTime(lp.end_sec!, true)} (${(lp.end_sec! - lp.start_sec!).toFixed(1)}s)`
                               : `b${lp.start_beat}–b${lp.end_beat} (${formatLoopBarsShort(lp.end_beat - lp.start_beat, lp.bar_count)})`}
                           </span>
+                          {isPlaying && cuePreviewExiting && (
+                            <span
+                              className="shrink-0 animate-pulse rounded border border-orange-400/75 bg-orange-500/25 px-1 py-px font-mono text-[8.5px] font-bold text-orange-200 uppercase"
+                              title="Playing through Outro — click or press Space again to cut immediately"
+                            >
+                              OUTRO
+                            </span>
+                          )}
+                          {!(isPlaying && cuePreviewExiting) &&
+                            ((lp.intro_beats ?? 0) > 1e-4 || (lp.outro_beats ?? 0) > 1e-4) && (
+                              <span
+                                className="shrink-0 rounded border border-sky-400/35 bg-sky-500/10 px-1 py-px font-mono text-[8.5px] font-bold text-sky-200/90 uppercase"
+                                title={[
+                                  (lp.intro_beats ?? 0) > 1e-4
+                                    ? `Intro ${formatBeatSpanCompact(lp.intro_beats!)}`
+                                    : null,
+                                  (lp.outro_beats ?? 0) > 1e-4
+                                    ? `Outro ${formatBeatSpanCompact(lp.outro_beats!)}`
+                                    : null,
+                                ]
+                                  .filter(Boolean)
+                                  .join(" · ")}
+                              >
+                                {(lp.intro_beats ?? 0) > 1e-4 && (lp.outro_beats ?? 0) > 1e-4
+                                  ? "IN/OUT"
+                                  : (lp.intro_beats ?? 0) > 1e-4
+                                    ? "IN"
+                                    : "OUT"}
+                              </span>
+                            )}
+                          {lp.stop_fx && lp.stop_fx !== "none" && (() => {
+                            const sm = STOP_FX_META[lp.stop_fx];
+                            return (
+                              <span
+                                className="shrink-0 rounded border px-1 py-px font-mono text-[8.5px] font-bold uppercase"
+                                title={`Stop FX: ${sm.label}`}
+                                style={{
+                                  borderColor: `color-mix(in srgb, ${sm.accent} 45%, transparent)`,
+                                  backgroundColor: `color-mix(in srgb, ${sm.accent} 16%, transparent)`,
+                                  color: `color-mix(in srgb, ${sm.accent} 85%, #ffffff)`,
+                                }}
+                              >
+                                {sm.short}
+                              </span>
+                            );
+                          })()}
                         </div>
                       </div>
 
                       {/* Waveform */}
                       <SlotWaveform
                         peaks={vis?.peaks}
+                        stemPeaks={vis?.stemPeaks}
+                        activeStems={lpStems}
                         totalBeats={beatCount}
+                        introBeats={vis?.introBeats ?? lp.intro_beats ?? 0}
+                        outroBeats={vis?.outroBeats ?? lp.outro_beats ?? 0}
                         playing={isPlaying}
+                        exiting={isPlaying && cuePreviewExiting}
                         color={accent.color}
                         energyScore={lp.energy_score}
                         prepPlayheadMode={prepMode}
                         prepStartSec={vis?.startSec ?? 0}
                         prepEndSec={vis?.endSec ?? trackDurationSec}
+                        prepLoopStartSec={vis?.loopStartSec}
+                        prepLoopEndSec={vis?.loopEndSec}
                         prepOneShot={isOneShot}
                         className="mt-0.5"
                       />
@@ -7831,7 +9180,8 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
               </div>
             </ScrollArea>
           </div>
-        )}
+          );
+        })()}
 
         {/* Floating drag preview card for pointer-based slot move/swap */}
         {detail &&
@@ -7851,10 +9201,11 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
             const vh = typeof window !== "undefined" ? window.innerHeight : 800;
             const initX = Math.min(slotDrag.pointerX + 14, Math.max(8, vw - 248));
             const initY = Math.min(slotDrag.pointerY + 14, Math.max(8, vh - 110));
-            const targetText =
-              slotDrag.targetSlot !== null
+            const targetText = slotDrag.isDelete
+              ? "✕ Release to delete"
+              : slotDrag.targetSlot !== null
                 ? `${slotDrag.isSwap ? "Swap ↔" : "Move →"} Slot #${slotDrag.targetSlot + 1}`
-                : "Drop on any slot";
+                : "Drop on a slot · Drag up to delete";
 
             return (
               <div
@@ -7867,10 +9218,16 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
                 <div
                   className="flex flex-col gap-1 rounded-lg border bg-popover/95 p-2 shadow-2xl backdrop-blur-md"
                   style={{
-                    borderColor: slotDrag.isSwap ? "#fbbf24" : accent.border,
-                    boxShadow: `0 12px 32px -6px rgba(0,0,0,0.65), 0 0 0 1px ${
-                      slotDrag.isSwap ? "rgba(251,191,36,0.45)" : accent.border
-                    }`,
+                    borderColor: slotDrag.isDelete
+                      ? "#ef4444"
+                      : slotDrag.isSwap
+                        ? "#fbbf24"
+                        : accent.border,
+                    boxShadow: slotDrag.isDelete
+                      ? "0 12px 32px -6px rgba(239,68,68,0.45), 0 0 0 1px rgba(248,113,113,0.65)"
+                      : `0 12px 32px -6px rgba(0,0,0,0.65), 0 0 0 1px ${
+                          slotDrag.isSwap ? "rgba(251,191,36,0.45)" : accent.border
+                        }`,
                   }}
                 >
                   <div className="flex items-center gap-1.5 font-mono text-[9.5px]">
@@ -7884,23 +9241,32 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
                   </div>
                   <SlotWaveform
                     peaks={dragVis?.peaks}
+                    stemPeaks={dragVis?.stemPeaks}
+                    activeStems={lpStems}
                     totalBeats={dragBeats}
+                    introBeats={dragVis?.introBeats ?? draggedLoop.intro_beats ?? 0}
+                    outroBeats={dragVis?.outroBeats ?? draggedLoop.outro_beats ?? 0}
                     playing={isPlaying}
+                    exiting={isPlaying && cuePreviewExiting}
                     color={accent.color}
                     energyScore={draggedLoop.energy_score}
                     prepPlayheadMode={isPlaying ? "loop" : null}
                     prepStartSec={dragVis?.startSec ?? 0}
                     prepEndSec={dragVis?.endSec ?? trackDurationSec}
+                    prepLoopStartSec={dragVis?.loopStartSec}
+                    prepLoopEndSec={dragVis?.loopEndSec}
                     prepOneShot={draggedLoop.play_mode === "one_shot"}
                   />
                   <div
                     className={cn(
                       "truncate font-mono text-[10px] font-medium",
-                      slotDrag.targetSlot !== null
-                        ? slotDrag.isSwap
-                          ? "text-amber-300"
-                          : "text-sky-300"
-                        : "text-muted-foreground"
+                      slotDrag.isDelete
+                        ? "text-rose-300"
+                        : slotDrag.targetSlot !== null
+                          ? slotDrag.isSwap
+                            ? "text-amber-300"
+                            : "text-sky-300"
+                          : "text-muted-foreground"
                     )}
                   >
                     {targetText}

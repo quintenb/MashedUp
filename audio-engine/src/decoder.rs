@@ -5,6 +5,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::time::UNIX_EPOCH;
@@ -14,9 +15,9 @@ use symphonia::core::audio::SampleBuffer;
 use symphonia::core::codecs::DecoderOptions;
 use symphonia::core::errors::Error as SymphoniaError;
 use symphonia::core::formats::FormatOptions;
-use symphonia::core::io::MediaSourceStream;
+use symphonia::core::io::{MediaSource, MediaSourceStream};
 use symphonia::core::meta::{MetadataOptions, MetadataRevision, StandardTagKey};
-use symphonia::core::probe::Hint;
+use symphonia::core::probe::{Hint, ProbeResult};
 
 /// Fast header-only audio file metadata & optional embedded cover artwork extracted via `symphonia`.
 #[derive(Debug, Clone, Default)]
@@ -109,23 +110,139 @@ fn apply_metadata_revision(
     }
 }
 
-/// Probe tags, duration, and optionally embedded cover artwork from an audio file without decoding PCM.
-pub fn probe_audio_file(path: &Path, extract_artwork: bool) -> Result<AudioFileProbe> {
-    let file = File::open(path).with_context(|| format!("Failed to open audio file {:?}", path))?;
-    let mss = MediaSourceStream::new(Box::new(file), Default::default());
+/// Read/Seek adapter that patches the 2-byte `STREAMINFO.min_block_size` field (bytes 8..10)
+/// to match `max_block_size` (bytes 10..12) in memory for legacy `flacenc`-generated fixed-blocksize
+/// FLAC files whose trailing partial block caused `min_block_size < max_block_size`.
+struct FlacFixedBlockCompatSource {
+    file: File,
+    pos: u64,
+    byte_len: Option<u64>,
+    max_block_size_be: [u8; 2],
+}
 
+impl FlacFixedBlockCompatSource {
+    fn try_open(path: &Path) -> Option<Self> {
+        let mut file = File::open(path).ok()?;
+        let byte_len = file.metadata().ok().map(|m| m.len());
+
+        // Read "fLaC" + STREAMINFO header (4) + block sizes (4)
+        let mut head = [0u8; 12];
+        file.read_exact(&mut head).ok()?;
+        if &head[0..4] != b"fLaC" {
+            return None;
+        }
+        let block_type = head[4] & 0x7f;
+        let streaminfo_len = u32::from_be_bytes([0, head[5], head[6], head[7]]);
+        if block_type != 0 || streaminfo_len != 34 {
+            return None;
+        }
+        // Only needed when min_block_size != max_block_size
+        if head[8..10] == head[10..12] {
+            return None;
+        }
+
+        // Walk metadata blocks to verify the first audio frame uses fixed-blocksize sync (0xFFF8)
+        let mut is_last = (head[4] & 0x80) != 0;
+        file.seek(SeekFrom::Start(4 + 4 + u64::from(streaminfo_len))).ok()?;
+        let mut hops = 0usize;
+        while !is_last && hops < 64 {
+            let mut blk_hdr = [0u8; 4];
+            file.read_exact(&mut blk_hdr).ok()?;
+            is_last = (blk_hdr[0] & 0x80) != 0;
+            let blk_len = u32::from_be_bytes([0, blk_hdr[1], blk_hdr[2], blk_hdr[3]]);
+            file.seek(SeekFrom::Current(i64::from(blk_len))).ok()?;
+            hops += 1;
+        }
+        if !is_last {
+            return None;
+        }
+
+        let mut frame_sync = [0u8; 2];
+        file.read_exact(&mut frame_sync).ok()?;
+        // Fixed block-size FLAC frame sync is 0xFFF8 (bit 0 == 0).
+        if frame_sync != [0xff, 0xf8] {
+            return None;
+        }
+
+        file.seek(SeekFrom::Start(0)).ok()?;
+        Some(Self {
+            file,
+            pos: 0,
+            byte_len,
+            max_block_size_be: [head[10], head[11]],
+        })
+    }
+}
+
+impl Read for FlacFixedBlockCompatSource {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let start = self.pos;
+        let n = self.file.read(buf)?;
+        self.pos = start + n as u64;
+        for (target_off, patch_byte) in [(8u64, self.max_block_size_be[0]), (9u64, self.max_block_size_be[1])] {
+            if target_off >= start && target_off < self.pos {
+                buf[(target_off - start) as usize] = patch_byte;
+            }
+        }
+        Ok(n)
+    }
+}
+
+impl Seek for FlacFixedBlockCompatSource {
+    fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+        let next = self.file.seek(pos)?;
+        self.pos = next;
+        Ok(next)
+    }
+}
+
+impl MediaSource for FlacFixedBlockCompatSource {
+    fn is_seekable(&self) -> bool {
+        true
+    }
+
+    fn byte_len(&self) -> Option<u64> {
+        self.byte_len
+    }
+}
+
+fn probe_format_with_compat(path: &Path) -> std::result::Result<ProbeResult, SymphoniaError> {
     let mut hint = Hint::new();
     if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
         hint.with_extension(ext);
     }
 
-    let mut probed = symphonia::default::get_probe()
-        .format(
+    let file = File::open(path).map_err(SymphoniaError::IoError)?;
+    let mss = MediaSourceStream::new(Box::new(file), Default::default());
+    let first = symphonia::default::get_probe().format(
+        &hint,
+        mss,
+        &FormatOptions::default(),
+        &MetadataOptions::default(),
+    );
+
+    if first.is_ok() {
+        return first;
+    }
+
+    if let Some(compat) = FlacFixedBlockCompatSource::try_open(path) {
+        let mss_compat = MediaSourceStream::new(Box::new(compat), Default::default());
+        if let Ok(probed) = symphonia::default::get_probe().format(
             &hint,
-            mss,
+            mss_compat,
             &FormatOptions::default(),
             &MetadataOptions::default(),
-        )
+        ) {
+            return Ok(probed);
+        }
+    }
+
+    first
+}
+
+/// Probe tags, duration, and optionally embedded cover artwork from an audio file without decoding PCM.
+pub fn probe_audio_file(path: &Path, extract_artwork: bool) -> Result<AudioFileProbe> {
+    let mut probed = probe_format_with_compat(path)
         .with_context(|| format!("Failed to probe audio metadata for {:?}", path))?;
 
     let mut out = AudioFileProbe::default();
@@ -574,21 +691,7 @@ impl AudioBufferCache {
 
 /// Decode WAV, FLAC, AIFF, MP3, or M4A/AAC into a pre-loaded RAM `Arc<StereoBuffer>`.
 pub fn decode_audio_file(path: &Path) -> Result<Arc<StereoBuffer>> {
-    let file = File::open(path).with_context(|| format!("Failed to open audio file {:?}", path))?;
-    let mss = MediaSourceStream::new(Box::new(file), Default::default());
-
-    let mut hint = Hint::new();
-    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
-        hint.with_extension(ext);
-    }
-
-    let probed = symphonia::default::get_probe()
-        .format(
-            &hint,
-            mss,
-            &FormatOptions::default(),
-            &MetadataOptions::default(),
-        )
+    let probed = probe_format_with_compat(path)
         .with_context(|| format!("Failed to probe audio format for {:?}", path))?;
 
     let mut format = probed.format;
@@ -708,5 +811,40 @@ mod tests {
         let peaks = buf1.waveform_peaks(10);
         assert_eq!(peaks.len(), 10);
         assert!(peaks.iter().all(|&p| p > 0.35 && p <= 0.6));
+    }
+
+    #[test]
+    fn probes_and_decodes_legacy_flacenc_mismatched_min_block_size() {
+        use flacenc::bitsink::ByteSink;
+        use flacenc::component::BitRepr;
+        use flacenc::error::Verify;
+
+        // Reproduce the exact raw flacenc output with a trailing short block (5500 = 4096 + 1404)
+        // where flacenc writes min_block_size=1404, max_block_size=4096, and fixed-blocksize frames.
+        let total_frames = 5500usize;
+        let mut pcm = Vec::with_capacity(total_frames * 2);
+        for i in 0..total_frames {
+            let s = ((2.0 * std::f32::consts::PI * 330.0 * i as f32 / 48000.0).sin() * 12000.0)
+                as i32;
+            pcm.push(s);
+            pcm.push(-s);
+        }
+        let cfg = flacenc::config::Encoder::default().into_verified().unwrap();
+        let src = flacenc::source::MemSource::from_samples(&pcm, 2, 16, 48000);
+        let stream = flacenc::encode_with_fixed_block_size(&cfg, src, cfg.block_size).unwrap();
+        let mut sink = ByteSink::new();
+        stream.write(&mut sink).unwrap();
+
+        let tmp = std::env::temp_dir().join("mashedup_legacy_flac_compat_test.flac");
+        std::fs::write(&tmp, sink.as_slice()).unwrap();
+
+        let probe = probe_audio_file(&tmp, false).unwrap();
+        assert!((probe.duration_sec - (total_frames as f64 / 48000.0)).abs() < 0.01);
+
+        let decoded = decode_audio_file(&tmp).unwrap();
+        assert_eq!(decoded.sample_rate, 48000);
+        assert_eq!(decoded.num_frames(), total_frames);
+
+        let _ = std::fs::remove_file(&tmp);
     }
 }
