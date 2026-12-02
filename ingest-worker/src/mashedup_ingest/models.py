@@ -13,15 +13,13 @@ class StemPaths:
 
     stems_dir: Path
     drums: Path
-    bass: Path
-    melody: Path
+    instrumental: Path
     vocals: Path
 
     def path_for(self, stem_type: str) -> Path:
         mapping = {
             "drums": self.drums,
-            "bass": self.bass,
-            "melody": self.melody,
+            "instrumental": self.instrumental,
             "vocals": self.vocals,
         }
         if stem_type not in mapping:
@@ -29,7 +27,7 @@ class StemPaths:
         return mapping[stem_type]
 
     def all_exist(self) -> bool:
-        return all(p.is_file() and p.stat().st_size > 0 for p in (self.drums, self.bass, self.melody, self.vocals))
+        return all(p.is_file() and p.stat().st_size > 0 for p in (self.drums, self.instrumental, self.vocals))
 
 
 @dataclass(slots=True)
@@ -145,7 +143,7 @@ class LoopRecord:
 
     id: str
     track_id: str
-    stem_type: str  # drums | bass | melody | vocals
+    stem_type: str  # drums | instrumental | vocals
     slot_order: int  # 0..7 minimal -> peak energy
     label: str
     start_beat: int
@@ -200,8 +198,7 @@ class AnalysisResult:
     def loops_by_stem(self) -> dict[str, list[LoopRecord]]:
         grouped: dict[str, list[LoopRecord]] = {
             "drums": [],
-            "bass": [],
-            "melody": [],
+            "instrumental": [],
             "vocals": [],
         }
         for loop in sorted(self.loops, key=lambda x: (x.stem_type, x.slot_order)):

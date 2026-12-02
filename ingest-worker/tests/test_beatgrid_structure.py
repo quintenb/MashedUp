@@ -18,7 +18,7 @@ from mashedup_ingest.beatgrid import (
     regularize_fluid_beatgrid,
     segment_piecewise_tempo_grid,
 )
-from mashedup_ingest.structure import detect_sections_novelty
+from mashedup_ingest.structure import _split_instrumental_bass_other, detect_sections_novelty
 from tests.conftest import SyntheticTrackBundle
 
 
@@ -237,3 +237,29 @@ def test_decode_metrical_downbeats_handles_two_beat_turnaround_bar() -> None:
 
     decoded = decode_metrical_downbeats(n_beats, probs)
     assert decoded == expected_dbs
+
+
+def test_split_instrumental_bass_other_zero_phase_200hz_crossover(tmp_path) -> None:
+    import soundfile as sf
+
+    sr = 44100
+    t = np.linspace(0.0, 1.0, sr, endpoint=False, dtype=np.float32)
+    low_sig = 0.4 * np.sin(2.0 * np.pi * 70.0 * t)
+    high_sig = 0.4 * np.sin(2.0 * np.pi * 1200.0 * t)
+    mix = np.stack([low_sig + high_sig, low_sig + high_sig], axis=1).astype(np.float32)
+
+    inst_path = tmp_path / "instrumental.flac"
+    sf.write(str(inst_path), mix, sr, format="FLAC", subtype="PCM_24")
+
+    bass_i16, other_i16 = _split_instrumental_bass_other(inst_path, target_sr=sr, cutoff_hz=200.0)
+    assert bass_i16.dtype == np.int16 and other_i16.dtype == np.int16
+    assert len(bass_i16) == sr and len(other_i16) == sr
+
+    bass_f = bass_i16.astype(np.float32) / 32767.0
+    other_f = other_i16.astype(np.float32) / 32767.0
+    # Trim filter edge transients (middle 0.8s)
+    sl = slice(sr // 10, sr - sr // 10)
+    assert np.allclose(bass_f[sl], low_sig[sl], atol=0.02)
+    assert np.allclose(other_f[sl], high_sig[sl], atol=0.02)
+    # Sum reconstructs original mono mix accurately
+    assert np.allclose(bass_f[sl] + other_f[sl], (low_sig + high_sig)[sl], atol=0.01)

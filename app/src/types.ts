@@ -40,7 +40,7 @@ export function roundUpVisibleLaneCount(minLanes: number): VisibleLaneCount {
   if (minLanes <= 12) return 12;
   return 16;
 }
-export type StemType = "drums" | "bass" | "melody" | "vocals";
+export type StemType = "drums" | "instrumental" | "vocals";
 export type WarpMode = "beat_lock" | "bar_lock";
 export type SamplePlayMode = "loop" | "one_shot";
 export type StopFxKind =
@@ -313,27 +313,59 @@ export interface FxUnitSnapshot {
 }
 
 export const LANE_INDICES = Array.from({ length: NUM_LANES }, (_, i) => i);
-export const STEM_TYPES: StemType[] = ["drums", "bass", "melody", "vocals"];
+export const STEM_TYPES: StemType[] = ["drums", "instrumental", "vocals"];
+
+export function normalizeStemType(
+  stem: string | null | undefined,
+  fallback: StemType = "instrumental"
+): StemType {
+  if (stem === "drums" || stem === "instrumental" || stem === "vocals") {
+    return stem;
+  }
+  const lower = stem?.toLowerCase().trim();
+  if (lower === "drums" || lower === "drum") return "drums";
+  if (lower === "vocals" || lower === "vocal" || lower === "vox") return "vocals";
+  if (
+    lower === "instrumental" ||
+    lower === "inst" ||
+    lower === "bass" ||
+    lower === "melody" ||
+    lower === "other"
+  ) {
+    return "instrumental";
+  }
+  return fallback;
+}
 
 export function canonicalizeActiveStems(
-  primary: StemType,
-  stems?: readonly StemType[] | null
+  primary: StemType | string | null | undefined,
+  stems?: readonly (StemType | string)[] | null
 ): StemType[] {
-  const set = new Set<StemType>(stems ?? []);
+  const normalizedPrimary = normalizeStemType(primary);
+  const set = new Set<StemType>();
+  if (stems) {
+    for (const s of stems) {
+      set.add(normalizeStemType(s, normalizedPrimary));
+    }
+  }
   const ordered = STEM_TYPES.filter((s) => set.has(s));
-  return ordered.length > 0 ? ordered : [primary];
+  return ordered.length > 0 ? ordered : [normalizedPrimary];
 }
 
 export function isMultiStemSelection(
-  primary: StemType,
+  primary: StemType | string | null | undefined,
   activeStems: readonly StemType[]
 ): boolean {
-  return activeStems.length > 1 || (activeStems.length === 1 && activeStems[0] !== primary);
+  const normalizedPrimary = normalizeStemType(primary);
+  return (
+    activeStems.length > 1 ||
+    (activeStems.length === 1 && normalizeStemType(activeStems[0]) !== normalizedPrimary)
+  );
 }
 
 export function formatActiveStemsShort(stems: readonly StemType[]): string {
-  if (stems.length === 4) return "Full Mix";
-  return stems.map((s) => STEM_META[s].short).join(" + ");
+  if (stems.length === 3) return "Full Mix";
+  return stems.map((s) => STEM_META[normalizeStemType(s)].short).join(" + ");
 }
 
 export const STEM_META: Record<
@@ -347,16 +379,9 @@ export const STEM_META: Record<
     bg: "rgba(59, 130, 246, 0.16)",
     border: "rgba(59, 130, 246, 0.55)",
   },
-  bass: {
-    label: "BASS",
-    short: "BAS",
-    color: "#14b8a6",
-    bg: "rgba(20, 184, 166, 0.16)",
-    border: "rgba(20, 184, 166, 0.55)",
-  },
-  melody: {
-    label: "MELODY",
-    short: "MEL",
+  instrumental: {
+    label: "INSTRUMENTAL",
+    short: "INS",
     color: "#f59e0b",
     bg: "rgba(245, 158, 11, 0.16)",
     border: "rgba(245, 158, 11, 0.55)",
@@ -675,7 +700,7 @@ export interface PrepareProgressEvent {
 }
 
 export function resolveSampleAccentColor(
-  stemType: StemType | null | undefined,
+  stemType: StemType | string | null | undefined,
   customColor?: string | null
 ): { color: string; bg: string; border: string } {
   if (customColor) {
@@ -689,14 +714,13 @@ export function resolveSampleAccentColor(
       };
     }
   }
-  const meta = STEM_META[stemType ?? "melody"] ?? STEM_META.melody;
+  const meta = STEM_META[normalizeStemType(stemType ?? "instrumental")] ?? STEM_META.instrumental;
   return { color: meta.color, bg: meta.bg, border: meta.border };
 }
 
 export interface SlotStemWaveforms {
   drums?: number[];
-  bass?: number[];
-  melody?: number[];
+  instrumental?: number[];
   vocals?: number[];
 }
 
@@ -893,12 +917,11 @@ export interface TrackDetailDto {
 
 export interface StemWaveformsDto {
   drums: number[];
-  bass: number[];
-  melody: number[];
+  instrumental: number[];
   vocals: number[];
   duration_sec: number;
-  ready_stems?: StemType[];
-  mix?: number[];
+  ready_stems: StemType[];
+  mix: number[];
 }
 
 export interface MashupSceneDto {
@@ -1098,6 +1121,10 @@ export type F1BrowseEvent =
       kind: "stem_toggle";
       serial: string;
       stem: StemType;
+    }
+  | {
+      kind: "full_mix";
+      serial: string;
     };
 
 export interface MidiBinding {

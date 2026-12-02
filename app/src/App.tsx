@@ -18,7 +18,6 @@ import {
   type HardwareStatusDto,
   type IngestJobDto,
   type LaneSnapshot,
-  type MashupSceneDto,
   type MashupSetDto,
   type PrepareProgressEvent,
   type RecordingDto,
@@ -278,8 +277,10 @@ function laneStructurallyEqual(a: LaneSnapshot, b: LaneSnapshot): boolean {
     if (sa.stem_waveform_peaks !== sb.stem_waveform_peaks) {
       if (
         !numberArraysEqual(sa.stem_waveform_peaks?.drums, sb.stem_waveform_peaks?.drums) ||
-        !numberArraysEqual(sa.stem_waveform_peaks?.bass, sb.stem_waveform_peaks?.bass) ||
-        !numberArraysEqual(sa.stem_waveform_peaks?.melody, sb.stem_waveform_peaks?.melody) ||
+        !numberArraysEqual(
+          sa.stem_waveform_peaks?.instrumental,
+          sb.stem_waveform_peaks?.instrumental
+        ) ||
         !numberArraysEqual(sa.stem_waveform_peaks?.vocals, sb.stem_waveform_peaks?.vocals)
       ) {
         return false;
@@ -352,8 +353,8 @@ export default function App() {
     seq: number;
   } | null>(null);
   const [dismissPickerSeq, setDismissPickerSeq] = useState(0);
-  const [scenes, setScenes] = useState<MashupSceneDto[]>([]);
   const [sets, setSets] = useState<MashupSetDto[]>([]);
+  const [activeSetId, setActiveSetId] = useState<string | null>(null);
   const [ingestJobs, setIngestJobs] = useState<IngestJobDto[]>([]);
   const [hardware, setHardware] = useState<HardwareStatusDto | null>(null);
   const [prepTrackId, setPrepTrackId] = useState<string | null>(null);
@@ -383,14 +384,23 @@ export default function App() {
     }
   }, []);
 
+  const refreshSets = useCallback(async () => {
+    if (!isTauri()) return;
+    try {
+      const st = await api.listMashupSets();
+      setSets(st);
+    } catch (e) {
+      console.error("Sets refresh failed:", e);
+    }
+  }, []);
+
   const refreshLibrary = useCallback(async () => {
     if (!isTauri()) return;
     try {
-      const [trk, pks, recs, sc, st, jobs, hw] = await Promise.all([
+      const [trk, pks, recs, st, jobs, hw] = await Promise.all([
         api.listTracks(),
         api.listSamplePacks(),
         api.listRecordings(),
-        api.getScenes(),
         api.listMashupSets(),
         api.getIngestJobs(),
         api.getHardwareStatus(),
@@ -398,7 +408,6 @@ export default function App() {
       setTracks(trk);
       setSamplePacks(pks);
       setRecordings(recs);
-      setScenes(sc);
       setSets(st);
       setIngestJobs(jobs);
       setHardware(hw);
@@ -456,7 +465,12 @@ export default function App() {
       setPrepTrackId(id);
       setView("library");
       const existing = tracks.find((t) => t.id === id);
-      if (existing && existing.file_path && existing.analysis_status !== "ready") {
+      // Re-separate ephemeral full-song Prep stems on demand if missing/pruned or not yet ready
+      if (
+        existing &&
+        existing.file_path &&
+        (existing.analysis_status !== "ready" || !existing.stems_dir)
+      ) {
         await handleOpenSongForPrepare(existing.file_path, null);
       }
     },
@@ -531,7 +545,6 @@ export default function App() {
       }),
       api.onLibraryUpdated(() => refreshLibrary()),
       api.onRecordingsUpdated(() => refreshRecordings()),
-      api.onScenesUpdated(setScenes),
       api.onMidiLearned((binding) => {
         notify(`MIDI Learned: ${binding.label} (Ch ${binding.channel + 1} #${binding.number})`);
         api.getHardwareStatus().then(setHardware).catch(() => {});
@@ -587,12 +600,12 @@ export default function App() {
               masterCamelot={telemetry.master_camelot}
               cuePreviewLoopId={telemetry.cue_preview_loop_id}
               trackArtworkById={trackArtworkById}
-              scenes={scenes}
               sets={sets}
+              activeSetId={activeSetId}
+              onActiveSetChange={setActiveSetId}
               samplePacks={samplePacks}
               dismissPickerSeq={dismissPickerSeq}
-              onScenesChanged={setScenes}
-              onSetsChanged={refreshLibrary}
+              onSetsChanged={refreshSets}
               onOpenPrep={handleOpenPrep}
               onPrepareSongForSlot={(filePath, target) =>
                 handleOpenSongForPrepare(filePath, target)

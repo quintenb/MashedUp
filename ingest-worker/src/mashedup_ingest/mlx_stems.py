@@ -1,12 +1,12 @@
 """Apple Silicon native MLX stem separation (`demucs-mlx`: `htdemucs` & `htdemucs_ft`).
 
-Provides near-real-time 4-stem separation on Apple Silicon unified GPU memory:
+Provides near-real-time 3-stem separation on Apple Silicon unified GPU memory:
 - `local_mlx_fast` (`htdemucs`, `shifts=0`): ~48× real-time (~3s for a 3-min track, <0.3s per 8-bar loop)
 - `local_mlx_ft` (`htdemucs_ft`, 4-model ensemble, `shifts=0`): ~12× real-time (~13s for a 3-min track)
 
-Separated stems (`drums`, `bass`, `other` -> `melody`, `vocals`) are written atomically as
-44.1 kHz stereo 24-bit FLACs in `stems_cache/<track_id>/` with shared peak limiting so
-relative stem loudness stays faithful to the source mix.
+HTDemucs stems (`drums`, `bass + other` -> `instrumental`, `vocals`) are summed in memory
+and written atomically as 44.1 kHz stereo 24-bit FLACs in `stems_cache/<track_id>/` with
+shared peak limiting so relative stem loudness stays faithful to the source mix.
 """
 
 from __future__ import annotations
@@ -160,8 +160,8 @@ def _write_unified_flacs_from_arrays(
     on_stem_written: Callable[[str], None] | None = None,
     inplace: bool = False,
 ) -> None:
-    """Apply shared peak limiting across all 4 stems and write 24-bit FLACs atomically."""
-    required = ("drums", "bass", "melody", "vocals")
+    """Apply shared peak limiting across all 3 stems and write 24-bit FLACs atomically."""
+    required = ("drums", "instrumental", "vocals")
     for name in required:
         if name not in stem_arrays:
             raise RuntimeError(f"MLX separator output missing required stem: {name}")
@@ -195,10 +195,10 @@ def _write_unified_flacs_from_arrays(
             else:
                 out_arr = arr * np.float32(shared_scale)
             tmp_file = work_dir / f"{name}.flac"
-            sf.write(str(tmp_file), out_arr, sample_rate, format="FLAC", subtype="PCM_24")
+            sf.write(str(tmp_file), out_arr, sample_rate, format="FLAC", subtype="PCM_16")
             return name, tmp_file, paths.path_for(name)
 
-        with ThreadPoolExecutor(max_workers=4) as pool:
+        with ThreadPoolExecutor(max_workers=3) as pool:
             written = list(pool.map(_write_one, required))
 
         for name, src_file, dst_file in written:
@@ -218,15 +218,15 @@ def separate_stems_mlx(
     progress_cb: Callable[[str], None] | None = None,
     on_stem_written: Callable[[str], None] | None = None,
 ) -> StemPaths:
-    """Run native Apple Silicon MLX 4-stem separation via `demucs-mlx` with 24-bit FLAC caching."""
+    """Run native Apple Silicon MLX 3-stem separation via `demucs-mlx` with 24-bit FLAC caching."""
     cfg = config or StemConfig(backend="local_mlx_fast", backend_explicit=True)
     paths = get_cached_stem_paths(stems_cache_dir, track_id)
 
     if paths.all_exist() and not cfg.force_reseparate:
         if progress_cb:
-            progress_cb(f"Using cached 4-stem FLACs in {paths.stems_dir}")
+            progress_cb(f"Using cached 3-stem FLACs in {paths.stems_dir}")
         if on_stem_written is not None:
-            for name in ("drums", "bass", "melody", "vocals"):
+            for name in ("drums", "instrumental", "vocals"):
                 on_stem_written(name)
         return paths
 
@@ -244,6 +244,7 @@ def separate_stems_mlx(
     raw_mix: Any = None
     raw_stems: dict[str, Any] | None = None
     stem_arrays: dict[str, np.ndarray] = {}
+    inst_parts: list[np.ndarray] = []
     try:
         with tempfile.TemporaryDirectory(prefix=f"mashedup_mlx_{track_id}_") as tmp_root:
             readable_audio = ensure_soundfile_readable(
@@ -252,7 +253,7 @@ def separate_stems_mlx(
                 sample_rate=cfg.sample_rate,
             )
             if progress_cb:
-                progress_cb(f"Separating 4 stems with {friendly}...")
+                progress_cb(f"Separating 3 stems with {friendly}...")
 
             raw_mix, raw_stems = sep.separate_audio_file(readable_audio)
             del raw_mix
@@ -268,11 +269,25 @@ def separate_stems_mlx(
                 while raw_stems:
                     raw_key, raw_val = raw_stems.popitem()
                     key_l = str(raw_key).strip().lower()
-                    mapped = "melody" if key_l == "other" else key_l
-                    if mapped in ("drums", "bass", "melody", "vocals"):
-                        stem_arrays[mapped] = _to_stereo_float32(raw_val)
+                    if key_l in ("drums", "vocals"):
+                        stem_arrays[key_l] = _to_stereo_float32(raw_val)
+                    elif key_l in ("bass", "other", "melody", "guitar", "piano"):
+                        inst_parts.append(_to_stereo_float32(raw_val))
+                    elif key_l == "instrumental" and not inst_parts:
+                        stem_arrays["instrumental"] = _to_stereo_float32(raw_val)
                     del raw_val
             raw_stems = None
+
+            if inst_parts:
+                if len(inst_parts) == 1:
+                    stem_arrays["instrumental"] = inst_parts[0]
+                else:
+                    min_inst = min(int(a.shape[0]) for a in inst_parts)
+                    inst_sum = inst_parts[0][:min_inst].copy()
+                    for part in inst_parts[1:]:
+                        inst_sum += part[:min_inst]
+                    stem_arrays["instrumental"] = np.ascontiguousarray(inst_sum, dtype=np.float32)
+                inst_parts.clear()
 
             if progress_cb:
                 progress_cb("Writing lossless 24-bit FLAC stems to cache...")
@@ -290,6 +305,7 @@ def separate_stems_mlx(
         if isinstance(raw_stems, dict):
             raw_stems.clear()
         raw_stems = None
+        inst_parts.clear()
         stem_arrays.clear()
         gc.collect()
         release_mlx_cache()

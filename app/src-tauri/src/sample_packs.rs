@@ -10,7 +10,9 @@ use std::time::UNIX_EPOCH;
 
 use anyhow::{anyhow, Context, Result};
 use chrono::Utc;
-use mashedup_audio_engine::types::StemType;
+use mashedup_audio_engine::decoder::{decode_audio_file, AudioBufferCache};
+use mashedup_audio_engine::recorder::encode_stereo_flac;
+use mashedup_audio_engine::types::{canonicalize_active_stems, StemType};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter};
 use url::Url;
@@ -20,6 +22,7 @@ use zip::{CompressionMethod, ZipArchive, ZipWriter};
 use crate::db::{
     resolve_stem_file, CachedFileMeta, LibraryStore, LoopDto, SamplePackDto, SectionDto,
 };
+use crate::sample_clips;
 
 pub const DEFAULT_PACK_HUB_URL: &str = "https://mashedup-packs.vercel.app";
 pub const PACK_HUB_URL_SETTING_KEY: &str = "sample_pack_hub_url_v1";
@@ -370,6 +373,16 @@ struct PreparedPackBundle {
     /// `(track_index, stem_index_in_manifest, stem_asset)`
     stem_assets: Vec<(usize, usize, PreparedExportAsset)>,
     total_bytes: u64,
+    /// Temporary directories holding sparse-assembled stems for pruned tracks (auto-cleaned on drop).
+    temp_dirs: Vec<PathBuf>,
+}
+
+impl Drop for PreparedPackBundle {
+    fn drop(&mut self) {
+        for dir in &self.temp_dirs {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
 }
 
 fn prepare_pack_bundle(
@@ -412,27 +425,53 @@ fn prepare_pack_bundle(
     let mut manifest_tracks = Vec::with_capacity(pack.tracks.len());
     let mut track_artworks = HashMap::new();
     let mut stem_assets = Vec::new();
+    let mut temp_dirs = Vec::new();
+    let clip_cache = AudioBufferCache::default();
 
     for (t_idx, trk) in pack.tracks.iter().enumerate() {
         let detail = store.get_track_detail(&trk.id)?;
-        let stems_dir_str = detail
+        let existing_stems_dir = detail
             .track
             .stems_dir
             .as_deref()
-            .ok_or_else(|| anyhow!("Track \"{}\" has no analyzed stems directory", detail.track.title))?;
-        let stems_dir = Path::new(stems_dir_str);
-        if !stems_dir.is_dir() {
-            anyhow::bail!(
-                "Stems directory missing for track \"{}\": {:?}",
-                detail.track.title,
-                stems_dir
-            );
-        }
+            .map(PathBuf::from)
+            .filter(|p| {
+                p.is_dir()
+                    && StemType::ALL
+                        .into_iter()
+                        .any(|st| resolve_stem_file(p, st).is_ok())
+            });
+
+        let resolved_stems_dir = if let Some(dir) = existing_stems_dir {
+            dir
+        } else {
+            // Ephemeral Prep stems were pruned: assemble compact sparse 16-bit FLAC stems
+            // directly from this track's baked sample clips!
+            let tmp_dir = std::env::temp_dir().join(format!(
+                "mashedup_pack_sparse_{}_{}",
+                sanitize_key(&detail.track.id),
+                &uuid::Uuid::new_v4().simple().to_string()[..8]
+            ));
+            let assembled = sample_clips::assemble_sparse_track_stems_from_clips(
+                &detail,
+                &clip_cache,
+                &tmp_dir,
+            )?;
+            if assembled == 0 {
+                let _ = std::fs::remove_dir_all(&tmp_dir);
+                anyhow::bail!(
+                    "Track \"{}\" has no analyzed stems or baked sample clips on disk",
+                    detail.track.title
+                );
+            }
+            temp_dirs.push(tmp_dir.clone());
+            tmp_dir
+        };
 
         let track_key = format!("{:02}_{}", t_idx + 1, slugify(&detail.track.title, 28));
         let mut stems = Vec::new();
         for st in StemType::ALL {
-            if let Ok(stem_path) = resolve_stem_file(stems_dir, st) {
+            if let Ok(stem_path) = resolve_stem_file(&resolved_stems_dir, st) {
                 let ext = stem_path
                     .extension()
                     .and_then(|e| e.to_str())
@@ -566,6 +605,7 @@ fn prepare_pack_bundle(
         track_artworks,
         stem_assets,
         total_bytes,
+        temp_dirs,
     })
 }
 
@@ -748,8 +788,12 @@ pub fn install_sample_pack_from_file(
         std::fs::create_dir_all(&track_stems_dir)?;
 
         let mut primary_file_path: Option<PathBuf> = None;
+        let (stem_dests, legacy_inst_paths) = plan_stem_install_dests(&trk.stems, &track_stems_dir);
 
-        for stem in &trk.stems {
+        for (stem, dest_opt) in trk.stems.iter().zip(stem_dests.into_iter()) {
+            let Some(dest) = dest_opt else {
+                continue;
+            };
             let mut entry = archive.by_name(&stem.filename).with_context(|| {
                 format!(
                     "Missing stem file {} in sample pack for {}",
@@ -757,8 +801,6 @@ pub fn install_sample_pack_from_file(
                 )
             })?;
             let stem_type = StemType::from_str_name(&stem.stem_type).unwrap_or(StemType::Drums);
-            let ext = sanitize_ext(&stem.ext);
-            let dest = track_stems_dir.join(format!("{}.{}", stem_type.as_str(), ext));
             let mut out = File::create(&dest)?;
             let mut buf = vec![0u8; 256 * 1024];
             loop {
@@ -769,7 +811,9 @@ pub fn install_sample_pack_from_file(
                 out.write_all(&buf[..n])?;
                 bytes_done = bytes_done.saturating_add(n as u64);
             }
-            if primary_file_path.is_none() || stem_type == StemType::Drums {
+            if !legacy_inst_paths.contains(&dest)
+                && (primary_file_path.is_none() || stem_type == StemType::Drums)
+            {
                 primary_file_path = Some(dest);
             }
 
@@ -784,6 +828,14 @@ pub fn install_sample_pack_from_file(
                     bytes_total: total_bytes,
                 },
             );
+        }
+
+        if !legacy_inst_paths.is_empty() {
+            let merged_inst =
+                merge_legacy_instrumental_stems(&track_stems_dir, &legacy_inst_paths)?;
+            if primary_file_path.is_none() {
+                primary_file_path = Some(merged_inst);
+            }
         }
 
         let mut track_art_key: Option<String> = None;
@@ -1469,8 +1521,12 @@ pub fn install_sample_pack_from_hub(
         std::fs::create_dir_all(&track_stems_dir)?;
 
         let mut primary_file_path: Option<PathBuf> = None;
+        let (stem_dests, legacy_inst_paths) = plan_stem_install_dests(&trk.stems, &track_stems_dir);
 
-        for stem in &trk.stems {
+        for (stem, dest_opt) in trk.stems.iter().zip(stem_dests.into_iter()) {
+            let Some(dest) = dest_opt else {
+                continue;
+            };
             let stem_url = stem.url.as_deref().ok_or_else(|| {
                 anyhow!(
                     "Stem {} for \"{}\" has no download URL",
@@ -1479,8 +1535,6 @@ pub fn install_sample_pack_from_hub(
                 )
             })?;
             let stem_type = StemType::from_str_name(&stem.stem_type).unwrap_or(StemType::Drums);
-            let ext = sanitize_ext(&stem.ext);
-            let dest = track_stems_dir.join(format!("{}.{}", stem_type.as_str(), ext));
             let stage = format!("Downloading {} ({})...", trk.title, stem.stem_type);
             let mut last_emit = 0u64;
             download_url_to_file(&client, stem_url, &dest, &mut |delta| {
@@ -1501,8 +1555,18 @@ pub fn install_sample_pack_from_hub(
                 }
             })?;
 
-            if primary_file_path.is_none() || stem_type == StemType::Drums {
+            if !legacy_inst_paths.contains(&dest)
+                && (primary_file_path.is_none() || stem_type == StemType::Drums)
+            {
                 primary_file_path = Some(dest);
+            }
+        }
+
+        if !legacy_inst_paths.is_empty() {
+            let merged_inst =
+                merge_legacy_instrumental_stems(&track_stems_dir, &legacy_inst_paths)?;
+            if primary_file_path.is_none() {
+                primary_file_path = Some(merged_inst);
             }
         }
 
@@ -1607,6 +1671,119 @@ fn guess_ext_from_url(url: &str, fallback: &str) -> String {
         .unwrap_or_else(|| fallback.to_string())
 }
 
+/// Plan destination paths for each stem asset in an imported track.
+///
+/// - New 3-stem packs (`drums`, `instrumental`, `vocals`) extract directly to `{stem}.{ext}`.
+/// - Legacy 4-stem packs containing multiple instrumental stems (e.g. `bass` + `melody`) extract
+///   those to temporary `_legacy_inst_{idx}.{ext}` files so they can be summed into
+///   `instrumental.flac` via `merge_legacy_instrumental_stems`.
+/// - Legacy packs with only a single `bass`/`melody`/`other` stem map directly to `instrumental.{ext}`.
+fn plan_stem_install_dests(
+    stems: &[PackStemAsset],
+    track_stems_dir: &Path,
+) -> (Vec<Option<PathBuf>>, Vec<PathBuf>) {
+    let has_explicit_inst = stems
+        .iter()
+        .any(|s| s.stem_type.trim().eq_ignore_ascii_case("instrumental"));
+    let inst_count = stems
+        .iter()
+        .filter(|s| StemType::from_str_name(&s.stem_type) == Some(StemType::Instrumental))
+        .count();
+
+    let mut dests = Vec::with_capacity(stems.len());
+    let mut legacy_inst_paths = Vec::new();
+    for (idx, stem) in stems.iter().enumerate() {
+        let stem_type = StemType::from_str_name(&stem.stem_type).unwrap_or(StemType::Drums);
+        let ext = sanitize_ext(&stem.ext);
+        if stem_type == StemType::Instrumental {
+            if has_explicit_inst {
+                if stem.stem_type.trim().eq_ignore_ascii_case("instrumental") {
+                    dests.push(Some(track_stems_dir.join(format!("instrumental.{ext}"))));
+                } else {
+                    dests.push(None);
+                }
+            } else if inst_count <= 1 {
+                dests.push(Some(track_stems_dir.join(format!("instrumental.{ext}"))));
+            } else {
+                let tmp = track_stems_dir.join(format!("_legacy_inst_{idx}.{ext}"));
+                legacy_inst_paths.push(tmp.clone());
+                dests.push(Some(tmp));
+            }
+        } else {
+            dests.push(Some(
+                track_stems_dir.join(format!("{}.{}", stem_type.as_str(), ext)),
+            ));
+        }
+    }
+    (dests, legacy_inst_paths)
+}
+
+/// Sum multiple legacy instrumental stems (e.g. `bass` + `melody`) into `instrumental.flac`
+/// and clean up the temporary extracted files.
+fn merge_legacy_instrumental_stems(
+    track_stems_dir: &Path,
+    legacy_paths: &[PathBuf],
+) -> Result<PathBuf> {
+    let mut decoded = Vec::with_capacity(legacy_paths.len());
+    for p in legacy_paths {
+        if let Ok(buf) = decode_audio_file(p) {
+            if buf.num_frames() > 0 {
+                decoded.push(buf);
+            }
+        }
+    }
+    if decoded.is_empty() {
+        for p in legacy_paths {
+            let _ = std::fs::remove_file(p);
+        }
+        anyhow::bail!("Failed to decode legacy instrumental stems for merging");
+    }
+
+    let ref_sr = decoded[0].sample_rate.max(8000);
+    let max_frames = decoded
+        .iter()
+        .map(|b| {
+            if b.sample_rate == ref_sr {
+                b.num_frames()
+            } else {
+                ((b.duration_sec() * ref_sr as f64).round() as usize).max(1)
+            }
+        })
+        .max()
+        .unwrap_or(0);
+
+    let mut mixed = vec![0.0_f32; max_frames * 2];
+    for buf in &decoded {
+        if buf.sample_rate == ref_sr {
+            for (dst, &src) in mixed.iter_mut().zip(buf.samples.iter()) {
+                *dst += src;
+            }
+        } else {
+            let ratio = buf.sample_rate as f64 / ref_sr as f64;
+            for f in 0..max_frames {
+                let (l, r) = buf.sample_lerp(f as f64 * ratio);
+                mixed[f * 2] += l;
+                mixed[f * 2 + 1] += r;
+            }
+        }
+    }
+
+    let peak = mixed.iter().fold(0.0_f32, |m, &x| m.max(x.abs()));
+    if peak > 0.99 {
+        let scale = 0.99 / peak;
+        for s in &mut mixed {
+            *s *= scale;
+        }
+    }
+
+    let out_path = track_stems_dir.join("instrumental.flac");
+    encode_stereo_flac(&out_path, &mixed, ref_sr)?;
+    for p in legacy_paths {
+        let _ = std::fs::remove_file(p);
+    }
+    Ok(out_path)
+}
+
 fn persist_installed_track(
     store: &LibraryStore,
     local_track_id: &str,
@@ -1620,53 +1797,65 @@ fn persist_installed_track(
         .loops
         .iter()
         .enumerate()
-        .map(|(li, lp)| LoopDto {
-            id: format!("{local_track_id}_{}_{}_{li}", lp.stem_type, lp.slot_order),
-            track_id: local_track_id.to_string(),
-            track_title: trk.title.clone(),
-            track_artist: trk.artist.clone(),
-            track_bpm: trk.avg_bpm,
-            track_camelot: trk.camelot_key.clone(),
-            track_musical_key: trk.musical_key.clone(),
-            bpm: trk.avg_bpm,
-            camelot_key: trk.camelot_key.clone(),
-            musical_key: trk.musical_key.clone(),
-            bpm_override: None,
-            camelot_override: None,
-            key_sync: true,
-            play_mode: "loop".into(),
-            quantize_oneshot: false,
-            warp_enabled: true,
-            start_sec: None,
-            end_sec: None,
-            color: None,
-            stop_fx: lp.stop_fx.clone(),
-            stop_fx_beats: lp.stop_fx_beats,
-            stop_fx_decay: lp.stop_fx_decay,
-            stem_type: lp.stem_type.clone(),
-            active_stems: if lp.active_stems.is_empty() {
-                vec![lp.stem_type.clone()]
-            } else {
-                lp.active_stems.clone()
-            },
-            slot_order: lp.slot_order,
-            prep_slot: None,
-            label: lp.label.clone(),
-            lyrics_text: lp.lyrics_text.clone(),
-            start_beat: lp.start_beat,
-            end_beat: lp.end_beat,
-            bar_count: lp.bar_count.max(1),
-            pickup_ms: lp.pickup_ms,
-            intro_beats: lp.intro_beats,
-            outro_beats: lp.outro_beats,
-            energy_score: lp.energy_score,
-            seam_score: lp.seam_score,
-            warp_mode: lp.warp_mode.clone(),
-            is_pinned: lp.is_pinned,
-            is_hidden: lp.is_hidden,
-            section_index: lp.section_index,
-            semitone_distance: None,
-            key_compatible: true,
+        .map(|(li, lp)| {
+            let primary_stem = StemType::from_str_name(&lp.stem_type).unwrap_or(StemType::Drums);
+            let parsed_active: Vec<StemType> = lp
+                .active_stems
+                .iter()
+                .filter_map(|s| StemType::from_str_name(s))
+                .collect();
+            let canonical_active: Vec<String> =
+                canonicalize_active_stems(primary_stem, &parsed_active)
+                    .into_iter()
+                    .map(|s| s.as_str().to_string())
+                    .collect();
+            let canonical_stem = primary_stem.as_str().to_string();
+            LoopDto {
+                id: format!("{local_track_id}_{canonical_stem}_{}_{li}", lp.slot_order),
+                track_id: local_track_id.to_string(),
+                track_title: trk.title.clone(),
+                track_artist: trk.artist.clone(),
+                track_bpm: trk.avg_bpm,
+                track_camelot: trk.camelot_key.clone(),
+                track_musical_key: trk.musical_key.clone(),
+                bpm: trk.avg_bpm,
+                camelot_key: trk.camelot_key.clone(),
+                musical_key: trk.musical_key.clone(),
+                bpm_override: None,
+                camelot_override: None,
+                key_sync: true,
+                play_mode: "loop".into(),
+                quantize_oneshot: false,
+                warp_enabled: true,
+                start_sec: None,
+                end_sec: None,
+                color: None,
+                stop_fx: lp.stop_fx.clone(),
+                stop_fx_beats: lp.stop_fx_beats,
+                stop_fx_decay: lp.stop_fx_decay,
+                stem_type: canonical_stem,
+                active_stems: canonical_active,
+                slot_order: lp.slot_order,
+                prep_slot: None,
+                label: lp.label.clone(),
+                lyrics_text: lp.lyrics_text.clone(),
+                start_beat: lp.start_beat,
+                end_beat: lp.end_beat,
+                bar_count: lp.bar_count.max(1),
+                pickup_ms: lp.pickup_ms,
+                intro_beats: lp.intro_beats,
+                outro_beats: lp.outro_beats,
+                clip_dir: None,
+                clip_offset_sec: 0.0,
+                energy_score: lp.energy_score,
+                seam_score: lp.seam_score,
+                warp_mode: lp.warp_mode.clone(),
+                is_pinned: lp.is_pinned,
+                is_hidden: lp.is_hidden,
+                section_index: lp.section_index,
+                semitone_distance: None,
+                key_compatible: true,
+            }
         })
         .collect();
 
@@ -1770,7 +1959,7 @@ mod tests {
         let inspected = inspect_sample_pack_file(&mupack_path).unwrap();
         assert_eq!(inspected.name, "Test House Pack");
         assert_eq!(inspected.tracks.len(), 2);
-        assert_eq!(inspected.tracks[0].stems.len(), 4);
+        assert_eq!(inspected.tracks[0].stems.len(), 3);
 
         let dst_store = LibraryStore::open(dst_dir.join("library.db")).unwrap();
         let dst_stems = dst_dir.join("stems_cache");
@@ -1783,10 +1972,11 @@ mod tests {
         assert_eq!(installed.track_count, 2);
         assert_eq!(installed.source_kind, "installed_file");
 
-        // Verify installed tracks resolve all 4 stems and loop metas cleanly
+        // Verify installed tracks resolve all 3 stems and loop metas cleanly
         for t in &installed.tracks {
             let metas = dst_store.get_track_loop_metas(&t.id).unwrap();
             assert!(metas.len() >= 10, "expected loops for {}", t.title);
+            assert!(metas[0].stem_file_paths.iter().all(|p| p.is_some()));
         }
 
         // Re-installing the same pack is idempotent (no duplicate tracks!)
@@ -1795,6 +1985,213 @@ mod tests {
                 .unwrap();
         assert_eq!(reinstalled.track_count, 2);
         assert_eq!(dst_store.list_tracks().unwrap().len(), 2);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn install_legacy_four_stem_mupack_merges_bass_and_melody_to_instrumental() {
+        let tmp = std::env::temp_dir().join(format!(
+            "mashedup_legacy_pack_test_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let make_wav_bytes = |amp: f32| -> Vec<u8> {
+            let mut cursor = std::io::Cursor::new(Vec::<u8>::new());
+            let spec = hound::WavSpec {
+                channels: 2,
+                sample_rate: 44100,
+                bits_per_sample: 16,
+                sample_format: hound::SampleFormat::Int,
+            };
+            {
+                let mut writer = hound::WavWriter::new(&mut cursor, spec).unwrap();
+                let s = (amp.clamp(-1.0, 1.0) * i16::MAX as f32).round() as i16;
+                for _ in 0..4410 {
+                    writer.write_sample(s).unwrap();
+                    writer.write_sample(s).unwrap();
+                }
+                writer.finalize().unwrap();
+            }
+            cursor.into_inner()
+        };
+
+        let drums_wav = make_wav_bytes(0.25);
+        let bass_wav = make_wav_bytes(0.20);
+        let melody_wav = make_wav_bytes(0.30);
+        let vocals_wav = make_wav_bytes(0.15);
+
+        let manifest = PackManifest {
+            format_version: PACK_FORMAT_VERSION,
+            id: "legacy_4stem_pack".into(),
+            name: "Legacy 4-Stem Pack".into(),
+            author: "Old DJ".into(),
+            description: "Legacy 4-stem archive".into(),
+            tags: vec!["legacy".into()],
+            accent_color: None,
+            version: "1.0.0".into(),
+            created_at: Utc::now().to_rfc3339(),
+            updated_at: Utc::now().to_rfc3339(),
+            cover_filename: None,
+            cover_url: None,
+            tracks: vec![PackTrackManifest {
+                track_key: "01_classic".into(),
+                title: "Classic Four Stem".into(),
+                artist: Some("Legacy Artist".into()),
+                duration_sec: 0.1,
+                avg_bpm: Some(124.0),
+                musical_key: Some("A minor".into()),
+                camelot_key: Some("8A".into()),
+                is_variable_bpm: false,
+                color: None,
+                artwork_filename: None,
+                artwork_url: None,
+                beat_times: (0..=8).map(|i| i as f64 * 0.5).collect(),
+                downbeat_indices: vec![0, 4, 8],
+                sections: Vec::new(),
+                loops: vec![
+                    PackLoopEntry {
+                        id: "l_bass".into(),
+                        stem_type: "bass".into(),
+                        active_stems: vec!["bass".into()],
+                        slot_order: 0,
+                        label: "Bassline".into(),
+                        lyrics_text: None,
+                        start_beat: 0,
+                        end_beat: 4,
+                        bar_count: 1,
+                        pickup_ms: 0.0,
+                        intro_beats: 0.0,
+                        outro_beats: 0.0,
+                        energy_score: 0.7,
+                        seam_score: 0.9,
+                        warp_mode: "beat_lock".into(),
+                        is_pinned: false,
+                        is_hidden: false,
+                        section_index: None,
+                        stop_fx: "none".into(),
+                        stop_fx_beats: 0.75,
+                        stop_fx_decay: 0.62,
+                    },
+                    PackLoopEntry {
+                        id: "l_combo".into(),
+                        stem_type: "melody".into(),
+                        active_stems: vec!["drums".into(), "bass".into(), "melody".into()],
+                        slot_order: 1,
+                        label: "Full Groove".into(),
+                        lyrics_text: None,
+                        start_beat: 0,
+                        end_beat: 8,
+                        bar_count: 2,
+                        pickup_ms: 0.0,
+                        intro_beats: 0.0,
+                        outro_beats: 0.0,
+                        energy_score: 0.9,
+                        seam_score: 0.95,
+                        warp_mode: "beat_lock".into(),
+                        is_pinned: false,
+                        is_hidden: false,
+                        section_index: None,
+                        stop_fx: "none".into(),
+                        stop_fx_beats: 0.75,
+                        stop_fx_decay: 0.62,
+                    },
+                ],
+                stems: vec![
+                    PackStemAsset {
+                        stem_type: "drums".into(),
+                        filename: "tracks/01_classic/drums.wav".into(),
+                        ext: "wav".into(),
+                        size_bytes: drums_wav.len() as u64,
+                        url: None,
+                    },
+                    PackStemAsset {
+                        stem_type: "bass".into(),
+                        filename: "tracks/01_classic/bass.wav".into(),
+                        ext: "wav".into(),
+                        size_bytes: bass_wav.len() as u64,
+                        url: None,
+                    },
+                    PackStemAsset {
+                        stem_type: "melody".into(),
+                        filename: "tracks/01_classic/melody.wav".into(),
+                        ext: "wav".into(),
+                        size_bytes: melody_wav.len() as u64,
+                        url: None,
+                    },
+                    PackStemAsset {
+                        stem_type: "vocals".into(),
+                        filename: "tracks/01_classic/vocals.wav".into(),
+                        ext: "wav".into(),
+                        size_bytes: vocals_wav.len() as u64,
+                        url: None,
+                    },
+                ],
+            }],
+        };
+
+        let mupack_path = tmp.join("legacy.mupack");
+        {
+            let file = File::create(&mupack_path).unwrap();
+            let mut zip = ZipWriter::new(file);
+            let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+            zip.start_file("manifest.json", opts).unwrap();
+            zip.write_all(&serde_json::to_vec_pretty(&manifest).unwrap())
+                .unwrap();
+            for (name, bytes) in [
+                ("tracks/01_classic/drums.wav", &drums_wav),
+                ("tracks/01_classic/bass.wav", &bass_wav),
+                ("tracks/01_classic/melody.wav", &melody_wav),
+                ("tracks/01_classic/vocals.wav", &vocals_wav),
+            ] {
+                zip.start_file(name, opts).unwrap();
+                zip.write_all(bytes).unwrap();
+            }
+            zip.finish().unwrap();
+        }
+
+        let dst_store = LibraryStore::open(tmp.join("library.db")).unwrap();
+        let dst_stems = tmp.join("stems_cache");
+        let dst_art = tmp.join("artwork_cache");
+        let installed =
+            install_sample_pack_from_file(&dst_store, &dst_stems, &dst_art, &mupack_path, None)
+                .unwrap();
+        assert_eq!(installed.track_count, 1);
+
+        let track = &installed.tracks[0];
+        let track_dir = PathBuf::from(track.stems_dir.as_ref().unwrap());
+        let inst_path = track_dir.join("instrumental.flac");
+        assert!(inst_path.is_file(), "bass + melody should merge into instrumental.flac");
+        // Verify summed amplitude ≈ 0.20 + 0.30 = 0.50
+        let merged_buf = decode_audio_file(&inst_path).unwrap();
+        assert!(merged_buf.num_frames() == 4410);
+        let avg_amp = merged_buf.samples[100].abs();
+        assert!(
+            (avg_amp - 0.50).abs() < 0.02,
+            "expected summed bass(0.20) + melody(0.30) ≈ 0.50, got {avg_amp}"
+        );
+        // No temp legacy files left behind
+        for entry in std::fs::read_dir(&track_dir).unwrap().flatten() {
+            let fname = entry.file_name().to_string_lossy().to_string();
+            assert!(!fname.starts_with("_legacy_"), "temp file left behind: {fname}");
+        }
+
+        // Verify loops were normalized to 3-stem canonical values
+        let detail = dst_store.get_track_detail(&track.id).unwrap();
+        assert_eq!(detail.loops.len(), 2);
+        for lp in &detail.loops {
+            assert_eq!(lp.stem_type, "instrumental");
+        }
+        let combo = detail.loops.iter().find(|l| l.label == "Full Groove").unwrap();
+        assert_eq!(
+            combo.active_stems,
+            vec!["drums".to_string(), "instrumental".to_string()]
+        );
+
+        let metas = dst_store.get_track_loop_metas(&track.id).unwrap();
+        assert_eq!(metas.len(), 2);
+        assert!(metas[0].stem_file_paths.iter().all(|p| p.is_some()));
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

@@ -600,11 +600,10 @@ pub fn ddj_flx10_default_preset() -> Vec<MidiBinding> {
 /// visible on the DDJ-FLX10 in standalone MIDI mode.
 fn flx10_stem_pad_color(stem: Option<StemType>) -> u8 {
     match stem {
-        Some(StemType::Drums) => 0x29,  // 41: Red
-        Some(StemType::Bass) => 0x05,   //  5: Blue
-        Some(StemType::Melody) => 0x15, // 21: Green
-        Some(StemType::Vocals) => 0x35, // 53: Pink / Magenta
-        None => 0x11,                   // 17: Cyan fallback
+        Some(StemType::Drums) => 0x05,        //  5: Blue
+        Some(StemType::Instrumental) => 0x21, // 33: Amber
+        Some(StemType::Vocals) => 0x35,       // 53: Pink / Magenta
+        None => 0x11,                         // 17: Cyan fallback
     }
 }
 
@@ -1110,7 +1109,7 @@ mod tests {
         lanes[0].slots[0].state = SlotState::Playing;
         lanes[0].slots[0].stem_type = Some(StemType::Drums);
         lanes[0].slots[1].state = SlotState::Loaded;
-        lanes[0].slots[1].stem_type = Some(StemType::Bass);
+        lanes[0].slots[1].stem_type = Some(StemType::Instrumental);
 
         let mut fx = [
             FxUnitSnapshot::default_unit(0),
@@ -1137,7 +1136,7 @@ mod tests {
         assert!(msgs.contains(&[0x96, 0x05, 0x00])); // Color FX Filter LED OFF
         assert!(msgs.contains(&[0x94, 0x47, 0x7F])); // Beat FX 1 On/Off LED ON
         assert!(msgs.contains(&[0x97, 0x00, 0x7F])); // Lane 1 Slot 1 (top-left) Playing -> Bright White
-        assert!(msgs.contains(&[0x97, 0x04, 0x05])); // Lane 1 Slot 2 (bottom-left) Loaded Bass -> Blue
+        assert!(msgs.contains(&[0x97, 0x04, 0x21])); // Lane 1 Slot 2 (bottom-left) Loaded Instrumental -> Amber
         assert!(msgs.contains(&[0x97, 0x01, 0x00])); // Lane 2 Slot 1 (top-col2) Empty -> Off
         assert!(msgs.contains(&[0x97, 0x30, 0x21])); // Scene 1 Populated -> Bright Amber
         assert!(msgs.contains(&[0x97, 0x31, 0x00])); // Scene 2 Empty -> Off

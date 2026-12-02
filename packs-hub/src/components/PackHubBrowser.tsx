@@ -84,7 +84,7 @@ export const PackHubBrowser: React.FC<PackHubBrowserProps> = ({
           </h1>
           <p className="max-w-xl text-sm text-zinc-400">
             Install curated multi-track stem packs directly into MashedUp — complete
-            with 4-stem audio, dynamic beatgrids, Camelot keys, and smart loop slots.
+            with 3-stem audio, dynamic beatgrids, Camelot keys, and smart loop slots.
           </p>
         </div>
 

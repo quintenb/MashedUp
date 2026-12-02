@@ -1,6 +1,16 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
 import { api, isTauri } from "@/api";
+import {
+  buildSampleKeyMap,
+  formatKeyCodeLabel,
+  isBindableKeyCode,
+  padCoordKey,
+  readKeyboardMappingConfig,
+  saveKeyboardMappingConfig,
+  type KeyboardMappingConfig,
+  type KeyboardMappingMode,
+} from "@/lib/keyboardMapping";
 import type { SongColorLoadPlan } from "@/lib/samplePlacement";
 import { cn } from "@/lib/utils";
 import {
@@ -11,6 +21,7 @@ import {
   STEM_TYPES,
   canonicalizeActiveStems,
   getBlockSlotNumber,
+  normalizeStemType,
   resolveSampleAccentColor,
   roundUpVisibleLaneCount,
   type BeatFxKind,
@@ -21,7 +32,6 @@ import {
   type LaneLayoutVariant,
   type LaneSnapshot,
   type LoopDto,
-  type MashupSceneDto,
   type MashupSetDto,
   type SamplePackDto,
   type SlotPage,
@@ -34,7 +44,7 @@ import { isPointerOverDeleteDropzone } from "./DragDeleteMorphOverlay";
 import { FxRackBar } from "./FxRackBar";
 import { SampleBank } from "./SampleBank";
 import { SamplePickerModal, type F1BrowseModalHandle } from "./SamplePickerModal";
-import { ScenesBar } from "./ScenesBar";
+import { SampleSetsBar } from "./SampleSetsBar";
 import { StemBadges } from "./StemBadges";
 
 const SLOT_DRAG_THRESHOLD_PX = 6;
@@ -222,11 +232,11 @@ interface PerformanceViewProps {
   masterCamelot: string;
   cuePreviewLoopId: string | null;
   trackArtworkById?: ReadonlyMap<string, string | null>;
-  scenes: MashupSceneDto[];
   sets: MashupSetDto[];
+  activeSetId: string | null;
+  onActiveSetChange: (id: string | null) => void;
   samplePacks?: SamplePackDto[];
   dismissPickerSeq?: number;
-  onScenesChanged: (s: MashupSceneDto[]) => void;
   onSetsChanged: () => void;
   onOpenPrep: (trackId: string) => void;
   onPrepareSongForSlot: (filePath: string, target: SlotPickerTarget) => void;
@@ -253,11 +263,11 @@ export const PerformanceView: React.FC<PerformanceViewProps> = React.memo(
     masterCamelot,
     cuePreviewLoopId,
     trackArtworkById,
-    scenes,
     sets,
+    activeSetId,
+    onActiveSetChange,
     samplePacks,
     dismissPickerSeq = 0,
-    onScenesChanged,
     onSetsChanged,
     onOpenPrep,
     onPrepareSongForSlot,
@@ -270,6 +280,91 @@ export const PerformanceView: React.FC<PerformanceViewProps> = React.memo(
     const [pickerTarget, setPickerTarget] = useState<SlotPickerTarget | null>(null);
     const [f1BrowseSerial, setF1BrowseSerial] = useState<string | null>(null);
     const [f1BrowseSlot, setF1BrowseSlot] = useState<SlotPickerTarget | null>(null);
+    const [keyboardConfig, setKeyboardConfig] = useState<KeyboardMappingConfig>(
+      readKeyboardMappingConfig
+    );
+    const [learningPad, setLearningPad] = useState<{ lane: number; rowInPage: number } | null>(
+      null
+    );
+    const [pressedPads, setPressedPads] = useState<ReadonlySet<string>>(() => new Set());
+
+    const layout: LaneLayoutVariant =
+      visibleLaneCount <= 8 ? "single-row" : stripMode ? "strip" : "multi-row";
+
+    const sampleKeyMap = useMemo(
+      () =>
+        buildSampleKeyMap(
+          visibleLaneCount,
+          layout,
+          keyboardConfig.mode,
+          keyboardConfig.customBindings
+        ),
+      [visibleLaneCount, layout, keyboardConfig.mode, keyboardConfig.customBindings]
+    );
+
+    const updateKeyboardConfig = useCallback(
+      (updater: (prev: KeyboardMappingConfig) => KeyboardMappingConfig) => {
+        setKeyboardConfig((prev) => {
+          const next = updater(prev);
+          saveKeyboardMappingConfig(next);
+          return next;
+        });
+      },
+      []
+    );
+
+    const handleSetKeyboardEnabled = useCallback(
+      (enabled: boolean) => {
+        updateKeyboardConfig((prev) => ({ ...prev, enabled }));
+        if (!enabled) {
+          setLearningPad(null);
+          setPressedPads(new Set());
+        }
+      },
+      [updateKeyboardConfig]
+    );
+
+    const handleSetShowKeyBadges = useCallback(
+      (showBadges: boolean) => {
+        updateKeyboardConfig((prev) => ({ ...prev, showBadges }));
+      },
+      [updateKeyboardConfig]
+    );
+
+    const handleSetKeyboardMode = useCallback(
+      (mode: KeyboardMappingMode) => {
+        updateKeyboardConfig((prev) => ({ ...prev, mode }));
+      },
+      [updateKeyboardConfig]
+    );
+
+    const handleResetCustomKeys = useCallback(() => {
+      updateKeyboardConfig((prev) => ({ ...prev, customBindings: {} }));
+      onNotifyRef.current("Reset keyboard sample mapping to default");
+    }, [updateKeyboardConfig]);
+
+    const handleStartKeyLearn = useCallback(
+      (lane: number, rowInPage: number) => {
+        if (!keyboardConfig.enabled) {
+          updateKeyboardConfig((prev) => ({ ...prev, enabled: true }));
+        }
+        setLearningPad({ lane, rowInPage });
+      },
+      [keyboardConfig.enabled, updateKeyboardConfig]
+    );
+
+    const handleClearCustomKey = useCallback(
+      (lane: number, rowInPage: number) => {
+        const key = padCoordKey(lane, rowInPage);
+        updateKeyboardConfig((prev) => {
+          if (!(key in prev.customBindings)) return prev;
+          const nextCustom = { ...prev.customBindings };
+          delete nextCustom[key];
+          return { ...prev, customBindings: nextCustom };
+        });
+      },
+      [updateKeyboardConfig]
+    );
 
     useEffect(() => {
       if (dismissPickerSeq === 0) return;
@@ -554,7 +649,7 @@ export const PerformanceView: React.FC<PerformanceViewProps> = React.memo(
           return;
         }
 
-        if (ev.kind === "stem_toggle") {
+        if (ev.kind === "stem_toggle" || ev.kind === "full_mix") {
           if (pickerTargetRef.current !== null) return;
           const target = f1BrowseSlotRef.current;
           if (!target) return;
@@ -563,15 +658,16 @@ export const PerformanceView: React.FC<PerformanceViewProps> = React.memo(
           );
           if (!slotSnap || slotSnap.state === "empty") return;
 
-          const primaryStem: StemType = slotSnap.stem_type ?? "drums";
+          const primaryStem: StemType = normalizeStemType(slotSnap.stem_type ?? "drums");
           const baseActive = canonicalizeActiveStems(primaryStem, slotSnap.active_stems);
           const availableStems =
             slotSnap.available_stems && slotSnap.available_stems.length > 0
               ? STEM_TYPES.filter(
-                  (st) => slotSnap.available_stems!.includes(st) || baseActive.includes(st)
+                  (st) =>
+                    slotSnap.available_stems!.some((a) => normalizeStemType(a) === st) ||
+                    baseActive.includes(st)
                 )
               : baseActive;
-          if (!availableStems.includes(ev.stem)) return;
 
           const slotKey = `${target.lane}:${target.slot}:${slotSnap.loop_id ?? ""}`;
           const prevPending = pendingBrowseStemRef.current;
@@ -580,17 +676,25 @@ export const PerformanceView: React.FC<PerformanceViewProps> = React.memo(
             prevPending.slotKey === slotKey &&
             (prevPending.inflight > 0 || Date.now() <= prevPending.expectedUntil);
           const currentStems = usePending ? prevPending.stems : baseActive;
-          const isOn = currentStems.includes(ev.stem);
 
           let next: StemType[];
-          if (isOn) {
-            if (currentStems.length <= 1) {
-              onNotifyRef.current("Keep at least one stem lane active");
-              return;
-            }
-            next = currentStems.filter((s) => s !== ev.stem);
+          if (ev.kind === "full_mix") {
+            if (availableStems.length === 0) return;
+            next = canonicalizeActiveStems(primaryStem, availableStems);
+            if (next.join(",") === currentStems.join(",")) return;
           } else {
-            next = canonicalizeActiveStems(primaryStem, [...currentStems, ev.stem]);
+            const targetStem = normalizeStemType(ev.stem);
+            if (!availableStems.includes(targetStem)) return;
+            const isOn = currentStems.includes(targetStem);
+            if (isOn) {
+              if (currentStems.length <= 1) {
+                onNotifyRef.current("Keep at least one stem lane active");
+                return;
+              }
+              next = currentStems.filter((s) => s !== targetStem);
+            } else {
+              next = canonicalizeActiveStems(primaryStem, [...currentStems, targetStem]);
+            }
           }
 
           const beforeKey = usePending ? prevPending.beforeKey : baseActive.join(",");
@@ -729,6 +833,222 @@ export const PerformanceView: React.FC<PerformanceViewProps> = React.memo(
       window.addEventListener("keydown", onKeyDown);
       return () => window.removeEventListener("keydown", onKeyDown);
     }, [handleSetAllPages, pickerTarget]);
+
+    const sampleKeyMapRef = useRef(sampleKeyMap);
+    sampleKeyMapRef.current = sampleKeyMap;
+    const keyboardEnabledRef = useRef(keyboardConfig.enabled);
+    keyboardEnabledRef.current = keyboardConfig.enabled;
+    const learningPadRef = useRef(learningPad);
+    learningPadRef.current = learningPad;
+
+    // Key-learn capture mode (intercepts next bindable key for the targeted pad)
+    useEffect(() => {
+      if (!learningPad) return;
+      const onLearnKeyDown = (e: KeyboardEvent) => {
+        if (e.key === "Escape") {
+          e.preventDefault();
+          e.stopPropagation();
+          setLearningPad(null);
+          return;
+        }
+        if (e.metaKey || e.ctrlKey || e.altKey) return;
+        if (e.key === "Backspace" || e.key === "Delete") {
+          e.preventDefault();
+          e.stopPropagation();
+          const padKey = padCoordKey(learningPad.lane, learningPad.rowInPage);
+          updateKeyboardConfig((prev) => ({
+            ...prev,
+            customBindings: { ...prev.customBindings, [padKey]: null },
+          }));
+          setLearningPad(null);
+          onNotifyRef.current(
+            `Unbound keyboard key for Lane ${learningPad.lane + 1} · Row ${learningPad.rowInPage + 1}`
+          );
+          return;
+        }
+        if (!isBindableKeyCode(e.code)) return;
+        e.preventDefault();
+        e.stopPropagation();
+        const padKey = padCoordKey(learningPad.lane, learningPad.rowInPage);
+        const code = e.code;
+        const label = formatKeyCodeLabel(code);
+        updateKeyboardConfig((prev) => {
+          const nextCustom: Record<string, string | null> = { ...prev.customBindings };
+          // Clear any other custom entry that previously claimed this code
+          for (const [k, v] of Object.entries(nextCustom)) {
+            if (k !== padKey && v === code) {
+              delete nextCustom[k];
+            }
+          }
+          nextCustom[padKey] = code;
+          return { ...prev, customBindings: nextCustom };
+        });
+        setLearningPad(null);
+        const blockIdx = Math.floor(learningPad.lane / 4);
+        const activePage = blockPagesRef.current[blockIdx]?.page ?? 0;
+        const slotNum = getBlockSlotNumber(
+          learningPad.lane,
+          activePage * SLOTS_PER_PAGE + learningPad.rowInPage
+        );
+        onNotifyRef.current(
+          `Mapped Lane ${learningPad.lane + 1} · #${slotNum} to key [${label}]`
+        );
+      };
+      window.addEventListener("keydown", onLearnKeyDown, true);
+      return () => window.removeEventListener("keydown", onLearnKeyDown, true);
+    }, [learningPad, updateKeyboardConfig]);
+
+    // Spacebar -> Stop All Samples (mirrors the Stop All button in MasterHeader)
+    useEffect(() => {
+      let spaceHandled = false;
+
+      const shouldHandleSpace = (target: HTMLElement | null): boolean => {
+        if (
+          target instanceof HTMLInputElement ||
+          target instanceof HTMLTextAreaElement ||
+          target instanceof HTMLSelectElement ||
+          target?.isContentEditable
+        ) {
+          return false;
+        }
+        if (pickerTargetRef.current !== null || learningPadRef.current !== null) {
+          return false;
+        }
+        if (
+          document.querySelector(
+            '[role="dialog"], [role="alertdialog"], [role="menu"], [role="listbox"]'
+          )
+        ) {
+          return false;
+        }
+        const bankEl = document.querySelector<HTMLElement>('[aria-label="Sample Bank"]');
+        if (!bankEl || bankEl.offsetParent === null) return false;
+        return true;
+      };
+
+      const onSpaceKeyDown = (e: KeyboardEvent) => {
+        if (e.code !== "Space") return;
+        if (e.metaKey || e.ctrlKey || e.altKey) return;
+        if (!shouldHandleSpace(e.target as HTMLElement | null)) return;
+        e.preventDefault();
+        e.stopPropagation();
+        spaceHandled = true;
+        if (!e.repeat) {
+          api.stopAll();
+        }
+      };
+
+      const onSpaceKeyUp = (e: KeyboardEvent) => {
+        if (e.code !== "Space" || !spaceHandled) return;
+        spaceHandled = false;
+        e.preventDefault();
+        e.stopPropagation();
+      };
+
+      const onBlur = () => {
+        spaceHandled = false;
+      };
+
+      window.addEventListener("keydown", onSpaceKeyDown, true);
+      window.addEventListener("keyup", onSpaceKeyUp, true);
+      window.addEventListener("blur", onBlur);
+      return () => {
+        window.removeEventListener("keydown", onSpaceKeyDown, true);
+        window.removeEventListener("keyup", onSpaceKeyUp, true);
+        window.removeEventListener("blur", onBlur);
+      };
+    }, []);
+
+    // Global keyboard sample triggers (QWERTYUIOP... mapped to visible pads on active page)
+    useEffect(() => {
+      if (!keyboardConfig.enabled) return;
+
+      const pressedCodeToPad = new Map<string, string>();
+
+      const isTypingOrModalActive = (target: HTMLElement | null): boolean => {
+        if (
+          target instanceof HTMLInputElement ||
+          target instanceof HTMLTextAreaElement ||
+          target instanceof HTMLSelectElement ||
+          target?.isContentEditable
+        ) {
+          return true;
+        }
+        if (pickerTargetRef.current !== null || learningPadRef.current !== null) {
+          return true;
+        }
+        if (
+          document.querySelector(
+            '[role="dialog"], [role="alertdialog"], [role="menu"], [role="listbox"]'
+          )
+        ) {
+          return true;
+        }
+        const bankEl = document.querySelector<HTMLElement>('[aria-label="Sample Bank"]');
+        if (!bankEl || bankEl.offsetParent === null) return true;
+        return false;
+      };
+
+      const onKeyDown = (e: KeyboardEvent) => {
+        if (!keyboardEnabledRef.current) return;
+        if (e.repeat || e.metaKey || e.ctrlKey || e.altKey) return;
+        if (isTypingOrModalActive(e.target as HTMLElement | null)) return;
+
+        const binding = sampleKeyMapRef.current.byCode.get(e.code);
+        if (!binding) return;
+
+        const blockIdx = Math.floor(binding.lane / 4);
+        const activePage = blockPagesRef.current[blockIdx]?.page ?? 0;
+        const slotOrder = activePage * SLOTS_PER_PAGE + binding.rowInPage;
+        const slotSnap = lanesRef.current[binding.lane]?.slots.find(
+          (s) => s.slot_order === slotOrder
+        );
+        if (!slotSnap || slotSnap.state === "empty") return;
+
+        e.preventDefault();
+        api.toggleSlot(binding.lane, slotOrder, e.shiftKey);
+
+        const padKey = padCoordKey(binding.lane, binding.rowInPage);
+        if (!pressedCodeToPad.has(e.code)) {
+          pressedCodeToPad.set(e.code, padKey);
+          setPressedPads((prev) => {
+            if (prev.has(padKey)) return prev;
+            const next = new Set(prev);
+            next.add(padKey);
+            return next;
+          });
+        }
+      };
+
+      const onKeyUp = (e: KeyboardEvent) => {
+        const padKey = pressedCodeToPad.get(e.code);
+        if (!padKey) return;
+        pressedCodeToPad.delete(e.code);
+        setPressedPads((prev) => {
+          if (!prev.has(padKey)) return prev;
+          const next = new Set(prev);
+          next.delete(padKey);
+          return next;
+        });
+      };
+
+      const onBlur = () => {
+        if (pressedCodeToPad.size === 0) return;
+        pressedCodeToPad.clear();
+        setPressedPads(new Set());
+      };
+
+      window.addEventListener("keydown", onKeyDown);
+      window.addEventListener("keyup", onKeyUp);
+      window.addEventListener("blur", onBlur);
+      return () => {
+        window.removeEventListener("keydown", onKeyDown);
+        window.removeEventListener("keyup", onKeyUp);
+        window.removeEventListener("blur", onBlur);
+        pressedCodeToPad.clear();
+        setPressedPads(new Set());
+      };
+    }, [keyboardConfig.enabled]);
 
     const pendingDragRef = useRef<{
       source: SlotDragSource;
@@ -1180,9 +1500,6 @@ export const PerformanceView: React.FC<PerformanceViewProps> = React.memo(
       [fxUnits]
     );
 
-    const layout: LaneLayoutVariant =
-      visibleLaneCount <= 8 ? "single-row" : stripMode ? "strip" : "multi-row";
-
     const hiddenActiveCount = useMemo(() => {
       if (visibleLaneCount >= NUM_LANES) return 0;
       return lanes
@@ -1250,6 +1567,20 @@ export const PerformanceView: React.FC<PerformanceViewProps> = React.memo(
       };
     }, [f1BrowseSerial, f1BrowseSlot, exitF1BrowseMode]);
 
+    const keyLearnState = useMemo(() => {
+      if (!learningPad) return null;
+      const blockIdx = Math.floor(learningPad.lane / 4);
+      const activePage = blockPages[blockIdx]?.page ?? 0;
+      return {
+        laneNumber: learningPad.lane + 1,
+        slotNumber: getBlockSlotNumber(
+          learningPad.lane,
+          activePage * SLOTS_PER_PAGE + learningPad.rowInPage
+        ),
+        onCancel: () => setLearningPad(null),
+      };
+    }, [learningPad, blockPages]);
+
     return (
       <div className="flex min-h-0 flex-1 flex-col gap-2">
         <div
@@ -1257,9 +1588,13 @@ export const PerformanceView: React.FC<PerformanceViewProps> = React.memo(
             pickerTarget ? "hidden" : "flex min-h-0 flex-1 flex-col gap-2"
           }
         >
-        <ScenesBar
-          scenes={scenes}
+        <SampleSetsBar
           sets={sets}
+          activeSetId={activeSetId}
+          onActiveSetChange={onActiveSetChange}
+          lanes={lanes}
+          masterBpm={masterBpm}
+          masterCamelot={masterCamelot}
           visibleLaneCount={visibleLaneCount}
           onChangeVisibleLaneCount={onChangeVisibleLaneCount}
           hiddenActiveCount={hiddenActiveCount}
@@ -1271,11 +1606,17 @@ export const PerformanceView: React.FC<PerformanceViewProps> = React.memo(
           fxRackOpen={fxRackOpen}
           onToggleFxRack={toggleFxRack}
           fxActiveCount={fxActiveCount}
-          onScenesChanged={onScenesChanged}
+          keyboardConfig={keyboardConfig}
+          sampleKeyMap={sampleKeyMap}
+          onSetKeyboardEnabled={handleSetKeyboardEnabled}
+          onSetShowKeyBadges={handleSetShowKeyBadges}
+          onSetKeyboardMode={handleSetKeyboardMode}
+          onResetCustomKeys={handleResetCustomKeys}
           onSetsChanged={onSetsChanged}
           onNotify={onNotify}
           dragDeleteState={scenesDragDeleteState}
           f1BrowseState={scenesF1BrowseState}
+          keyLearnState={keyLearnState}
         />
 
         {fxRackOpen && (
@@ -1307,6 +1648,13 @@ export const PerformanceView: React.FC<PerformanceViewProps> = React.memo(
           dragTargetSlot={dragTargetSlot}
           browseSlot={f1BrowseSerial ? f1BrowseSlot : null}
           onSlotPointerDown={handleSlotPointerDown}
+          sampleKeyMap={sampleKeyMap}
+          keyboardEnabled={keyboardConfig.enabled}
+          showKeyBadges={keyboardConfig.showBadges}
+          pressedPads={pressedPads}
+          learningPad={learningPad}
+          onStartKeyLearn={handleStartKeyLearn}
+          onClearCustomKey={handleClearCustomKey}
         />
 
         {activeDrag && (() => {

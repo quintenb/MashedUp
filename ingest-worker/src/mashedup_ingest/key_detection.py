@@ -1,4 +1,4 @@
-"""Harmonic key detection & Camelot wheel utilities (run on isolated bass + melody stems)."""
+"""Harmonic key detection & Camelot wheel utilities (run on the isolated instrumental stem)."""
 
 from __future__ import annotations
 
@@ -119,30 +119,17 @@ def camelot_semitone_distance(src_camelot: str, dst_camelot: str) -> int:
 
 
 def detect_harmonic_key(
-    bass_path: Path,
-    melody_path: Path,
+    instrumental_path: Path,
     sr: int = 22050,
     prefer_essentia: bool = True,
 ) -> KeyResult:
-    """Detect musical key & Camelot code by summing isolated `bass + melody` stems."""
-    bass_y, _ = load_audio(bass_path, sr=sr, mono=True)
-    mel_y, _ = load_audio(melody_path, sr=sr, mono=True)
-
-    n = min(len(bass_y), len(mel_y)) if (bass_y.size and mel_y.size) else max(len(bass_y), len(mel_y))
-    if n == 0:
+    """Detect musical key & Camelot code directly on the isolated `instrumental` stem."""
+    harmonic, _ = load_audio(instrumental_path, sr=sr, mono=True)
+    if harmonic.size == 0:
         return KeyResult(musical_key="C major", camelot_key="8B", confidence=0.0, backend="default")
 
-    if bass_y.size and mel_y.size:
-        b = bass_y[:n]
-        m = mel_y[:n]
-        # RMS-balance bass and melody so sub-bass doesn't drown upper harmony (or vice versa)
-        b_rms = float(np.sqrt(np.mean(np.square(b, dtype=np.float64)))) + 1e-8
-        m_rms = float(np.sqrt(np.mean(np.square(m, dtype=np.float64)))) + 1e-8
-        harmonic = (0.45 * (b / b_rms) + 0.55 * (m / m_rms)).astype(np.float32)
-    else:
-        harmonic = (bass_y if bass_y.size else mel_y).astype(np.float32)
-
-    peak = float(np.max(np.abs(harmonic))) if harmonic.size else 0.0
+    harmonic = harmonic.astype(np.float32, copy=False)
+    peak = float(np.max(np.abs(harmonic)))
     if peak > 1e-6:
         harmonic = harmonic / peak
 

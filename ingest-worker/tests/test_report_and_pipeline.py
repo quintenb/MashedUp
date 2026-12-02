@@ -29,7 +29,7 @@ def test_end_to_end_pipeline_db_and_html_report(
         db_path=db_path,
         stems_cache_dir=tmp_path / "stems_cache",
         report_dir=report_dir,
-        beatgrid=BeatGridConfig(use_beat_this=False, use_allin1=False),
+        beatgrid=BeatGridConfig(use_djay_beatgrid=False, use_beat_this=False, use_allin1=False),
         vocal_loops=VocalLoopConfig(skip_asr=True),
         export_report_clips=True,
     )
@@ -40,13 +40,14 @@ def test_end_to_end_pipeline_db_and_html_report(
         preseparated_stems_dir=synthetic_track.stems_dir,
         precomputed_words=synthetic_track.words,
         generate_report=True,
+        skip_loops=False,
     )
 
-    # 1. Verify analysis result & all 4 stem columns produced loops
+    # 1. Verify analysis result & all 3 stem columns produced loops
     assert result.track.analysis_status == "ready"
     assert result.key.camelot_key in {"8A", "8B"}
     grouped = result.loops_by_stem()
-    for stem in ("drums", "bass", "melody", "vocals"):
+    for stem in ("drums", "instrumental", "vocals"):
         assert len(grouped[stem]) >= 1, f"Expected loops for {stem}"
 
     # 2. Verify SQLite persistence + FTS5 lyric search
@@ -65,7 +66,8 @@ def test_end_to_end_pipeline_db_and_html_report(
     assert "MashedUp Audition" in html_text
     assert result.key.camelot_key in html_text
     assert "<audio " in html_text
-    assert "DRUMS" in html_text and "VOCALS" in html_text
+    assert "DRUMS" in html_text and "INSTRUMENTAL" in html_text and "VOCALS" in html_text
+    assert "#f59e0b" in html_text
 
     clips_dir = result.report_path.parent / "clips"
     wav_files = list(clips_dir.glob("*.wav"))
@@ -98,6 +100,7 @@ def test_cli_commands_smoke(
             str(report_dir),
             "--stems-dir",
             str(synthetic_track.stems_dir),
+            "--no-djay-beatgrid",
             "--no-beat-this",
             "--no-allin1",
             "--skip-vocals-asr",

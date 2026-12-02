@@ -37,13 +37,12 @@ def test_camelot_semitone_distance_relative_key_aware() -> None:
 
 def test_detect_key_on_synthetic_a_minor_stems(synthetic_track: SyntheticTrackBundle) -> None:
     # Both Essentia (if installed) and librosa chroma should identify A minor (8A) or its relative C major (8B)
-    res_primary = detect_harmonic_key(synthetic_track.bass_path, synthetic_track.melody_path)
+    res_primary = detect_harmonic_key(synthetic_track.instrumental_path)
     assert res_primary.camelot_key in {"8A", "8B"}
     assert res_primary.confidence > 0.2
 
     res_librosa = detect_harmonic_key(
-        synthetic_track.bass_path,
-        synthetic_track.melody_path,
+        synthetic_track.instrumental_path,
         prefer_essentia=False,
     )
     assert res_librosa.camelot_key in {"8A", "8B"}

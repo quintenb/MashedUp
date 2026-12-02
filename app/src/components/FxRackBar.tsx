@@ -1,5 +1,5 @@
 import React, { useMemo, useRef } from "react";
-import { ChevronLeft, ChevronRight, Plus, Power, Sparkles, X } from "lucide-react";
+import { ChevronLeft, ChevronRight, Plus, Power, X } from "lucide-react";
 import { api } from "@/api";
 import { Knob } from "@/components/audio-ui/knob";
 import { Led } from "@/components/audio-ui/led";
@@ -36,7 +36,8 @@ const SLOT_INDICES = [0, 1, 2] as const;
 
 export const FX_UNIT_STYLES = [
   {
-    label: "FX 1",
+    label: "FX A",
+    short: "A",
     accent: "#38bdf8",
     badge: "bg-sky-500/20 text-sky-300 border-sky-500/50",
     activeRing: "border-sky-500/65 bg-sky-500/[0.06] shadow-[0_0_16px_-6px_rgba(56,189,248,0.5)]",
@@ -51,7 +52,8 @@ export const FX_UNIT_STYLES = [
     dotAssigned: "bg-sky-400",
   },
   {
-    label: "FX 2",
+    label: "FX B",
+    short: "B",
     accent: "#f59e0b",
     badge: "bg-amber-500/20 text-amber-300 border-amber-500/50",
     activeRing: "border-amber-500/65 bg-amber-500/[0.06] shadow-[0_0_16px_-6px_rgba(245,158,11,0.5)]",
@@ -66,7 +68,8 @@ export const FX_UNIT_STYLES = [
     dotAssigned: "bg-amber-400",
   },
   {
-    label: "FX 3",
+    label: "FX C",
+    short: "C",
     accent: "#10b981",
     badge: "bg-emerald-500/20 text-emerald-300 border-emerald-500/50",
     activeRing:
@@ -91,23 +94,23 @@ const EmptyFxSlotCard: React.FC<{
 }> = React.memo(({ slotIdx, onAdd }) => {
   const style = FX_UNIT_STYLES[slotIdx] ?? FX_UNIT_STYLES[0];
   return (
-    <div className="flex min-h-[92px] min-w-0 flex-col items-center justify-center gap-1.5 rounded-lg border border-dashed border-border/75 bg-background/25 px-3 py-2 text-center transition-colors hover:border-border hover:bg-background/45">
+    <div className="@container flex min-h-[54px] min-w-0 flex-col items-center justify-center gap-1.5 rounded-[12px] border border-dashed border-white/[0.08] bg-black/15 px-3 py-2 text-center transition-colors hover:border-primary/45 hover:bg-primary/[0.05] @[440px]:flex-row @[440px]:justify-between @[440px]:gap-2">
       <button
         type="button"
         onClick={() => onAdd(slotIdx)}
-        className="group flex items-center gap-1.5 rounded-md border border-border/80 bg-background/70 px-2.5 py-1 text-xs font-semibold text-muted-foreground transition-colors hover:border-primary/50 hover:bg-accent/70 hover:text-foreground"
+        className="group inline-flex shrink-0 cursor-pointer items-center gap-1.5 rounded-md border border-white/[0.12] bg-white/[0.04] px-2.5 py-1 text-xs font-semibold text-foreground/80 transition-colors hover:border-primary/50 hover:bg-white/[0.08] hover:text-foreground"
       >
         <Plus className="size-3.5 transition-transform group-hover:scale-110" style={{ color: style.accent }} />
         <span>Add Effect</span>
-        <span className="font-mono text-[10px] text-muted-foreground/75">{style.label}</span>
+        <span className="font-mono text-[10px] text-muted-foreground">{style.label}</span>
       </button>
-      <div className="flex flex-wrap items-center justify-center gap-1">
+      <div className="flex flex-wrap items-center justify-center gap-1 @[440px]:justify-end">
         {BEAT_FX_LIST.map((fxId) => (
           <button
             key={fxId}
             type="button"
             onClick={() => onAdd(slotIdx, fxId)}
-            className="rounded px-1.5 py-0.5 font-mono text-[9.5px] text-muted-foreground/70 transition-colors hover:bg-white/[0.07] hover:text-foreground"
+            className="cursor-pointer rounded px-1.5 py-0.5 font-mono text-[9.5px] text-muted-foreground/75 transition-colors hover:bg-white/[0.08] hover:text-foreground"
             title={`Add ${BEAT_FX_META[fxId].label} into ${style.label}`}
           >
             {BEAT_FX_META[fxId].label}
@@ -191,176 +194,172 @@ const FxModuleCard: React.FC<{
   return (
     <div
       className={cn(
-        "flex min-h-[92px] min-w-0 flex-col justify-between gap-1.5 rounded-lg border border-border/80 bg-background/55 px-2 py-1.5 transition-all",
-        unit.enabled && style.activeRing
+        "@container flex min-h-[58px] min-w-0 flex-wrap items-center gap-x-2.5 gap-y-1.5 rounded-[12px] border px-2.5 py-1.5 transition-[background,border-color,box-shadow] duration-150 @[410px]:flex-nowrap",
+        !unit.enabled &&
+          "border-white/[0.13] bg-[linear-gradient(180deg,#242c3e_0%,#181e2c_100%)] shadow-[inset_0_1px_0_rgba(255,255,255,0.14),0_1px_2px_rgba(0,0,0,0.55),0_6px_14px_-4px_rgba(0,0,0,0.68)]"
       )}
-      style={{ "--audio-accent": style.accent } as React.CSSProperties}
+      style={
+        {
+          "--audio-accent": style.accent,
+          ...(unit.enabled
+            ? {
+                backgroundImage: `linear-gradient(180deg, color-mix(in srgb, ${style.accent} 20%, #1f283b) 0%, color-mix(in srgb, ${style.accent} 10%, #151b29) 100%)`,
+                borderColor: `color-mix(in srgb, ${style.accent} 58%, rgba(255, 255, 255, 0.16))`,
+                boxShadow: `inset 0 1px 0 color-mix(in srgb, ${style.accent} 32%, rgba(255, 255, 255, 0.16)), 0 0 18px -5px color-mix(in srgb, ${style.accent} 55%, transparent), 0 1px 2px rgba(0, 0, 0, 0.55), 0 6px 14px -4px rgba(0, 0, 0, 0.7)`,
+              }
+            : {}),
+        } as React.CSSProperties
+      }
     >
-      {/* Top Row: Badge + Effect Picker + Beat Division | HOLD + ON + Remove */}
-      <div className="flex items-center justify-between gap-1">
-        <div className="flex min-w-0 items-center gap-1">
-          <span
-            className={cn(
-              "inline-flex h-6 shrink-0 items-center gap-1 rounded-md border px-1.5 font-mono text-[10px] font-bold tracking-wider",
-              style.badge
-            )}
-          >
-            <Led
-              size="sm"
-              label={`${style.label} active`}
-              on={unit.enabled}
-              style={{ color: style.accent }}
-            />
-            {style.label}
-          </span>
+      {/* Left Cluster: Square FX A/B/C Badge + Stacked Effect Picker (top) & Timing/Routing (bottom) */}
+      <div className="flex min-w-0 basis-full items-center gap-2 @[410px]:flex-1 @[410px]:basis-auto">
+        <span
+          className={cn(
+            "relative inline-flex size-[48px] shrink-0 flex-col items-center justify-center gap-0.5 rounded-lg border font-mono leading-none select-none",
+            style.badge
+          )}
+          title={`${style.label} · ${meta.label}`}
+        >
+          <Led
+            size="sm"
+            label={`${style.label} active`}
+            on={unit.enabled}
+            className="absolute top-1.5 right-1.5"
+            style={{ color: style.accent }}
+          />
+          <span className="text-[8.5px] font-bold tracking-[0.12em] opacity-75">FX</span>
+          <span className="text-[16px] font-extrabold leading-none">{style.short}</span>
+        </span>
 
-          <Select
-            value={unit.kind}
-            onValueChange={(val) => {
-              if (val) api.setFxUnitKind(unit.unit, val as BeatFxKind);
-            }}
-          >
-            <SelectTrigger
-              size="sm"
-              className="h-6 w-[124px] bg-background/85 px-1.5 text-[11px] font-semibold"
-              aria-label={`${style.label} Effect`}
-              title={meta.description}
-            >
-              <SelectValue>
-                <span className="flex items-center gap-1 truncate">
-                  <Sparkles className="size-3 shrink-0" style={{ color: style.accent }} />
-                  <span className="truncate">{meta.label}</span>
-                </span>
-              </SelectValue>
-            </SelectTrigger>
-            <SelectContent align="start">
-              {BEAT_FX_LIST.map((fxId) => {
-                const m = BEAT_FX_META[fxId];
-                return (
-                  <SelectItem key={fxId} value={fxId} className="text-xs">
-                    <span className="font-semibold">{m.label}</span>
-                    <span className="ml-auto rounded bg-secondary px-1 font-mono text-[9px] text-muted-foreground">
-                      {m.modeTag}
-                    </span>
-                  </SelectItem>
-                );
-              })}
-            </SelectContent>
-          </Select>
-
-          {/* Beat-Synced Division Stepper */}
-          <div className="audio-screen flex h-6 shrink-0 items-center rounded-md border border-border/70 px-0.5">
-            <button
-              type="button"
-              onClick={() => stepDivision(-1)}
-              className="inline-flex size-4 items-center justify-center rounded text-muted-foreground hover:bg-white/10 hover:text-foreground"
-              aria-label={`${style.label} shorter beat division`}
-              title="Shorter beat division"
-            >
-              <ChevronLeft className="size-3" />
-            </button>
+        <div className="flex min-w-0 flex-1 flex-col justify-center gap-1">
+          <div className="flex min-w-0 items-center gap-1.5">
             <Select
-              value={unit.beat_div}
+              value={unit.kind}
               onValueChange={(val) => {
-                if (val) api.setFxUnitBeatDiv(unit.unit, val as BeatDivision);
+                if (val) api.setFxUnitKind(unit.unit, val as BeatFxKind);
               }}
             >
               <SelectTrigger
                 size="sm"
-                className="h-5 w-[54px] justify-center border-0 bg-transparent px-0.5 font-mono text-[10.5px] font-bold shadow-none focus-visible:ring-0"
-                aria-label={`${style.label} Beat Division`}
+                className="w-[116px] border-white/[0.10] bg-[rgba(7,10,17,0.65)] px-2 py-0 text-[11px] font-semibold shadow-[inset_0_1px_2px_rgba(0,0,0,0.5)] data-[size=sm]:h-[22px]"
+                aria-label={`${style.label} Effect`}
+                title={meta.description}
               >
-                <SelectValue className="justify-center">{divLabel}</SelectValue>
+                <SelectValue>
+                  <span className="truncate">{meta.label}</span>
+                </SelectValue>
               </SelectTrigger>
-              <SelectContent align="center">
-                {BEAT_DIVISIONS.map((d) => (
-                  <SelectItem key={d.id} value={d.id} className="font-mono text-xs">
-                    {d.label} beat{d.id === "beat1" ? "" : "s"}
-                  </SelectItem>
-                ))}
+              <SelectContent align="start">
+                {BEAT_FX_LIST.map((fxId) => {
+                  const m = BEAT_FX_META[fxId];
+                  return (
+                    <SelectItem key={fxId} value={fxId} className="text-xs">
+                      <span className="font-semibold">{m.label}</span>
+                      <span className="ml-auto rounded bg-secondary px-1 font-mono text-[9px] text-muted-foreground">
+                        {m.modeTag}
+                      </span>
+                    </SelectItem>
+                  );
+                })}
               </SelectContent>
             </Select>
+          </div>
+
+          <div className="flex min-w-0 items-center gap-1.5">
+            {/* Beat-Synced Division Stepper */}
+            <div className="audio-screen flex h-[22px] shrink-0 items-center rounded-md border border-white/[0.10] bg-[rgba(7,10,17,0.72)] px-0.5">
+              <button
+                type="button"
+                onClick={() => stepDivision(-1)}
+                className="inline-flex size-4 cursor-pointer items-center justify-center rounded text-muted-foreground hover:bg-white/10 hover:text-foreground"
+                aria-label={`${style.label} shorter beat division`}
+                title="Shorter beat division"
+              >
+                <ChevronLeft className="size-3" />
+              </button>
+              <Select
+                value={unit.beat_div}
+                onValueChange={(val) => {
+                  if (val) api.setFxUnitBeatDiv(unit.unit, val as BeatDivision);
+                }}
+              >
+                <SelectTrigger
+                  size="sm"
+                  className="w-[46px] justify-center border-0 bg-transparent px-0.5 py-0 font-mono text-[10px] font-bold shadow-none focus-visible:ring-0 data-[size=sm]:h-[18px]"
+                  aria-label={`${style.label} Beat Division`}
+                >
+                  <SelectValue className="justify-center">{divLabel}</SelectValue>
+                </SelectTrigger>
+                <SelectContent align="center">
+                  {BEAT_DIVISIONS.map((d) => (
+                    <SelectItem key={d.id} value={d.id} className="font-mono text-xs">
+                      {d.label} beat{d.id === "beat1" ? "" : "s"}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+              <button
+                type="button"
+                onClick={() => stepDivision(1)}
+                className="inline-flex size-4 cursor-pointer items-center justify-center rounded text-muted-foreground hover:bg-white/10 hover:text-foreground"
+                aria-label={`${style.label} longer beat division`}
+                title="Longer beat division"
+              >
+                <ChevronRight className="size-3" />
+              </button>
+            </div>
+
             <button
               type="button"
-              onClick={() => stepDivision(1)}
-              className="inline-flex size-4 items-center justify-center rounded text-muted-foreground hover:bg-white/10 hover:text-foreground"
-              aria-label={`${style.label} longer beat division`}
-              title="Longer beat division"
+              onClick={toggleMaster}
+              aria-pressed={isMaster}
+              title={`Apply ${style.label} to Master Bus (all lanes)`}
+              className={cn(
+                "inline-flex h-[22px] shrink-0 cursor-pointer items-center justify-center rounded border px-1.5 font-mono text-[9.5px] font-bold tracking-wide transition-colors",
+                isMaster
+                  ? "border-emerald-500/80 bg-emerald-500/25 text-emerald-200 shadow-[0_0_8px_-2px_rgba(16,185,129,0.45)]"
+                  : "border-white/[0.14] bg-white/[0.05] text-foreground/80 hover:border-white/25 hover:bg-white/[0.10] hover:text-foreground"
+              )}
             >
-              <ChevronRight className="size-3" />
+              MSTR
             </button>
+
+            <span
+              className={cn(
+                "min-w-0 truncate font-mono text-[10px] @[410px]:hidden @[475px]:inline",
+                isMaster
+                  ? "font-semibold text-emerald-300/90"
+                  : assignedLanes.length > 0
+                    ? "text-foreground/85"
+                    : "text-muted-foreground/65"
+              )}
+              title={routingTooltip}
+            >
+              {routingSummary}
+            </span>
+
+            {!isMaster && assignedLanes.length > 0 && (
+              <button
+                type="button"
+                onClick={clearLanes}
+                title={`Clear all lane assignments for ${style.label}`}
+                className="inline-flex shrink-0 cursor-pointer rounded border border-white/[0.12] bg-white/[0.04] px-1.5 py-0.5 font-mono text-[9px] font-semibold text-muted-foreground transition-colors hover:border-white/25 hover:bg-white/10 hover:text-foreground @[410px]:hidden @[520px]:inline-flex"
+              >
+                Clear
+              </button>
+            )}
           </div>
-        </div>
-
-        <div className="flex shrink-0 items-center gap-1">
-          <Tooltip>
-            <TooltipTrigger
-              render={
-                <Button
-                  size="xs"
-                  variant="outline"
-                  onPointerDown={handleHoldStart}
-                  onPointerUp={handleHoldEnd}
-                  onPointerCancel={handleHoldEnd}
-                  onLostPointerCapture={handleHoldEnd}
-                  className="h-6 px-1.5 font-mono text-[10px] font-bold tracking-wide select-none active:scale-95"
-                />
-              }
-            >
-              HOLD
-            </TooltipTrigger>
-            <TooltipContent>Press &amp; hold for momentary {meta.label}</TooltipContent>
-          </Tooltip>
-
-          <Tooltip>
-            <TooltipTrigger
-              render={
-                <Button
-                  size="xs"
-                  variant={unit.enabled ? "default" : "outline"}
-                  onClick={() => api.setFxUnitEnabled(unit.unit, !unit.enabled)}
-                  aria-pressed={unit.enabled}
-                  className={cn(
-                    "h-6 gap-1 px-1.5 font-mono text-[10px] font-extrabold tracking-wide",
-                    unit.enabled && style.onBtn
-                  )}
-                />
-              }
-            >
-              <Power className="size-2.5" />
-              ON
-            </TooltipTrigger>
-            <TooltipContent>
-              Toggle {style.label} ({meta.label} · {meta.modeTag})
-            </TooltipContent>
-          </Tooltip>
-
-          <Tooltip>
-            <TooltipTrigger
-              render={
-                <Button
-                  size="icon-xs"
-                  variant="ghost"
-                  onClick={() => onRemove(unit.unit)}
-                  aria-label={`Remove ${style.label}`}
-                  className="size-6 text-muted-foreground/70 hover:text-destructive"
-                />
-              }
-            >
-              <X className="size-3" />
-            </TooltipTrigger>
-            <TooltipContent>Remove {style.label}</TooltipContent>
-          </Tooltip>
         </div>
       </div>
 
-      {/* Bottom Row: Knobs | Master Bus Toggle & Live Lane Assignment Summary */}
-      <div className="flex items-center gap-2 border-t border-border/50 pt-1.5">
-        <div className="flex shrink-0 items-center gap-2">
-          <div className="flex flex-col items-center gap-0.5">
+      {/* Right Cluster: Knobs + Stacked Trigger/Power Pad */}
+      <div className="flex w-full shrink-0 items-center justify-between gap-2.5 border-t border-white/[0.07] pt-1.5 @[410px]:w-auto @[410px]:justify-start @[410px]:border-t-0 @[410px]:border-l @[410px]:border-white/[0.08] @[410px]:pt-0 @[410px]:pl-3">
+        <div className="flex shrink-0 items-center gap-2.5 px-1">
+          <div className="flex flex-col items-center gap-[2px]">
             <Knob
               aria-label={`${style.label} Dry/Wet`}
               size="xs"
+              className="size-7"
               dragMode="vertical"
               min={0}
               max={1}
@@ -374,10 +373,11 @@ const FxModuleCard: React.FC<{
             <span className="audio-print text-[8.5px]">WET</span>
           </div>
 
-          <div className="flex flex-col items-center gap-0.5">
+          <div className="flex flex-col items-center gap-[2px]">
             <Knob
               aria-label={`${style.label} ${meta.paramLabel}`}
               size="xs"
+              className="size-7"
               dragMode="vertical"
               min={0}
               max={1}
@@ -403,50 +403,72 @@ const FxModuleCard: React.FC<{
           </div>
         </div>
 
-        <span className="h-8 w-px shrink-0 bg-border/75" aria-hidden="true" />
+        <span className="hidden h-9 w-px shrink-0 bg-white/[0.08] @[410px]:block" aria-hidden="true" />
 
-        <div className="flex min-w-0 flex-1 items-center justify-between gap-1.5">
-          <div className="flex min-w-0 items-center gap-1.5">
-            <button
-              type="button"
-              onClick={toggleMaster}
-              aria-pressed={isMaster}
-              title={`Apply ${style.label} to Master Bus (all lanes)`}
-              className={cn(
-                "inline-flex h-6 shrink-0 cursor-pointer items-center justify-center rounded border px-2 font-mono text-[10px] font-bold tracking-wide transition-colors",
-                isMaster
-                  ? "border-emerald-500/80 bg-emerald-500/25 text-emerald-200 shadow-[0_0_8px_-2px_rgba(16,185,129,0.45)]"
-                  : "border-border/60 bg-background/70 text-muted-foreground hover:bg-white/5 hover:text-foreground"
-              )}
-            >
-              MSTR
-            </button>
+        {/* Stacked Power + Momentary Hold */}
+        <div className="flex w-[76px] shrink-0 flex-col gap-1">
+          <div className="flex items-center gap-1">
+            <Tooltip>
+              <TooltipTrigger
+                render={
+                  <Button
+                    size="xs"
+                    variant={unit.enabled ? "default" : "outline"}
+                    onClick={() => api.setFxUnitEnabled(unit.unit, !unit.enabled)}
+                    aria-pressed={unit.enabled}
+                    className={cn(
+                      "h-[22px] min-w-0 flex-1 gap-1 px-1.5 font-mono text-[10px] font-extrabold tracking-wide",
+                      unit.enabled
+                        ? style.onBtn
+                        : "border-white/[0.14] bg-white/[0.05] text-foreground/85 hover:border-white/25 hover:bg-white/[0.10]"
+                    )}
+                  />
+                }
+              >
+                <Power className="size-2.5" />
+                ON
+              </TooltipTrigger>
+              <TooltipContent>
+                Toggle {style.label} ({meta.label} · {meta.modeTag})
+              </TooltipContent>
+            </Tooltip>
 
-            <span
-              className={cn(
-                "truncate font-mono text-[10px]",
-                isMaster
-                  ? "font-semibold text-emerald-300/90"
-                  : assignedLanes.length > 0
-                    ? "text-foreground/80"
-                    : "text-muted-foreground/65"
-              )}
-              title={routingTooltip}
-            >
-              {routingSummary}
-            </span>
+            <Tooltip>
+              <TooltipTrigger
+                render={
+                  <Button
+                    size="icon-xs"
+                    variant="ghost"
+                    onClick={() => onRemove(unit.unit)}
+                    aria-label={`Remove ${style.label}`}
+                    className="size-[22px] shrink-0 text-muted-foreground/70 hover:text-destructive"
+                  />
+                }
+              >
+                <X className="size-3" />
+              </TooltipTrigger>
+              <TooltipContent>Remove {style.label}</TooltipContent>
+            </Tooltip>
           </div>
 
-          {!isMaster && assignedLanes.length > 0 && (
-            <button
-              type="button"
-              onClick={clearLanes}
-              title={`Clear all lane assignments for ${style.label}`}
-              className="shrink-0 cursor-pointer rounded border border-border/50 bg-background/60 px-1.5 py-0.5 font-mono text-[9px] font-semibold text-muted-foreground transition-colors hover:border-white/20 hover:bg-white/10 hover:text-foreground"
+          <Tooltip>
+            <TooltipTrigger
+              render={
+                <Button
+                  size="xs"
+                  variant="outline"
+                  onPointerDown={handleHoldStart}
+                  onPointerUp={handleHoldEnd}
+                  onPointerCancel={handleHoldEnd}
+                  onLostPointerCapture={handleHoldEnd}
+                  className="h-[22px] w-full border-white/[0.14] bg-white/[0.05] px-1.5 font-mono text-[10px] font-bold tracking-wide text-foreground/85 select-none hover:border-white/25 hover:bg-white/[0.10] active:scale-95"
+                />
+              }
             >
-              Clear
-            </button>
-          )}
+              HOLD
+            </TooltipTrigger>
+            <TooltipContent>Press &amp; hold for momentary {meta.label}</TooltipContent>
+          </Tooltip>
         </div>
       </div>
     </div>
@@ -458,7 +480,7 @@ export const FxRackBar: React.FC<FxRackBarProps> = React.memo(
     return (
       <section
         aria-label="Global Effects Bar"
-        className="audio-body grid shrink-0 grid-cols-1 gap-2 rounded-xl border border-border p-1.5 lg:grid-cols-3"
+        className="grid shrink-0 grid-cols-1 gap-2 lg:grid-cols-3"
       >
         {SLOT_INDICES.map((slotIdx) => {
           const isPopulated = visibleSlots.includes(slotIdx);

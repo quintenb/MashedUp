@@ -158,9 +158,11 @@ pub enum F1Event {
     BrowseEncoderTurn { delta: i8, lane_offset: usize },
     /// Browse encoder pushed while in Browse Mode (`shift == true` acts as Back/Exit).
     BrowseEncoderPush { shift: bool },
-    /// Bottom Stop/Mute button (columns 0..3 -> Drums/Bass/Melody/Vocals) pressed in Browse Mode
+    /// Bottom Stop/Mute buttons (columns 0..3 -> Drums/Instrumental/Vocals) pressed in Browse Mode
     /// to toggle that stem on/off on the currently selected sample.
     BrowseStemToggle { stem: StemType },
+    /// 4th bottom Stop/Mute button (col 3) pressed in Browse Mode: select Full Mix (all available stems).
+    BrowseFullMix,
     QuantToggle,
     /// Plain `Sync` toggles Master Clock Play/Pause.
     TogglePlay,
@@ -388,7 +390,8 @@ impl F1InputDecoder {
 
         // 4 Bottom Stop/Mute buttons (report[4] bits 7..4 -> columns 0..3)
         // - Shift + Stop: cycles that lane's Color FX mode.
-        // - In Browse Mode (plain press): toggles Drums/Bass/Melody/Vocals stem on the selected sample.
+        // - In Browse Mode (plain press): cols 0..3 toggle Drums/Instrumental/Vocals stem,
+        //   col 3 selects Full Mix (all available stems) on the selected sample.
         // - Outside Browse Mode (plain press): toggles lane mute.
         for col in 0..4usize {
             let mask = 1u8 << (7 - col);
@@ -399,9 +402,13 @@ impl F1InputDecoder {
                         events.push(F1Event::LaneCycleColorFx { lane });
                     }
                 } else if unit.browse_mode {
-                    events.push(F1Event::BrowseStemToggle {
-                        stem: StemType::ALL[col],
-                    });
+                    if col < StemType::ALL.len() {
+                        events.push(F1Event::BrowseStemToggle {
+                            stem: StemType::ALL[col],
+                        });
+                    } else {
+                        events.push(F1Event::BrowseFullMix);
+                    }
                 } else {
                     let lane = base_lane + col;
                     if lane < NUM_LANES {
@@ -482,10 +489,9 @@ pub fn seven_segment_glyph(ch: char, dot: bool) -> [u8; 8] {
 /// Stem RGB color palette (0..=127 7-bit LED brightness per channel).
 pub const fn stem_led_rgb(stem: StemType) -> (u8, u8, u8) {
     match stem {
-        StemType::Drums => (0, 56, 127),    // Blue
-        StemType::Bass => (0, 127, 92),     // Teal
-        StemType::Melody => (127, 74, 0),   // Amber
-        StemType::Vocals => (108, 16, 127), // Purple
+        StemType::Drums => (0, 56, 127),        // Blue
+        StemType::Instrumental => (127, 74, 0), // Amber
+        StemType::Vocals => (108, 16, 127),     // Purple
     }
 }
 
@@ -602,7 +608,7 @@ pub fn build_f1_led_report(
                 continue;
             }
 
-            let fallback_stem = StemType::ALL[col];
+            let fallback_stem = StemType::ALL[col % StemType::ALL.len()];
             let (r, g, b) = slot_snap
                 .color
                 .as_deref()
@@ -671,16 +677,32 @@ pub fn build_f1_led_report(
             }
         } else if unit.browse_mode {
             if let Some(slot_snap) = browse_slot {
-                let stem = StemType::ALL[col];
-                let is_active = if slot_snap.active_stems.is_empty() {
-                    slot_snap.stem_type == Some(stem)
-                } else {
-                    slot_snap.active_stems.contains(&stem)
-                };
-                if is_active {
+                if col < StemType::ALL.len() {
+                    let stem = StemType::ALL[col];
+                    let is_active = if slot_snap.active_stems.is_empty() {
+                        slot_snap.stem_type == Some(stem)
+                    } else {
+                        slot_snap.active_stems.contains(&stem)
+                    };
+                    if is_active {
+                        0x7F
+                    } else if slot_snap.available_stems.contains(&stem) {
+                        0x14
+                    } else {
+                        0x00
+                    }
+                } else if slot_snap.available_stems.len() > 1 {
+                    let all_active = slot_snap
+                        .available_stems
+                        .iter()
+                        .all(|s| slot_snap.active_stems.contains(s));
+                    if all_active {
+                        0x7F
+                    } else {
+                        0x14
+                    }
+                } else if slot_snap.active_stems.len() > 1 {
                     0x7F
-                } else if slot_snap.available_stems.contains(&stem) {
-                    0x14
                 } else {
                     0x00
                 }
@@ -735,11 +757,11 @@ mod tests {
                 let mut slots: Vec<SlotSnapshot> =
                     (0..SLOTS_PER_LANE).map(SlotSnapshot::empty).collect();
                 slots[0].state = SlotState::Playing;
-                slots[0].stem_type = Some(StemType::ALL[lane % 4]);
+                slots[0].stem_type = Some(StemType::ALL[lane % StemType::ALL.len()]);
                 slots[1].state = SlotState::Queued;
-                slots[1].stem_type = Some(StemType::ALL[lane % 4]);
+                slots[1].stem_type = Some(StemType::ALL[lane % StemType::ALL.len()]);
                 slots[2].state = SlotState::Loaded;
-                slots[2].stem_type = Some(StemType::ALL[lane % 4]);
+                slots[2].stem_type = Some(StemType::ALL[lane % StemType::ALL.len()]);
                 LaneSnapshot {
                     lane,
                     label: None,
@@ -839,9 +861,10 @@ mod tests {
         // Quant LED (byte 23) and Sync/Play LED (byte 24)
         assert_eq!(r_on[23], 0x7F);
         assert_eq!(r_on[24], 0x7F);
-        // Playing muted Lane 0 slot 0 dimmed Blue; unmuted Lane 1 slot 0 full bright Teal
+        // Playing muted Lane 0 slot 0 dimmed Blue; unmuted Lane 1 slot 0 full bright Amber (R=127, G=74, B=0)
         assert!(r_on[25] > 0 && r_on[25] < 127);
-        assert_eq!(r_on[30], 127);
+        assert_eq!(r_on[29], 127);
+        assert_eq!(r_on[30], 74);
         // Queued Lane 0 slot 1 blinks between bright and dim
         assert!(r_on[37] > r_off[37]);
         // Empty slot 3 is off
@@ -1102,7 +1125,7 @@ mod tests {
         rep[3] = 0x00;
         let _ = dec.decode(&rep, &mut unit);
 
-        // Press each bottom Stop button (cols 0..3 -> bits 7..4 of report[4]) -> D, B, M, V
+        // Press each bottom Stop button (cols 0..3 -> bits 7..5 of report[4]) -> D, I, V
         for (col, expected_stem) in StemType::ALL.into_iter().enumerate() {
             rep[4] = 1u8 << (7 - col);
             let ev = dec.decode(&rep, &mut unit);
@@ -1120,14 +1143,30 @@ mod tests {
             let _ = dec.decode(&rep, &mut unit);
         }
 
+        // Press 4th bottom Stop button (col 3 -> bit 4 of report[4]) -> BrowseFullMix
+        rep[4] = 1u8 << 4;
+        let ev_full = dec.decode(&rep, &mut unit);
+        assert!(
+            ev_full.contains(&F1Event::BrowseFullMix),
+            "expected BrowseFullMix for col 3, got {ev_full:?}"
+        );
+        assert!(
+            !ev_full
+                .iter()
+                .any(|e| matches!(e, F1Event::LaneMuteToggle { .. })),
+            "must not toggle lane mute while in browse mode"
+        );
+        rep[4] = 0x00;
+        let _ = dec.decode(&rep, &mut unit);
+
         // Pressing two Stop buttons simultaneously emits both stem toggles
-        rep[4] = 0x80 | 0x20; // col 0 (Drums) + col 2 (Melody)
+        rep[4] = 0x80 | 0x40; // col 0 (Drums) + col 1 (Instrumental)
         let ev_both = dec.decode(&rep, &mut unit);
         assert!(ev_both.contains(&F1Event::BrowseStemToggle {
             stem: StemType::Drums
         }));
         assert!(ev_both.contains(&F1Event::BrowseStemToggle {
-            stem: StemType::Melody
+            stem: StemType::Instrumental
         }));
 
         // Shift + Stop in Browse Mode still cycles lane Color FX
@@ -1138,34 +1177,45 @@ mod tests {
         let ev_shift_stop = dec.decode(&rep, &mut unit);
         assert!(ev_shift_stop.contains(&F1Event::LaneCycleColorFx { lane: 1 }));
 
-        // LED feedback in Browse Mode reflects selected slot's stems (M + V active, D + B available/off)
+        // LED feedback in Browse Mode reflects selected slot's stems (I + V active, D available/off; Full Mix dim)
         unit.shift_held = false;
         unit.set_browse_cursor(Some((1, 0)));
         let mut lanes = dummy_lanes();
-        lanes[1].slots[0].active_stems = vec![StemType::Melody, StemType::Vocals];
+        lanes[1].slots[0].active_stems = vec![StemType::Instrumental, StemType::Vocals];
         lanes[1].slots[0].available_stems = vec![
             StemType::Drums,
-            StemType::Bass,
-            StemType::Melody,
+            StemType::Instrumental,
             StemType::Vocals,
         ];
         let fx_units: [FxUnitSnapshot; 4] = std::array::from_fn(FxUnitSnapshot::default_unit);
 
         let r_browse = build_f1_led_report(&unit, &lanes, &fx_units, true, false, false);
-        // Reversed LED column order: col 0 (Drums) = 79..81, col 1 (Bass) = 77..79, col 2 (Melody) = 75..77, col 3 (Vocals) = 73..75
+        // Reversed LED column order: col 0 (Drums) = 79..81, col 1 (Instrumental) = 77..79, col 2 (Vocals) = 75..77, col 3 (Full Mix) = 73..75
         assert_eq!([r_browse[79], r_browse[80]], [0x14, 0x14], "Drums available/off = dim");
-        assert_eq!([r_browse[77], r_browse[78]], [0x14, 0x14], "Bass available/off = dim");
-        assert_eq!([r_browse[75], r_browse[76]], [0x7F, 0x7F], "Melody active = bright");
-        assert_eq!([r_browse[73], r_browse[74]], [0x7F, 0x7F], "Vocals active = bright");
+        assert_eq!([r_browse[77], r_browse[78]], [0x7F, 0x7F], "Instrumental active = bright");
+        assert_eq!([r_browse[75], r_browse[76]], [0x7F, 0x7F], "Vocals active = bright");
+        assert_eq!([r_browse[73], r_browse[74]], [0x14, 0x14], "Full Mix not all active = dim");
 
-        // Unavailable stems are off (0x00)
+        // All available stems active -> Full Mix LED (col 3 = bytes 73..75) lights up bright
+        lanes[1].slots[0].active_stems = vec![
+            StemType::Drums,
+            StemType::Instrumental,
+            StemType::Vocals,
+        ];
+        let r_full = build_f1_led_report(&unit, &lanes, &fx_units, true, false, false);
+        assert_eq!([r_full[79], r_full[80]], [0x7F, 0x7F], "Drums active = bright");
+        assert_eq!([r_full[77], r_full[78]], [0x7F, 0x7F], "Instrumental active = bright");
+        assert_eq!([r_full[75], r_full[76]], [0x7F, 0x7F], "Vocals active = bright");
+        assert_eq!([r_full[73], r_full[74]], [0x7F, 0x7F], "Full Mix all active = bright");
+
+        // Single available stem: unavailable stems & Full Mix LED are off (0x00)
         lanes[1].slots[0].active_stems = vec![StemType::Vocals];
         lanes[1].slots[0].available_stems = vec![StemType::Vocals];
         let r_single = build_f1_led_report(&unit, &lanes, &fx_units, true, false, false);
         assert_eq!([r_single[79], r_single[80]], [0x00, 0x00]);
         assert_eq!([r_single[77], r_single[78]], [0x00, 0x00]);
-        assert_eq!([r_single[75], r_single[76]], [0x00, 0x00]);
-        assert_eq!([r_single[73], r_single[74]], [0x7F, 0x7F]);
+        assert_eq!([r_single[75], r_single[76]], [0x7F, 0x7F]);
+        assert_eq!([r_single[73], r_single[74]], [0x00, 0x00], "Full Mix off when only 1 stem available");
 
         // Empty cursor slot turns all 4 Stop LEDs off
         unit.set_browse_cursor(Some((1, 3)));

@@ -1,14 +1,14 @@
 import React from "react";
 import { cn } from "@/lib/utils";
-import { STEM_META, type StemType } from "@/types";
+import { STEM_META, normalizeStemType, type StemType } from "@/types";
 
 interface StemBadgesProps {
   stems: readonly StemType[];
   /**
    * "slot": compact representation for performance pads & drag ghosts.
-   *   - 1 stem: single 3-letter pill (DRM / BAS / MEL / VOX) in that stem's lane color
-   *   - 2+ stems: separate single-letter pills (D / B / M / V), each in its own stem lane color
-   * "full": separate 3-letter pills (DRM / BAS / MEL / VOX), each in its own stem lane color
+   *   - 1 stem: single 3-letter pill (DRM / INS / VOX) in that stem's lane color
+   *   - 2+ stems: separate single-letter pills (D / I / V), each in its own stem lane color
+   * "full": separate 3-letter pills (DRM / INS / VOX), each in its own stem lane color
    */
   mode?: "slot" | "full";
   /** Tighter sizing for dense rows (e.g. 16-lane compact layout & drag ghosts). */
@@ -27,7 +27,7 @@ export const StemBadges: React.FC<StemBadgesProps> = ({
   if (stems.length === 0) return null;
 
   if (mode === "slot" && stems.length === 1) {
-    const meta = STEM_META[stems[0]];
+    const meta = STEM_META[normalizeStemType(stems[0])];
     return (
       <span
         className={cn(
@@ -52,10 +52,11 @@ export const StemBadges: React.FC<StemBadgesProps> = ({
   return (
     <span className={cn("inline-flex shrink-0 items-center gap-[3px]", className)} title={title}>
       {stems.map((stem) => {
-        const meta = STEM_META[stem];
+        const normalized = normalizeStemType(stem);
+        const meta = STEM_META[normalized];
         return (
           <span
-            key={stem}
+            key={normalized}
             className={cn(
               "inline-flex items-center justify-center rounded border font-mono font-bold leading-none",
               useInitial

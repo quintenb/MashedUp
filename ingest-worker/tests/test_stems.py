@@ -15,8 +15,10 @@ from mashedup_ingest.config import (
 from mashedup_ingest.stems import (
     _match_stem_file,
     _prepare_headroom_wav,
+    _resolve_stage2_stems,
     _write_unified_flacs,
     get_cached_stem_paths,
+    load_preseparated_stems,
 )
 
 
@@ -104,6 +106,61 @@ def test_match_stem_file_handles_other_instrumental_and_exclusions(tmp_path: Pat
     )
     assert matched_inst == other
 
+    # Must NOT match `_vocals` against `no_vocals`!
+    no_voc = tmp_path / "song_no_vocals.wav"
+    real_voc = tmp_path / "song_vocals.wav"
+    assert _match_stem_file([no_voc, real_voc], ("(vocals)", "_vocals", "vocals")) == real_voc
+    assert _match_stem_file([no_voc], ("(vocals)", "_vocals", "vocals")) is None
+
+    # Words ending in "no" (e.g. "piano_vocals.wav") must still match `_vocals`
+    piano_voc = tmp_path / "piano_vocals.wav"
+    assert _match_stem_file([piano_voc], ("_vocals", "vocals")) == piano_voc
+
+
+def test_resolve_stage2_stems_prioritizes_substems_over_embedded_stage1_tags(tmp_path: Path) -> None:
+    # Stage 1 output had `(Instrumental)` in its filename, which audio-separator embeds in EVERY Stage 2 file
+    s2_drums = tmp_path / "input_(Instrumental)_mel_(Drums)_BS-Roformer-SW.wav"
+    s2_bass = tmp_path / "input_(Instrumental)_mel_(Bass)_BS-Roformer-SW.wav"
+    s2_other = tmp_path / "input_(Instrumental)_mel_(Other)_BS-Roformer-SW.wav"
+    s2_guitar = tmp_path / "input_(Instrumental)_mel_(Guitar)_BS-Roformer-SW.wav"
+    s2_piano = tmp_path / "input_(Instrumental)_mel_(Piano)_BS-Roformer-SW.wav"
+    s2_vocals = tmp_path / "input_(Instrumental)_mel_(Vocals)_BS-Roformer-SW.wav"
+
+    drums, inst_list = _resolve_stage2_stems(
+        [s2_vocals, s2_drums, s2_bass, s2_other, s2_guitar, s2_piano],
+        stage2_model="BS-Roformer-SW.ckpt",
+    )
+    assert drums == s2_drums
+    assert inst_list == [s2_bass, s2_other, s2_guitar, s2_piano]
+
+    # Fallback when Stage 2 only outputs Drums + No_Drums (carrying `(No_Vocals)` from Stage 1)
+    f_drums = tmp_path / "input_(No_Vocals)_(Drums)_2stem.wav"
+    f_no_drums = tmp_path / "input_(No_Vocals)_(No_Drums)_2stem.wav"
+    drums2, inst_list2 = _resolve_stage2_stems(
+        [f_no_drums, f_drums],
+        stage2_model="drum_sep.ckpt",
+    )
+    assert drums2 == f_drums
+    assert inst_list2 == [f_no_drums]
+
+
+def test_load_preseparated_stems_accepts_instrumental_and_legacy_fallbacks(tmp_path: Path) -> None:
+    d1 = tmp_path / "new_3stem"
+    d1.mkdir()
+    for name in ("drums.flac", "instrumental.flac", "vocals.flac"):
+        (d1 / name).write_bytes(b"x")
+    p1 = load_preseparated_stems(d1)
+    assert p1.drums.name == "drums.flac"
+    assert p1.instrumental.name == "instrumental.flac"
+    assert p1.vocals.name == "vocals.flac"
+
+    d2 = tmp_path / "legacy_other"
+    d2.mkdir()
+    for name in ("drums.wav", "melody.wav", "vocals.wav"):
+        (d2 / name).write_bytes(b"x")
+    p2 = load_preseparated_stems(d2)
+    assert p2.instrumental.name == "melody.wav"
+
 
 def test_headroom_wav_and_unified_flacs_preserve_exact_relative_balance(tmp_path: Path) -> None:
     sr = 44100
@@ -147,8 +204,7 @@ def test_headroom_wav_and_unified_flacs_preserve_exact_relative_balance(tmp_path
     _write_unified_flacs(
         stem_sources={
             "drums": [p_drums],
-            "bass": [p_bass],
-            "melody": [p_other, p_guitar],
+            "instrumental": [p_bass, p_other, p_guitar],
             "vocals": [p_vocals],
         },
         paths=out_paths,
@@ -158,16 +214,14 @@ def test_headroom_wav_and_unified_flacs_preserve_exact_relative_balance(tmp_path
 
     assert out_paths.all_exist()
     d_out, _ = sf.read(str(out_paths.drums), dtype="float32", always_2d=True)
-    b_out, _ = sf.read(str(out_paths.bass), dtype="float32", always_2d=True)
-    m_out, _ = sf.read(str(out_paths.melody), dtype="float32", always_2d=True)
+    i_out, _ = sf.read(str(out_paths.instrumental), dtype="float32", always_2d=True)
     v_out, _ = sf.read(str(out_paths.vocals), dtype="float32", always_2d=True)
 
     # Exact unity gain & relative stem ratios preserved!
     assert np.allclose(d_out, drums, atol=1e-4)
-    assert np.allclose(b_out, bass, atol=1e-4)
-    assert np.allclose(m_out, other + guitar, atol=1e-4)
+    assert np.allclose(i_out, bass + other + guitar, atol=1e-4)
     assert np.allclose(v_out, vocals, atol=1e-4)
     # Sum reconstructs original mix cleanly!
-    recon = d_out + b_out + m_out + v_out
+    recon = d_out + i_out + v_out
     sdr = 10.0 * np.log10(np.mean(mix**2) / (np.mean((mix - recon) ** 2) + 1e-12))
     assert sdr > 80.0

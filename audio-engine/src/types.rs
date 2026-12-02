@@ -9,21 +9,20 @@ pub const SLOTS_PER_LANE: usize = 8;
 /// Sample pad slots per visible page (4 slots per page, 2 pages per lane).
 pub const SLOTS_PER_PAGE: usize = 4;
 
-/// Four musical stem categories (used for sample metadata, pitch-sync rules, and default pad colors).
+/// Three musical stem categories (used for sample metadata, pitch-sync rules, and default pad colors).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum StemType {
     Drums = 0,
-    Bass = 1,
-    Melody = 2,
-    Vocals = 3,
+    #[serde(alias = "melody", alias = "bass", alias = "other")]
+    Instrumental = 1,
+    Vocals = 2,
 }
 
 impl StemType {
-    pub const ALL: [StemType; 4] = [
+    pub const ALL: [StemType; 3] = [
         StemType::Drums,
-        StemType::Bass,
-        StemType::Melody,
+        StemType::Instrumental,
         StemType::Vocals,
     ];
 
@@ -34,19 +33,19 @@ impl StemType {
     pub const fn from_index(idx: usize) -> Option<Self> {
         match idx {
             0 => Some(StemType::Drums),
-            1 => Some(StemType::Bass),
-            2 => Some(StemType::Melody),
-            3 => Some(StemType::Vocals),
+            1 => Some(StemType::Instrumental),
+            2 => Some(StemType::Vocals),
             _ => None,
         }
     }
 
     pub fn from_str_name(s: &str) -> Option<Self> {
         match s.trim().to_ascii_lowercase().as_str() {
-            "drums" => Some(StemType::Drums),
-            "bass" => Some(StemType::Bass),
-            "melody" | "other" => Some(StemType::Melody),
-            "vocals" => Some(StemType::Vocals),
+            "drums" | "drum" => Some(StemType::Drums),
+            "instrumental" | "inst" | "melody" | "bass" | "other" | "synth" | "accompaniment" => {
+                Some(StemType::Instrumental)
+            }
+            "vocals" | "vocal" => Some(StemType::Vocals),
             _ => None,
         }
     }
@@ -54,13 +53,12 @@ impl StemType {
     pub const fn as_str(self) -> &'static str {
         match self {
             StemType::Drums => "drums",
-            StemType::Bass => "bass",
-            StemType::Melody => "melody",
+            StemType::Instrumental => "instrumental",
             StemType::Vocals => "vocals",
         }
     }
 
-    /// Drums are time-stretched only (never pitch-shifted); Bass, Melody, Vocals follow Auto-Key-Sync.
+    /// Drums are time-stretched only (never pitch-shifted); Instrumental and Vocals follow Auto-Key-Sync.
     pub const fn is_pitched(self) -> bool {
         !matches!(self, StemType::Drums)
     }
@@ -92,7 +90,7 @@ pub fn canonicalize_active_stems(primary: StemType, stems: &[StemType]) -> Vec<S
         .collect()
 }
 
-/// Convert a slice of `StemType` into a 4-bit stem mask (`drums=1, bass=2, melody=4, vocals=8`).
+/// Convert a slice of `StemType` into a 3-bit stem mask (`drums=1, instrumental=2, vocals=4`).
 pub fn stems_to_mask(stems: &[StemType]) -> u8 {
     let mut mask = 0u8;
     for &st in stems {
@@ -101,7 +99,7 @@ pub fn stems_to_mask(stems: &[StemType]) -> u8 {
     mask
 }
 
-/// Returns `true` if any stem in `stems` is pitched (Bass, Melody, or Vocals).
+/// Returns `true` if any stem in `stems` is pitched (Instrumental or Vocals).
 pub fn has_pitched_stem(stems: &[StemType]) -> bool {
     stems.iter().any(|st| st.is_pitched())
 }
@@ -816,7 +814,7 @@ pub struct LoopSlotMeta {
     pub track_id: String,
     pub track_title: String,
     pub stem_type: StemType,
-    /// Active stems played together by this sample (1..=4 stems, canonical order).
+    /// Active stems played together by this sample (1..=3 stems, canonical order).
     pub active_stems: Vec<StemType>,
     pub slot_order: usize,
     pub label: String,
@@ -877,9 +875,13 @@ pub struct LoopSlotMeta {
     /// Track integrated loudness (LUFS) for automatic DJ volume matching (`None` = unity gain).
     #[serde(default)]
     pub integrated_lufs: Option<f32>,
+    /// Start timestamp offset (seconds) of the decoded stem files relative to the full track
+    /// (`0.0` for full-track stems; `> 0.0` for baked sample-slice clips).
+    #[serde(default)]
+    pub clip_offset_sec: f64,
     pub stem_file_path: String,
-    /// Per-stem resolved file paths (`[drums, bass, melody, vocals]`) for multi-stem playback & live Prep preview.
-    pub stem_file_paths: [Option<String>; 4],
+    /// Per-stem resolved file paths (`[drums, instrumental, vocals]`) for multi-stem playback & live Prep preview.
+    pub stem_file_paths: [Option<String>; 3],
     pub beatgrid: BeatGridData,
 }
 
@@ -901,33 +903,26 @@ pub struct SlotStemWaveforms {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub drums: Vec<u8>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub bass: Vec<u8>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub melody: Vec<u8>,
+    pub instrumental: Vec<u8>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub vocals: Vec<u8>,
 }
 
 impl SlotStemWaveforms {
     pub fn is_empty(&self) -> bool {
-        self.drums.is_empty()
-            && self.bass.is_empty()
-            && self.melody.is_empty()
-            && self.vocals.is_empty()
+        self.drums.is_empty() && self.instrumental.is_empty() && self.vocals.is_empty()
     }
 
     pub fn clear(&mut self) {
         self.drums.clear();
-        self.bass.clear();
-        self.melody.clear();
+        self.instrumental.clear();
         self.vocals.clear();
     }
 
     pub fn set(&mut self, stem: StemType, peaks: Vec<u8>) {
         match stem {
             StemType::Drums => self.drums = peaks,
-            StemType::Bass => self.bass = peaks,
-            StemType::Melody => self.melody = peaks,
+            StemType::Instrumental => self.instrumental = peaks,
             StemType::Vocals => self.vocals = peaks,
         }
     }
@@ -935,8 +930,7 @@ impl SlotStemWaveforms {
     pub fn get(&self, stem: StemType) -> &[u8] {
         match stem {
             StemType::Drums => &self.drums,
-            StemType::Bass => &self.bass,
-            StemType::Melody => &self.melody,
+            StemType::Instrumental => &self.instrumental,
             StemType::Vocals => &self.vocals,
         }
     }
@@ -956,7 +950,7 @@ pub struct SlotSnapshot {
     #[serde(default)]
     pub stem_type: Option<StemType>,
     pub active_stems: Vec<StemType>,
-    /// All separated stems available on disk for this slot's track (e.g. `[Drums, Bass, Melody, Vocals]`).
+    /// All separated stems available on disk for this slot's track (e.g. `[Drums, Instrumental, Vocals]`).
     #[serde(default)]
     pub available_stems: Vec<StemType>,
     pub bar_count: usize,
@@ -1202,6 +1196,33 @@ mod tests {
             std::mem::size_of::<LaneSnapshot>() < 1024,
             "LaneSnapshot stack size grew too large: {} bytes",
             std::mem::size_of::<LaneSnapshot>()
+        );
+    }
+
+    #[test]
+    fn stem_type_three_stem_contract_and_legacy_aliases() {
+        assert_eq!(StemType::ALL, [StemType::Drums, StemType::Instrumental, StemType::Vocals]);
+        assert_eq!(StemType::Drums.bit(), 1 << 0);
+        assert_eq!(StemType::Instrumental.bit(), 1 << 1);
+        assert_eq!(StemType::Vocals.bit(), 1 << 2);
+        assert!(!StemType::Drums.is_pitched());
+        assert!(StemType::Instrumental.is_pitched());
+        assert!(StemType::Vocals.is_pitched());
+        assert!(!StemType::Instrumental.preserve_formants());
+        assert!(StemType::Vocals.preserve_formants());
+
+        for name in ["instrumental", "inst", "melody", "bass", "other", "synth", "accompaniment"] {
+            assert_eq!(StemType::from_str_name(name), Some(StemType::Instrumental), "failed for {name}");
+        }
+        assert_eq!(StemType::from_str_name("drum"), Some(StemType::Drums));
+        assert_eq!(StemType::from_str_name("vocal"), Some(StemType::Vocals));
+        assert_eq!(StemType::from_index(0), Some(StemType::Drums));
+        assert_eq!(StemType::from_index(1), Some(StemType::Instrumental));
+        assert_eq!(StemType::from_index(2), Some(StemType::Vocals));
+        assert_eq!(StemType::from_index(3), None);
+        assert_eq!(
+            canonicalize_active_stems(StemType::Drums, &[StemType::Vocals, StemType::Instrumental, StemType::Vocals]),
+            vec![StemType::Instrumental, StemType::Vocals]
         );
     }
 }

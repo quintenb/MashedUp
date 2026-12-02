@@ -119,6 +119,7 @@ def test_check_lalalai_connection_empty_and_success(monkeypatch: pytest.MonkeyPa
     assert ok_res["minutes_left"] == 10.0
     assert ok_res["estimated_tracks_3min"] == 1
     assert "10.0 min" in ok_res["message"]
+    assert "2× cost for 3 stems" in ok_res["message"]
 
 
 def test_separate_stems_lalalai_andromeda_cascade(
@@ -133,8 +134,6 @@ def test_separate_stems_lalalai_andromeda_cascade(
         "https://d.lalal.ai/no_vocals.flac": _wav_bytes(440.0),
         "https://d.lalal.ai/drum.flac": _wav_bytes(60.0),
         "https://d.lalal.ai/no_drum.flac": _wav_bytes(220.0),
-        "https://d.lalal.ai/bass.flac": _wav_bytes(110.0),
-        "https://d.lalal.ai/no_bass.flac": _wav_bytes(550.0),
     }
 
     upload_counter = {"n": 0}
@@ -178,10 +177,6 @@ def test_separate_stems_lalalai_andromeda_cascade(
                     {"type": "stem", "label": "drum", "url": "https://d.lalal.ai/drum.flac"},
                     {"type": "back", "label": "no_drum", "url": "https://d.lalal.ai/no_drum.flac"},
                 ],
-                "task-bass": [
-                    {"type": "stem", "label": "bass", "url": "https://d.lalal.ai/bass.flac"},
-                    {"type": "back", "label": "no_bass", "url": "https://d.lalal.ai/no_bass.flac"},
-                ],
             }
             return _FakeResponse(
                 200,
@@ -216,13 +211,13 @@ def test_separate_stems_lalalai_andromeda_cascade(
     )
 
     assert paths.all_exist()
-    assert [c["presets"]["stem"] for c in split_calls] == ["vocals", "drum", "bass"]
+    assert [c["presets"]["stem"] for c in split_calls] == ["vocals", "drum"]
     assert split_calls[0]["presets"]["dereverb_enabled"] is True
     assert split_calls[0]["presets"]["splitter"] == "andromeda"
-    assert deleted_ids == ["src-1", "src-2", "src-3"]
+    assert deleted_ids == ["src-1", "src-2"]
     assert any("50%" in m for m in progress_msgs)
 
-    for stem_name in ("drums", "bass", "melody", "vocals"):
+    for stem_name in ("drums", "instrumental", "vocals"):
         info = sf.info(str(paths.path_for(stem_name)))
         assert info.format == "FLAC"
         assert info.samplerate == 44100
@@ -239,8 +234,7 @@ def test_separate_stems_lalalai_multistem_and_insufficient_quota(
     stem_blobs = {
         "https://d.lalal.ai/m_vocals.flac": _wav_bytes(880.0),
         "https://d.lalal.ai/m_drum.flac": _wav_bytes(60.0),
-        "https://d.lalal.ai/m_bass.flac": _wav_bytes(110.0),
-        "https://d.lalal.ai/m_other.flac": _wav_bytes(550.0),
+        "https://d.lalal.ai/m_inst.flac": _wav_bytes(440.0),
     }
 
     captured_multistem: dict[str, Any] = {}
@@ -268,8 +262,7 @@ def test_separate_stems_lalalai_multistem_and_insufficient_quota(
                                 "tracks": [
                                     {"type": "stem", "label": "vocals", "url": "https://d.lalal.ai/m_vocals.flac"},
                                     {"type": "stem", "label": "drum", "url": "https://d.lalal.ai/m_drum.flac"},
-                                    {"type": "stem", "label": "bass", "url": "https://d.lalal.ai/m_bass.flac"},
-                                    {"type": "back", "label": "no_multistem", "url": "https://d.lalal.ai/m_other.flac"},
+                                    {"type": "back", "label": "no_multistem", "url": "https://d.lalal.ai/m_inst.flac"},
                                 ],
                             },
                         }
@@ -295,19 +288,19 @@ def test_separate_stems_lalalai_multistem_and_insufficient_quota(
         ),
     )
     assert paths.all_exist()
-    assert captured_multistem["presets"]["stem_list"] == ["vocals", "drum", "bass"]
+    assert captured_multistem["presets"]["stem_list"] == ["vocals", "drum"]
     assert captured_multistem["presets"]["splitter"] == "perseus"
     assert captured_multistem["presets"]["extraction_level"] == "clear_cut"
     assert captured_multistem["presets"]["dereverb_enabled"] is False
 
-    # Insufficient minutes check: 5-minute track (needs 15 min) with only 10 min left
+    # Insufficient minutes check: 6-minute track (needs 12 min at 2x) with only 10 min left
     def _fake_post_long(url: str, headers: dict[str, str], **kwargs: Any) -> _FakeResponse:
         if url.endswith("/limits/minutes_left/"):
             return _FakeResponse(200, {"minutes_left": 10.0})
         if url.endswith("/upload/"):
             return _FakeResponse(
                 200,
-                {"id": "src-long", "name": "long.wav", "size": 500, "duration": 300, "expires": 9999999999},
+                {"id": "src-long", "name": "long.wav", "size": 500, "duration": 360, "expires": 9999999999},
             )
         if url.endswith("/delete/"):
             return _FakeResponse(200, {})

@@ -1,7 +1,13 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { liveMeters } from "@/lib/liveMeters";
 import { cn } from "@/lib/utils";
-import { STEM_META, STEM_TYPES, type SlotStemWaveforms, type StemType } from "@/types";
+import {
+  STEM_META,
+  STEM_TYPES,
+  normalizeStemType,
+  type SlotStemWaveforms,
+  type StemType,
+} from "@/types";
 
 interface SlotWaveformProps {
   peaks?: number[];
@@ -40,10 +46,9 @@ interface GridTick {
 
 /** Deterministic tie-break rank (foundation → topline) when two stems have identical energy. */
 const STEM_TIE_ORDER: Record<StemType, number> = {
-  bass: 0,
-  drums: 1,
+  drums: 0,
+  instrumental: 1,
   vocals: 2,
-  melody: 3,
 };
 
 /**
@@ -141,7 +146,7 @@ function smoothWeights3Tap(src: Float32Array): Float32Array {
 /**
  * Hardware-style djay-inspired mini loop waveform display for Sample Bank, Sample Picker & Prep Editor cards:
  * - Static HiDPI `<canvas>` renders alternating bar shading + high-resolution mirrored vertical
- *   columns colored by the currently active stems (Drums blue, Bass teal, Melody amber, Vocals purple)
+ *   columns colored by the currently active stems (Drums blue, Instrumental amber, Vocals purple)
  *   with a luminous inner core glow.
  * - Declarative `<svg>` overlay renders beat/bar/phrase lines ABOVE the unplayed scrim so lines
  *   stay crisp across both played and unplayed regions with zero extra canvas backing stores.
@@ -193,7 +198,10 @@ export const SlotWaveform: React.FC<SlotWaveformProps> = React.memo(
     // Resolve active stem peak arrays in canonical order
     const activeStemEntries = useMemo(() => {
       if (!stemPeaks) return [] as { stem: StemType; peaks: number[] }[];
-      const allowed = activeStems && activeStems.length > 0 ? new Set(activeStems) : null;
+      const allowed =
+        activeStems && activeStems.length > 0
+          ? new Set(activeStems.map((s) => normalizeStemType(s)))
+          : null;
       const entries: { stem: StemType; peaks: number[] }[] = [];
       for (const stem of STEM_TYPES) {
         if (allowed && !allowed.has(stem)) continue;
@@ -210,13 +218,13 @@ export const SlotWaveform: React.FC<SlotWaveformProps> = React.memo(
       activeStemEntries.length === 1
         ? activeStemEntries[0].stem
         : activeStems && activeStems.length === 1
-          ? activeStems[0]
+          ? normalizeStemType(activeStems[0])
           : null;
     const effectiveAccentColor = singleStem ? STEM_META[singleStem].color : color;
     const warmGridWaveform = isMultiStemWaveform
       ? false
       : singleStem
-        ? singleStem === "melody"
+        ? singleStem === "instrumental"
         : isWarmYellowOrAmber(color);
 
     // Track actual pixel dimensions so canvas & SVG stay razor-sharp across all layouts
@@ -369,7 +377,7 @@ export const SlotWaveform: React.FC<SlotWaveformProps> = React.memo(
             continue;
           }
 
-          // Insertion sort 2..4 stems descending by energy weight (tie-break: canonical foundation→topline)
+          // Insertion sort 2..3 stems descending by energy weight (tie-break: canonical foundation→topline)
           for (let i = 1; i < stemCount; i++) {
             const key = order[i];
             const keyW = weights[key];
@@ -415,7 +423,7 @@ export const SlotWaveform: React.FC<SlotWaveformProps> = React.memo(
           }
         }
 
-        // Batch all slices per stem into at most 4 fill calls
+        // Batch all slices per stem into at most 3 fill calls
         ctx.globalAlpha = playing ? 0.94 : queued ? 0.86 : 0.78;
         for (let s = 0; s < stemCount; s++) {
           const coords = buckets[s];

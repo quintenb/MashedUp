@@ -5,7 +5,7 @@ import "./globals.css";
 export const metadata: Metadata = {
   title: "MashedUp Sample Packs Hub",
   description:
-    "Shareable, installable multi-track 4-stem Sample Packs for MashedUp Live Stem Mashup Studio.",
+    "Shareable, installable multi-track 3-stem Sample Packs for MashedUp Live Stem Mashup Studio.",
 };
 
 export default function RootLayout({
@@ -34,7 +34,7 @@ export default function RootLayout({
 
             <div className="flex items-center gap-3 text-xs text-zinc-400">
               <span className="hidden rounded-full border border-white/10 bg-white/[0.04] px-2.5 py-1 font-mono text-[11px] sm:inline-block">
-                4-Stem · Beatgrid · Smart Loops
+                3-Stem · Beatgrid · Smart Loops
               </span>
             </div>
           </div>

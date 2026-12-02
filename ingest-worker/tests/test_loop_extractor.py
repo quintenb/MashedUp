@@ -1,4 +1,4 @@
-"""Tests for smart energy-ordered instrumental loop extraction (Drums, Bass, Melody)."""
+"""Tests for smart energy-ordered instrumental loop extraction (Drums, Instrumental)."""
 
 from __future__ import annotations
 
@@ -43,25 +43,21 @@ def test_drums_extractor_silence_rejection_buildup_and_energy_ordering(
     assert loops[-1].start_beat >= 96
 
 
-def test_bass_and_melody_extractors_order_minimal_to_peak(
+def test_instrumental_extractor_orders_minimal_to_peak(
     synthetic_track: SyntheticTrackBundle,
 ) -> None:
-    for stem_type, stem_path in (
-        ("bass", synthetic_track.bass_path),
-        ("melody", synthetic_track.melody_path),
-    ):
-        y, sr = load_audio(stem_path, sr=22050, mono=True)
-        loops = extract_instrumental_loops(
-            audio=y,
-            sr=sr,
-            beatgrid=synthetic_track.beatgrid,
-            track_id="trk_demo",
-            stem_type=stem_type,
-        )
-        assert 2 <= len(loops) <= 8
-        assert [lp.energy_score for lp in loops] == sorted(lp.energy_score for lp in loops)
-        # Peak slot should be in the drop section (beats >= 96)
-        assert loops[-1].start_beat >= 96
+    y, sr = load_audio(synthetic_track.instrumental_path, sr=22050, mono=True)
+    loops = extract_instrumental_loops(
+        audio=y,
+        sr=sr,
+        beatgrid=synthetic_track.beatgrid,
+        track_id="trk_demo",
+        stem_type="instrumental",
+    )
+    assert 2 <= len(loops) <= 8
+    assert [lp.energy_score for lp in loops] == sorted(lp.energy_score for lp in loops)
+    # Peak slot should be in the drop section (beats >= 96)
+    assert loops[-1].start_beat >= 96
 
 
 def test_purely_silent_stem_returns_no_loops(synthetic_track: SyntheticTrackBundle) -> None:

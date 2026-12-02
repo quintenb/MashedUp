@@ -1,7 +1,7 @@
 //! Real-time Stem Column Voice (one of 16 Remix Deck voices or the Headphone Cue Preview voice).
 //!
-//! Supports both classic single-stem loops and **multi-stem loops** (1..4 active stems playing
-//! sample-accurately in sync), with per-stem harmonic rules (Drums unpitched, Bass/Melody pitched,
+//! Supports both classic single-stem loops and **multi-stem loops** (1..3 active stems playing
+//! sample-accurately in sync), with per-stem harmonic rules (Drums unpitched, Instrumental pitched,
 //! Vocals pitched + formant-preserved) and zero allocations on the CoreAudio callback thread.
 
 use std::sync::Arc;
@@ -16,15 +16,15 @@ use crate::types::{
 };
 use crate::warp::{resolve_octave_tempo_scale, LoopWarper};
 
-/// Up to 4 `Arc<StereoBuffer>`s and 1 `Arc<BeatGridData>` returned for off-thread drop.
-pub type DroppedVoiceResources = ([Option<Arc<StereoBuffer>>; 4], Option<Arc<BeatGridData>>);
+/// Up to 3 `Arc<StereoBuffer>`s and 1 `Arc<BeatGridData>` returned for off-thread drop.
+pub type DroppedVoiceResources = ([Option<Arc<StereoBuffer>>; 3], Option<Arc<BeatGridData>>);
 
 /// Pre-loaded slot audio + warp parameters stored on the audio thread (up to 8 slots per column).
 /// Cloning is zero-allocation (`Arc::clone` + stack `Copy` fields) so triggering never allocates on CoreAudio!
 #[derive(Clone)]
 pub struct LoadedSlotAudio {
-    /// Per-stem stereo buffers (`[drums, bass, melody, vocals]`).
-    pub stem_buffers: [Option<Arc<StereoBuffer>>; 4],
+    /// Per-stem stereo buffers (`[drums, instrumental, vocals]`).
+    pub stem_buffers: [Option<Arc<StereoBuffer>>; 3],
     /// Bitmask of active stems (`1 << stem.index()`).
     pub active_stem_mask: u8,
     pub beatgrid: Arc<BeatGridData>,
@@ -75,7 +75,7 @@ impl LoadedSlotAudio {
         camelot_len: u8,
         semitone_override: i32,
     ) -> Self {
-        let mut stem_buffers: [Option<Arc<StereoBuffer>>; 4] = [None, None, None, None];
+        let mut stem_buffers: [Option<Arc<StereoBuffer>>; 3] = [None, None, None];
         stem_buffers[stem.index()] = Some(buffer);
         Self {
             stem_buffers,
@@ -166,13 +166,13 @@ pub struct StemVoice {
     running_stem_mask: u8,
     /// Bitmask of stems currently audible (ramped via `stem_gains`).
     audible_stem_mask: u8,
-    stem_gains: [GainSmoother; 4],
+    stem_gains: [GainSmoother; 3],
 
     vol_smoother: GainSmoother,
     color_fx: ColorFxProcessor,
     stop_tail: StopTailFx,
     peak: PeakMeter,
-    warpers: [LoopWarper; 4],
+    warpers: [LoopWarper; 3],
     scratch: Vec<f32>,
     stem_scratch: Vec<f32>,
     /// Click-free start/stop envelope (`0.0..=1.0`, ~6ms ramp).
@@ -231,7 +231,7 @@ impl StemVoice {
             fade_start_gain: 1.0,
             last_bpm: 124.0,
             pending_handoff: None,
-            pending_drop: ([None, None, None, None], None),
+            pending_drop: ([None, None, None], None),
         }
     }
 
@@ -279,7 +279,7 @@ impl StemVoice {
             (audio.stop_fx, audio.stop_fx_beats, audio.stop_fx_decay);
         let replaced = match self.slots[slot_idx].replace(audio) {
             Some(old) => (old.stem_buffers, Some(old.beatgrid)),
-            None => ([None, None, None, None], None),
+            None => ([None, None, None], None),
         };
         if self.active_slot == Some(slot_idx) && !self.stopping {
             self.stop_tail
@@ -290,7 +290,7 @@ impl StemVoice {
 
     pub fn clear_slot(&mut self, slot_idx: usize) -> DroppedVoiceResources {
         if slot_idx >= 8 {
-            return ([None, None, None, None], None);
+            return ([None, None, None], None);
         }
         if self
             .pending_handoff
@@ -304,7 +304,7 @@ impl StemVoice {
         }
         match self.slots[slot_idx].take() {
             Some(old) => (old.stem_buffers, Some(old.beatgrid)),
-            None => ([None, None, None, None], None),
+            None => ([None, None, None], None),
         }
     }
 
@@ -355,12 +355,12 @@ impl StemVoice {
         if slot_idx >= 8 {
             return match audio {
                 Some(a) => (a.stem_buffers, Some(a.beatgrid)),
-                None => ([None, None, None, None], None),
+                None => ([None, None, None], None),
             };
         }
         match std::mem::replace(&mut self.slots[slot_idx], audio) {
             Some(old) => (old.stem_buffers, Some(old.beatgrid)),
-            None => ([None, None, None, None], None),
+            None => ([None, None, None], None),
         }
     }
 
@@ -391,7 +391,7 @@ impl StemVoice {
         allow_adjacent_bypass: bool,
         native_playback: bool,
     ) -> DroppedVoiceResources {
-        let mut dropped_bufs: [Option<Arc<StereoBuffer>>; 4] = [None, None, None, None];
+        let mut dropped_bufs: [Option<Arc<StereoBuffer>>; 3] = [None, None, None];
         let mut dropped_grid: Option<Arc<BeatGridData>> = None;
 
         if slot_idx >= 8 {
@@ -532,7 +532,7 @@ impl StemVoice {
         if self.active_slot.is_none() {
             return false;
         }
-        let valid_mask = mask & 0b1111;
+        let valid_mask = mask & 0b111;
         if valid_mask == 0 {
             return false;
         }
@@ -1045,14 +1045,14 @@ impl StemVoice {
     }
 
     /// Returns `true` iff this voice is currently playing a warped, beat-synced loop whose cycle
-    /// end lands cleanly on a Master Clock beat/bar boundary (safe for `OnLoopEnd` handoff).
-    /// Returns `false` for one-shots, unwarped samples, off-phase loops, or odd-length loops whose
-    /// end wouldn't align with the active quantize grid.
+    /// end lands cleanly on a Master Clock beat boundary (safe for `OnLoopEnd` handoff).
+    /// Returns `false` for one-shots, unwarped samples, off-phase loops, or sub-beat/fractional
+    /// loops whose end wouldn't land on a beat boundary.
     pub fn can_handoff_on_loop_end(
         &self,
         master_beat: f64,
         master_bpm: f64,
-        quantize: QuantizeMode,
+        _quantize: QuantizeMode,
     ) -> bool {
         let Some(active_idx) = self.active_slot else {
             return false;
@@ -1067,12 +1067,11 @@ impl StemVoice {
             return false;
         }
         let master_beats = warper.master_beats_per_loop(master_bpm);
-        let align_grid = match quantize {
-            QuantizeMode::Off | QuantizeMode::Beat1 => 1.0,
-            QuantizeMode::Bar1 | QuantizeMode::Bar4 | QuantizeMode::Phrase => 4.0,
-        };
-        let rem = master_beats.rem_euclid(align_grid);
-        rem < 1e-3 || (align_grid - rem) < 1e-3
+        if master_beats < 1.0 - 1e-3 {
+            return false;
+        }
+        let rem = master_beats.rem_euclid(1.0);
+        rem < 1e-3 || (1.0 - rem) < 1e-3
     }
 
     /// Smoothly phase-align all running stem warpers in this voice to `master_beat_pos` (mod 1 beat).
@@ -1169,19 +1168,19 @@ impl StemVoice {
         &mut self,
         slot_idx: usize,
         mask: u8,
-        mut new_buffers: [Option<Arc<StereoBuffer>>; 4],
+        mut new_buffers: [Option<Arc<StereoBuffer>>; 3],
         master_camelot: &str,
         auto_key_sync: bool,
         allow_adjacent_bypass: bool,
-    ) -> (DroppedVoiceResources, [Option<Arc<StereoBuffer>>; 4]) {
-        let mut dropped_bufs: [Option<Arc<StereoBuffer>>; 4] = [None, None, None, None];
+    ) -> (DroppedVoiceResources, [Option<Arc<StereoBuffer>>; 3]) {
+        let mut dropped_bufs: [Option<Arc<StereoBuffer>>; 3] = [None, None, None];
         let mut dropped_grid: Option<Arc<BeatGridData>> = None;
 
         let Some(slot) = self.slots.get_mut(slot_idx).and_then(|s| s.as_mut()) else {
             return ((dropped_bufs, dropped_grid), new_buffers);
         };
 
-        for si in 0..4 {
+        for si in 0..3 {
             if slot.stem_buffers[si].is_none() {
                 slot.stem_buffers[si] = new_buffers[si].take();
             }
@@ -1193,7 +1192,7 @@ impl StemVoice {
                 avail_mask |= stem.bit();
             }
         }
-        let valid_mask = (mask & 0b1111) & avail_mask;
+        let valid_mask = (mask & 0b111) & avail_mask;
         if valid_mask == 0 {
             return ((dropped_bufs, dropped_grid), new_buffers);
         }
@@ -1417,7 +1416,7 @@ impl StemVoice {
 
     /// Drain any old `Arc` buffers/beatgrids swapped out during a mid-block split handoff for off-thread drop.
     pub fn take_pending_drop(&mut self) -> DroppedVoiceResources {
-        std::mem::replace(&mut self.pending_drop, ([None, None, None, None], None))
+        std::mem::replace(&mut self.pending_drop, ([None, None, None], None))
     }
 
     pub fn position_sec(&self) -> f64 {

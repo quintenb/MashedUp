@@ -76,6 +76,7 @@ import {
   isBpmWithinTolerance,
   isCamelotAdjacent,
   isMultiStemSelection,
+  normalizeStemType,
   type FolderNodeDto,
   type IngestJobDto,
   type LibraryRowDto,
@@ -1374,7 +1375,7 @@ export const LibraryView: React.FC<LibraryViewProps> = React.memo(
             backendOverride: "local_mlx_fast",
             quickMode: true,
           });
-          onNotify(`Queued "${row.title}" for MLX Fast 4-stem split (~4s)`);
+          onNotify(`Queued "${row.title}" for MLX Fast 3-stem split (~4s)`);
         } catch (e) {
           onNotify(`MLX Fast split failed: ${String(e)}`);
         }
@@ -2216,7 +2217,7 @@ export const LibraryView: React.FC<LibraryViewProps> = React.memo(
                         await api.enqueueIngest(paths);
                         onNotify(`Queued ${paths.length} track(s) for AI stem separation`);
                       }}
-                      title="Separate 4 stems & extract loops for unanalyzed tracks in this view"
+                      title="Separate 3 stems & extract loops for unanalyzed tracks in this view"
                       className="flex h-7 items-center gap-1 rounded-md border border-emerald-500/35 bg-emerald-500/12 px-2 text-[11px] font-medium text-emerald-300 transition-colors hover:bg-emerald-500/20"
                     >
                       <Sparkles className="size-3" />
@@ -2693,7 +2694,7 @@ export const LibraryView: React.FC<LibraryViewProps> = React.memo(
                     if (vals[0]) setStemFilter(vals[0]);
                   }}
                 >
-                  {["all", "drums", "bass", "melody", "vocals"].map((st) => (
+                  {["all", "drums", "instrumental", "vocals"].map((st) => (
                     <ToggleGroupItem
                       key={st}
                       value={st}
@@ -2785,7 +2786,7 @@ export const LibraryView: React.FC<LibraryViewProps> = React.memo(
                     )}
                     {displayedLoops.slice(loopVirtual.start, loopVirtual.end).map((lp, offset) => {
                       const idx = loopVirtual.start + offset;
-                      const meta = STEM_META[lp.stem_type as StemType] ?? STEM_META.melody;
+                      const meta = STEM_META[normalizeStemType(lp.stem_type)] ?? STEM_META.instrumental;
                       const lpActiveStems = canonicalizeActiveStems(lp.stem_type, lp.active_stems);
                       const isMultiStem = isMultiStemSelection(lp.stem_type, lpActiveStems);
                       const hasPitchedStem = lpActiveStems.some((s) => s !== "drums");

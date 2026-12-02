@@ -40,6 +40,7 @@ use crate::ingest::{
     DEFAULT_STEM_BACKEND, STEM_SEPARATOR_SETTINGS_KEY,
 };
 use crate::library_files::{self, FolderNodeDto, LibraryRowDto, RecordingDto};
+use crate::sample_clips::{self, PruneCacheReport};
 use crate::sample_packs::{
     self, HubPackDetailDto, HubPackSummary, PackManifest, PublishPackResultDto,
 };
@@ -370,13 +371,13 @@ fn decode_track_stem_buffers(
     store: &crate::db::LibraryStore,
     engine: &AudioEngine,
     track_id: &str,
-) -> Result<Option<[Option<Arc<StereoBuffer>>; 4]>, String> {
+) -> Result<Option<[Option<Arc<StereoBuffer>>; 3]>, String> {
     let (stems_dir_opt, _) = store.get_track_stems_info(track_id).map_err(err_str)?;
     let Some(stems_dir) = stems_dir_opt else {
         return Ok(None);
     };
     let dir_path = Path::new(&stems_dir);
-    let mut paths: [Option<PathBuf>; 4] = [None, None, None, None];
+    let mut paths: [Option<PathBuf>; 3] = [None, None, None];
     for st in StemType::ALL {
         if let Ok(p) = resolve_stem_file(dir_path, st) {
             paths[st.index()] = Some(p);
@@ -386,7 +387,7 @@ fn decode_track_stem_buffers(
         return Ok(None);
     }
     let cache = engine.buffer_cache();
-    let decoded: [Option<Arc<StereoBuffer>>; 4] = std::thread::scope(|s| {
+    let decoded: [Option<Arc<StereoBuffer>>; 3] = std::thread::scope(|s| {
         let handles: Vec<_> = paths
             .iter()
             .map(|p_opt| {
@@ -396,7 +397,6 @@ fn decode_track_stem_buffers(
             .collect();
         let mut it = handles.into_iter().map(|h| h.join().ok().flatten());
         [
-            it.next().unwrap_or(None),
             it.next().unwrap_or(None),
             it.next().unwrap_or(None),
             it.next().unwrap_or(None),
@@ -411,7 +411,7 @@ fn decode_track_stem_buffers(
 
 /// Decode the full-track audio buffer for Prep whole-track preview:
 /// - Prefers the cached original audio file when present and outside `stems_dir`.
-/// - Falls back to summing the 4 cached stems in parallel (e.g. demo tracks or moved source files).
+/// - Falls back to summing the 3 cached stems in parallel (e.g. demo tracks or moved source files).
 fn decode_full_track_buffer(
     store: &crate::db::LibraryStore,
     engine: &AudioEngine,
@@ -878,6 +878,7 @@ pub async fn list_mashup_sets(state: State<'_, AppState>) -> Result<Vec<MashupSe
 pub async fn save_mashup_set(
     state: State<'_, AppState>,
     name: String,
+    set_id: Option<String>,
 ) -> Result<MashupSetDto, String> {
     let store = Arc::clone(&state.store);
     let engine = Arc::clone(&state.engine);
@@ -890,10 +891,15 @@ pub async fn save_mashup_set(
             .map(|l| l.slots.iter().map(|s| s.loop_id.clone()).collect())
             .collect();
 
+        let resolved_id = set_id
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| format!("set_{}", &uuid::Uuid::new_v4().simple().to_string()[..8]));
+
         let set = MashupSetDto {
-            id: format!("set_{}", &uuid::Uuid::new_v4().simple().to_string()[..8]),
+            id: resolved_id,
             name: if name.trim().is_empty() {
-                "Untitled Mashup Set".into()
+                "Untitled Sample Set".into()
             } else {
                 name.trim().to_string()
             },
@@ -905,6 +911,26 @@ pub async fn save_mashup_set(
         };
         store.save_mashup_set(&set).map_err(err_str)?;
         Ok(set)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn rename_mashup_set(
+    state: State<'_, AppState>,
+    set_id: String,
+    name: String,
+) -> Result<MashupSetDto, String> {
+    let store = Arc::clone(&state.store);
+    blocking(move || {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return Err("Sample Set name cannot be empty".into());
+        }
+        store
+            .rename_mashup_set(&set_id, trimmed)
+            .map_err(err_str)?
+            .ok_or_else(|| format!("Sample Set not found: {set_id}"))
     })
     .await
 }
@@ -923,16 +949,10 @@ pub async fn load_mashup_set(
         let set = sets
             .into_iter()
             .find(|s| s.id == set_id)
-            .ok_or_else(|| format!("Mashup Set not found: {set_id}"))?;
+            .ok_or_else(|| format!("Sample Set not found: {set_id}"))?;
 
         engine.stop_all();
-
-        // Clear all 16 lanes × 8 slots first
-        for lane in 0..NUM_LANES {
-            for slot in 0..SLOTS_PER_LANE {
-                engine.clear_slot(lane, slot);
-            }
-        }
+        engine.clear_all_lanes();
 
         // Accept both flat 16×8 format and legacy 4×4×8 deck format!
         let flat_lanes: Option<Vec<Vec<Option<String>>>> =
@@ -1116,7 +1136,22 @@ pub async fn query_loops(
 #[tauri::command]
 pub async fn delete_track(state: State<'_, AppState>, track_id: String) -> Result<(), String> {
     let store = Arc::clone(&state.store);
-    blocking(move || store.delete_track(&track_id).map_err(err_str)).await
+    let stems_root = state.stems_cache_dir.clone();
+    let sample_clips_dir = state.sample_clips_dir.clone();
+    blocking(move || {
+        let stems_dir_opt = store.get_track_stems_dir(&track_id).ok().flatten();
+        let loop_ids = store.get_track_loop_ids(&track_id).unwrap_or_default();
+        store.delete_track(&track_id).map_err(err_str)?;
+        sample_clips::delete_sample_clips(&sample_clips_dir, &loop_ids);
+        let candidate = stems_dir_opt
+            .map(PathBuf::from)
+            .unwrap_or_else(|| stems_root.join(&track_id));
+        if candidate.starts_with(&stems_root) && candidate.is_dir() {
+            let _ = std::fs::remove_dir_all(&candidate);
+        }
+        Ok(())
+    })
+    .await
 }
 
 #[tauri::command]
@@ -1400,13 +1435,38 @@ pub async fn reselect_track_loops(
 ) -> Result<ReselectTrackResultDto, String> {
     let ingest = Arc::clone(&state.ingest);
     let store = Arc::clone(&state.store);
+    let engine = Arc::clone(&state.engine);
+    let stems_cache_dir = state.stems_cache_dir.clone();
+    let sample_clips_dir = state.sample_clips_dir.clone();
     let ai = use_ai.unwrap_or(true);
     let replace = replace_pinned.unwrap_or(false);
     let result = blocking(move || {
+        let old_loop_ids: std::collections::HashSet<String> = store
+            .get_track_loop_ids(&track_id)
+            .unwrap_or_default()
+            .into_iter()
+            .collect();
         let res = ingest
             .reselect_track_loops(&track_id, ai, replace, model.as_deref())
             .map_err(err_str)?;
         let _ = store.touch_track(&track_id);
+        let new_loop_ids: std::collections::HashSet<String> = store
+            .get_track_loop_ids(&track_id)
+            .unwrap_or_default()
+            .into_iter()
+            .collect();
+        for removed_id in old_loop_ids.difference(&new_loop_ids) {
+            sample_clips::delete_sample_clip(&sample_clips_dir, removed_id);
+        }
+        let cache = engine.buffer_cache();
+        let _ = sample_clips::bake_track_clips(
+            &store,
+            &cache,
+            &sample_clips_dir,
+            &stems_cache_dir,
+            &track_id,
+            false,
+        );
         Ok(res)
     })
     .await?;
@@ -1425,7 +1485,7 @@ pub struct PrepareTrackResultDto {
 /// Immediately open any audio file in Prepare Mode:
 /// - Ensures a `tracks` row exists (reusing cached metadata + djay Pro BPM/Key/Beatgrid if present).
 /// - If stems aren't ready (or `force_stems` is true), cancels any previous in-flight prepare job
-///   and starts fast MLX 4-stem separation with live per-stem progress events (`mashedup://prepare-progress`).
+///   and starts fast MLX 3-stem separation with live per-stem progress events (`mashedup://prepare-progress`).
 #[tauri::command]
 pub async fn open_track_for_prepare(
     state: State<'_, AppState>,
@@ -1435,8 +1495,10 @@ pub async fn open_track_for_prepare(
     backend_override: Option<String>,
 ) -> Result<PrepareTrackResultDto, String> {
     let store = Arc::clone(&state.store);
+    let engine = Arc::clone(&state.engine);
     let ingest = Arc::clone(&state.ingest);
     let stems_cache_dir = state.stems_cache_dir.clone();
+    let sample_clips_dir = state.sample_clips_dir.clone();
     let force = force_stems.unwrap_or(false);
 
     blocking(move || {
@@ -1455,6 +1517,33 @@ pub async fn open_track_for_prepare(
         } else {
             // Cancel any leftover prepare separation from a previous song
             ingest.cancel_prepare();
+            // Prune older ephemeral Prep stems in the background while keeping this track warm
+            let store_p = Arc::clone(&store);
+            let engine_p = Arc::clone(&engine);
+            let stems_p = stems_cache_dir.clone();
+            let clips_p = sample_clips_dir.clone();
+            let keep_tid = track_id.clone();
+            let app_p = app.clone();
+            std::thread::Builder::new()
+                .name("mashedup-prep-prune".into())
+                .spawn(move || {
+                    let mut keep = std::collections::HashSet::new();
+                    keep.insert(keep_tid);
+                    let cache = engine_p.buffer_cache();
+                    if let Ok(rep) = sample_clips::prune_ephemeral_stems_cache(
+                        &store_p,
+                        &cache,
+                        &stems_p,
+                        &clips_p,
+                        &keep,
+                        sample_clips::EPHEMERAL_STEMS_MAX_TRACKS,
+                    ) {
+                        if rep.tracks_pruned > 0 {
+                            let _ = app_p.emit("mashedup://library-updated", true);
+                        }
+                    }
+                })
+                .ok();
         }
         let _ = app.emit("mashedup://library-updated", true);
         Ok(PrepareTrackResultDto {
@@ -1472,20 +1561,50 @@ pub fn cancel_prepare(state: State<'_, AppState>) {
     state.ingest.cancel_prepare();
 }
 
+/// Bake any unbaked saved samples and prune full-song ephemeral Prep stems down to the rolling cap.
+#[tauri::command]
+pub async fn prune_stems_cache(
+    state: State<'_, AppState>,
+    app: AppHandle,
+    max_tracks: Option<usize>,
+) -> Result<PruneCacheReport, String> {
+    let store = Arc::clone(&state.store);
+    let engine = Arc::clone(&state.engine);
+    let stems_cache_dir = state.stems_cache_dir.clone();
+    let sample_clips_dir = state.sample_clips_dir.clone();
+    let cap = max_tracks.unwrap_or(sample_clips::EPHEMERAL_STEMS_MAX_TRACKS);
+    let report = blocking(move || {
+        let cache = engine.buffer_cache();
+        sample_clips::prune_ephemeral_stems_cache(
+            &store,
+            &cache,
+            &stems_cache_dir,
+            &sample_clips_dir,
+            &std::collections::HashSet::new(),
+            cap,
+        )
+        .map_err(err_str)
+    })
+    .await?;
+    if report.tracks_pruned > 0 || report.clips_baked > 0 {
+        let _ = app.emit("mashedup://library-updated", true);
+    }
+    Ok(report)
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct StemWaveformsDto {
     pub drums: Vec<f32>,
-    pub bass: Vec<f32>,
-    pub melody: Vec<f32>,
+    pub instrumental: Vec<f32>,
     pub vocals: Vec<f32>,
     pub duration_sec: f64,
     pub ready_stems: Vec<StemType>,
     pub mix: Vec<f32>,
 }
 
-/// Fast metadata fingerprint for a track's 4 stem files so SQLite waveform cache auto-invalidates on re-analysis.
-fn stem_paths_and_fingerprint(dir_path: &Path) -> ([Option<PathBuf>; 4], String) {
-    let mut paths: [Option<PathBuf>; 4] = [None, None, None, None];
+/// Fast metadata fingerprint for a track's 3 stem files so SQLite waveform cache auto-invalidates on re-analysis.
+fn stem_paths_and_fingerprint(dir_path: &Path) -> ([Option<PathBuf>; 3], String) {
+    let mut paths: [Option<PathBuf>; 3] = [None, None, None];
     let mut fp = String::with_capacity(128);
     for st in StemType::ALL {
         if let Ok(p) = resolve_stem_file(dir_path, st) {
@@ -1504,9 +1623,9 @@ fn stem_paths_and_fingerprint(dir_path: &Path) -> ([Option<PathBuf>; 4], String)
     (paths, fp)
 }
 
-/// Fast non-blocking 4-stem waveform peak loader:
+/// Fast non-blocking 3-stem waveform peak loader:
 /// 1. Checks persistent SQLite `waveform_cache` (< 1ms!) and spawns background stem prefetch into RAM.
-/// 2. On first load, decodes all 4 stems IN PARALLEL off the main thread via `AudioBufferCache`
+/// 2. On first load, decodes all 3 stems IN PARALLEL off the main thread via `AudioBufferCache`
 ///    (so both waveforms AND instant Prep auditioning become warm simultaneously!), persists to SQLite,
 ///    and returns.
 #[tauri::command]
@@ -1531,11 +1650,11 @@ pub async fn get_track_waveforms(
             .into_iter()
             .filter(|st| stem_paths[st.index()].is_some())
             .collect();
-        let all_four_ready = ready_stems.len() == 4;
+        let all_ready = ready_stems.len() == StemType::ALL.len();
 
-        // 1. Instant SQLite waveform cache hit (< 1ms!) when all 4 stems exist
-        if all_four_ready {
-            if let Some((drums, bass, melody, vocals, duration_sec)) =
+        // 1. Instant SQLite waveform cache hit (< 1ms!) when all 3 stems exist
+        if all_ready {
+            if let Some((drums, instrumental, vocals, duration_sec)) =
                 store.get_cached_waveforms(&track_id, n_bins, &fingerprint)
             {
                 let cache = engine.buffer_cache();
@@ -1548,8 +1667,7 @@ pub async fn get_track_waveforms(
                 }
                 return Ok(StemWaveformsDto {
                     drums,
-                    bass,
-                    melody,
+                    instrumental,
                     vocals,
                     duration_sec,
                     ready_stems,
@@ -1560,7 +1678,7 @@ pub async fn get_track_waveforms(
 
         // 2. Decode any currently available stems in PARALLEL via AudioBufferCache!
         let cache = engine.buffer_cache();
-        let results: [(Vec<f32>, f64); 4] = std::thread::scope(|s| {
+        let results: [(Vec<f32>, f64); 3] = std::thread::scope(|s| {
             let handles: Vec<_> = stem_paths
                 .iter()
                 .map(|p_opt| {
@@ -1585,14 +1703,13 @@ pub async fn get_track_waveforms(
                 it.next().unwrap(),
                 it.next().unwrap(),
                 it.next().unwrap(),
-                it.next().unwrap(),
             ]
         });
 
-        let [drums_r, bass_r, melody_r, vocals_r] = results;
+        let [drums_r, instrumental_r, vocals_r] = results;
 
         // If stems are still loading, decode the original audio file for an instant full-mix waveform
-        let (mix_peaks, mix_dur) = if !all_four_ready {
+        let (mix_peaks, mix_dur) = if !all_ready {
             if let Ok(file_path) = store.get_track_file_path(&track_id) {
                 let p = Path::new(&file_path);
                 if p.is_file() {
@@ -1613,8 +1730,7 @@ pub async fn get_track_waveforms(
 
         let decoded_dur = drums_r
             .1
-            .max(bass_r.1)
-            .max(melody_r.1)
+            .max(instrumental_r.1)
             .max(vocals_r.1)
             .max(mix_dur);
         let duration_sec = if decoded_dur > 0.0 {
@@ -1623,24 +1739,22 @@ pub async fn get_track_waveforms(
             db_duration
         };
 
-        // Only persist into SQLite waveform cache once all 4 stems exist
-        if all_four_ready {
+        // Only persist into SQLite waveform cache once all 3 stems exist
+        if all_ready {
             let _ = store.put_cached_waveforms(
                 &track_id,
                 n_bins,
                 &fingerprint,
                 duration_sec,
                 &drums_r.0,
-                &bass_r.0,
-                &melody_r.0,
+                &instrumental_r.0,
                 &vocals_r.0,
             );
         }
 
         Ok(StemWaveformsDto {
             drums: drums_r.0,
-            bass: bass_r.0,
-            melody: melody_r.0,
+            instrumental: instrumental_r.0,
             vocals: vocals_r.0,
             duration_sec,
             ready_stems,
@@ -1679,7 +1793,7 @@ pub async fn get_track_loop_waveforms(
         let (stem_paths, _) = stem_paths_and_fingerprint(&dir_path);
 
         let cache = engine.buffer_cache();
-        let stem_buffers: [Option<Arc<StereoBuffer>>; 4] = std::thread::scope(|s| {
+        let stem_buffers: [Option<Arc<StereoBuffer>>; 3] = std::thread::scope(|s| {
             let handles: Vec<_> = stem_paths
                 .iter()
                 .map(|p_opt| {
@@ -1692,12 +1806,15 @@ pub async fn get_track_loop_waveforms(
                 it.next().unwrap_or(None),
                 it.next().unwrap_or(None),
                 it.next().unwrap_or(None),
-                it.next().unwrap_or(None),
             ]
         });
 
         let has_any_stem = stem_buffers.iter().any(|b| b.is_some());
-        let mix_fallback: Option<Arc<StereoBuffer>> = if !has_any_stem {
+        let has_any_baked_clip = detail
+            .loops
+            .iter()
+            .any(|lp| sample_clips::has_valid_baked_clip(lp.clip_dir.as_deref()));
+        let mix_fallback: Option<Arc<StereoBuffer>> = if !has_any_stem && !has_any_baked_clip {
             let p = Path::new(&detail.track.file_path);
             if p.is_file() {
                 cache.get_or_decode(p).ok()
@@ -1708,7 +1825,7 @@ pub async fn get_track_loop_waveforms(
             None
         };
 
-        if !has_any_stem && mix_fallback.is_none() {
+        if !has_any_stem && !has_any_baked_clip && mix_fallback.is_none() {
             return Ok(HashMap::new());
         }
 
@@ -1717,7 +1834,7 @@ pub async fn get_track_loop_waveforms(
             downbeat_indices: detail.downbeat_indices,
             avg_bpm: detail.track.avg_bpm.unwrap_or(120.0),
         };
-        let mix_buffers: [Option<Arc<StereoBuffer>>; 4] = [mix_fallback, None, None, None];
+        let mix_buffers: [Option<Arc<StereoBuffer>>; 3] = [mix_fallback, None, None];
 
         let mut out = HashMap::with_capacity(detail.loops.len());
         for lp in &detail.loops {
@@ -1728,16 +1845,16 @@ pub async fn get_track_loop_waveforms(
                 lp.bpm_override,
             );
 
+            let primary = StemType::from_str_name(&lp.stem_type).unwrap_or(StemType::Drums);
+            let parsed: Vec<StemType> = lp
+                .active_stems
+                .iter()
+                .filter_map(|s| StemType::from_str_name(s))
+                .collect();
+            let active = canonicalize_active_stems(primary, &parsed);
+            let mask = stems_to_mask(&active);
+
             if has_any_stem {
-                let primary =
-                    StemType::from_str_name(&lp.stem_type).unwrap_or(StemType::Drums);
-                let parsed: Vec<StemType> = lp
-                    .active_stems
-                    .iter()
-                    .filter_map(|s| StemType::from_str_name(s))
-                    .collect();
-                let active = canonicalize_active_stems(primary, &parsed);
-                let mask = stems_to_mask(&active);
                 let wf = compute_slot_waveform_peaks_with_wings(
                     &stem_buffers,
                     mask,
@@ -1753,7 +1870,35 @@ pub async fn get_track_loop_waveforms(
                 if !wf.peaks.is_empty() {
                     out.insert(lp.id.clone(), wf);
                 }
-            } else {
+            } else if let Some(clip_dir_str) = lp.clip_dir.as_deref().filter(|s| !s.trim().is_empty()) {
+                let clip_dir = Path::new(clip_dir_str);
+                let mut clip_buffers: [Option<Arc<StereoBuffer>>; 3] = [None, None, None];
+                for st in StemType::ALL {
+                    if (mask & st.bit()) != 0 {
+                        if let Ok(p) = resolve_stem_file(clip_dir, st) {
+                            clip_buffers[st.index()] =
+                                cache.get_or_decode_with_offset(&p, lp.clip_offset_sec).ok();
+                        }
+                    }
+                }
+                if clip_buffers.iter().any(|b| b.is_some()) {
+                    let wf = compute_slot_waveform_peaks_with_wings(
+                        &clip_buffers,
+                        mask,
+                        &eff_grid,
+                        lp.start_beat,
+                        lp.end_beat,
+                        lp.start_sec,
+                        lp.end_sec,
+                        lp.intro_beats,
+                        lp.outro_beats,
+                        n_bins,
+                    );
+                    if !wf.peaks.is_empty() {
+                        out.insert(lp.id.clone(), wf);
+                    }
+                }
+            } else if mix_buffers[0].is_some() {
                 let wf = compute_slot_waveform_peaks_with_wings(
                     &mix_buffers,
                     StemType::Drums.bit(),
@@ -1783,7 +1928,7 @@ pub async fn get_track_loop_waveforms(
     .await
 }
 
-/// Non-blocking fire-and-forget pre-warmer for a track's 4 stem buffers in RAM.
+/// Non-blocking fire-and-forget pre-warmer for a track's 3 stem buffers in RAM.
 #[tauri::command]
 pub async fn prefetch_track_stems(
     state: State<'_, AppState>,
@@ -1818,6 +1963,8 @@ pub async fn update_beatgrid(
 ) -> Result<TrackDetailDto, String> {
     let store = Arc::clone(&state.store);
     let engine = Arc::clone(&state.engine);
+    let stems_cache_dir = state.stems_cache_dir.clone();
+    let sample_clips_dir = state.sample_clips_dir.clone();
     let bpm_changed = avg_bpm.filter(|b| b.is_finite() && *b > 0.0).is_some();
     let should_remap = remap_loops.unwrap_or(false);
     let detail = blocking(move || {
@@ -1831,6 +1978,16 @@ pub async fn update_beatgrid(
                 sections.as_deref(),
             )
             .map_err(err_str)?;
+        // Re-bake clips when full-track stems are currently cached so beatgrid shifts stay aligned
+        let cache = engine.buffer_cache();
+        let _ = sample_clips::bake_track_clips(
+            &store,
+            &cache,
+            &sample_clips_dir,
+            &stems_cache_dir,
+            &track_id,
+            true,
+        );
         if let Ok(metas) = store.get_track_loop_metas(&track_id) {
             for meta in metas {
                 let _ = engine.refresh_loop_if_loaded(meta);
@@ -1866,9 +2023,32 @@ pub async fn update_loop(
 ) -> Result<(), String> {
     let store = Arc::clone(&state.store);
     let engine = Arc::clone(&state.engine);
+    let stems_cache_dir = state.stems_cache_dir.clone();
+    let sample_clips_dir = state.sample_clips_dir.clone();
     blocking(move || {
         let loop_id = input.id.clone();
+        let timing_changed = input.start_beat.is_some()
+            || input.end_beat.is_some()
+            || input.bar_count.is_some()
+            || input.pickup_ms.is_some()
+            || input.intro_beats.is_some()
+            || input.outro_beats.is_some()
+            || input.start_sec.is_some()
+            || input.end_sec.is_some()
+            || input.clear_free_bounds.unwrap_or(false)
+            || input.bpm_override.is_some()
+            || input.clear_bpm_override.unwrap_or(false);
         store.update_loop(&input).map_err(err_str)?;
+        if timing_changed {
+            let cache = engine.buffer_cache();
+            let _ = sample_clips::bake_sample_clip(
+                &store,
+                &cache,
+                &sample_clips_dir,
+                &stems_cache_dir,
+                &loop_id,
+            );
+        }
         if let Ok(meta) = store.get_loop_slot_meta(&loop_id) {
             let _ = engine.refresh_loop_if_loaded(meta);
         }
@@ -1883,7 +2063,22 @@ pub async fn create_custom_loop(
     input: NewLoopInput,
 ) -> Result<String, String> {
     let store = Arc::clone(&state.store);
-    blocking(move || store.create_custom_loop(&input).map_err(err_str)).await
+    let engine = Arc::clone(&state.engine);
+    let stems_cache_dir = state.stems_cache_dir.clone();
+    let sample_clips_dir = state.sample_clips_dir.clone();
+    blocking(move || {
+        let loop_id = store.create_custom_loop(&input).map_err(err_str)?;
+        let cache = engine.buffer_cache();
+        let _ = sample_clips::bake_sample_clip(
+            &store,
+            &cache,
+            &sample_clips_dir,
+            &stems_cache_dir,
+            &loop_id,
+        );
+        Ok(loop_id)
+    })
+    .await
 }
 
 #[tauri::command]
@@ -1893,9 +2088,27 @@ pub async fn duplicate_loop(
     prep_slot: Option<usize>,
 ) -> Result<String, String> {
     let store = Arc::clone(&state.store);
-    blocking(move || match prep_slot {
-        Some(slot) => store.duplicate_loop_to_slot(&loop_id, slot).map_err(err_str),
-        None => store.duplicate_loop(&loop_id).map_err(err_str),
+    let engine = Arc::clone(&state.engine);
+    let stems_cache_dir = state.stems_cache_dir.clone();
+    let sample_clips_dir = state.sample_clips_dir.clone();
+    blocking(move || {
+        let new_id = match prep_slot {
+            Some(slot) => store.duplicate_loop_to_slot(&loop_id, slot).map_err(err_str)?,
+            None => store.duplicate_loop(&loop_id).map_err(err_str)?,
+        };
+        let copied = sample_clips::copy_sample_clip(&store, &sample_clips_dir, &loop_id, &new_id)
+            .unwrap_or(false);
+        if !copied {
+            let cache = engine.buffer_cache();
+            let _ = sample_clips::bake_sample_clip(
+                &store,
+                &cache,
+                &sample_clips_dir,
+                &stems_cache_dir,
+                &new_id,
+            );
+        }
+        Ok(new_id)
     })
     .await
 }
@@ -1903,7 +2116,13 @@ pub async fn duplicate_loop(
 #[tauri::command]
 pub async fn delete_loop(state: State<'_, AppState>, loop_id: String) -> Result<(), String> {
     let store = Arc::clone(&state.store);
-    blocking(move || store.delete_loop(&loop_id).map_err(err_str)).await
+    let sample_clips_dir = state.sample_clips_dir.clone();
+    blocking(move || {
+        store.delete_loop(&loop_id).map_err(err_str)?;
+        sample_clips::delete_sample_clip(&sample_clips_dir, &loop_id);
+        Ok(())
+    })
+    .await
 }
 
 #[tauri::command]
@@ -2187,12 +2406,26 @@ pub async fn delete_sample_pack(
 ) -> Result<usize, String> {
     let store = Arc::clone(&state.store);
     let stems_root = state.stems_cache_dir.clone();
+    let sample_clips_dir = state.sample_clips_dir.clone();
     let remove_tracks = delete_exclusive_tracks.unwrap_or(false);
     let removed = blocking(move || {
+        let mut loops_by_track: HashMap<String, Vec<String>> = HashMap::new();
+        if remove_tracks {
+            if let Ok(tids) = store.get_pack_track_ids(&pack_id) {
+                for tid in tids {
+                    if let Ok(lids) = store.get_track_loop_ids(&tid) {
+                        loops_by_track.insert(tid, lids);
+                    }
+                }
+            }
+        }
         let deleted = store
             .delete_sample_pack(&pack_id, remove_tracks)
             .map_err(err_str)?;
-        for (_tid, sd_opt) in &deleted {
+        for (tid, sd_opt) in &deleted {
+            if let Some(lids) = loops_by_track.get(tid) {
+                sample_clips::delete_sample_clips(&sample_clips_dir, lids);
+            }
             if let Some(sd) = sd_opt {
                 let p = PathBuf::from(sd);
                 if p.starts_with(&stems_root) && p.is_dir() {

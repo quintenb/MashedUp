@@ -157,6 +157,7 @@ def test_select_loops_with_openrouter_grounds_snaps_and_filters_silent(
 
     assert captured_request["model"] == "google/gemini-2.5-flash"
     assert "BEATGRID BAR MAP" in captured_request["prompt"]
+    assert "Drm  | Inst | Vox" in captured_request["prompt"]
     assert captured_request["audio_len"] > 100
     assert len(res.sections) == 4
     assert res.sections[0].label == "intro"
@@ -166,12 +167,11 @@ def test_select_loops_with_openrouter_grounds_snaps_and_filters_silent(
     for lp in res.loops:
         by_stem.setdefault(lp.stem_type, []).append(lp)
 
-    # Drums & bass are silent during Break (bars 16..24), so only Intro, Chorus, Chorus 2 are active!
+    # Drums are silent during Break (bars 16..24), so only Intro, Chorus, Chorus 2 are active!
     assert [lp.label for lp in by_stem["drums"]] == ["Intro", "Chorus", "Chorus 2"]
     assert [lp.section_index for lp in by_stem["drums"]] == [0, 1, 3]
-    assert [lp.label for lp in by_stem["bass"]] == ["Intro", "Chorus", "Chorus 2"]
-    # Melody is active in all 4 sections
-    assert [lp.label for lp in by_stem["melody"]] == ["Intro", "Chorus", "Break", "Chorus 2"]
+    # Instrumental (bass + melody) is active in all 4 sections
+    assert [lp.label for lp in by_stem["instrumental"]] == ["Intro", "Chorus", "Break", "Chorus 2"]
     # Vocals are silent during Intro (bars 0..8), so Intro must be skipped!
     assert "Intro" not in [lp.label for lp in by_stem["vocals"]]
     assert "Chorus" in [lp.label for lp in by_stem["vocals"]]
@@ -249,15 +249,15 @@ def test_pipeline_and_reselect_with_openrouter_and_cli(
     )
     assert res.backend == "openrouter:google/gemini-2.5-flash"
     assert res.sections_updated == 5
-    assert res.loop_count >= 10
+    assert res.loop_count >= 8
 
     with LibraryDB(db_path) as db:
         loops = db.get_loops(track_id)
         drum_labels = [lp.label for lp in loops if lp.stem_type == "drums"]
-        melody_labels = [lp.label for lp in loops if lp.stem_type == "melody"]
+        inst_labels = [lp.label for lp in loops if lp.stem_type == "instrumental"]
         vocal_labels = [lp.label for lp in loops if lp.stem_type == "vocals"]
         assert drum_labels == ["Intro", "Chorus", "Chorus 2"]
-        assert melody_labels == ["Intro", "Chorus", "Break", "Bridge", "Chorus 2"]
+        assert inst_labels == ["Intro", "Chorus", "Break", "Bridge", "Chorus 2"]
         assert "Chorus" in vocal_labels and "Chorus 2" in vocal_labels
         assert "Intro" not in vocal_labels
         assert all(lp.section_index is not None for lp in loops)

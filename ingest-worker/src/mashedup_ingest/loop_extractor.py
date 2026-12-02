@@ -1,4 +1,4 @@
-"""Smart energy-ordered instrumental loop extractor (Drums, Bass, Melody).
+"""Smart energy-ordered instrumental loop extractor (Drums, Instrumental).
 
 Extracts up to 8 distinct, phrase-aligned, seam-scored loops per instrumental stem,
 ordered from minimal/sparse (slot 0) to peak drop energy (slot 7).
@@ -339,7 +339,7 @@ def _compute_stem_features(
             ]
         ).astype(np.float32)
     else:
-        # Bass & Melody: CQT chroma (chord/riff identity) + spectral brightness/texture
+        # Instrumental: CQT chroma (chord/riff identity) + spectral brightness/texture
         try:
             chroma = librosa.feature.chroma_cqt(y=seg, sr=sr, hop_length=hop, tuning=0.0)
         except Exception:
@@ -446,12 +446,9 @@ def _assign_composite_energy(candidates: list[_Candidate], stem_type: str) -> No
         if stem_type == "drums":
             # Loudness + hit density + high-hat/clap presence
             c.raw_energy = float(0.45 * rms_n[i] + 0.30 * onset_n[i] + 0.25 * hf_n[i])
-        elif stem_type == "bass":
-            # Loudness + rhythmic movement + harmonic richness
-            c.raw_energy = float(0.55 * rms_n[i] + 0.25 * onset_n[i] + 0.20 * bright_n[i])
         else:
-            # Melody: loudness + brightness/fullness + rhythmic density
-            c.raw_energy = float(0.45 * rms_n[i] + 0.35 * bright_n[i] + 0.20 * onset_n[i])
+            # Instrumental: loudness + brightness/fullness + rhythmic density
+            c.raw_energy = float(0.48 * rms_n[i] + 0.30 * bright_n[i] + 0.22 * onset_n[i])
 
 
 def _detect_buildup_variations(
@@ -494,20 +491,15 @@ def _detect_buildup_variations(
                         curr.buildup_hint = "Strip Back"
                     else:
                         curr.buildup_hint = "Variation"
-                elif stem_type == "bass":
-                    if rms_delta > 2.0 or onset_delta > 0.35:
-                        curr.buildup_hint = "Drop Bass"
-                    elif rms_delta < -3.0:
-                        curr.buildup_hint = "Sub Break"
-                    else:
-                        curr.buildup_hint = "Bass Riff"
                 else:
                     if curr.centroid_hz > prev.centroid_hz * 1.22 and rms_delta > 1.0:
                         curr.buildup_hint = "Bright Lead"
+                    elif rms_delta > 2.0 or onset_delta > 0.35:
+                        curr.buildup_hint = "Drop Groove"
                     elif rms_delta < -3.0:
                         curr.buildup_hint = "Break Pad"
                     else:
-                        curr.buildup_hint = "Synth Layer"
+                        curr.buildup_hint = "Harmonic Layer"
 
 
 def _candidate_quality(c: _Candidate) -> float:
@@ -628,20 +620,7 @@ def _auto_label_candidate(
             name = "Drive"
         else:
             name = "Full Drop"
-    elif stem_type == "bass":
-        if cand.buildup_hint:
-            name = cand.buildup_hint
-        elif sec == "break":
-            name = "Break Sub"
-        elif norm_energy < 0.30:
-            name = "Sub Pulse"
-        elif norm_energy < 0.60:
-            name = "Groove Bass"
-        elif norm_energy < 0.85:
-            name = "Drive Bass"
-        else:
-            name = "Full Bass"
-    else:  # melody
+    else:  # instrumental
         if cand.buildup_hint:
             name = cand.buildup_hint
         elif sec == "break":
@@ -651,7 +630,7 @@ def _auto_label_candidate(
         elif norm_energy < 0.35:
             name = "Atmosphere"
         elif norm_energy < 0.65:
-            name = "Chords" if cand.centroid_hz < 1800 else "Synth Riff"
+            name = "Chords" if cand.centroid_hz < 1800 else "Groove Riff"
         elif norm_energy < 0.85:
             name = "Bright Lead"
         else:

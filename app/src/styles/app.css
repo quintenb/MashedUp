@@ -69,10 +69,9 @@
   --invert: oklch(0.28 0.015 255);
   --invert-foreground: oklch(0.96 0.005 250);
 
-  /* MashedUp 4-Stem Palette */
+  /* MashedUp 3-Stem Palette */
   --drums: #3b82f6;
-  --bass: #14b8a6;
-  --melody: #f59e0b;
+  --instrumental: #f59e0b;
   --vocals: #a855f7;
 }
 
@@ -412,12 +411,20 @@
   background-color: var(--audio-accent);
 }
 
-.skin-hardware [data-slot="meter-channel"][data-orientation="vertical"] [data-slot="meter-indicator"] {
-  mask: repeating-linear-gradient(to top, #000 0 3px, transparent 3px 4px);
+.skin-hardware [data-slot="meter-segment"] {
+  background-color: color-mix(in oklab, var(--audio-groove) 80%, var(--audio-print));
 }
 
-.skin-hardware [data-slot="meter-channel"][data-orientation="horizontal"] [data-slot="meter-indicator"] {
-  mask: repeating-linear-gradient(to right, #000 0 3px, transparent 3px 4px);
+[data-slot="meter-segment"][data-lit][data-zone="normal"] {
+  background-color: var(--audio-level, var(--success));
+}
+
+[data-slot="meter-segment"][data-lit][data-zone="warn"] {
+  background-color: var(--audio-warn, var(--warning));
+}
+
+[data-slot="meter-segment"][data-lit][data-zone="clip"] {
+  background-color: var(--audio-clip, var(--destructive));
 }
 
 @utility audio-body {

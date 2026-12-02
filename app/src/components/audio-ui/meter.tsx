@@ -1,6 +1,7 @@
 import { cva, type VariantProps } from "class-variance-authority";
-import type { ComponentProps } from "react";
+import { type ComponentProps, useMemo } from "react";
 import { cn } from "@/lib/utils";
+import { levelPosition } from "@/components/audio-ui/meter/levels";
 import { Meter as MeterPrimitive } from "@/components/audio-ui/meter/react";
 
 /**
@@ -15,8 +16,10 @@ export const meterParts = Object.freeze({
   meter:
     "relative flex select-none gap-1 data-[orientation=horizontal]:w-full data-[orientation=vertical]:w-fit data-[orientation=horizontal]:flex-col data-marks:data-[orientation=vertical]:me-8 data-marks:data-[orientation=horizontal]:mb-6",
   "meter-channel":
-    "rounded-[min(var(--radius-sm),6px)] bg-[color:var(--audio-groove,color-mix(in_oklab,var(--input)_70%,transparent))] transition-shadow duration-150 ease-out data-clipping:ring-2 data-clipped:ring-2 data-clipping:ring-destructive data-clipped:ring-destructive relative flex-1 overflow-hidden data-[orientation=horizontal]:h-(--meter-thickness,auto) data-[orientation=horizontal]:flex-none data-[orientation=vertical]:w-(--meter-thickness,auto) data-[orientation=vertical]:flex-none",
-  "meter-indicator": "bg-[color:var(--audio-level,var(--success))] data-warning:bg-[color:var(--audio-warn,var(--warning))] data-clipping:bg-[color:var(--audio-clip,var(--destructive))] data-clipped:bg-[color:var(--audio-clip,var(--destructive))] absolute inset-0",
+    "relative flex-1 overflow-hidden data-[orientation=horizontal]:h-(--meter-thickness,auto) data-[orientation=horizontal]:flex-none data-[orientation=vertical]:w-(--meter-thickness,auto) data-[orientation=vertical]:flex-none",
+  "meter-indicator":
+    "absolute inset-0 flex gap-px data-[orientation=horizontal]:flex-row data-[orientation=vertical]:flex-col-reverse",
+  "meter-segment": "flex-1 rounded-[1px] bg-muted-foreground/25",
   "meter-peak":
     "bg-[color:var(--audio-readout,var(--foreground))] absolute data-[orientation=horizontal]:top-0 data-[orientation=horizontal]:bottom-0 data-[orientation=horizontal]:w-0.5 data-[orientation=vertical]:right-0 data-[orientation=vertical]:left-0 data-[orientation=vertical]:h-0.5",
   "meter-mark":
@@ -89,6 +92,8 @@ export interface MeterProps
   /** Levels graduated along the meter's length, such as `[-48, -24, -12, -6, 0]`, each with its label. */
   marks?: readonly number[];
   peakMarks?: "visible" | "hidden";
+  /** Number of discrete LED segments per channel. Defaults to 15 (horizontal) or 20 (vertical). */
+  segments?: number;
 }
 
 const decibels = (formattedValue: string) => `${formattedValue} dB`;
@@ -96,22 +101,50 @@ const decibels = (formattedValue: string) => `${formattedValue} dB`;
 export function Meter({
   "aria-label": ariaLabel,
   className,
+  clipThreshold = 0,
   marks,
+  max = 6,
+  min = -60,
   orientation = "vertical",
-  scale = "iec",
-  size,
   peakMarks = "visible",
+  scale = "iec",
+  segments,
+  size,
+  warnThreshold,
   ...props
 }: MeterProps) {
+  const segmentCount = segments ?? (orientation === "horizontal" ? 15 : 20);
+  const segmentZones = useMemo(() => {
+    const position = levelPosition(scale, min, max);
+    const clipAt =
+      clipThreshold === Number.POSITIVE_INFINITY
+        ? 1
+        : Math.min(1, Math.max(0, position(clipThreshold)));
+    const warnAt =
+      warnThreshold === undefined || warnThreshold === Number.POSITIVE_INFINITY
+        ? clipAt
+        : Math.min(clipAt, Math.max(0, position(warnThreshold)));
+    return Array.from({ length: segmentCount }, (_, i) => {
+      const mid = (i + 0.5) / segmentCount;
+      if (mid >= clipAt) return "clip";
+      if (mid >= warnAt) return "warn";
+      return "normal";
+    });
+  }, [clipThreshold, max, min, scale, segmentCount, warnThreshold]);
+
   return (
     <MeterPrimitive.Root
       aria-label={ariaLabel}
       className={cn(meterVariants({ orientation, size }), className)}
+      clipThreshold={clipThreshold}
       data-marks={marks ? "labels" : undefined}
       data-size={size ?? "default"}
       data-slot="meter"
+      max={max}
+      min={min}
       orientation={orientation}
       scale={scale}
+      warnThreshold={warnThreshold}
       {...props}
     >
       {({ channelCount }) => (
@@ -131,7 +164,16 @@ export function Meter({
               >
                 <MeterPrimitive.Indicator
                   className={meterParts["meter-indicator"]}
-                />
+                >
+                  {segmentZones.map((zone, segmentIndex) => (
+                    <span
+                      className={meterParts["meter-segment"]}
+                      data-slot="meter-segment"
+                      data-zone={zone}
+                      key={segmentIndex}
+                    />
+                  ))}
+                </MeterPrimitive.Indicator>
                 {peakMarks === "visible" ? (
                   <MeterPrimitive.Peak className={meterParts["meter-peak"]} />
                 ) : null}

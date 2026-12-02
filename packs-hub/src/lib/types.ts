@@ -8,7 +8,7 @@ export interface PackSectionEntry {
 
 export interface PackLoopEntry {
   id: string;
-  stem_type: "drums" | "bass" | "melody" | "vocals" | string;
+  stem_type: "drums" | "instrumental" | "vocals" | string;
   active_stems: string[];
   slot_order: number;
   label: string;
@@ -25,7 +25,7 @@ export interface PackLoopEntry {
 }
 
 export interface PackStemAsset {
-  stem_type: "drums" | "bass" | "melody" | "vocals" | string;
+  stem_type: "drums" | "instrumental" | "vocals" | string;
   filename: string;
   ext: string;
   size_bytes: number;

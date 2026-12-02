@@ -337,7 +337,7 @@ mod tests {
         assert!(adj.preserve_formants);
 
         // Wrap-around adjacency (12A <-> 1A) also stays at 0 semitones
-        let wrap = compute_key_sync(StemType::Melody, Some("12A"), "1A", true, 0);
+        let wrap = compute_key_sync(StemType::Instrumental, Some("12A"), "1A", true, 0);
         assert_eq!(wrap.auto_semitones, 0);
         assert_eq!(wrap.total_semitones, 0);
         assert!(!wrap.amber_warning);
@@ -385,10 +385,10 @@ mod tests {
         assert!(!drums_solo.preserve_formants);
 
         // Relative key + octave jump override
-        let bass = compute_key_sync(StemType::Bass, Some("8A"), "8B", true, -12);
-        assert_eq!(bass.auto_semitones, 0);
-        assert_eq!(bass.total_semitones, -12);
-        assert!(!bass.amber_warning);
+        let inst = compute_key_sync(StemType::Instrumental, Some("8A"), "8B", true, -12);
+        assert_eq!(inst.auto_semitones, 0);
+        assert_eq!(inst.total_semitones, -12);
+        assert!(!inst.amber_warning);
     }
 
     #[test]

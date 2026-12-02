@@ -38,12 +38,13 @@ function PopoverContent({
         align={align}
         alignOffset={alignOffset}
         anchor={anchor}
-        className="isolate z-50 outline-none"
+        style={{ willChange: "auto" }}
+        className="isolate z-50 outline-none will-change-auto!"
       >
         <PopoverPrimitive.Popup
           data-slot="popover-content"
           className={cn(
-            "z-50 max-h-(--available-height) origin-(--transform-origin) overflow-x-hidden overflow-y-auto rounded-lg bg-popover p-2.5 text-popover-foreground shadow-xl ring-1 ring-white/12 outline-none duration-100 data-[side=bottom]:slide-in-from-top-1 data-[side=left]:slide-in-from-right-1 data-[side=right]:slide-in-from-left-1 data-[side=top]:slide-in-from-bottom-1 data-open:animate-in data-open:fade-in-0 data-open:zoom-in-95 data-closed:animate-out data-closed:fade-out-0 data-closed:zoom-out-95",
+            "z-50 max-h-(--available-height) overflow-x-hidden overflow-y-auto rounded-lg bg-popover p-2.5 text-popover-foreground shadow-xl ring-1 ring-white/12 outline-none transition-opacity duration-100 data-starting-style:opacity-0 data-ending-style:opacity-0",
             className
           )}
           {...props}

@@ -1,17 +1,16 @@
 """LALAL.AI API v1 cloud stem separation client for MashedUp.
 
-Supports two 4-stem separation strategies (both produce phase-coherent drums, bass,
-melody, and vocals at 3× track duration cost):
+Supports two 3-stem separation strategies (both produce phase-coherent drums,
+instrumental, and vocals at 2× track duration cost):
 
 1. **Andromeda Cascade (`andromeda` / `auto`)** via `/api/v1/split/stem_separator/`:
    - Pass 1: Original -> `vocals` + `no_vocals` (supports optional `dereverb_enabled`)
-   - Pass 2: `no_vocals` -> `drum` + `no_drum`
-   - Pass 3: `no_drum` -> `bass` + `no_bass` (`melody`)
+   - Pass 2: `no_vocals` -> `drum` (`drums`) + `no_drum` (`instrumental`)
    Uses LALAL.AI's newest Andromeda (v6) model for every stem.
 
 2. **Single-Pass Multistem (`perseus`, `orion`, `phoenix`)** via `/api/v1/split/multistem/`:
-   - Single upload + single split task extracting `["vocals", "drum", "bass"]`
-   - Returns `vocals`, `drum`, `bass`, and `no_multistem` (`melody`) directly.
+   - Single upload + single split task extracting `["vocals", "drum"]`
+   - Returns `vocals`, `drum` (`drums`), and `no_multistem` (`instrumental`) directly.
 
 Downloaded stems are normalized to uniform stereo 44.1 kHz 24-bit FLACs in `stems_cache/`
 with shared peak limiting so relative stem loudness stays 100% faithful.
@@ -297,14 +296,14 @@ def check_lalalai_connection(
         }
 
     minutes_left = round(float(raw_minutes), 2)
-    est_tracks = int(minutes_left // 9.0) if minutes_left > 0 else 0
+    est_tracks = int(minutes_left // 6.0) if minutes_left > 0 else 0
     if minutes_left <= 0:
         msg = "Connected to LALAL.AI, but 0.0 processing minutes remain on this license key."
     else:
         track_note = (
-            f"~{est_tracks} full 3-min track(s) at 3× cost for 4 stems"
+            f"~{est_tracks} full 3-min track(s) at 2× cost for 3 stems"
             if est_tracks >= 1
-            else f"enough for a track up to ~{minutes_left / 3.0:.1f} min long (4 stems = 3× track length)"
+            else f"enough for a track up to ~{minutes_left / 2.0:.1f} min long (3 stems = 2× track length)"
         )
         msg = f"Connected to LALAL.AI · {minutes_left:.1f} min remaining ({track_note})."
 
@@ -359,13 +358,13 @@ def start_multistem_task(
     encoder_format: str = "flac",
     timeout_sec: float = 60.0,
 ) -> str:
-    """Start a `/split/multistem/` job extracting vocals, drum, bass (+ no_multistem)."""
+    """Start a `/split/multistem/` job extracting vocals and drum (+ no_multistem instrumental)."""
     url = f"{base_url.rstrip('/')}/split/multistem/"
     chosen_splitter = splitter if splitter in LALALAI_MULTISTEM_SPLITTERS else "auto"
     payload: dict[str, Any] = {
         "source_id": source_id,
         "presets": {
-            "stem_list": ["vocals", "drum", "bass"],
+            "stem_list": ["vocals", "drum"],
             "splitter": chosen_splitter,
             "encoder_format": encoder_format,
             "extraction_level": _clean_extraction_level(extraction_level),
@@ -600,13 +599,13 @@ def separate_stems_lalalai(
     progress_cb: Callable[[str], None] | None = None,
     original_audio_path: Path | None = None,
 ) -> StemPaths:
-    """Separate an audio track into 4 lossless 24-bit FLAC stems via LALAL.AI API v1."""
+    """Separate an audio track into 3 lossless 24-bit FLAC stems via LALAL.AI API v1."""
     cfg = config or StemConfig(backend="lalalai")
     paths = get_cached_stem_paths(stems_cache_dir, track_id)
 
     if paths.all_exist() and not cfg.force_reseparate:
         if progress_cb:
-            progress_cb(f"Using cached 4-stem FLACs in {paths.stems_dir}")
+            progress_cb(f"Using cached 3-stem FLACs in {paths.stems_dir}")
         return paths
 
     api_key = (cfg.lalalai_api_key or "").strip()
@@ -653,17 +652,17 @@ def separate_stems_lalalai(
         try:
             if use_cascade:
                 # --------------------------------------------------------------
-                # Strategy A: 3-pass Andromeda Cascade (vocals -> drum -> bass)
-                # Uses LALAL.AI's newest Andromeda (v6) model for all 4 stems!
+                # Strategy A: 2-pass Andromeda Cascade (vocals -> drum)
+                # Uses LALAL.AI's newest Andromeda (v6) model for all 3 stems!
                 # --------------------------------------------------------------
                 if progress_cb:
-                    progress_cb(f"LALAL.AI [1/3]: Uploading {upload_src.name} for vocals isolation...")
+                    progress_cb(f"LALAL.AI [1/2]: Uploading {upload_src.name} for vocals isolation...")
                 up1 = upload_source_file(upload_src, api_key, base_url=base_url)
                 src1_id = str(up1["id"])
                 uploaded_source_ids.append(src1_id)
 
                 dur_sec = float(up1.get("duration") or 0.0)
-                est_cost_min = (dur_sec * 3.0) / 60.0
+                est_cost_min = (dur_sec * 2.0) / 60.0
                 if (
                     isinstance(minutes_left, (int, float))
                     and dur_sec > 0
@@ -671,7 +670,7 @@ def separate_stems_lalalai(
                 ):
                     raise LalalAiError(
                         f"Insufficient LALAL.AI minutes: {upload_src.name} ({dur_sec / 60.0:.1f} min) "
-                        f"needs ~{est_cost_min:.1f} min for 4 stems (3× track length), "
+                        f"needs ~{est_cost_min:.1f} min for 3 stems (2× track length), "
                         f"but only {minutes_left:.1f} min remain."
                     )
 
@@ -696,31 +695,31 @@ def separate_stems_lalalai(
                         poll_interval_sec=cfg.lalalai_poll_interval_sec,
                         timeout_sec=cfg.lalalai_timeout_sec,
                         progress_cb=progress_cb,
-                        stage_label=f"LALAL.AI [1/3] Separating vocals ({splitter})",
+                        stage_label=f"LALAL.AI [1/2] Separating vocals ({splitter})",
                     )
                     voc_track = _find_result_track(tracks1, track_type="stem", labels=("vocals",))
                     inst_track = _find_result_track(tracks1, track_type="back", labels=("no_vocals",))
                     if voc_track is None or inst_track is None:
                         raise LalalAiError(f"LALAL.AI vocals pass returned unexpected tracks: {tracks1}")
                     if progress_cb:
-                        progress_cb("LALAL.AI [1/3]: Downloading vocals & clean instrumental...")
+                        progress_cb("LALAL.AI [1/2]: Downloading vocals & clean instrumental...")
                     download_track_file(str(voc_track["url"]), vocals_raw)
                     download_track_file(str(inst_track["url"]), no_vocals_raw)
                 except LalalAiError as exc:
                     if exc.code == "inference_error" and "vocal" in str(exc).lower():
                         # Instrumental track: no vocals detected -> silent vocals + reuse original upload!
                         if progress_cb:
-                            progress_cb("LALAL.AI [1/3]: Instrumental track detected (no vocals); skipping to drums...")
+                            progress_cb("LALAL.AI [1/2]: Instrumental track detected (no vocals); skipping to drums...")
                         _write_silent_wav_like(audio_path, vocals_raw.with_suffix(".wav"), cfg.sample_rate)
                         vocals_raw = vocals_raw.with_suffix(".wav")
                         instrumental_source_id = src1_id
                     else:
                         raise
 
-                # Pass 2: Drums from clean instrumental
+                # Pass 2: Drums + Instrumental (no_drum) from clean no_vocals
                 if instrumental_source_id is None:
                     if progress_cb:
-                        progress_cb("LALAL.AI [2/3]: Uploading clean instrumental for drums isolation...")
+                        progress_cb("LALAL.AI [2/2]: Uploading clean instrumental for drums isolation...")
                     up2 = upload_source_file(no_vocals_raw, api_key, base_url=base_url)
                     instrumental_source_id = str(up2["id"])
                     uploaded_source_ids.append(instrumental_source_id)
@@ -740,7 +739,7 @@ def separate_stems_lalalai(
                     poll_interval_sec=cfg.lalalai_poll_interval_sec,
                     timeout_sec=cfg.lalalai_timeout_sec,
                     progress_cb=progress_cb,
-                    stage_label=f"LALAL.AI [2/3] Separating drums ({splitter})",
+                    stage_label=f"LALAL.AI [2/2] Separating drums & instrumental ({splitter})",
                 )
                 drums_track = _find_result_track(tracks2, track_type="stem", labels=("drum", "drums"))
                 no_drum_track = _find_result_track(tracks2, track_type="back", labels=("no_drum", "no_drums"))
@@ -748,59 +747,23 @@ def separate_stems_lalalai(
                     raise LalalAiError(f"LALAL.AI drums pass returned unexpected tracks: {tracks2}")
 
                 drums_raw = tmp_path / "drums_raw.flac"
-                no_drum_raw = tmp_path / "no_drum_raw.flac"
+                instrumental_raw = tmp_path / "instrumental_raw.flac"
                 if progress_cb:
-                    progress_cb("LALAL.AI [2/3]: Downloading drums & harmonic bed...")
+                    progress_cb("LALAL.AI [2/2]: Downloading drums & instrumental stems...")
                 download_track_file(str(drums_track["url"]), drums_raw)
-                download_track_file(str(no_drum_track["url"]), no_drum_raw)
-
-                # Pass 3: Bass + Melody (residual) from harmonic bed
-                if progress_cb:
-                    progress_cb("LALAL.AI [3/3]: Uploading harmonic bed for bass & melody separation...")
-                up3 = upload_source_file(no_drum_raw, api_key, base_url=base_url)
-                src3_id = str(up3["id"])
-                uploaded_source_ids.append(src3_id)
-
-                task3 = start_single_stem_task(
-                    src3_id,
-                    "bass",
-                    api_key,
-                    base_url=base_url,
-                    splitter=splitter,
-                    extraction_level=extraction,
-                )
-                tracks3 = poll_task_until_done(
-                    task3,
-                    api_key,
-                    base_url=base_url,
-                    poll_interval_sec=cfg.lalalai_poll_interval_sec,
-                    timeout_sec=cfg.lalalai_timeout_sec,
-                    progress_cb=progress_cb,
-                    stage_label=f"LALAL.AI [3/3] Separating bass & melody ({splitter})",
-                )
-                bass_track = _find_result_track(tracks3, track_type="stem", labels=("bass",))
-                melody_track = _find_result_track(tracks3, track_type="back", labels=("no_bass",))
-                if bass_track is None or melody_track is None:
-                    raise LalalAiError(f"LALAL.AI bass pass returned unexpected tracks: {tracks3}")
-
-                bass_raw = tmp_path / "bass_raw.flac"
-                melody_raw = tmp_path / "melody_raw.flac"
-                if progress_cb:
-                    progress_cb("LALAL.AI [3/3]: Downloading bass & melody stems...")
-                download_track_file(str(bass_track["url"]), bass_raw)
-                download_track_file(str(melody_track["url"]), melody_raw)
+                download_track_file(str(no_drum_track["url"]), instrumental_raw)
             else:
                 # --------------------------------------------------------------
                 # Strategy B: Single-pass Multistem (Perseus / Orion / Phoenix)
                 # --------------------------------------------------------------
                 if progress_cb:
-                    progress_cb(f"LALAL.AI: Uploading {upload_src.name} for 4-stem multistem split ({splitter})...")
+                    progress_cb(f"LALAL.AI: Uploading {upload_src.name} for 3-stem multistem split ({splitter})...")
                 up = upload_source_file(upload_src, api_key, base_url=base_url)
                 src_id = str(up["id"])
                 uploaded_source_ids.append(src_id)
 
                 dur_sec = float(up.get("duration") or 0.0)
-                est_cost_min = (dur_sec * 3.0) / 60.0
+                est_cost_min = (dur_sec * 2.0) / 60.0
                 if (
                     isinstance(minutes_left, (int, float))
                     and dur_sec > 0
@@ -808,7 +771,7 @@ def separate_stems_lalalai(
                 ):
                     raise LalalAiError(
                         f"Insufficient LALAL.AI minutes: {upload_src.name} ({dur_sec / 60.0:.1f} min) "
-                        f"needs ~{est_cost_min:.1f} min for 4 stems (3× track length), "
+                        f"needs ~{est_cost_min:.1f} min for 3 stems (2× track length), "
                         f"but only {minutes_left:.1f} min remain."
                     )
 
@@ -831,33 +794,31 @@ def separate_stems_lalalai(
 
                 voc_track = _find_result_track(tracks, track_type="stem", labels=("vocals",))
                 drums_track = _find_result_track(tracks, track_type="stem", labels=("drum", "drums"))
-                bass_track = _find_result_track(tracks, track_type="stem", labels=("bass",))
-                melody_track = _find_result_track(
-                    tracks, track_type="back", labels=("no_multistem", "back", "instrumental")
+                inst_track = _find_result_track(
+                    tracks, track_type="back", labels=("no_multistem", "back", "instrumental", "no_drum")
                 )
-                if not all((voc_track, drums_track, bass_track, melody_track)):
+                if not all((voc_track, drums_track, inst_track)):
                     raise LalalAiError(f"LALAL.AI multistem returned incomplete tracks: {tracks}")
 
                 if progress_cb:
-                    progress_cb("LALAL.AI: Downloading drums, bass, melody & vocals stems...")
+                    progress_cb("LALAL.AI: Downloading drums, instrumental & vocals stems...")
                 vocals_raw = download_track_file(str(voc_track["url"]), tmp_path / "vocals_raw.flac")  # type: ignore[index]
                 drums_raw = download_track_file(str(drums_track["url"]), tmp_path / "drums_raw.flac")  # type: ignore[index]
-                bass_raw = download_track_file(str(bass_track["url"]), tmp_path / "bass_raw.flac")  # type: ignore[index]
-                melody_raw = download_track_file(str(melody_track["url"]), tmp_path / "melody_raw.flac")  # type: ignore[index]
+                instrumental_raw = download_track_file(str(inst_track["url"]), tmp_path / "instrumental_raw.flac")  # type: ignore[index]
 
-            # Normalize all 4 stems to exact 44.1 kHz stereo float32 WAVs, then write unified 24-bit FLACs
+            # Normalize all 3 stems to exact 44.1 kHz stereo float32 WAVs, then write unified 24-bit FLACs
             if progress_cb:
-                progress_cb("Writing 24-bit lossless 4-stem FLACs to local cache...")
+                progress_cb("Writing 24-bit lossless 3-stem FLACs to local cache...")
             drums_wav = _normalize_stem_wav(drums_raw, tmp_path / "drums_norm.wav", cfg.sample_rate)
-            bass_wav = _normalize_stem_wav(bass_raw, tmp_path / "bass_norm.wav", cfg.sample_rate)
-            melody_wav = _normalize_stem_wav(melody_raw, tmp_path / "melody_norm.wav", cfg.sample_rate)
+            instrumental_wav = _normalize_stem_wav(
+                instrumental_raw, tmp_path / "instrumental_norm.wav", cfg.sample_rate
+            )
             vocals_wav = _normalize_stem_wav(vocals_raw, tmp_path / "vocals_norm.wav", cfg.sample_rate)
 
             _write_unified_flacs(
                 stem_sources={
                     "drums": [drums_wav],
-                    "bass": [bass_wav],
-                    "melody": [melody_wav],
+                    "instrumental": [instrumental_wav],
                     "vocals": [vocals_wav],
                 },
                 paths=paths,

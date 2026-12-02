@@ -12,10 +12,12 @@ use std::thread;
 use std::time::Instant;
 
 use anyhow::{Context, Result};
+use mashedup_audio_engine::engine::AudioEngine;
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter};
 
 use crate::db::{LibraryStore, LoopDto, SectionDto};
+use crate::sample_clips;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IngestJobDto {
@@ -547,7 +549,10 @@ pub struct IngestManager {
     worker_bin: PathBuf,
     db_path: PathBuf,
     stems_cache_dir: PathBuf,
+    sample_clips_dir: PathBuf,
     reports_dir: PathBuf,
+    store: Arc<LibraryStore>,
+    engine: Arc<AudioEngine>,
 }
 
 impl IngestManager {
@@ -555,7 +560,10 @@ impl IngestManager {
         project_root: &Path,
         db_path: PathBuf,
         stems_cache_dir: PathBuf,
+        sample_clips_dir: PathBuf,
         reports_dir: PathBuf,
+        store: Arc<LibraryStore>,
+        engine: Arc<AudioEngine>,
     ) -> Self {
         let worker_bin = project_root
             .join("ingest-worker")
@@ -575,7 +583,10 @@ impl IngestManager {
             worker_bin,
             db_path,
             stems_cache_dir,
+            sample_clips_dir,
             reports_dir,
+            store,
+            engine,
         }
     }
 
@@ -608,7 +619,10 @@ impl IngestManager {
         let worker_bin = self.worker_bin.clone();
         let db_path = self.db_path.clone();
         let stems_dir = self.stems_cache_dir.clone();
+        let sample_clips_dir = self.sample_clips_dir.clone();
         let reports_dir = self.reports_dir.clone();
+        let store = Arc::clone(&self.store);
+        let engine = Arc::clone(&self.engine);
 
         let backend = backend_override
             .map(|s| s.trim().to_ascii_lowercase())
@@ -624,7 +638,7 @@ impl IngestManager {
                 message: if force_stems && backend != "local_mlx_fast" {
                     format!("Upgrading stems ({backend})...")
                 } else {
-                    "Detecting BPM/Key & separating 4 stems...".into()
+                    "Detecting BPM/Key & separating 3 stems...".into()
                 },
                 ready_stems: Vec::new(),
                 done: false,
@@ -787,6 +801,23 @@ impl IngestManager {
 
                 match res {
                     Ok(()) => {
+                        let cache = engine.buffer_cache();
+                        let _ = sample_clips::bake_track_clips(
+                            &store,
+                            &cache,
+                            &sample_clips_dir,
+                            &stems_dir,
+                            &track_id,
+                            force_stems,
+                        );
+                        if force_stems {
+                            if let Ok(metas) = store.get_track_loop_metas(&track_id) {
+                                for meta in metas {
+                                    let _ = engine.refresh_loop_if_loaded(meta);
+                                }
+                            }
+                        }
+                        let tid_keep = track_id.clone();
                         let _ = app.emit(
                             "mashedup://prepare-progress",
                             PrepareProgressEvent {
@@ -796,8 +827,7 @@ impl IngestManager {
                                 message: "Stems & beatgrid ready".into(),
                                 ready_stems: vec![
                                     "drums".into(),
-                                    "bass".into(),
-                                    "melody".into(),
+                                    "instrumental".into(),
                                     "vocals".into(),
                                 ],
                                 done: true,
@@ -805,6 +835,33 @@ impl IngestManager {
                             },
                         );
                         let _ = app.emit("mashedup://library-updated", true);
+
+                        // Prune ephemeral full-song Prep cache in the background while keeping `tid_keep`
+                        let store_p = Arc::clone(&store);
+                        let engine_p = Arc::clone(&engine);
+                        let stems_p = stems_dir.clone();
+                        let clips_p = sample_clips_dir.clone();
+                        let app_p = app.clone();
+                        thread::Builder::new()
+                            .name("mashedup-prep-prune".into())
+                            .spawn(move || {
+                                let mut keep = std::collections::HashSet::new();
+                                keep.insert(tid_keep);
+                                let c = engine_p.buffer_cache();
+                                if let Ok(rep) = sample_clips::prune_ephemeral_stems_cache(
+                                    &store_p,
+                                    &c,
+                                    &stems_p,
+                                    &clips_p,
+                                    &keep,
+                                    sample_clips::EPHEMERAL_STEMS_MAX_TRACKS,
+                                ) {
+                                    if rep.tracks_pruned > 0 {
+                                        let _ = app_p.emit("mashedup://library-updated", true);
+                                    }
+                                }
+                            })
+                            .ok();
                     }
                     Err(err) => {
                         let _ = app.emit(
@@ -1105,7 +1162,10 @@ impl IngestManager {
             let worker_bin = self.worker_bin.clone();
             let db_path = self.db_path.clone();
             let stems_dir = self.stems_cache_dir.clone();
+            let sample_clips_dir = self.sample_clips_dir.clone();
             let reports_dir = self.reports_dir.clone();
+            let store = Arc::clone(&self.store);
+            let engine = Arc::clone(&self.engine);
 
             thread::Builder::new()
                 .name("mashedup-ingest-worker".into())
@@ -1117,7 +1177,7 @@ impl IngestManager {
                                 Some(item) => {
                                     st.jobs[item.job_idx].status = "processing".into();
                                     st.jobs[item.job_idx].message = if item.quick_mode {
-                                        "Splitting 4 stems for instant deck playback...".into()
+                                        "Splitting 3 stems for instant deck playback...".into()
                                     } else {
                                         "Starting AI stem separation, beatgrid, key & smart loop extraction..."
                                             .into()
@@ -1163,18 +1223,51 @@ impl IngestManager {
                             progress_cb,
                         );
 
+                        let mut completed_track_id: Option<String> = None;
                         {
                             let mut st = state.lock().unwrap();
                             match result {
                                 Ok(()) => {
                                     st.jobs[job_idx].status = "done".into();
                                     st.jobs[job_idx].message = "Ready in library!".into();
+                                    if let Ok(found) = store.find_tracks_by_file_path(&file_path) {
+                                        completed_track_id = found.into_iter().next().map(|(id, _)| id);
+                                    }
                                 }
                                 Err(err) => {
                                     st.jobs[job_idx].status = "error".into();
                                     st.jobs[job_idx].message = format!("{err}");
                                 }
                             }
+                        }
+
+                        if let Some(tid) = completed_track_id {
+                            let cache = engine.buffer_cache();
+                            let _ = sample_clips::bake_track_clips(
+                                &store,
+                                &cache,
+                                &sample_clips_dir,
+                                &stems_dir,
+                                &tid,
+                                item.force_stems,
+                            );
+                            if item.force_stems {
+                                if let Ok(metas) = store.get_track_loop_metas(&tid) {
+                                    for meta in metas {
+                                        let _ = engine.refresh_loop_if_loaded(meta);
+                                    }
+                                }
+                            }
+                            let mut keep = std::collections::HashSet::new();
+                            keep.insert(tid);
+                            let _ = sample_clips::prune_ephemeral_stems_cache(
+                                &store,
+                                &cache,
+                                &stems_dir,
+                                &sample_clips_dir,
+                                &keep,
+                                sample_clips::EPHEMERAL_STEMS_MAX_TRACKS,
+                            );
                         }
 
                         let _ = app.emit("mashedup://ingest-update", state.lock().unwrap().jobs.clone());
@@ -1532,8 +1625,7 @@ pub fn seed_demo_tracks(store: &LibraryStore, stems_cache_dir: &Path) -> Result<
         ];
 
         let mut drums = vec![0.0_f32; n_frames * 2];
-        let mut bass = vec![0.0_f32; n_frames * 2];
-        let mut melody = vec![0.0_f32; n_frames * 2];
+        let mut instrumental = vec![0.0_f32; n_frames * 2];
         let mut vocals = vec![0.0_f32; n_frames * 2];
 
         let mut noise_seed = 0x1234_5678_u32;
@@ -1567,7 +1659,7 @@ pub fn seed_demo_tracks(store: &LibraryStore, stems_cache_dir: &Path) -> Result<
             drums[i * 2] = d.clamp(-0.95, 0.95);
             drums[i * 2 + 1] = d.clamp(-0.95, 0.95);
 
-            // Bass: root -> bVI -> bIII -> bVII minor progression
+            // Instrumental: bass progression + warm synth pad / bright arp combined
             let deg_mul = [1.0_f32, 0.7937, 1.1892, 0.8909][bar % 4];
             let bf = bass_f0 * deg_mul;
             let gate = if bar < 4 {
@@ -1577,27 +1669,24 @@ pub fn seed_demo_tracks(store: &LibraryStore, stems_cache_dir: &Path) -> Result<
             } else {
                 0.72 * (0.25 + 0.75 * (-sub8_frac * 6.0).exp())
             };
-            let b_sig = ((2.0 * PI * bf * t).sin() + 0.35 * (2.0 * PI * bf * 2.0 * t).sin()) * gate * 0.55;
-            bass[i * 2] = b_sig;
-            bass[i * 2 + 1] = b_sig;
+            let b_sig = ((2.0 * PI * bf * t).sin() + 0.35 * (2.0 * PI * bf * 2.0 * t).sin()) * gate * 0.48;
 
-            // Melody: warm pad in intro/verse -> rhythmic bright synth arp in chorus/drop
             let pad = (chord
                 .iter()
                 .map(|&f| (2.0 * PI * f * deg_mul * t).sin())
                 .sum::<f32>()
                 / 3.0)
-                * 0.28;
+                * 0.24;
             let arp_f = chord[(beat_f * 2.0).floor() as usize % 3] * 2.0 * deg_mul;
             let arp = if bar >= 8 {
                 ((2.0 * PI * arp_f * t).sin() + 0.4 * (2.0 * PI * arp_f * 2.0 * t).sin())
                     * (-sub8_frac * 9.0).exp()
-                    * if bar >= 12 { 0.38 } else { 0.22 }
+                    * if bar >= 12 { 0.34 } else { 0.20 }
             } else {
                 0.0
             };
-            melody[i * 2] = (pad + arp * 0.9).clamp(-0.9, 0.9);
-            melody[i * 2 + 1] = (pad + arp * 1.05).clamp(-0.9, 0.9);
+            instrumental[i * 2] = (b_sig + pad + arp * 0.9).clamp(-0.95, 0.95);
+            instrumental[i * 2 + 1] = (b_sig + pad + arp * 1.05).clamp(-0.95, 0.95);
 
             // Vocals: formant-like sung melodic phrases with breathing room
             let phrase_phase = (beat_f % 8.0) / 8.0;
@@ -1618,8 +1707,7 @@ pub fn seed_demo_tracks(store: &LibraryStore, stems_cache_dir: &Path) -> Result<
         }
 
         write_stereo_wav(&track_stems.join("drums.wav"), &drums, sr)?;
-        write_stereo_wav(&track_stems.join("bass.wav"), &bass, sr)?;
-        write_stereo_wav(&track_stems.join("melody.wav"), &melody, sr)?;
+        write_stereo_wav(&track_stems.join("instrumental.wav"), &instrumental, sr)?;
         write_stereo_wav(&track_stems.join("vocals.wav"), &vocals, sr)?;
 
         let mut loops = Vec::new();
@@ -1667,6 +1755,8 @@ pub fn seed_demo_tracks(store: &LibraryStore, stems_cache_dir: &Path) -> Result<
             pickup_ms,
             intro_beats: 0.0,
             outro_beats: 0.0,
+            clip_dir: None,
+            clip_offset_sec: 0.0,
             energy_score: energy,
             seam_score: seam,
             warp_mode: "beat_lock".into(),
@@ -1683,15 +1773,10 @@ pub fn seed_demo_tracks(store: &LibraryStore, stems_cache_dir: &Path) -> Result<
         loops.push(make_lp("drums", 2, "Chorus", 32, 48, 0.76, 0.93, None, 0.0, Some(2)));
         loops.push(make_lp("drums", 3, "Drop", 48, 64, 0.98, 0.95, None, 0.0, Some(3)));
 
-        loops.push(make_lp("bass", 0, "Intro", 0, 16, 0.25, 0.95, None, 0.0, Some(0)));
-        loops.push(make_lp("bass", 1, "Verse", 16, 32, 0.55, 0.93, None, 0.0, Some(1)));
-        loops.push(make_lp("bass", 2, "Chorus", 32, 48, 0.78, 0.94, None, 0.0, Some(2)));
-        loops.push(make_lp("bass", 3, "Drop", 48, 64, 0.96, 0.95, None, 0.0, Some(3)));
-
-        loops.push(make_lp("melody", 0, "Intro", 0, 16, 0.24, 0.96, None, 0.0, Some(0)));
-        loops.push(make_lp("melody", 1, "Verse", 16, 32, 0.52, 0.94, None, 0.0, Some(1)));
-        loops.push(make_lp("melody", 2, "Chorus", 32, 48, 0.78, 0.92, None, 0.0, Some(2)));
-        loops.push(make_lp("melody", 3, "Drop", 48, 64, 0.97, 0.94, None, 0.0, Some(3)));
+        loops.push(make_lp("instrumental", 0, "Intro", 0, 16, 0.25, 0.96, None, 0.0, Some(0)));
+        loops.push(make_lp("instrumental", 1, "Verse", 16, 32, 0.54, 0.94, None, 0.0, Some(1)));
+        loops.push(make_lp("instrumental", 2, "Chorus", 32, 48, 0.78, 0.93, None, 0.0, Some(2)));
+        loops.push(make_lp("instrumental", 3, "Drop", 48, 64, 0.97, 0.95, None, 0.0, Some(3)));
 
         loops.push(make_lp("vocals", 0, "Verse", 16, 32, 0.42, 0.93, Some(vocal_lines[0].0), vocal_lines[0].1, Some(1)));
         loops.push(make_lp("vocals", 1, "Chorus", 32, 48, 0.74, 0.91, Some(vocal_lines[1].0), vocal_lines[1].1, Some(2)));

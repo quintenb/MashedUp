@@ -156,7 +156,9 @@ interface ChannelNodes {
     index: number
   ) => string;
   indicator?: HTMLElement;
+  lastLitCount?: number;
   peak?: HTMLElement;
+  segments?: HTMLElement[];
   value?: HTMLElement;
 }
 
@@ -189,12 +191,26 @@ function paintChannel(
   index: number,
   orientation: MeterOrientation
 ) {
-  const { channel, indicator, peak, value } = nodes;
-  if (indicator) {
+  const { channel, indicator, peak, segments, value } = nodes;
+  if (segments && segments.length > 0) {
+    const count = segments.length;
+    const litCount =
+      view.percent <= 0.001
+        ? 0
+        : Math.min(count, Math.max(1, Math.round(view.percent * count)));
+    if (nodes.lastLitCount !== litCount) {
+      nodes.lastLitCount = litCount;
+      for (let i = 0; i < count; i++) {
+        setPresence(segments[i], "data-lit", i < litCount);
+      }
+    }
+  } else if (indicator) {
     indicator.style.transform =
       orientation === "horizontal"
         ? `scaleX(${view.percent})`
         : `scaleY(${view.percent})`;
+  }
+  if (indicator) {
     setPresence(indicator, "data-clipping", view.clipping);
     setPresence(indicator, "data-warning", view.warning);
     // Latched while audio is active; clears automatically on silence or click.
@@ -243,12 +259,29 @@ const SLOT = (name: string) => `[data-slot="meter-${name}"]`;
 function resolve(nodes: ChannelNodes) {
   const { channel } = nodes;
   if (channel) {
-    nodes.indicator ??=
-      channel.querySelector<HTMLElement>(SLOT("indicator")) ?? undefined;
-    nodes.peak ??=
-      channel.querySelector<HTMLElement>(SLOT("peak")) ?? undefined;
-    nodes.value ??=
-      channel.querySelector<HTMLElement>(SLOT("value")) ?? undefined;
+    if (!nodes.indicator?.isConnected) {
+      nodes.indicator =
+        channel.querySelector<HTMLElement>(SLOT("indicator")) ?? undefined;
+    }
+    if (!nodes.peak?.isConnected) {
+      nodes.peak =
+        channel.querySelector<HTMLElement>(SLOT("peak")) ?? undefined;
+    }
+    if (!nodes.value?.isConnected) {
+      nodes.value =
+        channel.querySelector<HTMLElement>(SLOT("value")) ?? undefined;
+    }
+    if (
+      !nodes.segments ||
+      nodes.segments.length === 0 ||
+      !nodes.segments[0]?.isConnected
+    ) {
+      const found = Array.from(
+        channel.querySelectorAll<HTMLElement>(SLOT("segment"))
+      );
+      nodes.segments = found.length > 0 ? found : undefined;
+      nodes.lastLitCount = -1;
+    }
   }
   return nodes;
 }
@@ -443,10 +476,9 @@ export const meter: MeterPrimitive = definePrimitive({
         };
         part.api.channels.set(index, nodes);
         const state = part.store.get();
-        if (state.source) {
-          const view = channelView(state, index, state.source.getSnapshot());
-          paintChannel(resolve(nodes), view, index, state.orientation);
-        }
+        const frame = state.source ? state.source.getSnapshot() : state.frame;
+        const view = channelView(state, index, frame);
+        paintChannel(resolve(nodes), view, index, state.orientation);
         return () => part.api.channels.delete(index);
       },
       // A formatter, read for its result: "callback" would make it an event in Vue.
@@ -457,18 +489,13 @@ export const meter: MeterPrimitive = definePrimitive({
     indicator: slot<InChannel, ChannelPublicState>({
       attrs: (state: MeterState, { props }) => {
         const index = indexOf(props);
-        const { percent } = channelView(state, index);
-        const horizontal = state.orientation === "horizontal";
         return {
           ...channelAttrs(channelState(state, index)),
           "aria-hidden": "true",
           style: css({
             height: "100%",
             "inset-inline-start": "0",
-            transform: horizontal ? `scaleX(${percent})` : `scaleY(${percent})`,
-            "transform-origin": horizontal ? "left center" : "center bottom",
             width: "100%",
-            "will-change": "transform",
           }),
         };
       },
@@ -542,11 +569,8 @@ export const meter: MeterPrimitive = definePrimitive({
         let stop: () => void = noop;
         const paint = () => {
           const state = part.store.get();
-          if (!state.source) {
-            return;
-          }
-          const frame = state.source.getSnapshot();
-          if (frame.levels.length !== state.channelCount) {
+          const frame = state.source ? state.source.getSnapshot() : state.frame;
+          if (state.source && frame.levels.length !== state.channelCount) {
             part.store.set({ channelCount: frame.levels.length });
           }
           for (const [index, nodes] of part.api.channels) {

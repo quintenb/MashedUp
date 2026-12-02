@@ -315,7 +315,7 @@ export const MasterHeader: React.FC<MasterHeaderProps> = React.memo(
             >
               <Square className="size-2.5 fill-current" />
             </TooltipTrigger>
-            <TooltipContent>Stop All Lanes</TooltipContent>
+            <TooltipContent>Stop All Lanes (Space)</TooltipContent>
           </Tooltip>
 
           <ParameterField

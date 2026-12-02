@@ -260,7 +260,7 @@ def run_ingest_pipeline(
                 _log(f"Loading pre-separated stems from {preseparated_stems_dir}...")
                 stems = load_preseparated_stems(preseparated_stems_dir)
                 if on_stem_written is not None:
-                    for name in ("drums", "bass", "melody", "vocals"):
+                    for name in STEM_TYPES:
                         on_stem_written(name)
             else:
                 resolved_stem_cfg = resolve_stem_config(cfg.stems, db=db)
@@ -283,7 +283,7 @@ def run_ingest_pipeline(
                         original_audio_path=audio_path,
                     )
                     if on_stem_written is not None:
-                        for name in ("drums", "bass", "melody", "vocals"):
+                        for name in STEM_TYPES:
                             on_stem_written(name)
                 elif resolved_stem_cfg.backend == "musicai":
                     stems = separate_stems_musicai(
@@ -295,7 +295,7 @@ def run_ingest_pipeline(
                         original_audio_path=audio_path,
                     )
                     if on_stem_written is not None:
-                        for name in ("drums", "bass", "melody", "vocals"):
+                        for name in STEM_TYPES:
                             on_stem_written(name)
                 else:
                     stems = separate_stems_two_stage(
@@ -306,7 +306,7 @@ def run_ingest_pipeline(
                         progress_cb=progress_cb,
                     )
                     if on_stem_written is not None:
-                        for name in ("drums", "bass", "melody", "vocals"):
+                        for name in STEM_TYPES:
                             on_stem_written(name)
                 if resolved_stem_cfg.split_lead_vocals:
                     try:
@@ -350,15 +350,15 @@ def run_ingest_pipeline(
             beatgrid.sections = sections
             beatgrid.structure_backend = struct_backend
 
-            # 3. Harmonic Key & Camelot detection on isolated bass + melody (or djay Pro key)
+            # 3. Harmonic Key & Camelot detection on isolated instrumental stem (or djay Pro key)
             if (cfg.prefer_djay_key or quick_mode or skip_loops) and djay_match is not None and djay_match.key is not None:
                 key_result = djay_match.key
                 _log(
                     f"Imported harmonic key from djay Pro ({key_result.camelot_key} · {key_result.musical_key})..."
                 )
             else:
-                _log("Detecting harmonic key & Camelot code on bass + melody stems...")
-                key_result = detect_harmonic_key(stems.bass, stems.melody)
+                _log("Detecting harmonic key & Camelot code on instrumental stem...")
+                key_result = detect_harmonic_key(stems.instrumental)
 
             track.avg_bpm = beatgrid.avg_bpm
             track.musical_key = key_result.musical_key

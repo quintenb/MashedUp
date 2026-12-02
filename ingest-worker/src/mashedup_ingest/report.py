@@ -1,6 +1,6 @@
 """Interactive HTML audition report generator for MashedUp Phase 1 validation.
 
-Generates a dark DJ-deck HTML page with 4 stem columns (Drums, Bass, Melody, Vocals)
+Generates a dark DJ-deck HTML page with 3 stem columns (Drums, Instrumental, Vocals)
 x 8 energy-ordered loop slots, phrase structure timeline, Camelot/BPM badges, and
 local `<audio>` loop players supporting both solo audition and multi-stem column stacking.
 """
@@ -12,13 +12,13 @@ import json
 from pathlib import Path
 
 from mashedup_ingest.audio_io import export_loop_clip
+from mashedup_ingest.config import STEM_TYPES
 from mashedup_ingest.models import AnalysisResult, LoopRecord, StemPaths
 from mashedup_ingest.section_loops import format_section_display_labels
 
 STEM_META: dict[str, dict[str, str]] = {
     "drums": {"title": "DRUMS", "accent": "#3b82f6", "surface": "rgba(59,130,246,0.14)"},
-    "bass": {"title": "BASS", "accent": "#14b8a6", "surface": "rgba(20,184,166,0.14)"},
-    "melody": {"title": "MELODY", "accent": "#f59e0b", "surface": "rgba(245,158,11,0.14)"},
+    "instrumental": {"title": "INSTRUMENTAL", "accent": "#f59e0b", "surface": "rgba(245,158,11,0.14)"},
     "vocals": {"title": "VOCALS", "accent": "#a855f7", "surface": "rgba(168,85,247,0.14)"},
 }
 
@@ -122,9 +122,9 @@ def _render_html(result: AnalysisResult) -> str:
         )
     timeline_html = "".join(timeline_parts) if timeline_parts else '<div class="sec-seg" style="width:100%;background:#334155"><span>FULL TRACK</span></div>'
 
-    # Build 4 stem columns
+    # Build 3 stem columns
     columns_html: list[str] = []
-    for stem_type in ("drums", "bass", "melody", "vocals"):
+    for stem_type in STEM_TYPES:
         meta = STEM_META[stem_type]
         loops = grouped.get(stem_type, [])
         cards_html: list[str] = []
@@ -289,10 +289,10 @@ def _render_html(result: AnalysisResult) -> str:
     }}
     .deck-grid {{
       display: grid;
-      grid-template-columns: repeat(4, minmax(230px, 1fr));
+      grid-template-columns: repeat(3, minmax(260px, 1fr));
       gap: 14px;
     }}
-    @media (max-width: 1100px) {{
+    @media (max-width: 960px) {{
       .deck-grid {{ grid-template-columns: repeat(2, minmax(220px, 1fr)); }}
     }}
     @media (max-width: 640px) {{
@@ -440,8 +440,8 @@ def _render_html(result: AnalysisResult) -> str:
   <script>
     window.MASHEDUP_META = {meta_json};
     const activeByStem = {{}};
-    const mutedStems = {{ drums: false, bass: false, melody: false, vocals: false }};
-    const volByStem = {{ drums: 0.9, bass: 0.9, melody: 0.9, vocals: 0.9 }};
+    const mutedStems = {{ drums: false, instrumental: false, vocals: false }};
+    const volByStem = {{ drums: 0.9, instrumental: 0.9, vocals: 0.9 }};
 
     function stopStem(stem) {{
       const cur = activeByStem[stem];
@@ -508,7 +508,7 @@ def _render_html(result: AnalysisResult) -> str:
 
     document.getElementById('playPeakSceneBtn').addEventListener('click', () => {{
       Object.keys(activeByStem).forEach(stopStem);
-      ['drums', 'bass', 'melody', 'vocals'].forEach(stem => {{
+      ['drums', 'instrumental', 'vocals'].forEach(stem => {{
         const pads = document.querySelectorAll(`.pad[data-stem="${{stem}}"]`);
         if (pads.length > 0) {{
           togglePad(pads[pads.length - 1]);

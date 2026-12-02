@@ -44,6 +44,7 @@ import {
   getBlockSlotNumber,
   isBpmWithinTolerance,
   isCamelotAdjacent,
+  normalizeStemType,
   resolveSampleAccentColor,
   type BlockPageState,
   type FolderNodeDto,
@@ -92,7 +93,7 @@ type PickerSource =
   | { kind: "pack"; packId: string; name: string }
   | { kind: "folder"; path: string; name: string };
 
-/** Lightweight client-side caches for decoded 4-stem & per-loop waveform peaks so revisiting a song is instant. */
+/** Lightweight client-side caches for decoded 3-stem & per-loop waveform peaks so revisiting a song is instant. */
 const trackWaveformsCache = new Map<string, StemWaveformsDto>();
 const trackLoopWaveformsCache = new Map<string, Record<string, LoopWaveformDataDto>>();
 
@@ -184,7 +185,7 @@ const PickerCardCoverArt: React.FC<{
   }, [artworkKey]);
 
   if (!src) {
-    const glyph = STEM_META[stem].short[0];
+    const glyph = STEM_META[normalizeStemType(stem)].short[0];
     return (
       <div
         className="flex size-[34px] shrink-0 items-center justify-center rounded-[7px] border font-sans text-[14px] font-extrabold leading-none text-white select-none"
@@ -513,7 +514,7 @@ export const SamplePickerModal: React.FC<SamplePickerModalProps> = ({
     };
   }, [open, source]);
 
-  // Load samples + beatgrid + 4-stem waveforms whenever the selected song changes
+  // Load samples + beatgrid + 3-stem waveforms whenever the selected song changes
   useEffect(() => {
     if (!open || !selectedRow) {
       samplesForTrackIdRef.current = null;
@@ -599,7 +600,7 @@ export const SamplePickerModal: React.FC<SamplePickerModalProps> = ({
       targetTrackId,
       trackBeatTimes,
       samples,
-      trackWaveforms?.ready_stems?.length ?? 4
+      trackWaveforms?.ready_stems?.length ?? 3
     );
   }, [open, selectedRow?.track_id, samples, trackBeatTimes, trackWaveforms?.ready_stems?.length]);
 
@@ -867,7 +868,9 @@ export const SamplePickerModal: React.FC<SamplePickerModalProps> = ({
       }${loadAllPlan.skipped > 0 ? ` (${loadAllPlan.skipped} skipped — bank full)` : ""}`;
     }
     const laneList = loadAllPlan.lanesUsed.map((l) => l + 1).join(", ");
-    return `Load ${count} ${sampleWord} grouped by color into Lanes ${laneList}${
+    const groupingLabel =
+      loadAllPlan.groupingMode === "prep-lanes" ? "matching Prep lanes" : "grouped by color";
+    return `Load ${count} ${sampleWord} ${groupingLabel} into Lanes ${laneList}${
       loadAllPlan.expandToLaneCount ? ` (expands to ${loadAllPlan.expandToLaneCount} lanes)` : ""
     }${loadAllPlan.skipped > 0 ? ` (${loadAllPlan.skipped} skipped — bank full)` : ""}`;
   }, [loadAllPlan]);
@@ -1583,7 +1586,7 @@ export const SamplePickerModal: React.FC<SamplePickerModalProps> = ({
                         No samples created for this song yet
                       </p>
                       <p className="max-w-sm text-xs text-muted-foreground">
-                        Open it in Prepare Mode to separate the 4 stems, drag a region, and drop it directly into{" "}
+                        Open it in Prepare Mode to separate the 3 stems, drag a region, and drop it directly into{" "}
                         <span className="font-mono font-semibold text-foreground">
                           {laneLabel} · {slotLabel}
                         </span>

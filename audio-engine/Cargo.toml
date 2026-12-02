@@ -2,7 +2,7 @@
 name = "mashedup-audio-engine"
 version = "0.1.0"
 edition = "2021"
-description = "Real-time CoreAudio 4-deck x 4-stem mashup audio engine, dynamic warper, and hardware drivers"
+description = "Real-time CoreAudio 16-lane x 3-stem mashup audio engine, dynamic warper, and hardware drivers"
 build = "build.rs"
 
 [build-dependencies]

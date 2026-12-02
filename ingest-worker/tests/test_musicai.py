@@ -137,20 +137,45 @@ def test_check_musicai_connection_empty_auth_and_workflows(monkeypatch: pytest.M
     assert "my-4-stems" in res_auto["message"]
 
 
-def test_map_result_stems_supports_4stem_6stem_and_rejects_2stem() -> None:
+def test_map_result_stems_supports_3stem_4stem_6stem_and_rejects_2stem() -> None:
+    # 3-stem workflow with Instrumental
+    three_inst = map_result_stems(
+        {
+            "Vocals": "https://cdn.music.ai/vocals.wav",
+            "Drums": "https://cdn.music.ai/drums.wav",
+            "Instrumental": "https://cdn.music.ai/inst.wav",
+        }
+    )
+    assert len(three_inst["vocals"]) == 1
+    assert len(three_inst["drums"]) == 1
+    assert len(three_inst["instrumental"]) == 1
+
+    # 3-stem workflow with No Drums
+    three_nodrums = map_result_stems(
+        {
+            "Vocals": "https://cdn.music.ai/vocals.wav",
+            "Drums": "https://cdn.music.ai/drums.wav",
+            "No Drums": "https://cdn.music.ai/no_drums.wav",
+        }
+    )
+    assert len(three_nodrums["drums"]) == 1
+    assert [k for k, _ in three_nodrums["instrumental"]] == ["No Drums"]
+
+    # 4-stem workflow (also ignores extra `Instrumental` / `No Drums` so no double-summing!)
     four = map_result_stems(
         {
             "Vocals": "https://cdn.music.ai/vocals.wav",
             "Drums": "https://cdn.music.ai/drums.wav",
             "Bass": "https://cdn.music.ai/bass.wav",
             "Other": "https://cdn.music.ai/other.wav",
+            "Instrumental": "https://cdn.music.ai/inst_dup.wav",
         }
     )
     assert len(four["vocals"]) == 1
     assert len(four["drums"]) == 1
-    assert len(four["bass"]) == 1
-    assert len(four["melody"]) == 1
+    assert {k for k, _ in four["instrumental"]} == {"Bass", "Other"}
 
+    # 6-stem workflow
     six = map_result_stems(
         {
             "lead_vocals": "https://cdn.music.ai/lead.wav",
@@ -163,9 +188,10 @@ def test_map_result_stems_supports_4stem_6stem_and_rejects_2stem() -> None:
         }
     )
     assert len(six["vocals"]) == 2
-    assert len(six["melody"]) == 3
+    assert len(six["instrumental"]) == 4
 
-    with pytest.raises(MusicAiError, match="missing: drums, bass, melody"):
+    # 2-stem workflow missing drums must be rejected
+    with pytest.raises(MusicAiError, match="missing: drums"):
         map_result_stems(
             {
                 "vocals": "https://cdn.music.ai/vocals.wav",
@@ -269,7 +295,7 @@ def test_separate_stems_musicai_end_to_end_6stem_and_cleanup(
     assert len(uploaded_bytes) > 0
     assert poll_calls == 2
     assert len(deleted_jobs) == 1 and deleted_jobs[0].endswith("/job/job-42")
-    for stem_path in (paths.drums, paths.bass, paths.melody, paths.vocals):
+    for stem_path in (paths.drums, paths.instrumental, paths.vocals):
         info = sf.info(str(stem_path))
         assert info.samplerate == 44100
         assert info.channels == 2

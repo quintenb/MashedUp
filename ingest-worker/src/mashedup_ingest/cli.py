@@ -29,6 +29,7 @@ from mashedup_ingest.config import (
     DEFAULT_STEM_BACKEND,
     DEFAULT_VOCAL_RESTORE_MODEL,
     DEFAULT_WHISPER_MODEL,
+    STEM_TYPES,
     AISelectorConfig,
     BeatGridConfig,
     PipelineConfig,
@@ -77,7 +78,7 @@ def analyze_cmd(
     lalalai_splitter: Optional[str] = typer.Option(None, "--lalalai-splitter", help=f"LALAL.AI splitter model ('andromeda', 'perseus', 'orion', 'phoenix', 'auto'; default: {DEFAULT_LALALAI_SPLITTER})."),
     lalalai_extraction: Optional[str] = typer.Option(None, "--lalalai-extraction", help=f"LALAL.AI extraction level ('deep_extraction' or 'clear_cut'; default: {DEFAULT_LALALAI_EXTRACTION_LEVEL})."),
     lalalai_dereverb: bool = typer.Option(False, "--lalalai-dereverb", help="Enable LALAL.AI vocal de-reverb (Andromeda cascade mode)."),
-    musicai_workflow: Optional[str] = typer.Option(None, "--musicai-workflow", help="Music.ai 4-stem or 6-stem workflow slug (defaults to Settings / DB or auto-detect)."),
+    musicai_workflow: Optional[str] = typer.Option(None, "--musicai-workflow", help="Music.ai 3-stem, 4-stem, or 6-stem workflow slug (defaults to Settings / DB or auto-detect)."),
     stage1_model: str = typer.Option(DEFAULT_STAGE1_MODEL, "--stage1-model", help="Stage 1 vocal/instrumental model ('mel_ft2_bleedless', 'bs_viperx_1297', 'none', or filename)."),
     stage2_model: str = typer.Option(DEFAULT_STAGE2_MODEL, "--stage2-model", help="Stage 2 instrumental split model ('bs_roformer_sw', 'htdemucs_ft', or filename)."),
     mdxc_overlap: int = typer.Option(2, "--overlap", min=1, max=8, help="RoFormer chunk overlap (2 = fast default, 4 = extra-high archival quality)."),
@@ -723,9 +724,9 @@ def _print_analysis_summary(result: AnalysisResult) -> None:
     table.add_column("Seam", justify="right")
     table.add_column("Pickup", justify="right")
 
-    colors = {"drums": "blue", "bass": "cyan", "melody": "yellow", "vocals": "magenta"}
+    colors = {"drums": "blue", "instrumental": "yellow", "vocals": "magenta"}
     grouped = result.loops_by_stem()
-    for stem in ("drums", "bass", "melody", "vocals"):
+    for stem in STEM_TYPES:
         for lp in grouped[stem]:
             c = colors[stem]
             table.add_row(

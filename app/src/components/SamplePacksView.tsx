@@ -1083,7 +1083,7 @@ export const SamplePacksView: React.FC<SamplePacksViewProps> = React.memo(
                                           )
                                         }
                                         className="h-6 rounded border border-white/10 bg-white/[0.05] px-1.5 font-mono text-[10px] font-semibold text-zinc-200 transition-colors hover:border-sky-500/60 hover:bg-sky-600 hover:text-white"
-                                        title={`Load 4 stems into Lanes ${b.label}`}
+                                        title={`Load 3 stems into Lanes ${b.label}`}
                                       >
                                         L{b.label}
                                       </button>

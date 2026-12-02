@@ -99,23 +99,22 @@ def test_write_unified_flacs_preserves_relative_loudness(tmp_path: Path) -> None
     sr = 44100
     t = np.linspace(0, 0.25, sr // 4, endpoint=False, dtype=np.float32)
     drums = np.stack([1.5 * np.sin(2 * np.pi * 100 * t)] * 2, axis=1)  # peak 1.5 -> triggers shared scaling
-    bass = np.stack([0.75 * np.sin(2 * np.pi * 60 * t)] * 2, axis=1)
-    melody = np.stack([0.3 * np.sin(2 * np.pi * 440 * t)] * 2, axis=1)
+    instrumental = np.stack([0.75 * np.sin(2 * np.pi * 220 * t)] * 2, axis=1)
     vocals = np.stack([0.6 * np.sin(2 * np.pi * 880 * t)] * 2, axis=1)
 
     paths = get_cached_stem_paths(tmp_path / "cache", "trk_scale")
     _write_unified_flacs_from_arrays(
-        {"drums": drums, "bass": bass, "melody": melody, "vocals": vocals},
+        {"drums": drums, "instrumental": instrumental, "vocals": vocals},
         paths=paths,
         sample_rate=sr,
     )
     assert paths.all_exist()
     d_out, sr_out = sf.read(paths.drums, dtype="float32")
-    b_out, _ = sf.read(paths.bass, dtype="float32")
+    i_out, _ = sf.read(paths.instrumental, dtype="float32")
     assert sr_out == sr
     assert float(np.max(np.abs(d_out))) <= 0.995
-    # Relative ratio drums:bass (2:1) preserved after shared peak limiting
-    ratio = float(np.max(np.abs(d_out)) / np.max(np.abs(b_out)))
+    # Relative ratio drums:instrumental (2:1) preserved after shared peak limiting
+    ratio = float(np.max(np.abs(d_out)) / np.max(np.abs(i_out)))
     assert abs(ratio - 2.0) < 0.02
 
 
@@ -126,30 +125,37 @@ def test_separate_stems_mlx_dispatches_and_writes_cache(tmp_path: Path) -> None:
     wav_path = tmp_path / "song.wav"
     sf.write(wav_path, audio, sr)
 
+    t = np.linspace(0, 0.5, n, endpoint=False, dtype=np.float32)
+    expected_bass = np.stack([0.3 * np.sin(2 * np.pi * 55 * t)] * 2, axis=1)
+    expected_other = np.stack([0.2 * np.sin(2 * np.pi * 440 * t)] * 2, axis=1)
+
     class FakeMlxSep:
         samplerate = 44100
 
         def separate_audio_file(self, path: Path):
-            t = np.linspace(0, 0.5, n, endpoint=False, dtype=np.float32)
             stems = {
                 "drums": np.stack([0.4 * np.sin(2 * np.pi * 80 * t)] * 2, axis=0),
-                "bass": np.stack([0.3 * np.sin(2 * np.pi * 55 * t)] * 2, axis=0),
-                "other": np.stack([0.2 * np.sin(2 * np.pi * 440 * t)] * 2, axis=0),
+                "bass": expected_bass.T,
+                "other": expected_other.T,
                 "vocals": np.stack([0.25 * np.sin(2 * np.pi * 660 * t)] * 2, axis=0),
             }
             return audio, stems
 
+    written_events: list[str] = []
     with patch("mashedup_ingest.mlx_stems._get_mlx_separator", return_value=FakeMlxSep()) as mock_get:
         paths = separate_stems_mlx(
             audio_path=wav_path,
             track_id="mlx_unit_1",
             stems_cache_dir=tmp_path / "stems_cache",
             config=StemConfig(backend="local_mlx_fast", backend_explicit=True),
+            on_stem_written=written_events.append,
         )
         mock_get.assert_called_once_with(model_name="htdemucs", shifts=0, overlap=0.25)
         assert paths.all_exist()
-        mel, _ = sf.read(paths.melody, dtype="float32")
-        assert mel.shape == (n, 2)
+        assert written_events == ["drums", "instrumental", "vocals"]
+        inst, _ = sf.read(paths.instrumental, dtype="float32")
+        assert inst.shape == (n, 2)
+        assert np.allclose(inst, expected_bass + expected_other, atol=1e-4)
 
 
 def test_pipeline_quick_mode_dispatches_mlx_and_skips_asr_and_ai(
@@ -158,17 +164,25 @@ def test_pipeline_quick_mode_dispatches_mlx_and_skips_asr_and_ai(
     mix_wav = synthetic_track.mix_path
     src_by_stem = {
         "drums": synthetic_track.drums_path,
-        "bass": synthetic_track.bass_path,
-        "melody": synthetic_track.melody_path,
+        "instrumental": synthetic_track.instrumental_path,
         "vocals": synthetic_track.vocals_path,
     }
 
-    def fake_mlx_sep(audio_path, track_id, stems_cache_dir, config=None, progress_cb=None):
+    def fake_mlx_sep(
+        audio_path,
+        track_id,
+        stems_cache_dir,
+        config=None,
+        progress_cb=None,
+        on_stem_written=None,
+    ):
         dst = get_cached_stem_paths(stems_cache_dir, track_id)
         dst.stems_dir.mkdir(parents=True, exist_ok=True)
         for name, src_path in src_by_stem.items():
             data, sr = sf.read(src_path, dtype="float32")
             sf.write(dst.path_for(name), data, sr, format="FLAC", subtype="PCM_24")
+            if on_stem_written is not None:
+                on_stem_written(name)
         return dst
 
     cfg = PipelineConfig(
@@ -190,6 +204,7 @@ def test_pipeline_quick_mode_dispatches_mlx_and_skips_asr_and_ai(
             config=cfg,
             generate_report=False,
             quick_mode=True,
+            skip_loops=False,
         )
         mock_mlx.assert_called_once()
         mock_asr.assert_not_called()

@@ -5,6 +5,7 @@ pub mod db;
 pub mod hardware;
 pub mod ingest;
 pub mod library_files;
+pub mod sample_clips;
 pub mod sample_packs;
 
 use std::path::PathBuf;
@@ -27,6 +28,7 @@ pub struct AppState {
     pub hardware: Arc<HardwareManager>,
     pub scenes: Arc<Mutex<Vec<MashupSceneDto>>>,
     pub stems_cache_dir: PathBuf,
+    pub sample_clips_dir: PathBuf,
     pub artwork_cache_dir: PathBuf,
     pub recordings_dir: PathBuf,
 }
@@ -65,12 +67,14 @@ pub fn run() {
     let data_dir = project_root.join("data");
     let db_path = data_dir.join("library.db");
     let stems_cache_dir = project_root.join("stems_cache");
+    let sample_clips_dir = data_dir.join("sample_clips");
     let artwork_cache_dir = data_dir.join("artwork_cache");
     let reports_dir = data_dir.join("reports");
     let recordings_dir = project_root.join("recordings");
 
     let _ = std::fs::create_dir_all(&data_dir);
     let _ = std::fs::create_dir_all(&stems_cache_dir);
+    let _ = std::fs::create_dir_all(&sample_clips_dir);
     let _ = std::fs::create_dir_all(&artwork_cache_dir);
     let _ = std::fs::create_dir_all(&recordings_dir);
 
@@ -90,7 +94,10 @@ pub fn run() {
         &project_root,
         db_path,
         stems_cache_dir.clone(),
+        sample_clips_dir.clone(),
         reports_dir,
+        Arc::clone(&store),
+        Arc::clone(&engine),
     ));
     let hardware = Arc::new(HardwareManager::new(
         Arc::clone(&store),
@@ -102,6 +109,9 @@ pub fn run() {
     let artwork_protocol_dir = artwork_cache_dir.clone();
     let store_for_setup = Arc::clone(&store);
     let ingest_for_setup = Arc::clone(&ingest);
+    let engine_for_prune = Arc::clone(&engine);
+    let stems_for_prune = stems_cache_dir.clone();
+    let clips_for_prune = sample_clips_dir.clone();
 
     let state = AppState {
         store,
@@ -110,6 +120,7 @@ pub fn run() {
         hardware: Arc::clone(&hardware),
         scenes,
         stems_cache_dir,
+        sample_clips_dir,
         artwork_cache_dir,
         recordings_dir,
     };
@@ -169,6 +180,34 @@ pub fn run() {
                     .spawn(move || {
                         if let Ok(summary) = ingest_bg.import_djay_beatgrids(None, true) {
                             if summary.updated > 0 || summary.djay_files_synced > 0 {
+                                let _ = handle_bg.emit("mashedup://library-updated", true);
+                            }
+                        }
+                    })
+                    .ok();
+            }
+
+            // Background ephemeral Prep stems cache maintenance:
+            // bakes any unbaked saved samples into `data/sample_clips/` and prunes full-song
+            // stems beyond the rolling 5-track Prep window without blocking app startup.
+            {
+                let store_bg = Arc::clone(&store_for_setup);
+                let engine_bg = Arc::clone(&engine_for_prune);
+                let handle_bg = handle.clone();
+                thread::Builder::new()
+                    .name("mashedup-stems-prune".into())
+                    .spawn(move || {
+                        thread::sleep(Duration::from_secs(3));
+                        let cache = engine_bg.buffer_cache();
+                        if let Ok(rep) = sample_clips::prune_ephemeral_stems_cache(
+                            &store_bg,
+                            &cache,
+                            &stems_for_prune,
+                            &clips_for_prune,
+                            &std::collections::HashSet::new(),
+                            sample_clips::EPHEMERAL_STEMS_MAX_TRACKS,
+                        ) {
+                            if rep.tracks_pruned > 0 || rep.clips_baked > 0 {
                                 let _ = handle_bg.emit("mashedup://library-updated", true);
                             }
                         }
@@ -277,6 +316,7 @@ pub fn run() {
             commands::rename_scene,
             commands::list_mashup_sets,
             commands::save_mashup_set,
+            commands::rename_mashup_set,
             commands::load_mashup_set,
             commands::delete_mashup_set,
             commands::list_tracks,
@@ -306,6 +346,7 @@ pub fn run() {
             commands::reselect_track_loops,
             commands::open_track_for_prepare,
             commands::cancel_prepare,
+            commands::prune_stems_cache,
             commands::get_track_waveforms,
             commands::get_track_loop_waveforms,
             commands::prefetch_track_stems,

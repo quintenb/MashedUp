@@ -41,9 +41,12 @@ export async function generateMetadata({
 
 const STEM_BADGE: Record<string, { label: string; color: string }> = {
   drums: { label: "DRM", color: "#3b82f6" },
+  instrumental: { label: "INS", color: "#f59e0b" },
+  vocals: { label: "VOX", color: "#a855f7" },
+  // Graceful fallback for older 4-stem published packs
   bass: { label: "BAS", color: "#14b8a6" },
   melody: { label: "MEL", color: "#f59e0b" },
-  vocals: { label: "VOX", color: "#a855f7" },
+  other: { label: "INS", color: "#f59e0b" },
 };
 
 export default async function PackDetailPage({
@@ -178,7 +181,7 @@ export default async function PackDetailPage({
         <strong>How to install in MashedUp:</strong> Copy the install link above, open{" "}
         <strong>MashedUp → Sample Packs → Discover Hub</strong>, paste the link into{" "}
         <em>Install from Link or Pack ID</em>, and click <strong>Install Pack</strong>. All
-        4-stem audio, beatgrids, and curated loops will be ready on your Remix Decks!
+        3-stem audio, beatgrids, and curated loops will be ready on your Remix Decks!
       </div>
 
       <div className="space-y-3">

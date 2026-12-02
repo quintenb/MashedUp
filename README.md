@@ -4,7 +4,7 @@ A standalone macOS (Apple Silicon) DJ performance application — a next-generat
 
 Drop audio files into your library and let the offline Apple Silicon AI pipeline automatically generate:
 - **Dynamic beatgrids** & musical phrase boundaries (`beat-this` + `allin1` / bar-synchronous novelty fallback)
-- **Studio-grade 4-stem separations** (`BS-RoFormer` vocals + `HTDemucs_ft` / `SCNet XL` drums, bass, melody)
+- **Studio-grade 3-stem separations** (`Mel-Band RoFormer` / `BS-RoFormer-SW` / `HTDemucs MLX` — Drums, Instrumental, Vocals)
 - **Harmonic key detection** (Camelot wheel) with **always-on Auto-Key-Sync** (relative major/minor aware + vocal formant preservation)
 - **8 energy-ordered loops per stem column** (minimal → peak drop), including **lyric-aligned, loopable vocal hooks & chops** (`mlx-whisper` + SQLite FTS5 lyric search)
 

@@ -1,14 +1,16 @@
 """Music.ai (Moises Developer API v1) cloud stem separation client for MashedUp.
 
-Supports single-pass 4-stem or 6-stem separation via any Music.ai Studio workflow
-(e.g. Vocals, Drums, Bass, Other — or Vocals, Drums, Bass, Guitar, Piano, Other):
+Supports single-pass 3-stem, 4-stem, or 6-stem separation via any Music.ai Studio workflow
+(e.g. Vocals, Drums, Instrumental/Other — or Vocals, Drums, Bass, Other — or Vocals,
+Drums, Bass, Guitar, Piano, Other):
 
 1. `GET  /v1/upload`   -> temporary signed upload URL + download URL
 2. `PUT  <uploadUrl>`  -> upload source audio binary directly to cloud storage
 3. `POST /v1/job`      -> submit async stem separation job for the chosen workflow slug
 4. `GET  /v1/job/{id}` -> poll until `SUCCEEDED`, returning CDN links for all stems
 5. Download & normalize into uniform stereo 44.1 kHz 24-bit FLACs in `stems_cache/`
-   (summing 6-stem melodic tracks like guitar + piano + other into `melody.flac`).
+   (`drums.flac`, `instrumental.flac`, `vocals.flac`, summing harmonic sub-stems like
+   bass + guitar + piano + other into `instrumental.flac`).
 6. Best-effort `DELETE /v1/job/{id}` cleanup on Music.ai servers.
 """
 
@@ -54,10 +56,20 @@ _TERMINAL_FAILURE_STATUSES: frozenset[str] = frozenset(
     {"FAILED", "ERROR", "CANCELED", "CANCELLED", "TIMEOUT", "EXPIRED"}
 )
 
+# Keys that are NEVER standalone canonical stems (e.g. full mix or tracks that still contain drums)
 _NON_STEM_KEY_RE = re.compile(
-    r"(?:^|[^a-z])(no[_\s-]?vocals?|no[_\s-]?drums?|no[_\s-]?bass|instrumental|accompaniment|back(?:ing)?[_\s-]?track|karaoke|mix|full)(?:$|[^a-z])",
+    r"(?:^|[^a-z])(no[_\s-]?vocals?|no[_\s-]?bass|karaoke|mix|full)(?:$|[^a-z])",
     re.IGNORECASE,
 )
+
+# Aggregate/residual instrumental keys valid ONLY for 3-stem workflows when dedicated
+# sub-stems (bass, other, guitar, piano, etc.) are not present — prevents double-summing!
+_FALLBACK_INSTRUMENTAL_KEY_RE = re.compile(
+    r"(?:^|[^a-z])(no[_\s-]?drums?|instrumental|inst|accompaniments?|back(?:ing)?[_\s-]?track|music)(?:$|[^a-z])",
+    re.IGNORECASE,
+)
+
+_NO_DRUMS_KEY_RE = re.compile(r"(?:^|[^a-z])no[_\s-]?drums?(?:$|[^a-z])", re.IGNORECASE)
 
 
 class MusicAiError(RuntimeError):
@@ -154,23 +166,25 @@ def list_workflows(
 
 
 def _pick_auto_stem_workflow(workflows: list[dict[str, str]]) -> str | None:
-    """Heuristically pick a 4-stem or 6-stem workflow from a user's Music.ai workflow list."""
+    """Heuristically pick a 3-stem, 4-stem, or 6-stem workflow from a user's Music.ai workflow list."""
     if not workflows:
         return None
 
     def _score(wf: dict[str, str]) -> int:
         text = f"{wf['slug']} {wf['name']}".lower()
-        # Avoid 2-stem vocal/accompaniment-only workflows when looking for 4-stem splits
+        # Avoid 2-stem vocal/accompaniment-only workflows when looking for multi-stem splits
         if "accompaniment" in text and "drum" not in text and "bass" not in text:
             return -10
         score = 0
+        if "3-stem" in text or "3 stem" in text or "3stem" in text:
+            score += 55
         if "4-stem" in text or "4 stem" in text or "4stem" in text:
             score += 50
         if "6-stem" in text or "6 stem" in text or "6stem" in text:
             score += 45
         if "drum" in text:
             score += 15
-        if "bass" in text:
+        if "bass" in text or "instrumental" in text:
             score += 15
         if "vocal" in text:
             score += 10
@@ -272,11 +286,11 @@ def check_musicai_connection(
         elif available:
             msg = (
                 f"Connected ({app_name}) · Found {len(available)} workflow(s). "
-                "Select a 4-stem or 6-stem separation workflow below."
+                "Select a 3-stem, 4-stem, or 6-stem separation workflow below."
             )
         else:
             msg = (
-                f"Connected ({app_name}) · Key valid. Create a 4-stem or 6-stem workflow in "
+                f"Connected ({app_name}) · Key valid. Create a 3-stem, 4-stem, or 6-stem workflow in "
                 f"Music.ai Studio and enter its slug below.{wf_note}"
             )
 
@@ -411,7 +425,7 @@ def poll_job_until_done(
                 raise MusicAiError(
                     f"Music.ai workflow '{wf_name}' finished with empty outputs (job {job_id}). "
                     "Open the workflow in studio.music.ai, make sure the separated stems "
-                    "(vocals, drums, bass, other) are connected to the Output node, and click Save."
+                    "(vocals, drums, instrumental/other) are connected to the Output node, and click Save."
                 )
             return result
 
@@ -453,19 +467,21 @@ def _extract_stem_url(value: Any) -> str | None:
 
 
 def _classify_stem_key(raw_key: str) -> str | None:
-    """Map a Music.ai result stem key to one of MashedUp's 4 canonical stems."""
+    """Map a Music.ai result stem key to one of MashedUp's 3 canonical stems (or fallback instrumental)."""
     key = raw_key.strip().lower()
     if not key or _NON_STEM_KEY_RE.search(key):
         return None
+    # Check fallback/residual instrumental keys BEFORE 'drum' so `no_drums` is never misclassified as drums
+    if _FALLBACK_INSTRUMENTAL_KEY_RE.search(key):
+        return "instrumental_fallback"
     if any(tok in key for tok in ("vocal", "voice", "sing")):
         return "vocals"
     if any(tok in key for tok in ("drum", "perc", "kick", "snare", "hihat", "hi-hat", "hi_hat", "cymbal", "tom")):
         return "drums"
-    if "bass" in key:
-        return "bass"
     if any(
         tok in key
         for tok in (
+            "bass",
             "other",
             "melod",
             "guitar",
@@ -482,40 +498,50 @@ def _classify_stem_key(raw_key: str) -> str | None:
             "chord",
         )
     ):
-        return "melody"
+        return "instrumental"
     return None
 
 
 def map_result_stems(result: dict[str, Any]) -> dict[str, list[tuple[str, str]]]:
-    """Group Music.ai `result` stem URLs into MashedUp's 4 canonical stem buckets.
+    """Group Music.ai `result` stem URLs into MashedUp's 3 canonical stem buckets.
 
-    Supports both 4-stem (`vocals`, `drums`, `bass`, `other`) and 6-stem workflows
-    (`vocals`, `drums`, `bass`, `guitar`, `piano`, `other`), summing melodic sub-stems
-    into `melody` and lead/backing vocal sub-stems into `vocals`.
+    Supports 3-stem (`vocals`, `drums`, `instrumental`/`other`/`no_drums`),
+    4-stem (`vocals`, `drums`, `bass`, `other`), and 6-stem workflows
+    (`vocals`, `drums`, `bass`, `guitar`, `piano`, `other`), summing harmonic
+    sub-stems into `instrumental` without double-summing residual keys, and
+    summing lead/backing vocal sub-stems into `vocals`.
     """
     buckets: dict[str, list[tuple[str, str]]] = {
         "drums": [],
-        "bass": [],
-        "melody": [],
+        "instrumental": [],
         "vocals": [],
     }
+    fallback_instrumental: list[tuple[str, str]] = []
 
     for raw_key, raw_val in result.items():
         url = _extract_stem_url(raw_val)
         if not url:
             continue
         canonical = _classify_stem_key(str(raw_key))
-        if canonical is not None:
+        if canonical == "instrumental_fallback":
+            fallback_instrumental.append((str(raw_key), url))
+        elif canonical is not None:
             buckets[canonical].append((str(raw_key), url))
 
-    missing_core = [st for st in ("drums", "bass", "melody") if not buckets[st]]
+    # Only use aggregate/residual keys (e.g. `instrumental`, `no_drums`) when no dedicated
+    # harmonic sub-stems (`bass`, `other`, `guitar`, `piano`, ...) were returned.
+    if not buckets["instrumental"] and fallback_instrumental:
+        no_drums_entries = [e for e in fallback_instrumental if _NO_DRUMS_KEY_RE.search(e[0])]
+        buckets["instrumental"].append(no_drums_entries[0] if no_drums_entries else fallback_instrumental[0])
+
+    missing_core = [st for st in ("drums", "instrumental") if not buckets[st]]
     if missing_core:
         returned = ", ".join(sorted(str(k) for k in result.keys()))
         raise MusicAiError(
-            f"Music.ai workflow did not return all required instrumental stems "
+            f"Music.ai workflow did not return all required stems "
             f"(missing: {', '.join(missing_core)}; returned keys: {returned}). "
-            "Make sure your Music.ai workflow outputs 4 stems (vocals, drums, bass, other) "
-            "or 6 stems (vocals, drums, bass, guitar, piano, other)."
+            "Make sure your Music.ai workflow outputs 3 stems (vocals, drums, instrumental/other), "
+            "4 stems (vocals, drums, bass, other), or 6 stems (vocals, drums, bass, guitar, piano, other)."
         )
 
     return buckets
@@ -529,13 +555,13 @@ def separate_stems_musicai(
     progress_cb: Callable[[str], None] | None = None,
     original_audio_path: Path | None = None,
 ) -> StemPaths:
-    """Separate an audio track into 4 lossless 24-bit FLAC stems via Music.ai API v1."""
+    """Separate an audio track into 3 lossless 24-bit FLAC stems via Music.ai API v1."""
     cfg = config or StemConfig(backend="musicai")
     paths = get_cached_stem_paths(stems_cache_dir, track_id)
 
     if paths.all_exist() and not cfg.force_reseparate:
         if progress_cb:
-            progress_cb(f"Using cached 4-stem FLACs in {paths.stems_dir}")
+            progress_cb(f"Using cached 3-stem FLACs in {paths.stems_dir}")
         return paths
 
     api_key = (cfg.musicai_api_key or "").strip()
@@ -554,8 +580,8 @@ def separate_stems_musicai(
         if not auto_slug:
             avail_list = ", ".join(wf["slug"] for wf in workflows[:8]) or "none found"
             raise MusicAiError(
-                "No Music.ai workflow slug configured and no 4-stem/6-stem workflow could be "
-                f"auto-detected (available: {avail_list}). Create a 4-stem or 6-stem workflow "
+                "No Music.ai workflow slug configured and no 3-stem/4-stem/6-stem workflow could be "
+                f"auto-detected (available: {avail_list}). Create a 3-stem, 4-stem, or 6-stem workflow "
                 "in Music.ai Studio and set its slug in Settings."
             )
         workflow = auto_slug
@@ -605,11 +631,10 @@ def separate_stems_musicai(
 
             stem_sources: dict[str, list[Path]] = {
                 "drums": [],
-                "bass": [],
-                "melody": [],
+                "instrumental": [],
                 "vocals": [],
             }
-            for canonical in ("drums", "bass", "melody", "vocals"):
+            for canonical in ("drums", "instrumental", "vocals"):
                 entries = stem_buckets[canonical]
                 if not entries and canonical == "vocals":
                     # Instrumental track with no vocals output -> silent vocals track
@@ -627,7 +652,7 @@ def separate_stems_musicai(
                     stem_sources[canonical].append(norm_wav)
 
             if progress_cb:
-                progress_cb("Writing 24-bit lossless 4-stem FLACs to local cache...")
+                progress_cb("Writing 24-bit lossless 3-stem FLACs to local cache...")
             _write_unified_flacs(
                 stem_sources=stem_sources,
                 paths=paths,

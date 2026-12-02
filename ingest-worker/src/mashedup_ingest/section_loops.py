@@ -1,4 +1,4 @@
-"""Section-based automatic sample extraction across all 4 stems.
+"""Section-based automatic sample extraction across all 3 stems.
 
 Generates automatic Remix Deck loops directly from a track's labelled musical sections
 (e.g. `Intro`, `Chorus`, `Break 2`, `Bridge`, `Chorus 2`), spanning each section's exact

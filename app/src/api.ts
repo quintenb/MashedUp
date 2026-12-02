@@ -220,7 +220,10 @@ export const api = {
   renameScene: (index: number, name: string) =>
     invoke<MashupSceneDto[]>("rename_scene", { index, name }),
   listMashupSets: () => invoke<MashupSetDto[]>("list_mashup_sets"),
-  saveMashupSet: (name: string) => invoke<MashupSetDto>("save_mashup_set", { name }),
+  saveMashupSet: (name: string, setId?: string | null) =>
+    invoke<MashupSetDto>("save_mashup_set", { name, setId: setId ?? null }),
+  renameMashupSet: (setId: string, name: string) =>
+    invoke<MashupSetDto>("rename_mashup_set", { setId, name }),
   loadMashupSet: (setId: string) => invoke<MashupSetDto>("load_mashup_set", { setId }),
   deleteMashupSet: (setId: string) => invoke<void>("delete_mashup_set", { setId }),
 
@@ -310,6 +313,13 @@ export const api = {
       backendOverride: options?.backendOverride ?? null,
     }),
   cancelPrepare: () => invoke<void>("cancel_prepare"),
+  pruneStemsCache: (maxTracks?: number) =>
+    invoke<{
+      clips_baked: number;
+      tracks_pruned: number;
+      orphan_dirs_removed: number;
+      bytes_freed: number;
+    }>("prune_stems_cache", { maxTracks: maxTracks ?? null }),
   getTrackWaveforms: (trackId: string, bins = 600) =>
     invoke<StemWaveformsDto>("get_track_waveforms", { trackId, bins }),
   getTrackLoopWaveforms: (trackId: string, bins?: number) =>

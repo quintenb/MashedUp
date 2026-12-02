@@ -109,21 +109,21 @@ const LEARNABLE_TARGETS: { label: string; target: Record<string, unknown> }[] = 
     label: `Lane ${i + 1} Stop`,
     target: { type: "lane_stop", lane: i },
   })),
-  { label: "FX 1 On / Off Toggle", target: { type: "fx_unit_toggle", unit: 0 } },
-  { label: "FX 1 Dry / Wet", target: { type: "fx_unit_wet", unit: 0 } },
-  { label: "FX 1 Parameter (Fbk/Decay/Gate)", target: { type: "fx_unit_param", unit: 0 } },
-  { label: "FX 1 Cycle Effect", target: { type: "fx_unit_kind_next", unit: 0 } },
-  { label: "FX 1 Beat Division Prev", target: { type: "fx_unit_beat_div_prev", unit: 0 } },
-  { label: "FX 1 Beat Division Next", target: { type: "fx_unit_beat_div_next", unit: 0 } },
-  { label: "FX 2 On / Off Toggle", target: { type: "fx_unit_toggle", unit: 1 } },
-  { label: "FX 2 Dry / Wet", target: { type: "fx_unit_wet", unit: 1 } },
-  { label: "FX 2 Parameter (Fbk/Decay/Gate)", target: { type: "fx_unit_param", unit: 1 } },
-  { label: "FX 2 Cycle Effect", target: { type: "fx_unit_kind_next", unit: 1 } },
-  { label: "FX 2 Beat Division Prev", target: { type: "fx_unit_beat_div_prev", unit: 1 } },
-  { label: "FX 2 Beat Division Next", target: { type: "fx_unit_beat_div_next", unit: 1 } },
-  { label: "FX 3 On / Off Toggle", target: { type: "fx_unit_toggle", unit: 2 } },
-  { label: "FX 3 Dry / Wet", target: { type: "fx_unit_wet", unit: 2 } },
-  { label: "FX 3 Parameter (Fbk/Decay/Gate)", target: { type: "fx_unit_param", unit: 2 } },
+  { label: "FX A On / Off Toggle", target: { type: "fx_unit_toggle", unit: 0 } },
+  { label: "FX A Dry / Wet", target: { type: "fx_unit_wet", unit: 0 } },
+  { label: "FX A Parameter (Fbk/Decay/Gate)", target: { type: "fx_unit_param", unit: 0 } },
+  { label: "FX A Cycle Effect", target: { type: "fx_unit_kind_next", unit: 0 } },
+  { label: "FX A Beat Division Prev", target: { type: "fx_unit_beat_div_prev", unit: 0 } },
+  { label: "FX A Beat Division Next", target: { type: "fx_unit_beat_div_next", unit: 0 } },
+  { label: "FX B On / Off Toggle", target: { type: "fx_unit_toggle", unit: 1 } },
+  { label: "FX B Dry / Wet", target: { type: "fx_unit_wet", unit: 1 } },
+  { label: "FX B Parameter (Fbk/Decay/Gate)", target: { type: "fx_unit_param", unit: 1 } },
+  { label: "FX B Cycle Effect", target: { type: "fx_unit_kind_next", unit: 1 } },
+  { label: "FX B Beat Division Prev", target: { type: "fx_unit_beat_div_prev", unit: 1 } },
+  { label: "FX B Beat Division Next", target: { type: "fx_unit_beat_div_next", unit: 1 } },
+  { label: "FX C On / Off Toggle", target: { type: "fx_unit_toggle", unit: 2 } },
+  { label: "FX C Dry / Wet", target: { type: "fx_unit_wet", unit: 2 } },
+  { label: "FX C Parameter (Fbk/Decay/Gate)", target: { type: "fx_unit_param", unit: 2 } },
   { label: "Master Clock Tempo", target: { type: "master_tempo" } },
   { label: "Master Clock Play / Pause", target: { type: "play_pause" } },
   { label: "Stop All Lanes", target: { type: "stop_all" } },
@@ -234,7 +234,10 @@ const F1_MAPPING_GROUPS: F1MappingGroup[] = [
         control: "4 Stop Buttons",
         entries: [
           { label: "Normal", action: "Toggle lane mute", shift: "Cycle lane's Color FX" },
-          { label: "Browse", action: "Toggle selected sample stems (D / B / M / V)" },
+          {
+            label: "Browse",
+            action: "Toggle selected sample stems (Drums / Instrumental / Vocals / Full Mix)",
+          },
         ],
       },
       {
@@ -248,11 +251,11 @@ const F1_MAPPING_GROUPS: F1MappingGroup[] = [
     items: [
       {
         control: "Size",
-        entries: [{ action: "Cycle FX 1 Beat Division", shift: "FX 2 Beat Division" }],
+        entries: [{ action: "Cycle FX A Beat Division", shift: "FX B Beat Division" }],
       },
       {
         control: "Reverse",
-        entries: [{ action: "Toggle FX 1 On / Off", shift: "FX 2 On / Off" }],
+        entries: [{ action: "Toggle FX A On / Off", shift: "FX B On / Off" }],
       },
       {
         control: "Sync",
@@ -320,10 +323,10 @@ const FLX10_MAPPING_GROUPS: F1MappingGroup[] = [
       {
         control: "Beat FX Strip",
         entries: [
-          { label: "On / Off", action: "Toggle FX 1 On / Off", shift: "Toggle FX 2 On / Off" },
-          { label: "Level / Depth", action: "14-bit FX 1 Dry / Wet mix" },
-          { label: "Beat ◄ / ►", action: "Step FX 1 Beat Division shorter / longer" },
-          { label: "FX & Ch Select", action: "Pick FX 1 effect type & route (Ch 1–4 / Master / Sampler → L1–4)" },
+          { label: "On / Off", action: "Toggle FX A On / Off", shift: "Toggle FX B On / Off" },
+          { label: "Level / Depth", action: "14-bit FX A Dry / Wet mix" },
+          { label: "Beat ◄ / ►", action: "Step FX A Beat Division shorter / longer" },
+          { label: "FX & Ch Select", action: "Pick FX A effect type & route (Ch 1–4 / Master / Sampler → L1–4)" },
         ],
       },
     ],
@@ -388,7 +391,7 @@ const STEM_PROVIDERS: {
     id: "local_mlx_fast",
     title: "Local MLX Fast",
     cost: "Free · ~3s / track",
-    summary: "Apple Silicon MLX htdemucs (~49× RT). Near-instant 4-stem splits.",
+    summary: "Apple Silicon MLX htdemucs (~49× RT). Near-instant 3-stem splits.",
     icon: Zap,
     accent: "text-emerald-400",
   },
@@ -411,7 +414,7 @@ const STEM_PROVIDERS: {
   {
     id: "lalalai",
     title: "LALAL.AI",
-    cost: "~$0.72–0.96 / track",
+    cost: "~$0.48–0.64 / track",
     summary: "Cloud API v1 using Andromeda cascade or multistem splitters.",
     icon: Cloud,
     accent: "text-cyan-400",
@@ -420,7 +423,7 @@ const STEM_PROVIDERS: {
     id: "musicai",
     title: "Music.ai (Moises)",
     cost: "~$0.28 / track",
-    summary: "Single-pass cloud 4-stem or 6-stem Moises workflows.",
+    summary: "Single-pass cloud 3-stem, 4-stem, or 6-stem Moises workflows.",
     icon: Cloud,
     accent: "text-violet-400",
   },
@@ -1263,7 +1266,7 @@ export const HardwareSettingsView: React.FC<HardwareSettingsViewProps> = React.m
                       Stem Separation
                     </h2>
                     <p className="mt-0.5 text-xs text-muted-foreground">
-                      Choose how tracks are split into Drums, Bass, Melody, and Vocals. Re-separate
+                      Choose how tracks are split into Drums, Instrumental, and Vocals. Re-separate
                       any track from Library or Prep Editor to compare.
                     </p>
                   </div>
@@ -1369,7 +1372,7 @@ export const HardwareSettingsView: React.FC<HardwareSettingsViewProps> = React.m
                               </div>
                               <div className="mt-1 text-[11px] text-muted-foreground">
                                 {stemSettings.backend === "local_mlx_fast"
-                                  ? "Drums, Bass, Melody & Vocals in one pass (24-bit FLAC)"
+                                  ? "Drums, Instrumental & Vocals in one pass (24-bit FLAC)"
                                   : "4-model ensemble for tighter cymbals & cleaner vocals"}
                               </div>
                             </div>
@@ -1429,7 +1432,7 @@ export const HardwareSettingsView: React.FC<HardwareSettingsViewProps> = React.m
                                 BS-RoFormer-SW
                               </div>
                               <div className="mt-1 text-[11px] text-muted-foreground">
-                                Splits clean instrumental into Drums, Bass &amp; Melody
+                                Splits clean instrumental into Drums &amp; Instrumental
                               </div>
                             </div>
                             <div className="rounded-lg border border-border/70 bg-background/50 p-3">
@@ -1499,7 +1502,7 @@ export const HardwareSettingsView: React.FC<HardwareSettingsViewProps> = React.m
                             )}
                           </CardTitle>
                           <CardDescription className="text-xs">
-                            Uses LALAL.AI API v1 (3× track duration balance for 4-stem cascade).
+                            Uses LALAL.AI API v1 (2× track duration balance for 3-stem cascade).
                           </CardDescription>
                           <CardAction className="flex items-center gap-1.5">
                             <Button
@@ -1731,8 +1734,8 @@ export const HardwareSettingsView: React.FC<HardwareSettingsViewProps> = React.m
                               )}
                           </CardTitle>
                           <CardDescription className="text-xs">
-                            Connect your studio.music.ai account and select a 4-stem or 6-stem
-                            workflow.
+                            Connect your studio.music.ai account and select a 3-stem, 4-stem, or
+                            6-stem workflow.
                           </CardDescription>
                           <CardAction className="flex items-center gap-1.5">
                             <Button
@@ -1820,13 +1823,13 @@ export const HardwareSettingsView: React.FC<HardwareSettingsViewProps> = React.m
 
                             <SettingRow
                               label="Workflow Slug"
-                              description="Requires a 4-stem (Vocals, Drums, Bass, Other) or 6-stem workflow in studio.music.ai. Leave blank to auto-detect once created, or click Test & Fetch Workflows to pick one."
+                              description="Requires a 3-stem (Vocals, Drums, Instrumental), 4-stem, or 6-stem workflow in studio.music.ai. Leave blank to auto-detect once created, or click Test & Fetch Workflows to pick one."
                               align="start"
                             >
                               <div className="flex flex-col gap-2">
                                 <Input
                                   className="h-8 bg-background/80 font-mono text-xs"
-                                  placeholder="e.g. my-4-stem-workflow (or auto-detect)"
+                                  placeholder="e.g. my-3-stem-workflow (or auto-detect)"
                                   value={stemSettings.musicai_workflow}
                                   onChange={(e) =>
                                     setStemSettings((prev) =>
@@ -1871,7 +1874,7 @@ export const HardwareSettingsView: React.FC<HardwareSettingsViewProps> = React.m
                                       No workflows found in your account yet. In{" "}
                                       <span className="font-mono">studio.music.ai</span>, open{" "}
                                       <span className="font-medium">Workflows → New Workflow</span>,
-                                      add a 4-stem or 6-stem separation module, save it, then click{" "}
+                                      add a 3-stem, 4-stem, or 6-stem separation module, save it, then click{" "}
                                       <span className="font-medium">Test &amp; Fetch Workflows</span>.
                                     </p>
                                   )}

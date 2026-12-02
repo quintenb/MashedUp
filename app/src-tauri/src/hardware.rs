@@ -67,6 +67,9 @@ pub enum F1BrowseEventDto {
         serial: String,
         stem: StemType,
     },
+    FullMix {
+        serial: String,
+    },
 }
 
 pub struct HardwareManager {
@@ -820,6 +823,14 @@ fn dispatch_f1_event(
                 F1BrowseEventDto::StemToggle {
                     serial: serial.to_string(),
                     stem,
+                },
+            );
+        }
+        F1Event::BrowseFullMix => {
+            let _ = app.emit(
+                "mashedup://f1-browse",
+                F1BrowseEventDto::FullMix {
+                    serial: serial.to_string(),
                 },
             );
         }

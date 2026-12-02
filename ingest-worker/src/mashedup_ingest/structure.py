@@ -1,9 +1,10 @@
 """Musical phrase & section structure analysis (`all-in-one-infer` + `allin1` + bar-synchronous novelty fallback).
 
 When `all-in-one-infer` (pure-PyTorch MIT fork of All-In-One) is installed and pre-separated
-4 stems (`drums`, `bass`, `melody`, `vocals`) are provided, spectrograms are extracted
-in-memory straight from our RoFormer stems — skipping Demucs completely and running neural
-section detection locally in a few seconds.
+3 stems (`drums`, `instrumental`, `vocals`) are provided, `instrumental` is split in memory
+via a zero-phase 200 Hz Butterworth low-pass (`bass = low`, `other = mono - low`) so
+4-channel Demucs-style spectrograms are extracted straight from our cached stems — skipping
+Demucs completely and running neural section detection locally in a few seconds.
 """
 
 from __future__ import annotations
@@ -83,7 +84,7 @@ def analyze_structure(
     """Detect musical sections (`intro`, `verse`, `chorus`, `drop`, `break`, `bridge`, `outro`).
 
     Priority order when `use_allin1=True`:
-    1. `all-in-one-infer` using already-separated 4 stems in-memory (no redundant Demucs!)
+    1. `all-in-one-infer` using already-separated 3 stems in-memory (no redundant Demucs!)
     2. Legacy `allin1` package (if installed)
     3. Built-in bar-synchronous self-similarity + checkerboard novelty detector
     """
@@ -119,16 +120,50 @@ def analyze_structure(
     return sections, "novelty-ssm"
 
 
-def _load_stem_mono_int16(path: Path, target_sr: int = 44100) -> tuple[np.ndarray, int]:
-    """Load a cached stem file as mono `int16` matching `madmom_infer.Signal(..., num_channels=1)`."""
+def _load_stem_mono_float32(path: Path, target_sr: int = 44100) -> tuple[np.ndarray, int]:
+    """Load a cached stem file as mono `float32` resampled to `target_sr`."""
     data, sr = sf.read(str(path), dtype="float32", always_2d=True)
     mono = np.mean(data, axis=1, dtype=np.float32) if data.shape[1] > 1 else data[:, 0]
     if int(sr) != target_sr and mono.size > 0:
         mono = librosa.resample(mono, orig_sr=int(sr), target_sr=target_sr).astype(np.float32, copy=False)
         sr = target_sr
+    return mono, int(sr)
+
+
+def _float32_to_int16(mono: np.ndarray) -> np.ndarray:
     clipped = np.clip(mono, -1.0, 1.0)
-    int16_arr = np.round(clipped * 32767.0).astype(np.int16)
-    return int16_arr, int(sr)
+    return np.round(clipped * 32767.0).astype(np.int16)
+
+
+def _load_stem_mono_int16(path: Path, target_sr: int = 44100) -> tuple[np.ndarray, int]:
+    """Load a cached stem file as mono `int16` matching `madmom_infer.Signal(..., num_channels=1)`."""
+    mono, sr = _load_stem_mono_float32(path, target_sr=target_sr)
+    return _float32_to_int16(mono), sr
+
+
+def _split_instrumental_bass_other(
+    path: Path,
+    target_sr: int = 44100,
+    cutoff_hz: float = 200.0,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Split `instrumental` mono audio into `(bass_int16, other_int16)` via zero-phase 200 Hz Butterworth LPF."""
+    from scipy.signal import butter, sosfiltfilt
+
+    mono, sr = _load_stem_mono_float32(path, target_sr=target_sr)
+    if mono.size == 0:
+        empty = np.zeros(0, dtype=np.int16)
+        return empty, empty
+
+    nyq = 0.5 * float(sr)
+    norm_cutoff = min(max(cutoff_hz / nyq, 1e-4), 0.99)
+    if mono.size > 32:
+        sos = butter(4, norm_cutoff, btype="low", output="sos")
+        low = sosfiltfilt(sos, mono.astype(np.float64, copy=False)).astype(np.float32)
+    else:
+        low = np.zeros_like(mono, dtype=np.float32)
+
+    other = (mono - low).astype(np.float32, copy=False)
+    return _float32_to_int16(low), _float32_to_int16(other)
 
 
 def _run_allin1_infer_on_stems(
@@ -136,7 +171,7 @@ def _run_allin1_infer_on_stems(
     beatgrid: BeatGrid,
     model_name: str = "harmonix-all",
 ) -> list[Section]:
-    """Run `all-in-one-infer` directly on MashedUp's cached 4 stems without Demucs."""
+    """Run `all-in-one-infer` directly on MashedUp's cached 3 stems without Demucs."""
     import torch
     from allin1_infer.helpers import compute_activations
     from allin1_infer.postprocessing import postprocess_functional_structure
@@ -146,9 +181,12 @@ def _run_allin1_infer_on_stems(
         return []
 
     target_sr = 44100
-    bass_arr, _ = _load_stem_mono_int16(stems.bass, target_sr=target_sr)
+    bass_arr, other_arr = _split_instrumental_bass_other(
+        stems.instrumental,
+        target_sr=target_sr,
+        cutoff_hz=200.0,
+    )
     drums_arr, _ = _load_stem_mono_int16(stems.drums, target_sr=target_sr)
-    other_arr, _ = _load_stem_mono_int16(stems.melody, target_sr=target_sr)
     vocals_arr, _ = _load_stem_mono_int16(stems.vocals, target_sr=target_sr)
 
     min_len = min(len(bass_arr), len(drums_arr), len(other_arr), len(vocals_arr))

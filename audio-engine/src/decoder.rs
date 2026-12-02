@@ -285,6 +285,9 @@ pub struct StereoBuffer {
     /// Interleaved `[L0, R0, L1, R1, ...]` samples.
     pub samples: Vec<f32>,
     pub sample_rate: u32,
+    /// Optional start frame offset in the source track (`0` for full-track buffers;
+    /// `> 0` for baked sample-slice clips so track-global timestamps/beatgrids map 1:1).
+    pub start_frame_offset: usize,
 }
 
 impl StereoBuffer {
@@ -292,12 +295,49 @@ impl StereoBuffer {
         Self {
             samples,
             sample_rate: sample_rate.max(1),
+            start_frame_offset: 0,
+        }
+    }
+
+    pub fn with_offset(samples: Vec<f32>, sample_rate: u32, start_frame_offset: usize) -> Self {
+        Self {
+            samples,
+            sample_rate: sample_rate.max(1),
+            start_frame_offset,
         }
     }
 
     #[inline]
     pub fn num_frames(&self) -> usize {
         self.samples.len() / 2
+    }
+
+    /// Track-global exclusive end frame (`start_frame_offset + num_frames()`).
+    #[inline]
+    pub fn end_frame(&self) -> usize {
+        self.start_frame_offset.saturating_add(self.num_frames())
+    }
+
+    /// Track-global start timestamp (seconds) of frame 0 of this buffer.
+    #[inline]
+    pub fn start_sec(&self) -> f64 {
+        self.start_frame_offset as f64 / self.sample_rate as f64
+    }
+
+    /// Track-global exclusive end timestamp (seconds) of this buffer.
+    #[inline]
+    pub fn end_sec(&self) -> f64 {
+        self.end_frame() as f64 / self.sample_rate as f64
+    }
+
+    /// Direct stereo sample lookup by track-global integer frame index.
+    #[inline]
+    pub fn frame_at_global(&self, global_frame: usize) -> Option<(f32, f32)> {
+        let local = global_frame.checked_sub(self.start_frame_offset)?;
+        if local >= self.num_frames() {
+            return None;
+        }
+        Some((self.samples[local * 2], self.samples[local * 2 + 1]))
     }
 
     #[inline]
@@ -310,14 +350,15 @@ impl StereoBuffer {
         self.num_frames() as f64 / self.sample_rate as f64
     }
 
-    /// Linearly interpolated stereo sample lookup at fractional frame position.
+    /// Linearly interpolated stereo sample lookup at track-global fractional frame position.
     #[inline]
     pub fn sample_lerp(&self, pos_frames: f64) -> (f32, f32) {
         let n = self.num_frames();
         if n == 0 {
             return (0.0, 0.0);
         }
-        let clamped = pos_frames.clamp(0.0, (n - 1) as f64);
+        let local_pos = pos_frames - self.start_frame_offset as f64;
+        let clamped = local_pos.clamp(0.0, (n - 1) as f64);
         let i0 = clamped.floor() as usize;
         let i1 = (i0 + 1).min(n - 1);
         let frac = (clamped - i0 as f64) as f32;
@@ -329,7 +370,7 @@ impl StereoBuffer {
         (l0 + (l1 - l0) * frac, r0 + (r1 - r0) * frac)
     }
 
-    /// 4-point Catmull-Rom cubic Hermite stereo sample lookup at fractional frame position.
+    /// 4-point Catmull-Rom cubic Hermite stereo sample lookup at track-global fractional frame position.
     /// Preserves high-frequency clarity during sample-rate conversion (e.g. 44.1 kHz stems on a
     /// 48 kHz CoreAudio output) and returns exact samples at integer positions.
     #[inline]
@@ -339,7 +380,8 @@ impl StereoBuffer {
             return (0.0, 0.0);
         }
         let max_i = n - 1;
-        let clamped = pos_frames.clamp(0.0, max_i as f64);
+        let local_pos = pos_frames - self.start_frame_offset as f64;
+        let clamped = local_pos.clamp(0.0, max_i as f64);
         let i1 = clamped.floor() as usize;
         let t = (clamped - i1 as f64) as f32;
         if t <= 1e-6 {
@@ -486,9 +528,18 @@ struct CacheKey {
     path: PathBuf,
     file_len: u64,
     modified_ns: u128,
+    offset_bits: u64,
 }
 
-fn cache_key_for(path: &Path) -> Result<CacheKey> {
+fn normalize_offset_sec(offset_sec: f64) -> f64 {
+    if offset_sec.is_finite() && offset_sec > 1e-9 {
+        offset_sec
+    } else {
+        0.0
+    }
+}
+
+fn cache_key_for(path: &Path, offset_sec: f64) -> Result<CacheKey> {
     let meta = std::fs::metadata(path)
         .with_context(|| format!("Failed to stat audio file {:?}", path))?;
     let modified_ns = meta
@@ -497,10 +548,12 @@ fn cache_key_for(path: &Path) -> Result<CacheKey> {
         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
         .map(|d| d.as_nanos())
         .unwrap_or(0);
+    let norm_offset = normalize_offset_sec(offset_sec);
     Ok(CacheKey {
         path: path.to_path_buf(),
         file_len: meta.len(),
         modified_ns,
+        offset_bits: norm_offset.to_bits(),
     })
 }
 
@@ -553,7 +606,17 @@ impl AudioBufferCache {
 
     /// Return a cached `Arc<StereoBuffer>` or decode from disk (deduplicating concurrent requests).
     pub fn get_or_decode(&self, path: &Path) -> Result<Arc<StereoBuffer>> {
-        let key = cache_key_for(path)?;
+        self.get_or_decode_with_offset(path, 0.0)
+    }
+
+    /// Return a cached `Arc<StereoBuffer>` with a track-global start offset (for baked sample slices).
+    pub fn get_or_decode_with_offset(
+        &self,
+        path: &Path,
+        offset_sec: f64,
+    ) -> Result<Arc<StereoBuffer>> {
+        let norm_offset = normalize_offset_sec(offset_sec);
+        let key = cache_key_for(path, norm_offset)?;
 
         loop {
             let mut guard = self.state.lock().unwrap();
@@ -591,7 +654,7 @@ impl AudioBufferCache {
         }
 
         // Decode off-lock so other threads / stems decode in parallel!
-        let decoded = decode_audio_file(path);
+        let decoded = decode_audio_file_with_offset(path, norm_offset);
 
         let mut guard = self.state.lock().unwrap();
         guard.in_flight.remove(&key);
@@ -611,7 +674,7 @@ impl AudioBufferCache {
 
     /// Check if `path` is already decoded and hot in RAM.
     pub fn is_cached(&self, path: &Path) -> bool {
-        let Ok(key) = cache_key_for(path) else {
+        let Ok(key) = cache_key_for(path, 0.0) else {
             return false;
         };
         let guard = self.state.lock().unwrap();
@@ -691,6 +754,12 @@ impl AudioBufferCache {
 
 /// Decode WAV, FLAC, AIFF, MP3, or M4A/AAC into a pre-loaded RAM `Arc<StereoBuffer>`.
 pub fn decode_audio_file(path: &Path) -> Result<Arc<StereoBuffer>> {
+    decode_audio_file_with_offset(path, 0.0)
+}
+
+/// Decode an audio file into a pre-loaded RAM `Arc<StereoBuffer>` positioned at `offset_sec`
+/// within the source track timeline (used for baked sample-slice clips).
+pub fn decode_audio_file_with_offset(path: &Path, offset_sec: f64) -> Result<Arc<StereoBuffer>> {
     let probed = probe_format_with_compat(path)
         .with_context(|| format!("Failed to probe audio format for {:?}", path))?;
 
@@ -773,7 +842,16 @@ pub fn decode_audio_file(path: &Path) -> Result<Arc<StereoBuffer>> {
         }
     }
 
-    Ok(Arc::new(StereoBuffer::new(interleaved_stereo, sample_rate)))
+    let start_frame_offset = if offset_sec.is_finite() && offset_sec > 1e-9 {
+        (offset_sec * sample_rate.max(1) as f64).round() as usize
+    } else {
+        0
+    };
+    Ok(Arc::new(StereoBuffer::with_offset(
+        interleaved_stereo,
+        sample_rate,
+        start_frame_offset,
+    )))
 }
 
 #[cfg(test)]

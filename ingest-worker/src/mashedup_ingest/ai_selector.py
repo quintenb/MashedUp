@@ -1,11 +1,11 @@
 """OpenRouter multimodal AI sample selector for MashedUp.
 
 Sends a lightweight compressed MP3 of the full track alongside the exact canonical
-beatgrid bar map, per-bar 4-stem acoustic activity profile, and Whisper vocal transcript
+beatgrid bar map, per-bar 3-stem acoustic activity profile, and Whisper vocal transcript
 to an audio-capable model on OpenRouter (default: `google/gemini-2.5-flash`).
 
 The model listens to the actual music to pick DJ-ready, iconic, loopable samples per stem
-(drums, bass, melody, vocals) and musical sections, then deterministic DSP post-processing
+(drums, instrumental, vocals) and musical sections, then deterministic DSP post-processing
 snaps every selection onto the exact beatgrid, verifies the isolated stem is actually active,
 computes vocal anacrusis `pickup_ms` and real acoustic `seam_score`, and orders slots minimal -> peak.
 """
@@ -79,7 +79,7 @@ _TRAILING_BAR_TAG_RE = re.compile(r"\s*[·•|-]\s*\d+\s*(?:b|bars?)\s*$", re.IG
 _CODE_FENCE_RE = re.compile(r"```(?:json)?\s*(.*?)\s*```", re.DOTALL | re.IGNORECASE)
 
 SYSTEM_PROMPT = """You are a world-class live DJ, music arranger, and stem mashup producer.
-You are listening to an audio track AND given its exact beatgrid bar map + per-bar isolated stem activity levels (Drums, Bass, Melody, Vocals) + optional rough Whisper lyrics.
+You are listening to an audio track AND given its exact beatgrid bar map + per-bar isolated stem activity levels (Drums, Instrumental, Vocals) + optional rough Whisper lyrics.
 
 Your job is to accurately segment the track into its clean musical sections (`intro`, `verse`, `break`, `chorus`, `drop`, `bridge`, `outro`).
 MashedUp automatically creates DJ Remix Deck samples for every active stem directly from the exact boundaries of each section you identify!
@@ -197,7 +197,7 @@ def select_loops_with_openrouter(
     inst_config: InstrumentalLoopConfig | None = None,
     vocal_config: VocalLoopConfig | None = None,
 ) -> AISelectionResult:
-    """Analyze track audio + beatgrid + 4-stem energy map via OpenRouter and return validated loops."""
+    """Analyze track audio + beatgrid + 3-stem energy map via OpenRouter and return validated loops."""
     cfg = ai_config or AISelectorConfig()
     inst_cfg = inst_config or InstrumentalLoopConfig()
     voc_cfg = vocal_config or VocalLoopConfig()
@@ -229,7 +229,7 @@ def select_loops_with_openrouter(
         min_confidence=voc_cfg.min_word_confidence,
     )
 
-    # 2. Compute per-bar 4-stem RMS dBFS profile & activity matrix
+    # 2. Compute per-bar 3-stem RMS dBFS profile & activity matrix
     bar_db, bar_active, bar_tiers, stem_active_flags = _compute_bar_stem_profile(
         loaded_stems=loaded_stems,
         beatgrid=beatgrid,
@@ -333,7 +333,7 @@ def encode_track_for_openrouter(
         tmp_path = Path(tmp_dir)
         src_path: Path | None = audio_path if (audio_path and audio_path.is_file()) else None
 
-        # If original source file was moved/deleted or is a demo stem path, mix the 4 cached stems
+        # If original source file was moved/deleted or is a demo stem path, mix the 3 cached stems
         if src_path is None or (
             stems is not None and src_path.parent.resolve() == stems.stems_dir.resolve()
         ):
@@ -608,7 +608,7 @@ def _extract_error_message(resp: requests.Response) -> str:
 
 
 # ---------------------------------------------------------------------------
-# Per-bar 4-stem acoustic profiler & prompt builder
+# Per-bar 3-stem acoustic profiler & prompt builder
 # ---------------------------------------------------------------------------
 
 
@@ -619,7 +619,7 @@ def _compute_bar_stem_profile(
     inst_silence_db: float,
     vocal_silence_db: float,
 ) -> tuple[dict[str, list[float]], dict[str, list[bool]], dict[str, list[str]], dict[str, bool]]:
-    """Compute per-bar RMS dBFS, active flags, and compact tier labels for all 4 stems."""
+    """Compute per-bar RMS dBFS, active flags, and compact tier labels for all 3 stems."""
     n_bars = len(downbeats) - 1
     bar_db: dict[str, list[float]] = {}
     bar_active: dict[str, list[bool]] = {}
@@ -712,7 +712,7 @@ def _build_user_prompt(
         + ", ".join(f"{st}={'YES' if stem_active_flags[st] else 'SILENT'}" for st in STEM_TYPES),
         "",
         "BEATGRID BAR MAP (exact bar index -> timestamp, coarse section, isolated stem activity, rough Whisper lyrics):",
-        "Bar | Time    | Sec    | Drm  | Bas  | Mel  | Vox  | Rough Lyrics",
+        "Bar | Time    | Sec    | Drm  | Inst | Vox  | Rough Lyrics",
     ]
 
     tier_rank = {"-": 0, "low": 1, "mid": 2, "high": 3, "PEAK": 4}
@@ -743,7 +743,7 @@ def _build_user_prompt(
 
         lines.append(
             f"{b:3d} | {_fmt_mmss(t0)} | {sec_lbl} | "
-            f"{st_cells[0]} | {st_cells[1]} | {st_cells[2]} | {st_cells[3]} | {lyric_str}"
+            f"{' | '.join(st_cells)} | {lyric_str}"
         )
 
     lines.append("")

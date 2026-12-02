@@ -11,12 +11,13 @@ import {
   Loader2,
   LocateFixed,
   Magnet,
-  MoreHorizontal,
+  Music2,
   Pause,
   Play,
   Plus,
   RefreshCw,
   Scissors,
+  Search,
   SkipBack,
   Sparkles,
   Square,
@@ -25,7 +26,7 @@ import {
   Zap,
   ZoomIn,
 } from "lucide-react";
-import { api } from "@/api";
+import { api, artworkUrl } from "@/api";
 import { Lcd } from "@/components/audio-ui/lcd";
 import { Led } from "@/components/audio-ui/led";
 import { ParameterField } from "@/components/audio-ui/parameter-field";
@@ -123,6 +124,7 @@ import {
   canonicalizeActiveStems,
   formatActiveStemsShort,
   getBlockSlotNumber,
+  normalizeStemType,
   resolveSampleAccentColor,
   type IngestJobDto,
   type LoopDto,
@@ -317,11 +319,18 @@ interface SectionContextMenuState {
   insertPlan: SectionInsertPlan | null;
 }
 
+interface LoopCardContextMenuState {
+  loopId: string;
+  slotIdx: number;
+  clientX: number;
+  clientY: number;
+}
+
 const SECTION_MOVE_ACTIVATION_PX = 4;
 
-const CANVAS_HEIGHT = 220;
+const CANVAS_HEIGHT = 222;
 const CANVAS_HEADER_H = 24;
-const LANE_HEIGHT = (CANVAS_HEIGHT - CANVAS_HEADER_H) / 4;
+const LANE_HEIGHT = (CANVAS_HEIGHT - CANVAS_HEADER_H) / STEM_TYPES.length;
 const MIN_ZOOM = 1;
 const MAX_ZOOM = 32;
 const ZOOM_PRESETS = [1, 2, 4, 8, 16, 32] as const;
@@ -675,19 +684,6 @@ interface WebKitGestureEvent extends UIEvent {
 }
 
 const MAX_PREP_SLOTS = 16;
-const PREP_SLOT_COUNT_STORAGE_KEY = "mashedup.prepVisibleSlotCount";
-type VisiblePrepSlotCount = 8 | 16;
-
-function readInitialVisiblePrepSlotCount(): VisiblePrepSlotCount {
-  try {
-    const raw = window.localStorage.getItem(PREP_SLOT_COUNT_STORAGE_KEY);
-    if (raw === "8") return 8;
-    if (raw === "16") return 16;
-  } catch {
-    // Ignore storage errors
-  }
-  return 16;
-}
 
 interface SlotDragState {
   sourceSlot: number;
@@ -703,9 +699,8 @@ const SLOT_DRAG_ACTIVATION_PX = 5;
 
 const STEM_SORT_RANK: Record<StemType, number> = {
   drums: 0,
-  bass: 1,
-  melody: 2,
-  vocals: 3,
+  instrumental: 1,
+  vocals: 2,
 };
 
 function resolveLoopAccent(lp: LoopDto): {
@@ -730,15 +725,11 @@ interface PrepSlotLayout {
   visibleSlots: (LoopDto | null)[];
   slotByLoopId: Map<string, number>;
   loopBySlot: Map<number, LoopDto>;
-  hiddenOccupiedCount: number;
   occupiedCount: number;
   firstEmptySlot: number | null;
 }
 
-function buildPrepSlotLayout(
-  loops: LoopDto[],
-  requestedCount: VisiblePrepSlotCount
-): PrepSlotLayout {
+function buildPrepSlotLayout(loops: LoopDto[]): PrepSlotLayout {
   const loopBySlot = new Map<number, LoopDto>();
   const slotByLoopId = new Map<string, number>();
   const unassigned: LoopDto[] = [];
@@ -758,7 +749,9 @@ function buildPrepSlotLayout(
   }
 
   unassigned.sort((a, b) => {
-    const stemDiff = (STEM_SORT_RANK[a.stem_type] ?? 9) - (STEM_SORT_RANK[b.stem_type] ?? 9);
+    const stemDiff =
+      (STEM_SORT_RANK[normalizeStemType(a.stem_type)] ?? 9) -
+      (STEM_SORT_RANK[normalizeStemType(b.stem_type)] ?? 9);
     if (stemDiff !== 0) return stemDiff;
     if (a.slot_order !== b.slot_order) return a.slot_order - b.slot_order;
     return a.id.localeCompare(b.id);
@@ -780,17 +773,12 @@ function buildPrepSlotLayout(
   const visibleSlotCount =
     highestOccupied >= MAX_PREP_SLOTS
       ? Math.ceil((highestOccupied + 1) / 4) * 4
-      : requestedCount;
+      : MAX_PREP_SLOTS;
 
   const visibleSlots: (LoopDto | null)[] = Array.from(
     { length: visibleSlotCount },
     (_, idx) => loopBySlot.get(idx) ?? null
   );
-
-  let hiddenOccupiedCount = 0;
-  for (const slotIdx of loopBySlot.keys()) {
-    if (slotIdx >= visibleSlotCount) hiddenOccupiedCount++;
-  }
 
   let firstEmptySlot: number | null = null;
   for (let i = 0; i < MAX_PREP_SLOTS; i++) {
@@ -805,7 +793,6 @@ function buildPrepSlotLayout(
     visibleSlots,
     slotByLoopId,
     loopBySlot,
-    hiddenOccupiedCount,
     occupiedCount: loopBySlot.size,
     firstEmptySlot,
   };
@@ -835,6 +822,50 @@ function findScrollableAncestor(el: HTMLElement | null): HTMLElement | null {
   return null;
 }
 
+const PrepTrackArtwork: React.FC<{
+  artworkKey: string | null | undefined;
+  title: string;
+  size?: "sm" | "md";
+}> = React.memo(({ artworkKey, title, size = "md" }) => {
+  const [failed, setFailed] = useState(false);
+  const src = !failed ? artworkUrl(artworkKey) : null;
+
+  useEffect(() => {
+    setFailed(false);
+  }, [artworkKey]);
+
+  const sizeClass =
+    size === "sm"
+      ? "size-7 rounded-[6px] shadow-[0_1px_4px_rgba(0,0,0,0.4),0_0_0_1px_rgba(255,255,255,0.14)]"
+      : "size-[34px] rounded-[7px] shadow-[0_2px_6px_rgba(0,0,0,0.45),0_0_0_1px_rgba(255,255,255,0.16)]";
+
+  if (!src) {
+    return (
+      <div
+        className={cn(
+          sizeClass,
+          "flex shrink-0 items-center justify-center bg-gradient-to-br from-[#1d2638] to-[#101622] text-[#93a1b8] select-none"
+        )}
+        aria-hidden="true"
+      >
+        <Music2 className={size === "sm" ? "size-3.5" : "size-4"} />
+      </div>
+    );
+  }
+
+  return (
+    <img
+      src={src}
+      alt={title}
+      draggable={false}
+      loading="lazy"
+      decoding="async"
+      onError={() => setFailed(true)}
+      className={cn(sizeClass, "shrink-0 bg-[#101622] object-cover select-none")}
+    />
+  );
+});
+
 export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
   ({
     isActive = true,
@@ -862,6 +893,7 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
     );
     const [analyzedOnly, setAnalyzedOnly] = useState(false);
     const [trackPickerOpen, setTrackPickerOpen] = useState(false);
+    const [trackPickerQuery, setTrackPickerQuery] = useState("");
 
     const defaultTrack = analyzedTracks[0] ?? tracks[0];
     const activeTrackId = selectedTrackId ?? defaultTrack?.id ?? null;
@@ -914,17 +946,8 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
     const [sectionContextMenu, setSectionContextMenu] = useState<SectionContextMenuState | null>(
       null
     );
-    const [visiblePrepSlots, setVisiblePrepSlots] = useState<VisiblePrepSlotCount>(
-      readInitialVisiblePrepSlotCount
-    );
-    const setVisiblePrepSlotsPersisted = useCallback((next: VisiblePrepSlotCount) => {
-      setVisiblePrepSlots(next);
-      try {
-        window.localStorage.setItem(PREP_SLOT_COUNT_STORAGE_KEY, String(next));
-      } catch {
-        // Ignore storage errors
-      }
-    }, []);
+    const [loopCardContextMenu, setLoopCardContextMenu] =
+      useState<LoopCardContextMenuState | null>(null);
     const [creatingSlotIdx, setCreatingSlotIdx] = useState<number | null>(null);
     const [slotDrag, setSlotDrag] = useState<SlotDragState | null>(null);
     const prepSlotGhostRef = useRef<HTMLDivElement | null>(null);
@@ -1435,8 +1458,8 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
     );
 
     const prepSlotLayout = useMemo(
-      () => buildPrepSlotLayout(detail?.loops ?? [], visiblePrepSlots),
-      [detail?.loops, visiblePrepSlots]
+      () => buildPrepSlotLayout(detail?.loops ?? []),
+      [detail?.loops]
     );
     const prepSlotLayoutRef = useRef<PrepSlotLayout>(prepSlotLayout);
     prepSlotLayoutRef.current = prepSlotLayout;
@@ -1460,7 +1483,7 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
 
     // Fetch exact beat-aligned PCM waveforms per loop from Rust so Prep loop cards match the
     // real audio & Sample Bank 1:1 (avoiding whole-track coarse bin smear across beat markers).
-    const readyStemsCount = waveforms?.ready_stems?.length ?? 4;
+    const readyStemsCount = waveforms?.ready_stems?.length ?? STEM_TYPES.length;
     const loopWaveformSig = useMemo(() => {
       if (!activeTrackId || !detail || detail.track.id !== activeTrackId || detail.loops.length === 0) {
         return null;
@@ -1599,11 +1622,11 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
 
       const cachedWf = waveformCache.get(activeTrackId);
       const cachedAllReady =
-        cachedWf && (!cachedWf.ready_stems || cachedWf.ready_stems.length >= 4);
-      if (cachedAllReady && activeStatus === "ready") {
+        cachedWf && (!cachedWf.ready_stems || cachedWf.ready_stems.length >= STEM_TYPES.length);
+      if (cachedAllReady && activeStatus === "ready" && Boolean(activeStemsDir)) {
         setWaveforms(cachedWf);
         setLoadingWaveforms(false);
-        // Quietly warm the 4 stems into Rust's AudioBufferCache so sample clicks are 0ms instant!
+        // Quietly warm the 3 stems into Rust's AudioBufferCache so sample clicks are 0ms instant!
         void api.prefetchTrackStems(activeTrackId).catch(() => {});
         return;
       }
@@ -1616,10 +1639,10 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
         .getTrackWaveforms(activeTrackId, 720)
         .then((wf) => {
           if (waveformReqRef.current !== wfReqId) return;
-          if (!wf.ready_stems || wf.ready_stems.length >= 4) {
+          if (!wf.ready_stems || wf.ready_stems.length >= STEM_TYPES.length) {
             cacheSetBounded(waveformCache, activeTrackId, wf);
           }
-          lastReadyStemsCountRef.current = wf.ready_stems?.length ?? 4;
+          lastReadyStemsCountRef.current = wf.ready_stems?.length ?? STEM_TYPES.length;
           setWaveforms(wf);
           setLoadingWaveforms(false);
         })
@@ -1649,7 +1672,7 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
           .getTrackWaveforms(activeTrackId, 720)
           .then((wf) => {
             if (waveformReqRef.current !== wfReqId) return;
-            if (!wf.ready_stems || wf.ready_stems.length >= 4) {
+            if (!wf.ready_stems || wf.ready_stems.length >= STEM_TYPES.length) {
               cacheSetBounded(waveformCache, activeTrackId, wf);
               void api.prefetchTrackStems(activeTrackId).catch(() => {});
             }
@@ -1677,6 +1700,7 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
       sectionDragRef.current = null;
       setSectionDrag(null);
       setSectionContextMenu(null);
+      setLoopCardContextMenu(null);
       setViewport(1, 0);
       lastTrackSecRef.current = 0;
       lastLoopSecRef.current = 0;
@@ -2358,6 +2382,7 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
     );
 
     // Spacebar toggles whole-track play/pause or active loop audition (when not typing in a control);
+    // Backspace/Delete deletes the selected sample (when not typing in a control or menu/dialog);
     // Escape cancels an active loop-edge, draft-edge, or section drag (or clears an active draft selection);
     // Cmd/Ctrl + (=/-/0) zooms the timeline.
     useEffect(() => {
@@ -2382,7 +2407,12 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
           }
           return;
         }
-        if (e.key === "Escape" && draftRangeRef.current && !sectionContextMenu) {
+        if (
+          e.key === "Escape" &&
+          draftRangeRef.current &&
+          !sectionContextMenu &&
+          !loopCardContextMenu
+        ) {
           e.preventDefault();
           draftRangeRef.current = null;
           setDraftRange(null);
@@ -2396,6 +2426,28 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
               target.tagName === "SELECT" ||
               target.isContentEditable)
         );
+        if (
+          (e.key === "Backspace" || e.key === "Delete") &&
+          !e.repeat &&
+          !e.metaKey &&
+          !e.ctrlKey &&
+          !e.altKey &&
+          !isTypingTarget &&
+          selectedLoop &&
+          detail &&
+          !sectionContextMenu &&
+          !loopCardContextMenu &&
+          !edgeDragRef.current &&
+          !draftEdgeDragRef.current &&
+          !sectionDragRef.current &&
+          !document.querySelector(
+            '[role="dialog"], [role="alertdialog"], [role="menu"], [role="listbox"]'
+          )
+        ) {
+          e.preventDefault();
+          void handleDeleteLoopRef.current?.(selectedLoop);
+          return;
+        }
         if ((e.metaKey || e.ctrlKey) && detail && waveforms && !isTypingTarget) {
           if (e.key === "=" || e.key === "+") {
             e.preventDefault();
@@ -2456,6 +2508,7 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
       zoomAroundFraction,
       setViewport,
       sectionContextMenu,
+      loopCardContextMenu,
     ]);
 
     const clientXToSec = useCallback((clientX: number): number => {
@@ -2568,7 +2621,7 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
           ? `${(range.endSec - range.startSec).toFixed(1)}s`
           : formatLoopBarsShort(beatSpan, Math.max(1, Math.round(beatSpan / 4)));
       const stemTag =
-        stems.length === 4
+        stems.length === STEM_TYPES.length
           ? "Full Mix"
           : stems.length === 1
             ? STEM_META[stems[0]].label
@@ -2752,7 +2805,7 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
       });
     };
 
-    // Render 4-stem waveform (cached to offscreen bitmap when static, direct 60fps draw when scrolling!)
+    // Render 3-stem waveform (cached to offscreen bitmap when static, direct 60fps draw when scrolling!)
     // + sections + beatgrid + selected loop highlight
     useEffect(() => {
       if (!detail || !waveforms) {
@@ -2789,12 +2842,11 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
           targetCtx.fillRect(trackEndX, 0, width - trackEndX, height);
         }
 
-        const laneH = (height - CANVAS_HEADER_H) / 4;
+        const laneH = (height - CANVAS_HEADER_H) / STEM_TYPES.length;
         const mixFallback = waveforms.mix ?? [];
         const stemArrays: [StemType, number[]][] = [
           ["drums", waveforms.drums],
-          ["bass", waveforms.bass],
-          ["melody", waveforms.melody],
+          ["instrumental", waveforms.instrumental],
           ["vocals", waveforms.vocals],
         ];
         stemArrays.forEach(([stem, stemPeaks], laneIdx) => {
@@ -2902,7 +2954,7 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
 
         const vEnd = vStart + vDur;
 
-        // 1. Draw 4-stem waveform layer (direct fast draw during 60fps scroll, cached offscreen bitmap when static)
+        // 1. Draw 3-stem waveform layer (direct fast draw during 60fps scroll, cached offscreen bitmap when static)
         if (skipStaticCache) {
           ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
           drawWaveformsLayer(ctx, width, height, vStart, vEnd);
@@ -3033,7 +3085,7 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
           const outroSec = Math.min(dur, Math.max(eSec, rawOutroSec));
           const hasIntroWing = curIntroBeats > 1e-4 && sSec - introSec > 0.005;
           const hasOutroWing = curOutroBeats > 1e-4 && outroSec - eSec > 0.005;
-          const laneH = (height - CANVAS_HEADER_H) / 4;
+          const laneH = (height - CANVAS_HEADER_H) / STEM_TYPES.length;
 
           const drawWingRegion = (
             wingStartSec: number,
@@ -3141,7 +3193,7 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
             const clipX1 = Math.min(width, x1);
             const rectW = Math.max(2, clipX1 - clipX0);
 
-            // Subtle full-height vertical boundary guides so beat alignment stays clear across all 4 lanes
+            // Subtle full-height vertical boundary guides so beat alignment stays clear across all 3 lanes
             ctx.save();
             ctx.strokeStyle = "rgba(226, 232, 240, 0.25)";
             ctx.lineWidth = 1;
@@ -4876,6 +4928,7 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
         e.shiftKey
       );
 
+      setLoopCardContextMenu(null);
       setSectionContextMenu({
         clientX: e.clientX,
         clientY: e.clientY,
@@ -4902,6 +4955,24 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
         }),
       };
     }, [sectionContextMenu]);
+
+    const loopCardContextMenuAnchor = useMemo(() => {
+      if (!loopCardContextMenu) return null;
+      const { clientX, clientY } = loopCardContextMenu;
+      return {
+        getBoundingClientRect: () => ({
+          x: clientX,
+          y: clientY,
+          top: clientY,
+          left: clientX,
+          right: clientX,
+          bottom: clientY,
+          width: 0,
+          height: 0,
+          toJSON: () => ({}),
+        }),
+      };
+    }, [loopCardContextMenu]);
 
     const handleAddSectionFromMenu = useCallback(
       (sectionType: string) => {
@@ -5140,10 +5211,6 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
             prep_slot: slotIdx,
           });
 
-          if (slotIdx >= visiblePrepSlots && visiblePrepSlots < MAX_PREP_SLOTS) {
-            setVisiblePrepSlotsPersisted(16);
-          }
-
           setSelectedLoopId(id);
           setActiveStems(finalStems);
 
@@ -5198,8 +5265,6 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
         cuePreviewLoopId,
         pendingAuditionId,
         stopAudition,
-        visiblePrepSlots,
-        setVisiblePrepSlotsPersisted,
         trackDurationSec,
         positionPlayheadEl,
         paintReadoutDom,
@@ -5231,7 +5296,7 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
       try {
         const checked =
           activeStemsRef.current.length > 0 ? activeStemsRef.current : [...STEM_TYPES];
-        const primaryStem: StemType = checked[0] ?? "melody";
+        const primaryStem: StemType = checked[0] ?? "instrumental";
         const finalStems = canonicalizeActiveStems(primaryStem, checked);
         const hasGridSpan =
           draftRange.startBeatPos !== null &&
@@ -5244,7 +5309,7 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
         const label =
           draftName.trim() ||
           `${
-            finalStems.length === 4
+            finalStems.length === STEM_TYPES.length
               ? "Full Mix"
               : finalStems.length === 1
                 ? STEM_META[finalStems[0]].label
@@ -5275,10 +5340,6 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
           end_sec: draftRange.usesExactBounds ? draftRange.endSec : null,
           prep_slot: emptySlot,
         });
-
-        if (emptySlot >= visiblePrepSlots && visiblePrepSlots < MAX_PREP_SLOTS) {
-          setVisiblePrepSlotsPersisted(16);
-        }
 
         setSelectedLoopId(id);
         setDraftRange(null);
@@ -5319,6 +5380,7 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
 
     useEffect(() => {
       return () => {
+        setLoopCardContextMenu(null);
         cleanupSlotDragRef.current?.();
       };
     }, [activeTrackId]);
@@ -5381,6 +5443,7 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
           return;
         }
 
+        setLoopCardContextMenu(null);
         cleanupSlotDragRef.current?.();
 
         const cardEl = e.currentTarget;
@@ -5602,9 +5665,6 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
       }
       try {
         const copiedId = await api.duplicateLoop(targetLoop.id, targetSlotIdx);
-        if (targetSlotIdx >= visiblePrepSlots && visiblePrepSlots < MAX_PREP_SLOTS) {
-          setVisiblePrepSlotsPersisted(16);
-        }
         const copiedStems = canonicalizeActiveStems(
           targetLoop.stem_type,
           targetLoop.active_stems
@@ -5717,31 +5777,28 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
       );
     }
 
-    const formatTrackMeta = (t: TrackDto) => {
-      const bucket = getTrackAnalysisBucket(t);
-      if (bucket === "ready") {
-        return `${t.avg_bpm?.toFixed(1) ?? "?"} BPM · ${t.camelot_key ?? "?"}`;
-      }
-      return bucket === "error" ? "ANALYSIS FAILED" : "ANALYZING…";
-    };
+    const activeTrack: TrackDto | null =
+      detail && detail.track.id === activeTrackId
+        ? {
+            ...(activeTrackSummary ?? detail.track),
+            ...detail.track,
+            artwork_key: detail.track.artwork_key ?? activeTrackSummary?.artwork_key ?? null,
+          }
+        : activeTrackSummary;
+    const activeTrackBucket = activeTrack ? getTrackAnalysisBucket(activeTrack) : null;
 
-    const renderTrackStatusDot = (t: TrackDto) => {
-      const bucket = getTrackAnalysisBucket(t);
+    const normalizedPickerQuery = trackPickerQuery.trim().toLowerCase();
+    const matchesPickerQuery = (t: TrackDto) => {
+      if (!normalizedPickerQuery) return true;
       return (
-        <span
-          aria-hidden="true"
-          className={cn(
-            "inline-block size-1.5 shrink-0 rounded-full",
-            bucket === "ready"
-              ? "bg-emerald-400"
-              : bucket === "analyzing"
-                ? "bg-amber-400"
-                : "bg-destructive/80"
-          )}
-        />
+        t.title.toLowerCase().includes(normalizedPickerQuery) ||
+        (t.artist?.toLowerCase().includes(normalizedPickerQuery) ?? false) ||
+        (t.camelot_key?.toLowerCase().includes(normalizedPickerQuery) ?? false) ||
+        (t.avg_bpm != null && t.avg_bpm.toFixed(1).includes(normalizedPickerQuery))
       );
     };
-
+    const filteredAnalyzedTracks = analyzedTracks.filter(matchesPickerQuery);
+    const filteredToBeAnalyzedTracks = toBeAnalyzedTracks.filter(matchesPickerQuery);
     const showToBeAnalyzedInSelect = !analyzedOnly && toBeAnalyzedTracks.length > 0;
 
     const initialPlayheadSnap = liveMeters.getPlayheadSnapshot();
@@ -5800,57 +5857,95 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
           </div>
         )}
 
-        {/* Top Toolbar: Back to Library + Track Selector (with Analyzed filter) + Beatgrid & Stems Popovers */}
-        <div className="audio-body flex flex-wrap items-center gap-2 rounded-xl border border-border px-3 py-2">
+        {/* Top Toolbar: Back to Library + Song Identity Selector + Track Telemetry + Beatgrid & Stems Popovers */}
+        <div className="audio-body flex flex-wrap items-center gap-2.5 rounded-xl border border-border/90 px-3 py-1.5">
           {onBackToLibrary && (
             <>
               <Button
                 size="xs"
                 variant="outline"
                 onClick={onBackToLibrary}
-                className="h-7.5 gap-1.5 border-foreground/20 bg-foreground/[0.09] px-2.5 text-xs font-semibold text-foreground hover:border-foreground/30 hover:bg-foreground/[0.15]"
+                className="group h-8 shrink-0 gap-1.5 rounded-lg border-white/[0.1] bg-white/[0.05] px-2.5 text-xs font-semibold text-foreground/90 hover:border-white/[0.2] hover:bg-white/[0.11] hover:text-foreground"
                 title="Close Prepare Editor and return to Library (cancels in-flight separation)"
               >
-                <ArrowLeft className="size-3.5" />
+                <ArrowLeft className="size-3.5 text-muted-foreground transition-transform group-hover:-translate-x-0.5 group-hover:text-foreground" />
                 Back to Library
               </Button>
-              <div className="h-5 w-px shrink-0 bg-border" aria-hidden="true" />
+              <div className="h-7 w-px shrink-0 bg-white/[0.09]" aria-hidden="true" />
             </>
           )}
 
-          <span className="audio-print font-bold">PREPARE</span>
-
-          {/* Track Selector Popover (with Analyzed Only filter nested inside) */}
-          <Popover open={trackPickerOpen} onOpenChange={setTrackPickerOpen}>
+          {/* Song Display & Track Selector Popover */}
+          <Popover
+            open={trackPickerOpen}
+            onOpenChange={(open) => {
+              setTrackPickerOpen(open);
+              if (!open) setTrackPickerQuery("");
+            }}
+          >
             <PopoverTrigger
-              render={
-                <Button
-                  size="xs"
-                  variant="outline"
-                  className="h-7.5 min-w-[240px] max-w-[420px] justify-between gap-2 bg-background/85 px-2.5 text-xs font-normal"
-                  aria-label="Select track"
-                />
+              aria-label="Select track"
+              title={
+                activeTrack
+                  ? `${activeTrack.title}${activeTrack.artist ? ` — ${activeTrack.artist}` : ""} (click to switch track)`
+                  : "Select track"
               }
+              className="group flex min-w-[220px] max-w-[440px] cursor-pointer items-center gap-2.5 rounded-[10px] border border-white/[0.1] bg-[#141a26]/90 py-1.5 pr-2.5 pl-2 text-left shadow-[inset_0_1px_0_rgba(255,255,255,0.06)] outline-none transition-colors hover:border-white/[0.2] hover:bg-[#192130] focus-visible:ring-1 focus-visible:ring-ring"
             >
-              {activeTrackSummary ? (
-                <span className="flex min-w-0 items-center gap-1.5">
-                  {renderTrackStatusDot(activeTrackSummary)}
-                  <span className="truncate font-semibold text-foreground">
-                    {activeTrackSummary.title}
-                  </span>
-                  <span className="shrink-0 font-mono text-[10px] text-muted-foreground">
-                    {formatTrackMeta(activeTrackSummary)}
-                  </span>
-                </span>
+              {activeTrack ? (
+                <>
+                  <PrepTrackArtwork
+                    artworkKey={activeTrack.artwork_key}
+                    title={activeTrack.title}
+                    size="md"
+                  />
+                  <div className="flex min-w-0 flex-1 flex-col gap-0.5">
+                    <div className="truncate text-[13.5px] font-bold leading-[1.15] tracking-[-0.01em] text-[#f8fafc]">
+                      {activeTrack.title}
+                    </div>
+                    {activeTrack.artist && (
+                      <div className="truncate text-[11px] font-normal leading-[1.2] text-[#93a1b8]">
+                        {activeTrack.artist}
+                      </div>
+                    )}
+                  </div>
+                </>
               ) : (
-                <span className="text-muted-foreground">Select track...</span>
+                <span className="px-1 text-xs text-muted-foreground">Select track...</span>
               )}
-              <ChevronDown className="size-3.5 shrink-0 text-muted-foreground" />
+              <ChevronDown
+                className={cn(
+                  "ml-1 size-3.5 shrink-0 text-[#93a1b8]/75 transition-transform duration-150 group-hover:text-[#f8fafc]",
+                  trackPickerOpen && "rotate-180"
+                )}
+              />
             </PopoverTrigger>
             <PopoverContent
               align="start"
-              className="w-[360px] max-w-[460px] p-1.5"
+              className="w-[400px] max-w-[460px] p-1.5"
             >
+              {tracks.length > 6 && (
+                <div className="relative mb-1.5">
+                  <Search className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-muted-foreground/70" />
+                  <Input
+                    value={trackPickerQuery}
+                    onChange={(e) => setTrackPickerQuery(e.target.value)}
+                    placeholder="Filter songs, artist, BPM, key..."
+                    className="h-7.5 border-white/[0.1] bg-background/80 pr-7 pl-8 text-xs"
+                  />
+                  {trackPickerQuery && (
+                    <button
+                      type="button"
+                      onClick={() => setTrackPickerQuery("")}
+                      aria-label="Clear search"
+                      className="absolute top-1/2 right-2 -translate-y-1/2 cursor-pointer text-muted-foreground hover:text-foreground"
+                    >
+                      <X className="size-3" />
+                    </button>
+                  )}
+                </div>
+              )}
+
               {toBeAnalyzedTracks.length > 0 && (
                 <div className="mb-1.5 flex items-center justify-between gap-2 rounded-md border border-border/80 bg-secondary/50 px-2 py-1.5">
                   <span className="text-[11px] font-medium text-muted-foreground">
@@ -5891,14 +5986,16 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
               )}
 
               <div className="max-h-[340px] space-y-0.5 overflow-y-auto pr-0.5">
-                {analyzedTracks.length > 0 ? (
+                {filteredAnalyzedTracks.length > 0 ? (
                   <div>
                     <div className="flex items-center gap-1.5 px-2 py-1 font-mono text-[10px] font-semibold tracking-wider text-emerald-400 uppercase select-none">
                       <span className="inline-block size-1.5 rounded-full bg-emerald-400" />
-                      Analyzed ({analyzedTracks.length})
+                      Analyzed ({filteredAnalyzedTracks.length})
                     </div>
-                    {analyzedTracks.map((t) => {
+                    {filteredAnalyzedTracks.map((t) => {
                       const isActive = t.id === activeTrackId;
+                      const rowKeyCode = t.camelot_key?.toUpperCase() ?? null;
+                      const rowKeyColor = rowKeyCode ? CAMELOT_COLORS[rowKeyCode] : undefined;
                       return (
                         <button
                           key={t.id}
@@ -5908,45 +6005,75 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
                             setTrackPickerOpen(false);
                           }}
                           className={cn(
-                            "flex w-full cursor-pointer items-center justify-between gap-2 rounded-md px-2 py-1.5 text-left text-xs transition-colors",
+                            "flex w-full cursor-pointer items-center justify-between gap-2.5 rounded-md px-2 py-1.5 text-left transition-colors",
                             isActive
                               ? "bg-accent text-accent-foreground"
                               : "hover:bg-accent/60"
                           )}
                         >
-                          <span className="flex min-w-0 items-center gap-1.5">
-                            {renderTrackStatusDot(t)}
-                            <span className="truncate font-medium text-foreground">
-                              {t.title}
-                            </span>
-                          </span>
-                          <span className="flex shrink-0 items-center gap-1.5">
-                            <span className="font-mono text-[10px] text-muted-foreground">
-                              {formatTrackMeta(t)}
-                            </span>
-                            {isActive && <Check className="size-3 text-emerald-400" />}
+                          <div className="flex min-w-0 flex-1 items-center gap-2">
+                            <PrepTrackArtwork
+                              artworkKey={t.artwork_key}
+                              title={t.title}
+                              size="sm"
+                            />
+                            <div className="flex min-w-0 flex-1 flex-col gap-0.5">
+                              <span className="truncate text-[12.5px] font-semibold leading-tight text-[#f8fafc]">
+                                {t.title}
+                              </span>
+                              {t.artist && (
+                                <span className="truncate text-[10.5px] leading-tight text-[#93a1b8]">
+                                  {t.artist}
+                                </span>
+                              )}
+                            </div>
+                          </div>
+                          <span className="flex shrink-0 items-center gap-1.5 font-mono text-[10.5px] tabular-nums">
+                            {t.avg_bpm != null && (
+                              <span className="text-muted-foreground">
+                                {t.avg_bpm.toFixed(1)}
+                              </span>
+                            )}
+                            {rowKeyCode && (
+                              <span
+                                className="rounded px-1.5 py-0.5 text-[10px] font-bold leading-none"
+                                style={
+                                  rowKeyColor
+                                    ? {
+                                        color: rowKeyColor,
+                                        backgroundColor: `color-mix(in srgb, ${rowKeyColor} 16%, rgba(8, 12, 20, 0.7))`,
+                                      }
+                                    : undefined
+                                }
+                              >
+                                {rowKeyCode}
+                              </span>
+                            )}
+                            {isActive && <Check className="size-3.5 text-emerald-400" />}
                           </span>
                         </button>
                       );
                     })}
                   </div>
                 ) : (
-                  <div className="px-2 py-1.5 text-xs text-muted-foreground">
-                    No analyzed tracks yet
+                  <div className="px-2 py-2 text-xs text-muted-foreground">
+                    {normalizedPickerQuery
+                      ? "No matching analyzed tracks"
+                      : "No analyzed tracks yet"}
                   </div>
                 )}
 
-                {showToBeAnalyzedInSelect && (
+                {showToBeAnalyzedInSelect && filteredToBeAnalyzedTracks.length > 0 && (
                   <>
-                    {analyzedTracks.length > 0 && (
+                    {filteredAnalyzedTracks.length > 0 && (
                       <div className="my-1.5 h-px bg-border" />
                     )}
                     <div>
                       <div className="flex items-center gap-1.5 px-2 py-1 font-mono text-[10px] font-semibold tracking-wider text-muted-foreground uppercase select-none">
                         <span className="inline-block size-1.5 rounded-full bg-amber-400/80" />
-                        To Be Analyzed ({toBeAnalyzedTracks.length})
+                        To Be Analyzed ({filteredToBeAnalyzedTracks.length})
                       </div>
-                      {toBeAnalyzedTracks.map((t) => {
+                      {filteredToBeAnalyzedTracks.map((t) => {
                         const bucket = getTrackAnalysisBucket(t);
                         const isActive = t.id === activeTrackId;
                         return (
@@ -5958,28 +6085,41 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
                               setTrackPickerOpen(false);
                             }}
                             className={cn(
-                              "flex w-full cursor-pointer items-center justify-between gap-2 rounded-md px-2 py-1.5 text-left text-xs text-muted-foreground transition-colors",
+                              "flex w-full cursor-pointer items-center justify-between gap-2.5 rounded-md px-2 py-1.5 text-left text-muted-foreground transition-colors",
                               isActive
                                 ? "bg-accent text-accent-foreground"
                                 : "hover:bg-accent/60"
                             )}
                           >
-                            <span className="flex min-w-0 items-center gap-1.5">
-                              {renderTrackStatusDot(t)}
-                              <span className="truncate">{t.title}</span>
-                            </span>
+                            <div className="flex min-w-0 flex-1 items-center gap-2">
+                              <PrepTrackArtwork
+                                artworkKey={t.artwork_key}
+                                title={t.title}
+                                size="sm"
+                              />
+                              <div className="flex min-w-0 flex-1 flex-col gap-0.5">
+                                <span className="truncate text-[12.5px] font-medium leading-tight text-foreground/85">
+                                  {t.title}
+                                </span>
+                                {t.artist && (
+                                  <span className="truncate text-[10.5px] leading-tight text-muted-foreground">
+                                    {t.artist}
+                                  </span>
+                                )}
+                              </div>
+                            </div>
                             <span className="flex shrink-0 items-center gap-1.5">
                               <span
                                 className={cn(
-                                  "font-mono text-[10px]",
+                                  "font-mono text-[10px] font-semibold",
                                   bucket === "analyzing"
                                     ? "text-amber-300"
                                     : "text-destructive/80"
                                 )}
                               >
-                                {formatTrackMeta(t)}
+                                {bucket === "error" ? "FAILED" : "ANALYZING…"}
                               </span>
-                              {isActive && <Check className="size-3 text-amber-400" />}
+                              {isActive && <Check className="size-3.5 text-amber-400" />}
                             </span>
                           </button>
                         );
@@ -5991,6 +6131,69 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
             </PopoverContent>
           </Popover>
 
+          {/* Active Track Musical Telemetry (BPM + Camelot Key / Analysis Status) */}
+          {activeTrack && activeTrackBucket === "ready" && (
+            <div className="flex shrink-0 items-center gap-1.5">
+              <div
+                className="inline-flex h-8 shrink-0 items-center gap-1 rounded-lg border border-white/[0.08] bg-[#0f141e]/85 px-2.5 font-mono leading-none tabular-nums shadow-[inset_0_1px_0_rgba(255,255,255,0.04)]"
+                title={
+                  activeTrack.is_variable_bpm
+                    ? `Average tempo: ${activeTrack.avg_bpm?.toFixed(1) ?? "?"} BPM (variable tempo)`
+                    : `Track tempo: ${activeTrack.avg_bpm?.toFixed(1) ?? "?"} BPM`
+                }
+              >
+                <span className="text-[12.5px] font-bold text-[#f8fafc]">
+                  {activeTrack.avg_bpm != null ? activeTrack.avg_bpm.toFixed(1) : "—"}
+                </span>
+                <span className="text-[9.5px] font-semibold tracking-wider text-[#93a1b8] uppercase">
+                  BPM
+                </span>
+              </div>
+
+              {activeTrack.camelot_key &&
+                (() => {
+                  const keyCode = activeTrack.camelot_key.toUpperCase();
+                  const keyColor = CAMELOT_COLORS[keyCode] ?? "#94a3b8";
+                  return (
+                    <div
+                      className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg border px-2.5 font-mono leading-none select-none"
+                      style={{
+                        color: keyColor,
+                        backgroundColor: `color-mix(in srgb, ${keyColor} 14%, rgba(10, 14, 24, 0.78))`,
+                        borderColor: `color-mix(in srgb, ${keyColor} 38%, transparent)`,
+                      }}
+                      title={
+                        activeTrack.musical_key
+                          ? `Key: ${keyCode} (${activeTrack.musical_key})`
+                          : `Key: ${keyCode}`
+                      }
+                    >
+                      <span className="text-[12px] font-bold">{keyCode}</span>
+                      {activeTrack.musical_key && (
+                        <span className="hidden text-[10.5px] font-medium opacity-80 lg:inline">
+                          {activeTrack.musical_key}
+                        </span>
+                      )}
+                    </div>
+                  );
+                })()}
+            </div>
+          )}
+
+          {activeTrack && activeTrackBucket === "analyzing" && (
+            <div className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg border border-amber-500/35 bg-amber-500/12 px-2.5 font-mono text-[11px] font-semibold text-amber-300">
+              <Loader2 className="size-3.5 animate-spin" />
+              <span>Analyzing…</span>
+            </div>
+          )}
+
+          {activeTrack && activeTrackBucket === "error" && (
+            <div className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg border border-destructive/40 bg-destructive/15 px-2.5 font-mono text-[11px] font-semibold text-red-300">
+              <AlertTriangle className="size-3.5" />
+              <span>Analysis Failed</span>
+            </div>
+          )}
+
           {detail && (
             <div className="ml-auto flex items-center gap-1.5">
               {/* Beatgrid Popover */}
@@ -6000,7 +6203,7 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
                     <Button
                       size="xs"
                       variant="outline"
-                      className="h-7.5 gap-1.5 px-2.5 text-xs font-medium"
+                      className="h-8 gap-1.5 rounded-lg border-white/[0.1] bg-[#101622]/65 px-2.5 text-xs font-medium text-foreground/95 hover:border-white/[0.2] hover:bg-[#172033]"
                       title="Adjust beatgrid tempo, downbeats, fine offset, or sync from djay Pro"
                     />
                   }
@@ -6210,7 +6413,7 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
                         size="xs"
                         variant="outline"
                         disabled={isPreparingActive}
-                        className="h-7.5 gap-1.5 px-2.5 text-xs font-medium"
+                        className="h-8 gap-1.5 rounded-lg border-white/[0.1] bg-[#101622]/65 px-2.5 text-xs font-medium text-foreground/95 hover:border-white/[0.2] hover:bg-[#172033]"
                         title="Re-separate stems with a higher-quality model (keeps all your saved samples)"
                       />
                     }
@@ -6266,10 +6469,10 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
           )}
         </div>
 
-        {/* 4-Stem Hardware Display Canvas Waveform + Beatgrid + Sections + Whole-Track Transport */}
+        {/* 3-Stem Hardware Display Canvas Waveform + Beatgrid + Sections + Whole-Track Transport */}
         <div className="audio-screen flex flex-col gap-2 rounded-xl border border-border p-2">
           {detail && !waveforms && (isPreparingActive || activeJob?.status === "processing" || activeJob?.status === "queued") ? (
-            <div className="flex h-[220px] flex-col items-center justify-center gap-2 p-4 text-center text-sky-300">
+            <div className="flex h-[222px] flex-col items-center justify-center gap-2 p-4 text-center text-sky-300">
               <Loader2 className="size-5 animate-spin" />
               <div className="text-sm font-bold">
                 Preparing “{detail.track.title}”
@@ -6277,11 +6480,11 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
               <div className="max-w-xl text-xs text-muted-foreground">
                 {prepareProgress?.message ??
                   activeJob?.message ??
-                  "Detecting BPM, Key & separating 4 stems…"}
+                  "Detecting BPM, Key & separating 3 stems…"}
               </div>
             </div>
           ) : detail && !waveforms && (detail.track.analysis_status === "error" || waveformError) ? (
-            <div className="flex h-[220px] flex-col items-center justify-center gap-2 p-4 text-center text-red-300">
+            <div className="flex h-[222px] flex-col items-center justify-center gap-2 p-4 text-center text-red-300">
               <AlertTriangle className="size-5" />
               <div className="text-sm font-bold">
                 Could not load audio for “{detail.track.title}”
@@ -6318,31 +6521,43 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
                       size="xs"
                       variant={isTrackPlaying ? "default" : "secondary"}
                       onClick={toggleTrackPlayback}
-                      className="h-7 gap-1.5 px-2.5 text-xs font-semibold"
+                      className="h-7 px-2.5 text-xs font-semibold"
                       title="Play / Pause full track (Space)"
                     >
-                      <Led
-                        size="sm"
-                        label="Track Play"
-                        on={isTrackPlaying}
-                        className={isTrackPlaying ? "text-sky-300" : "text-muted-foreground"}
-                      />
-                      {pendingTrackPlay ? (
-                        <>
-                          <Loader2 className="size-3.5 animate-spin" />
-                          Loading…
-                        </>
-                      ) : isTrackPlaying ? (
-                        <>
-                          <Pause className="size-3.5 fill-current" />
+                      <span className="inline-grid items-center justify-items-center">
+                        <span className="col-start-1 row-start-1 inline-flex items-center justify-center gap-1.5">
+                          <Led
+                            size="sm"
+                            label="Track Play"
+                            on={isTrackPlaying}
+                            className={isTrackPlaying ? "text-sky-300" : "text-muted-foreground"}
+                          />
+                          {pendingTrackPlay ? (
+                            <>
+                              <Loader2 className="size-3.5 animate-spin" />
+                              Loading…
+                            </>
+                          ) : isTrackPlaying ? (
+                            <>
+                              <Pause className="size-3.5 fill-current" />
+                              Pause Track
+                            </>
+                          ) : (
+                            <>
+                              <Play className="size-3.5 fill-current" />
+                              Play Track
+                            </>
+                          )}
+                        </span>
+                        <span
+                          aria-hidden="true"
+                          className="pointer-events-none invisible col-start-1 row-start-1 inline-flex items-center justify-center gap-1.5 select-none"
+                        >
+                          <span className="size-1.5 shrink-0" />
+                          <span className="size-3.5 shrink-0" />
                           Pause Track
-                        </>
-                      ) : (
-                        <>
-                          <Play className="size-3.5 fill-current" />
-                          Play Track
-                        </>
-                      )}
+                        </span>
+                      </span>
                     </Button>
 
                     <Button
@@ -6407,7 +6622,7 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
                       <span className="inline-flex items-center gap-1.5 rounded-md border border-amber-500/30 bg-amber-500/10 px-2 py-0.5 font-mono text-[10px] font-semibold text-amber-300">
                         <Loader2 className="size-3 animate-spin" />
                         {prepareProgress?.message ||
-                          `Separating stems (${readyStemSet.size}/4)…`}
+                          `Separating stems (${readyStemSet.size}/${STEM_TYPES.length})…`}
                       </span>
                     )}
 
@@ -6534,10 +6749,10 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
                     </div>
                   </div>
 
-                  {/* 4-Stem Lane Headers (left gutter) + Interactive 4-Stem Waveform Canvas */}
+                  {/* 3-Stem Lane Headers (left gutter) + Interactive 3-Stem Waveform Canvas */}
                   <div className="flex items-stretch gap-1.5">
                     {/* Dedicated Left Stem Toggle Gutter — keeps track start (00:00.0) & left handles 100% unobstructed */}
-                    <div className="flex w-[86px] shrink-0 flex-col select-none">
+                    <div className="flex w-[108px] shrink-0 flex-col select-none">
                       <div
                         style={{ height: `${CANVAS_HEADER_H}px` }}
                         className="flex items-center justify-between px-1"
@@ -6545,11 +6760,11 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
                         <span className="audio-print text-[9px] text-muted-foreground/80">
                           STEMS
                         </span>
-                        {activeStems.length < 4 && (
+                        {activeStems.length < STEM_TYPES.length && (
                           <button
                             type="button"
                             onClick={handleActivateAllStems}
-                            title="Activate all 4 stems"
+                            title="Activate all 3 stems"
                             className="cursor-pointer rounded px-1 py-0.5 font-mono text-[9px] font-bold text-sky-400 transition-colors hover:bg-sky-500/15 hover:text-sky-300"
                           >
                             ALL
@@ -6609,7 +6824,7 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
                       })}
                     </div>
 
-                    {/* Interactive 4-Stem Waveform Canvas + 60fps Playhead Overlay */}
+                    {/* Interactive 3-Stem Waveform Canvas + 60fps Playhead Overlay */}
                     <div
                       ref={waveformWrapRef}
                       onPointerDown={handleWaveformPointerDown}
@@ -6620,7 +6835,7 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
                         if (!isScrubbingRef.current) paintHoverDom(null);
                       }}
                       className={cn(
-                        "relative h-[220px] min-w-0 flex-1 select-none overflow-hidden rounded",
+                        "relative h-[222px] min-w-0 flex-1 select-none overflow-hidden rounded",
                         edgeDrag ||
                           draftEdgeDrag ||
                           (sectionDrag?.activated && sectionDrag.kind === "boundary")
@@ -6630,7 +6845,7 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
                             : "cursor-pointer"
                       )}
                     >
-                    <canvas ref={canvasRef} className="block h-[220px] w-full" />
+                    <canvas ref={canvasRef} className="block h-[222px] w-full" />
 
                     {/* Draggable Phrase Section Bars & Boundary Handles along the top header strip */}
                     <div
@@ -7611,10 +7826,11 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
                             style={{
                               left: "var(--handle-offset)",
                               backgroundColor:
-                                selectedLoopAccent?.color ?? STEM_META[selectedLoop.stem_type].color,
+                                selectedLoopAccent?.color ??
+                                STEM_META[normalizeStemType(selectedLoop.stem_type)].color,
                               boxShadow:
                                 selectionGeometry.activeEdge === "start"
-                                  ? `0 0 10px ${selectedLoopAccent?.color ?? STEM_META[selectedLoop.stem_type].color}`
+                                  ? `0 0 10px ${selectedLoopAccent?.color ?? STEM_META[normalizeStemType(selectedLoop.stem_type)].color}`
                                   : undefined,
                             }}
                             className={cn(
@@ -7628,8 +7844,9 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
                             style={{
                               left: "clamp(3px, var(--handle-offset), calc(100% - 3px))",
                               backgroundColor:
-                                selectedLoopAccent?.color ?? STEM_META[selectedLoop.stem_type].color,
-                              boxShadow: `0 0 8px ${selectedLoopAccent?.color ?? STEM_META[selectedLoop.stem_type].color}`,
+                                selectedLoopAccent?.color ??
+                                STEM_META[normalizeStemType(selectedLoop.stem_type)].color,
+                              boxShadow: `0 0 8px ${selectedLoopAccent?.color ?? STEM_META[normalizeStemType(selectedLoop.stem_type)].color}`,
                             }}
                             className={cn(
                               "pointer-events-none absolute top-1/2 flex h-7 w-[6px] -translate-x-1/2 -translate-y-1/2 items-center justify-center rounded-full ring-1 ring-slate-950/80 transition-transform",
@@ -7679,10 +7896,11 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
                             style={{
                               left: "var(--handle-offset)",
                               backgroundColor:
-                                selectedLoopAccent?.color ?? STEM_META[selectedLoop.stem_type].color,
+                                selectedLoopAccent?.color ??
+                                STEM_META[normalizeStemType(selectedLoop.stem_type)].color,
                               boxShadow:
                                 selectionGeometry.activeEdge === "end"
-                                  ? `0 0 10px ${selectedLoopAccent?.color ?? STEM_META[selectedLoop.stem_type].color}`
+                                  ? `0 0 10px ${selectedLoopAccent?.color ?? STEM_META[normalizeStemType(selectedLoop.stem_type)].color}`
                                   : undefined,
                             }}
                             className={cn(
@@ -7696,8 +7914,9 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
                             style={{
                               left: "clamp(3px, var(--handle-offset), calc(100% - 3px))",
                               backgroundColor:
-                                selectedLoopAccent?.color ?? STEM_META[selectedLoop.stem_type].color,
-                              boxShadow: `0 0 8px ${selectedLoopAccent?.color ?? STEM_META[selectedLoop.stem_type].color}`,
+                                selectedLoopAccent?.color ??
+                                STEM_META[normalizeStemType(selectedLoop.stem_type)].color,
+                              boxShadow: `0 0 8px ${selectedLoopAccent?.color ?? STEM_META[normalizeStemType(selectedLoop.stem_type)].color}`,
                             }}
                             className={cn(
                               "pointer-events-none absolute top-1/2 flex h-7 w-[6px] -translate-x-1/2 -translate-y-1/2 items-center justify-center rounded-full ring-1 ring-slate-950/80 transition-transform",
@@ -7734,7 +7953,7 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
                                   : selectionGeometry.activeEdge === "outro"
                                     ? "rgba(251, 146, 60, 0.8)"
                                     : (selectedLoopAccent?.border ??
-                                      STEM_META[selectedLoop.stem_type].border),
+                                      STEM_META[normalizeStemType(selectedLoop.stem_type)].border),
                             }}
                             className="pointer-events-none absolute z-40 flex items-center gap-1.5 rounded border bg-slate-950/95 px-2 py-0.5 font-mono text-[11px] font-semibold whitespace-nowrap text-slate-100 shadow-lg"
                           >
@@ -7746,7 +7965,7 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
                                     : selectionGeometry.activeEdge === "outro"
                                       ? "#fdba74"
                                       : (selectedLoopAccent?.color ??
-                                        STEM_META[selectedLoop.stem_type].color),
+                                        STEM_META[normalizeStemType(selectedLoop.stem_type)].color),
                               }}
                             >
                               {selectionGeometry.activeEdge === "start"
@@ -7899,7 +8118,8 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
                                   100
                               )}%`,
                               backgroundColor:
-                                selectedLoopAccent?.color ?? STEM_META[selectedLoop.stem_type].color,
+                                selectedLoopAccent?.color ??
+                                STEM_META[normalizeStemType(selectedLoop.stem_type)].color,
                             }}
                             className="pointer-events-none absolute inset-y-[2px] rounded-[2px] opacity-80"
                           />
@@ -8201,9 +8421,15 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
               variant="outline"
               className="h-6 px-2 font-mono text-[11px] font-bold"
               style={{
-                background: selectedLoopAccent?.bg ?? STEM_META[selectedLoop.stem_type].bg,
-                borderColor: selectedLoopAccent?.border ?? STEM_META[selectedLoop.stem_type].border,
-                color: selectedLoopAccent?.color ?? STEM_META[selectedLoop.stem_type].color,
+                background:
+                  selectedLoopAccent?.bg ??
+                  STEM_META[normalizeStemType(selectedLoop.stem_type)].bg,
+                borderColor:
+                  selectedLoopAccent?.border ??
+                  STEM_META[normalizeStemType(selectedLoop.stem_type)].border,
+                color:
+                  selectedLoopAccent?.color ??
+                  STEM_META[normalizeStemType(selectedLoop.stem_type)].color,
               }}
             >
               SLOT #{(selectedLoopSlotIdx ?? selectedLoop.slot_order) + 1}
@@ -8223,134 +8449,6 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
               title="Loop Pad Label"
             />
 
-            <ParameterField
-              label="Start Beat"
-              shortLabel="BEAT"
-              size="sm"
-              min={0}
-              max={Math.max(0, detail.beat_times.length - 2)}
-              step={1}
-              largeStep={4}
-              precision={0}
-              value={selectionGeometry ? selectionGeometry.startBeat : selectedLoop.start_beat}
-              onValueChange={(sb) => {
-                const maxStart = Math.max(0, detail.beat_times.length - 2);
-                const clampedSb = Math.max(0, Math.min(maxStart, Math.round(sb)));
-                const eb = Math.min(
-                  Math.max(1, detail.beat_times.length - 1),
-                  Math.max(clampedSb + 1, selectedLoop.end_beat)
-                );
-                void handleUpdateSelectedLoop(
-                  {
-                    start_beat: clampedSb,
-                    end_beat: eb,
-                    bar_count: Math.max(1, Math.round((eb - clampedSb) / 4)),
-                  },
-                  { playFromStart: true }
-                );
-              }}
-              className="w-28 bg-background/80"
-            />
-
-            <div className="flex items-center gap-1.5">
-              <span className="audio-print">LEN</span>
-              {(() => {
-                const beatSpan = selectionGeometry
-                  ? selectionGeometry.beatSpan
-                  : Math.max(1, selectedLoop.end_beat - selectedLoop.start_beat);
-                const presetBarMatch =
-                  beatSpan % 4 === 0 && [1, 2, 4, 8, 16, 32].includes(beatSpan / 4)
-                    ? String(beatSpan / 4)
-                    : "";
-                return (
-                  <Select
-                    value={presetBarMatch}
-                    onValueChange={(val) => {
-                      if (!val) return;
-                      const bars = parseInt(val, 10);
-                      const eb = Math.min(
-                        detail.beat_times.length - 1,
-                        selectedLoop.start_beat + bars * 4
-                      );
-                      const actualBars = Math.max(
-                        1,
-                        Math.round((eb - selectedLoop.start_beat) / 4)
-                      );
-                      void handleUpdateSelectedLoop(
-                        { bar_count: actualBars, end_beat: eb },
-                        { playFromStart: true }
-                      );
-                    }}
-                  >
-                    <SelectTrigger size="sm" className="h-7 min-w-22 bg-background/80 font-mono text-xs">
-                      <SelectValue>
-                        {formatLoopLengthLong(beatSpan, selectedLoop.bar_count)}
-                      </SelectValue>
-                    </SelectTrigger>
-                    <SelectContent>
-                      {[1, 2, 4, 8, 16, 32].map((b) => (
-                        <SelectItem key={b} value={String(b)} className="font-mono text-xs">
-                          {b} {b === 1 ? "bar" : "bars"}
-                        </SelectItem>
-                      ))}
-                    </SelectContent>
-                  </Select>
-                );
-              })()}
-            </div>
-
-            {/* Active Stems Toggle Chips (mirrored 1:1 with waveform lane checkboxes) */}
-            <div className="flex items-center gap-1 rounded-lg border border-border/80 bg-background/60 px-1.5 py-0.5">
-              <span className="audio-print mr-0.5">STEMS</span>
-              {STEM_TYPES.map((st) => {
-                const meta = STEM_META[st];
-                const isOn = activeStems.includes(st);
-                return (
-                  <button
-                    key={st}
-                    type="button"
-                    role="checkbox"
-                    aria-checked={isOn}
-                    title={`${isOn ? "Disable" : "Enable"} ${meta.label} (Option-click to solo)`}
-                    onClick={(e) => handleToggleStem(st, e.altKey)}
-                    className={cn(
-                      "flex h-5 cursor-pointer items-center gap-1 rounded border px-1.5 font-mono text-[10px] font-bold transition-colors",
-                      isOn
-                        ? "text-foreground"
-                        : "border-transparent bg-transparent text-muted-foreground/55 hover:text-muted-foreground"
-                    )}
-                    style={
-                      isOn
-                        ? {
-                            background: meta.bg,
-                            borderColor: meta.border,
-                            color: meta.color,
-                          }
-                        : undefined
-                    }
-                  >
-                    <span
-                      className="size-1.5 rounded-full"
-                      style={{
-                        backgroundColor: isOn ? meta.color : "rgba(148, 163, 184, 0.35)",
-                      }}
-                    />
-                    {meta.short}
-                  </button>
-                );
-              })}
-              {activeStems.length < 4 && (
-                <button
-                  type="button"
-                  onClick={handleActivateAllStems}
-                  title="Activate all 4 stems"
-                  className="ml-0.5 h-5 cursor-pointer rounded px-1.5 font-mono text-[10px] font-semibold text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
-                >
-                  ALL
-                </button>
-              )}
-            </div>
-
             {activeStems.includes("vocals") && (selectedLoop.intro_beats ?? 0) <= 1e-4 && (
               <ParameterField
                 label="Vocal Pickup"
@@ -8368,8 +8466,8 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
               />
             )}
 
-            {/* Intro & Outro Wing Chips (Shift+drag loop left/right edges on waveform) */}
-            {(selectedLoop.intro_beats ?? 0) > 1e-4 || (selectedLoop.outro_beats ?? 0) > 1e-4 ? (
+            {/* Intro & Outro Wing Chips (only shown when active; Shift+drag loop edges on waveform) */}
+            {((selectedLoop.intro_beats ?? 0) > 1e-4 || (selectedLoop.outro_beats ?? 0) > 1e-4) && (
               <div className="flex items-center gap-1">
                 {(selectedLoop.intro_beats ?? 0) > 1e-4 && (
                   <span
@@ -8406,13 +8504,6 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
                   </span>
                 )}
               </div>
-            ) : (
-              <span
-                className="inline-flex h-7 items-center rounded-md border border-dashed border-border/70 bg-background/40 px-2 font-mono text-[10px] text-muted-foreground/80"
-                title="Hold Shift and drag the left loop edge for an Intro, or the right loop edge for an Outro"
-              >
-                ⇧+drag edge: Intro / Outro
-              </span>
             )}
 
             {/* Loop vs One-Shot toggle */}
@@ -8667,6 +8758,7 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
                 variant="destructive"
                 className="h-7 w-7"
                 aria-label="Delete selected sample"
+                title="Delete selected sample (Backspace)"
                 onClick={() => void handleDeleteSelectedLoop()}
               >
                 <Trash2 className="size-3.5" />
@@ -8710,45 +8802,6 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
               </div>
 
               <div className="flex items-center gap-1.5">
-                {prepSlotLayout.hiddenOccupiedCount > 0 && visiblePrepSlots === 8 && (
-                  <button
-                    type="button"
-                    onClick={() => setVisiblePrepSlotsPersisted(16)}
-                    className="inline-flex h-6 cursor-pointer items-center gap-1 rounded border border-sky-400/50 bg-sky-500/15 px-2 font-mono text-[10px] font-bold text-sky-200 transition-colors hover:bg-sky-500/25"
-                    title="Show slots #9–#16"
-                  >
-                    +{prepSlotLayout.hiddenOccupiedCount} in #9–#16
-                  </button>
-                )}
-
-                {prepSlotLayout.visibleSlotCount <= MAX_PREP_SLOTS && (
-                  <div
-                    role="group"
-                    aria-label="Visible sample slot count"
-                    className="inline-flex h-6 overflow-hidden rounded-md border border-border bg-background/70 p-0.5 font-mono text-[10px]"
-                  >
-                    {([8, 16] as const).map((count) => {
-                      const active = visiblePrepSlots === count;
-                      return (
-                        <button
-                          key={count}
-                          type="button"
-                          onClick={() => setVisiblePrepSlotsPersisted(count)}
-                          className={cn(
-                            "cursor-pointer rounded px-2 font-semibold transition-colors",
-                            active
-                              ? "bg-primary text-primary-foreground"
-                              : "text-muted-foreground hover:text-foreground"
-                          )}
-                          title={`Show ${count} sample slots`}
-                        >
-                          {count}
-                        </button>
-                      );
-                    })}
-                  </div>
-                )}
-
                 <Button
                   size="xs"
                   variant="outline"
@@ -8779,12 +8832,7 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
             <ScrollArea className="min-h-0 flex-1">
               <div
                 data-prep-slot-grid="true"
-                className={cn(
-                  "grid grid-cols-2 gap-2 p-2.5 select-none md:grid-cols-4",
-                  prepSlotLayout.visibleSlotCount <= 8
-                    ? "auto-rows-[minmax(108px,1fr)]"
-                    : "auto-rows-[minmax(88px,1fr)]"
-                )}
+                className="grid auto-rows-[minmax(88px,1fr)] grid-cols-2 gap-2 p-2.5 select-none md:grid-cols-4"
               >
                 {prepSlotLayout.visibleSlots.map((lp, slotIdx) => {
                   const isEmpty = lp === null;
@@ -8882,6 +8930,18 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
                       role="button"
                       tabIndex={0}
                       onPointerDown={(e) => handleStartSlotDrag(slotIdx, lp.id, e)}
+                      onContextMenu={(e) => {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        if (slotDrag) return;
+                        setSectionContextMenu(null);
+                        setLoopCardContextMenu({
+                          loopId: lp.id,
+                          slotIdx,
+                          clientX: e.clientX,
+                          clientY: e.clientY,
+                        });
+                      }}
                       onClick={() => {
                         if (performance.now() - lastSlotDragEndAtRef.current < 150) {
                           return;
@@ -8941,7 +9001,7 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
                                 ? "ring-1 ring-white/10"
                                 : "border-border bg-background/65 hover:border-border/90 hover:bg-accent/55"
                       )}
-                      title={`${lp.label}\nSlot #${slotIdx + 1} · Stems: ${formatActiveStemsShort(lpStems)}\nClick: select & audition · Drag: move or swap slot`}
+                      title={`${lp.label}\nSlot #${slotIdx + 1} · Stems: ${formatActiveStemsShort(lpStems)}\nClick: select & audition · Right-click: actions · Drag: move or swap slot`}
                     >
                       {isSwapTarget && (
                         <span className="pointer-events-none absolute right-1.5 bottom-1.5 z-10 rounded bg-amber-400 px-1.5 py-0.5 font-mono text-[8.5px] font-extrabold tracking-wider text-slate-950 shadow-sm">
@@ -8949,7 +9009,7 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
                         </span>
                       )}
 
-                      {/* Top metadata row: Slot #, Stem badge, 1-SHOT, Key, Menu */}
+                      {/* Top metadata row: Slot #, Stem badge, 1-SHOT, Key */}
                       <div className="flex shrink-0 items-center justify-between gap-1">
                         <div className="flex min-w-0 items-center gap-1 overflow-hidden">
                           <span className="inline-flex shrink-0 items-center gap-1 font-mono text-[10px] font-bold text-muted-foreground">
@@ -8987,110 +9047,6 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
                               {lp.camelot_override}
                             </span>
                           )}
-                        </div>
-
-                        <div
-                          className="flex shrink-0 items-center"
-                          onPointerDown={(e) => e.stopPropagation()}
-                          onClick={(e) => e.stopPropagation()}
-                          onKeyDown={(e) => e.stopPropagation()}
-                        >
-                          <DropdownMenu>
-                            <DropdownMenuTrigger
-                              aria-label={`More actions for ${lp.label}`}
-                              title="More actions"
-                              className={cn(
-                                "flex h-5 w-5 shrink-0 cursor-pointer items-center justify-center rounded-md text-muted-foreground opacity-0 transition-opacity duration-150 focus-visible:opacity-100 hover:bg-muted hover:text-foreground data-popup-open:bg-muted data-popup-open:text-foreground data-popup-open:opacity-100",
-                                !slotDrag && "group-hover:opacity-100"
-                              )}
-                            >
-                              <MoreHorizontal className="size-3.5 shrink-0" />
-                            </DropdownMenuTrigger>
-                            <DropdownMenuContent align="end" sideOffset={4} className="min-w-[208px]">
-                              {targetSlot && (
-                                <>
-                                  <DropdownMenuItem
-                                    onClick={async () => {
-                                      try {
-                                        await api.loadSampleToSlot(
-                                          targetSlot.lane,
-                                          targetSlot.slot,
-                                          lp.id
-                                        );
-                                        onNotify(
-                                          `Loaded "${lp.label}" → Lane ${targetSlot.lane + 1} · Slot #${getBlockSlotNumber(targetSlot.lane, targetSlot.slot)}`
-                                        );
-                                        onSampleLoadedToTargetSlot?.();
-                                      } catch (err) {
-                                        onNotify(`Failed to load sample: ${String(err)}`);
-                                      }
-                                    }}
-                                  >
-                                    <Plus />
-                                    Load → L{targetSlot.lane + 1} · #
-                                    {getBlockSlotNumber(targetSlot.lane, targetSlot.slot)}
-                                  </DropdownMenuItem>
-                                  <DropdownMenuSeparator />
-                                </>
-                              )}
-                              <DropdownMenuItem
-                                disabled={prepSlotLayout.firstEmptySlot === null}
-                                onClick={() => void handleDuplicateLoop(lp)}
-                              >
-                                <Copy />
-                                Copy sample
-                              </DropdownMenuItem>
-                              <DropdownMenuSeparator />
-                              <div className="px-2 py-1.5">
-                                <div className="mb-1.5 flex items-center justify-between">
-                                  <span className="font-mono text-[10px] font-semibold text-muted-foreground">
-                                    Color
-                                  </span>
-                                  {lp.color && (
-                                    <DropdownMenuItem
-                                      onClick={() => void handleSetLoopColor(lp, null)}
-                                      className="h-auto w-auto cursor-pointer rounded px-1 py-0.5 font-mono text-[9.5px] text-muted-foreground"
-                                    >
-                                      Auto
-                                    </DropdownMenuItem>
-                                  )}
-                                </div>
-                                <div className="grid grid-cols-8 gap-1.5">
-                                  {TRACK_COLOR_PALETTE.map((c) => {
-                                    const isActive = lp.color === c.id;
-                                    return (
-                                      <DropdownMenuItem
-                                        key={c.id}
-                                        title={isActive ? `${c.label} (click to reset)` : c.label}
-                                        aria-label={`Set color to ${c.label}`}
-                                        onClick={() =>
-                                          void handleSetLoopColor(lp, isActive ? null : c.id)
-                                        }
-                                        className={cn(
-                                          "flex size-4.5 w-4.5 cursor-pointer items-center justify-center rounded-full p-0 transition-transform hover:scale-115 data-highlighted:scale-115 data-highlighted:ring-2 data-highlighted:ring-white/80",
-                                          isActive &&
-                                            "ring-2 ring-white ring-offset-1 ring-offset-popover"
-                                        )}
-                                        style={{ backgroundColor: c.hex }}
-                                      >
-                                        {isActive && (
-                                          <Check className="size-2.5 stroke-[3] text-slate-950" />
-                                        )}
-                                      </DropdownMenuItem>
-                                    );
-                                  })}
-                                </div>
-                              </div>
-                              <DropdownMenuSeparator />
-                              <DropdownMenuItem
-                                variant="destructive"
-                                onClick={() => void handleDeleteLoop(lp)}
-                              >
-                                <Trash2 />
-                                Delete
-                              </DropdownMenuItem>
-                            </DropdownMenuContent>
-                          </DropdownMenu>
                         </div>
                       </div>
 
@@ -9179,6 +9135,119 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
                 })}
               </div>
             </ScrollArea>
+
+            {/* Right-click Prep Sample Card Context Menu */}
+            {(() => {
+              const contextLoop = loopCardContextMenu
+                ? detail.loops.find((l) => l.id === loopCardContextMenu.loopId) ?? null
+                : null;
+              const isMenuOpen = Boolean(contextLoop && loopCardContextMenuAnchor);
+              return (
+                <DropdownMenu
+                  open={isMenuOpen}
+                  onOpenChange={(open) => {
+                    if (!open) setLoopCardContextMenu(null);
+                  }}
+                >
+                  {contextLoop && loopCardContextMenu && loopCardContextMenuAnchor && (
+                    <DropdownMenuContent
+                      anchor={loopCardContextMenuAnchor}
+                      side="bottom"
+                      align="start"
+                      sideOffset={4}
+                      className="min-w-[208px]"
+                      onContextMenu={(e) => e.preventDefault()}
+                    >
+                      <div className="max-w-[208px] truncate px-2 py-1 font-mono text-[10px] font-semibold text-muted-foreground">
+                        Slot #{loopCardContextMenu.slotIdx + 1} · {contextLoop.label}
+                      </div>
+                      {targetSlot && (
+                        <>
+                          <DropdownMenuItem
+                            onClick={async () => {
+                              try {
+                                await api.loadSampleToSlot(
+                                  targetSlot.lane,
+                                  targetSlot.slot,
+                                  contextLoop.id
+                                );
+                                onNotify(
+                                  `Loaded "${contextLoop.label}" → Lane ${targetSlot.lane + 1} · Slot #${getBlockSlotNumber(targetSlot.lane, targetSlot.slot)}`
+                                );
+                                onSampleLoadedToTargetSlot?.();
+                              } catch (err) {
+                                onNotify(`Failed to load sample: ${String(err)}`);
+                              }
+                            }}
+                          >
+                            <Plus />
+                            Load → L{targetSlot.lane + 1} · #
+                            {getBlockSlotNumber(targetSlot.lane, targetSlot.slot)}
+                          </DropdownMenuItem>
+                          <DropdownMenuSeparator />
+                        </>
+                      )}
+                      <DropdownMenuItem
+                        disabled={prepSlotLayout.firstEmptySlot === null}
+                        onClick={() => void handleDuplicateLoop(contextLoop)}
+                      >
+                        <Copy />
+                        Copy sample
+                      </DropdownMenuItem>
+                      <DropdownMenuSeparator />
+                      <div className="px-2 py-1.5">
+                        <div className="mb-1.5 flex items-center justify-between">
+                          <span className="font-mono text-[10px] font-semibold text-muted-foreground">
+                            Color
+                          </span>
+                          {contextLoop.color && (
+                            <DropdownMenuItem
+                              onClick={() => void handleSetLoopColor(contextLoop, null)}
+                              className="h-auto w-auto cursor-pointer rounded px-1 py-0.5 font-mono text-[9.5px] text-muted-foreground"
+                            >
+                              Auto
+                            </DropdownMenuItem>
+                          )}
+                        </div>
+                        <div className="grid grid-cols-8 gap-1.5">
+                          {TRACK_COLOR_PALETTE.map((c) => {
+                            const isActive = contextLoop.color === c.id;
+                            return (
+                              <DropdownMenuItem
+                                key={c.id}
+                                title={isActive ? `${c.label} (click to reset)` : c.label}
+                                aria-label={`Set color to ${c.label}`}
+                                onClick={() =>
+                                  void handleSetLoopColor(contextLoop, isActive ? null : c.id)
+                                }
+                                className={cn(
+                                  "flex size-4.5 w-4.5 cursor-pointer items-center justify-center rounded-full p-0 transition-transform hover:scale-115 data-highlighted:scale-115 data-highlighted:ring-2 data-highlighted:ring-white/80",
+                                  isActive &&
+                                    "ring-2 ring-white ring-offset-1 ring-offset-popover"
+                                )}
+                                style={{ backgroundColor: c.hex }}
+                              >
+                                {isActive && (
+                                  <Check className="size-2.5 stroke-[3] text-slate-950" />
+                                )}
+                              </DropdownMenuItem>
+                            );
+                          })}
+                        </div>
+                      </div>
+                      <DropdownMenuSeparator />
+                      <DropdownMenuItem
+                        variant="destructive"
+                        onClick={() => void handleDeleteLoop(contextLoop)}
+                      >
+                        <Trash2 />
+                        Delete
+                      </DropdownMenuItem>
+                    </DropdownMenuContent>
+                  )}
+                </DropdownMenu>
+              );
+            })()}
           </div>
           );
         })()}

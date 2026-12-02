@@ -171,39 +171,53 @@ fn run_writer_thread(
                 pcm_i32.extend_from_slice(&[0, 0]);
             }
 
-            let config = flacenc::config::Encoder::default()
-                .into_verified()
-                .map_err(|(_, e)| anyhow::anyhow!("FLAC encoder config error: {:?}", e))?;
-            let source = flacenc::source::MemSource::from_samples(
-                &pcm_i32,
-                2,
-                16,
-                sample_rate as usize,
-            );
-            let flac_stream =
-                flacenc::encode_with_fixed_block_size(&config, source, config.block_size)
-                    .map_err(|e| anyhow::anyhow!("FLAC encoding error: {:?}", e))?;
-            let mut sink = ByteSink::new();
-            flac_stream
-                .write(&mut sink)
-                .map_err(|e| anyhow::anyhow!("FLAC write error: {:?}", e))?;
-            let mut flac_bytes = sink.as_slice().to_vec();
-            // RFC 9639 §8.2: fixed-blocksize streams MUST report min_block_size == max_block_size
-            // in STREAMINFO even when the final frame is shorter. `flacenc` writes the shorter
-            // trailing frame length into min_block_size, which causes strict parsers (such as
-            // Symphonia) to treat the stream as variable-blocksize and reject fixed-strategy frames.
-            if flac_bytes.len() >= 12
-                && &flac_bytes[0..4] == b"fLaC"
-                && (flac_bytes[4] & 0x7f) == 0
-            {
-                flac_bytes[8] = flac_bytes[10];
-                flac_bytes[9] = flac_bytes[11];
-            }
-            fs::write(output_path, &flac_bytes)
-                .with_context(|| format!("Failed to write FLAC file {:?}", output_path))?;
-            Ok(())
+            encode_stereo_i32_flac(output_path, &pcm_i32, sample_rate)
         }
     }
+}
+
+/// Encode interleaved stereo `f32` PCM (`-1.0..=1.0`) to a standards-compliant 16-bit FLAC file.
+pub fn encode_stereo_flac(
+    output_path: &Path,
+    interleaved_stereo: &[f32],
+    sample_rate: u32,
+) -> Result<()> {
+    let scale = 32_767.0_f32;
+    let mut pcm_i32: Vec<i32> = Vec::with_capacity(interleaved_stereo.len().max(2));
+    for &s in interleaved_stereo {
+        pcm_i32.push((s.clamp(-1.0, 1.0) * scale).round() as i32);
+    }
+    if pcm_i32.len() < 2 {
+        pcm_i32.resize(2, 0);
+    } else if pcm_i32.len() % 2 != 0 {
+        pcm_i32.push(0);
+    }
+    encode_stereo_i32_flac(output_path, &pcm_i32, sample_rate)
+}
+
+fn encode_stereo_i32_flac(output_path: &Path, pcm_i32: &[i32], sample_rate: u32) -> Result<()> {
+    let config = flacenc::config::Encoder::default()
+        .into_verified()
+        .map_err(|(_, e)| anyhow::anyhow!("FLAC encoder config error: {:?}", e))?;
+    let source = flacenc::source::MemSource::from_samples(pcm_i32, 2, 16, sample_rate as usize);
+    let flac_stream = flacenc::encode_with_fixed_block_size(&config, source, config.block_size)
+        .map_err(|e| anyhow::anyhow!("FLAC encoding error: {:?}", e))?;
+    let mut sink = ByteSink::new();
+    flac_stream
+        .write(&mut sink)
+        .map_err(|e| anyhow::anyhow!("FLAC write error: {:?}", e))?;
+    let mut flac_bytes = sink.as_slice().to_vec();
+    // RFC 9639 §8.2: fixed-blocksize streams MUST report min_block_size == max_block_size
+    // in STREAMINFO even when the final frame is shorter. `flacenc` writes the shorter
+    // trailing frame length into min_block_size, which causes strict parsers (such as
+    // Symphonia) to treat the stream as variable-blocksize and reject fixed-strategy frames.
+    if flac_bytes.len() >= 12 && &flac_bytes[0..4] == b"fLaC" && (flac_bytes[4] & 0x7f) == 0 {
+        flac_bytes[8] = flac_bytes[10];
+        flac_bytes[9] = flac_bytes[11];
+    }
+    fs::write(output_path, &flac_bytes)
+        .with_context(|| format!("Failed to write FLAC file {:?}", output_path))?;
+    Ok(())
 }
 
 #[cfg(test)]

@@ -144,7 +144,7 @@ pub enum AudioCommand {
         lane: usize,
         slot: usize,
         active_stem_mask: u8,
-        stem_buffers: [Option<Arc<StereoBuffer>>; 4],
+        stem_buffers: [Option<Arc<StereoBuffer>>; 3],
     },
     SetFxUnitEnabled {
         unit: usize,
@@ -214,9 +214,9 @@ pub enum AudioCommand {
         autoplay: bool,
         seq: u32,
     },
-    /// Load 4 separated stem buffers into the Prep Editor whole-track player with live stem checkboxes.
+    /// Load 3 separated stem buffers into the Prep Editor whole-track player with live stem checkboxes.
     LoadTrackPreviewStems {
-        stems: [Option<Arc<StereoBuffer>>; 4],
+        stems: [Option<Arc<StereoBuffer>>; 3],
         stem_mask: u8,
         start_sec: f64,
         autoplay: bool,
@@ -313,9 +313,9 @@ impl RtLaneGroup {
         Self {
             voices: [
                 StemVoice::new(StemType::Drums, sample_rate),
-                StemVoice::new(StemType::Bass, sample_rate),
-                StemVoice::new(StemType::Melody, sample_rate),
+                StemVoice::new(StemType::Instrumental, sample_rate),
                 StemVoice::new(StemType::Vocals, sample_rate),
+                StemVoice::new(StemType::Drums, sample_rate),
             ],
             lane_bufs: std::array::from_fn(|_| vec![0.0; MAX_CALLBACK_FRAMES * 2]),
             lane_has_audio: [false; 4],
@@ -352,9 +352,9 @@ pub struct AudioKernel {
     cue_preview_seq: u32,
     cue_preview_buf: Vec<f32>,
     track_preview_buf: Option<Arc<StereoBuffer>>,
-    track_preview_stems: [Option<Arc<StereoBuffer>>; 4],
+    track_preview_stems: [Option<Arc<StereoBuffer>>; 3],
     track_preview_stem_mask: u8,
-    track_preview_stem_gains: [GainSmoother; 4],
+    track_preview_stem_gains: [GainSmoother; 3],
     track_preview_pos_frames: f64,
     track_preview_playing: bool,
     track_preview_env: f32,
@@ -413,13 +413,13 @@ impl AudioKernel {
             master_limiter: LookaheadLimiter::new(sr as f32, -0.5),
             cue_limiter: LookaheadLimiter::new(sr as f32, -0.5),
             groups: std::array::from_fn(|_| RtLaneGroup::new(sr)),
-            cue_preview: StemVoice::new_cue_preview(StemType::Melody, sr),
+            cue_preview: StemVoice::new_cue_preview(StemType::Instrumental, sr),
             cue_preview_sync_to_master: true,
             cue_preview_seq: 0,
             cue_preview_buf: vec![0.0; MAX_CALLBACK_FRAMES * 2],
             track_preview_buf: None,
-            track_preview_stems: [None, None, None, None],
-            track_preview_stem_mask: 0b1111,
+            track_preview_stems: [None, None, None],
+            track_preview_stem_mask: 0b111,
             track_preview_stem_gains: std::array::from_fn(|_| {
                 GainSmoother::new(1.0, sr as f32, 6.0)
             }),
@@ -499,7 +499,7 @@ impl AudioKernel {
             }
             self.cue_preview.set_sample_rate(sr);
             self.track_preview_env_step = 1.0 / (0.006 * sr as f32).max(32.0);
-            for si in 0..4 {
+            for si in 0..3 {
                 let target = if (self.track_preview_stem_mask & (1 << si)) != 0 {
                     1.0
                 } else {
@@ -1313,13 +1313,13 @@ impl AudioKernel {
                     for b in old_stems.into_iter().flatten() {
                         let _ = self.garbage_tx.push(DeferredDrop::Buffer(b));
                     }
-                    let mask = if (stem_mask & 0b1111) == 0 {
-                        0b1111
+                    let mask = if (stem_mask & 0b111) == 0 {
+                        0b111
                     } else {
-                        stem_mask & 0b1111
+                        stem_mask & 0b111
                     };
                     self.track_preview_stem_mask = mask;
-                    for si in 0..4 {
+                    for si in 0..3 {
                         let g = if (mask & (1 << si)) != 0 { 1.0 } else { 0.0 };
                         self.track_preview_stem_gains[si].set_immediate(g);
                     }
@@ -1337,10 +1337,10 @@ impl AudioKernel {
                     }
                 }
                 AudioCommand::SetTrackPreviewStemMask(mask) => {
-                    let valid = mask & 0b1111;
+                    let valid = mask & 0b111;
                     if valid != 0 {
                         self.track_preview_stem_mask = valid;
-                        for si in 0..4 {
+                        for si in 0..3 {
                             let target = if (valid & (1 << si)) != 0 { 1.0 } else { 0.0 };
                             self.track_preview_stem_gains[si].set_target(target);
                         }
@@ -1785,7 +1785,7 @@ impl AudioKernel {
                                 (self.track_preview_env + self.track_preview_env_step).min(1.0);
                             let mut sum_l = 0.0_f32;
                             let mut sum_r = 0.0_f32;
-                            for si in 0..4 {
+                            for si in 0..3 {
                                 let g = self.track_preview_stem_gains[si].next();
                                 if g > 1e-6 {
                                     if let Some(sb) = &self.track_preview_stems[si] {
@@ -1807,7 +1807,7 @@ impl AudioKernel {
                                 (self.track_preview_env - self.track_preview_env_step).max(0.0);
                             let mut sum_l = 0.0_f32;
                             let mut sum_r = 0.0_f32;
-                            for si in 0..4 {
+                            for si in 0..3 {
                                 let g = self.track_preview_stem_gains[si].next();
                                 if g > 1e-6 {
                                     if let Some(sb) = &self.track_preview_stems[si] {
@@ -2592,22 +2592,28 @@ impl AudioEngine {
             m.active_stems = canonicalize_active_stems(m.stem_type, &m.active_stems);
         }
 
-        let unique_paths: Vec<PathBuf> = {
+        let unique_paths: Vec<(PathBuf, u64, f64)> = {
             let mut seen = std::collections::HashSet::new();
             let mut out = Vec::new();
             for m in &metas {
+                let offset = if m.clip_offset_sec.is_finite() && m.clip_offset_sec > 1e-9 {
+                    m.clip_offset_sec
+                } else {
+                    0.0
+                };
+                let offset_bits = offset.to_bits();
                 for &st in &m.active_stems {
                     if let Some(p_str) = m.stem_file_paths[st.index()].as_deref() {
                         let p = PathBuf::from(p_str);
-                        if seen.insert(p.clone()) {
-                            out.push(p);
+                        if seen.insert((p.clone(), offset_bits)) {
+                            out.push((p, offset_bits, offset));
                         }
                     }
                 }
                 if !m.stem_file_path.is_empty() {
                     let p = PathBuf::from(&m.stem_file_path);
-                    if seen.insert(p.clone()) {
-                        out.push(p);
+                    if seen.insert((p.clone(), offset_bits)) {
+                        out.push((p, offset_bits, offset));
                     }
                 }
             }
@@ -2615,18 +2621,20 @@ impl AudioEngine {
         };
 
         let cache = &self.buffer_cache;
-        let decoded_map: HashMap<PathBuf, Arc<StereoBuffer>> = std::thread::scope(|s| {
+        let decoded_map: HashMap<(PathBuf, u64), Arc<StereoBuffer>> = std::thread::scope(|s| {
             let handles: Vec<_> = unique_paths
                 .iter()
-                .map(|p| {
+                .map(|(p, offset_bits, offset)| {
                     let p_ref = p.as_path();
-                    s.spawn(move || (p.clone(), cache.get_or_decode(p_ref)))
+                    let ob = *offset_bits;
+                    let off = *offset;
+                    s.spawn(move || ((p.clone(), ob), cache.get_or_decode_with_offset(p_ref, off)))
                 })
                 .collect();
             let mut map = HashMap::with_capacity(handles.len());
             for h in handles {
-                if let Ok((p, Ok(buf))) = h.join() {
-                    map.insert(p, buf);
+                if let Ok((k, Ok(buf))) = h.join() {
+                    map.insert(k, buf);
                 }
             }
             map
@@ -2646,16 +2654,21 @@ impl AudioEngine {
             if slot >= SLOTS_PER_LANE {
                 continue;
             }
-            let mut stem_buffers: [Option<Arc<StereoBuffer>>; 4] = [None, None, None, None];
+            let offset_bits = if meta.clip_offset_sec.is_finite() && meta.clip_offset_sec > 1e-9 {
+                meta.clip_offset_sec.to_bits()
+            } else {
+                0.0_f64.to_bits()
+            };
+            let mut stem_buffers: [Option<Arc<StereoBuffer>>; 3] = [None, None, None];
             for &st in &meta.active_stems {
                 if let Some(p_str) = meta.stem_file_paths[st.index()].as_deref() {
-                    if let Some(buf) = decoded_map.get(&PathBuf::from(p_str)) {
+                    if let Some(buf) = decoded_map.get(&(PathBuf::from(p_str), offset_bits)) {
                         stem_buffers[st.index()] = Some(Arc::clone(buf));
                     }
                 }
             }
             if stem_buffers.iter().all(|b| b.is_none()) {
-                if let Some(buf) = decoded_map.get(&PathBuf::from(&meta.stem_file_path)) {
+                if let Some(buf) = decoded_map.get(&(PathBuf::from(&meta.stem_file_path), offset_bits)) {
                     stem_buffers[meta.stem_type.index()] = Some(Arc::clone(buf));
                 }
             }
@@ -3638,11 +3651,11 @@ impl AudioEngine {
         true
     }
 
-    /// Load 4 separated stem buffers into the Prep Editor whole-track preview player with live stem checkboxes.
+    /// Load 3 separated stem buffers into the Prep Editor whole-track preview player with live stem checkboxes.
     pub fn load_track_preview_stems(
         &self,
         track_id: String,
-        stems: [Option<Arc<StereoBuffer>>; 4],
+        stems: [Option<Arc<StereoBuffer>>; 3],
         active_stems: &[StemType],
         start_sec: f64,
         autoplay: bool,
@@ -3663,7 +3676,7 @@ impl AudioEngine {
         &self,
         req_gen: u64,
         track_id: String,
-        stems: [Option<Arc<StereoBuffer>>; 4],
+        stems: [Option<Arc<StereoBuffer>>; 3],
         active_stems: &[StemType],
         start_sec: f64,
         autoplay: bool,
@@ -3678,7 +3691,7 @@ impl AudioEngine {
             .fold(0.0_f64, f64::max);
         let clamped_start = start_sec.clamp(0.0, duration_sec);
         let raw_mask = stems_to_mask(active_stems);
-        let stem_mask = if raw_mask == 0 { 0b1111 } else { raw_mask };
+        let stem_mask = if raw_mask == 0 { 0b111 } else { raw_mask };
 
         let mut inner = self.inner.lock().unwrap();
         if self.track_preview_gen.load(Ordering::SeqCst) != req_gen {
@@ -3993,11 +4006,11 @@ fn decode_meta_stem_buffers(
     cache: &AudioBufferCache,
     meta: &LoopSlotMeta,
     decode_all_available: bool,
-) -> Result<[Option<Arc<StereoBuffer>>; 4]> {
+) -> Result<[Option<Arc<StereoBuffer>>; 3]> {
     let active = canonicalize_active_stems(meta.stem_type, &meta.active_stems);
     let active_mask = stems_to_mask(&active);
 
-    let mut targets: [Option<PathBuf>; 4] = [None, None, None, None];
+    let mut targets: [Option<PathBuf>; 3] = [None, None, None];
     for stem in StemType::ALL {
         let si = stem.index();
         if decode_all_available || (active_mask & stem.bit()) != 0 {
@@ -4010,20 +4023,20 @@ fn decode_meta_stem_buffers(
         targets[meta.stem_type.index()] = Some(PathBuf::from(&meta.stem_file_path));
     }
 
-    let decoded: [Option<Arc<StereoBuffer>>; 4] = std::thread::scope(|s| {
+    let clip_offset = meta.clip_offset_sec;
+    let decoded: [Option<Arc<StereoBuffer>>; 3] = std::thread::scope(|s| {
         let handles: Vec<_> = targets
             .iter()
             .map(|p_opt| {
                 s.spawn(move || {
                     p_opt
                         .as_ref()
-                        .and_then(|p| cache.get_or_decode(p).ok())
+                        .and_then(|p| cache.get_or_decode_with_offset(p, clip_offset).ok())
                 })
             })
             .collect();
         let mut it = handles.into_iter().map(|h| h.join().ok().flatten());
         [
-            it.next().unwrap_or(None),
             it.next().unwrap_or(None),
             it.next().unwrap_or(None),
             it.next().unwrap_or(None),
@@ -4090,7 +4103,7 @@ fn effective_sample_beatgrid(meta: &LoopSlotMeta) -> BeatGridData {
 #[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn compute_slot_waveform_peaks(
-    stem_buffers: &[Option<Arc<StereoBuffer>>; 4],
+    stem_buffers: &[Option<Arc<StereoBuffer>>; 3],
     active_stem_mask: u8,
     beatgrid: &BeatGridData,
     start_beat: usize,
@@ -4115,7 +4128,7 @@ fn compute_slot_waveform_peaks(
 
 #[allow(clippy::too_many_arguments)]
 pub fn compute_slot_waveform_peaks_with_wings(
-    stem_buffers: &[Option<Arc<StereoBuffer>>; 4],
+    stem_buffers: &[Option<Arc<StereoBuffer>>; 3],
     active_stem_mask: u8,
     beatgrid: &BeatGridData,
     start_beat: usize,
@@ -4130,7 +4143,7 @@ pub fn compute_slot_waveform_peaks_with_wings(
         return SlotWaveformData::default();
     }
 
-    let mut active: [(StemType, &StereoBuffer); 4] = [(StemType::Drums, &EMPTY_STEREO_BUF); 4];
+    let mut active: [(StemType, &StereoBuffer); 3] = [(StemType::Drums, &EMPTY_STEREO_BUF); 3];
     let mut active_count = 0usize;
     for stem in StemType::ALL {
         if (active_stem_mask & stem.bit()) != 0 {
@@ -4208,19 +4221,21 @@ pub fn compute_slot_waveform_peaks_with_wings(
     if active_count == 1 {
         let (stem, buf) = active[0];
         let sr = buf.sample_rate.max(1) as f64;
-        let total_frames = buf.num_frames();
+        let min_frame = buf.start_frame_offset;
+        let end_frame = buf.end_frame();
         for (bin, slot) in raw_peaks.iter_mut().enumerate() {
             let (t0, t1) = bin_time_bounds(bin);
-            let f0 = ((t0 * sr).round() as usize).min(total_frames.saturating_sub(1));
-            let f1 = (((t1 * sr).round() as usize).max(f0 + 1)).min(total_frames);
+            let f0 = ((t0 * sr).round() as usize)
+                .clamp(min_frame, end_frame.saturating_sub(1).max(min_frame));
+            let f1 = (((t1 * sr).round() as usize).max(f0 + 1)).min(end_frame);
             let span = f1.saturating_sub(f0);
             let step = (span / 1024).max(1);
             let mut mx = 0.0_f32;
             let mut f = f0;
             while f < f1 {
-                let l = buf.samples[f * 2].abs();
-                let r = buf.samples[f * 2 + 1].abs();
-                mx = mx.max(l).max(r);
+                if let Some((sl, sr_val)) = buf.frame_at_global(f) {
+                    mx = mx.max(sl.abs()).max(sr_val.abs());
+                }
                 f += step;
             }
             *slot = mx;
@@ -4245,11 +4260,12 @@ pub fn compute_slot_waveform_peaks_with_wings(
 
     let (_, ref_buf) = active[0];
     let ref_sr = ref_buf.sample_rate.max(1) as f64;
-    let ref_frames = ref_buf.num_frames();
+    let ref_min_frame = ref_buf.start_frame_offset;
+    let ref_end_frame = ref_buf.end_frame();
     let same_sr = active[..active_count]
         .iter()
         .all(|(_, b)| b.sample_rate == ref_buf.sample_rate);
-    let mut raw_stems: [Vec<f32>; 4] = std::array::from_fn(|idx| {
+    let mut raw_stems: [Vec<f32>; 3] = std::array::from_fn(|idx| {
         if idx < active_count {
             vec![0.0_f32; num_bins]
         } else {
@@ -4259,12 +4275,13 @@ pub fn compute_slot_waveform_peaks_with_wings(
 
     for (bin, slot) in raw_peaks.iter_mut().enumerate() {
         let (t0, t1) = bin_time_bounds(bin);
-        let f0 = ((t0 * ref_sr).round() as usize).min(ref_frames.saturating_sub(1));
-        let f1 = (((t1 * ref_sr).round() as usize).max(f0 + 1)).min(ref_frames);
+        let f0 = ((t0 * ref_sr).round() as usize)
+            .clamp(ref_min_frame, ref_end_frame.saturating_sub(1).max(ref_min_frame));
+        let f1 = (((t1 * ref_sr).round() as usize).max(f0 + 1)).min(ref_end_frame);
         let span = f1.saturating_sub(f0);
         let step = (span / 768).max(1);
         let mut mx = 0.0_f32;
-        let mut stem_mx = [0.0_f32; 4];
+        let mut stem_mx = [0.0_f32; 3];
         let mut f = f0;
         while f < f1 {
             let mut sum_l = 0.0_f32;
@@ -4272,9 +4289,7 @@ pub fn compute_slot_waveform_peaks_with_wings(
             if same_sr {
                 for k in 0..active_count {
                     let b = active[k].1;
-                    if f < b.num_frames() {
-                        let sl = b.samples[f * 2];
-                        let sr_val = b.samples[f * 2 + 1];
+                    if let Some((sl, sr_val)) = b.frame_at_global(f) {
                         stem_mx[k] = stem_mx[k].max(sl.abs()).max(sr_val.abs());
                         sum_l += sl;
                         sum_r += sr_val;
@@ -4285,9 +4300,7 @@ pub fn compute_slot_waveform_peaks_with_wings(
                 for k in 0..active_count {
                     let b = active[k].1;
                     let bf = (t * b.sample_rate.max(1) as f64).floor() as usize;
-                    if bf < b.num_frames() {
-                        let sl = b.samples[bf * 2];
-                        let sr_val = b.samples[bf * 2 + 1];
+                    if let Some((sl, sr_val)) = b.frame_at_global(bf) {
                         stem_mx[k] = stem_mx[k].max(sl.abs()).max(sr_val.abs());
                         sum_l += sl;
                         sum_r += sr_val;
@@ -4343,10 +4356,11 @@ pub fn compute_slot_waveform_peaks_with_wings(
 static EMPTY_STEREO_BUF: StereoBuffer = StereoBuffer {
     samples: Vec::new(),
     sample_rate: 44100,
+    start_frame_offset: 0,
 };
 
 fn build_loaded_slot_audio(
-    stem_buffers: [Option<Arc<StereoBuffer>>; 4],
+    stem_buffers: [Option<Arc<StereoBuffer>>; 3],
     beatgrid: Arc<BeatGridData>,
     meta: &LoopSlotMeta,
 ) -> LoadedSlotAudio {
@@ -5178,7 +5192,7 @@ mod tests {
                 lane: 0,
                 slot: 0,
                 audio: LoadedSlotAudio::single_stem(
-                    StemType::Melody,
+                    StemType::Instrumental,
                     buf.clone(),
                     grid.clone(),
                     0,
@@ -5197,7 +5211,7 @@ mod tests {
                 lane: 5,
                 slot: 0,
                 audio: LoadedSlotAudio::single_stem(
-                    StemType::Melody,
+                    StemType::Instrumental,
                     buf,
                     grid,
                     0,
@@ -5232,8 +5246,8 @@ mod tests {
             "All lanes must stay locked to Master BPM"
         );
         // 2A vs Master 1A is adjacent -> 0st pitch shift; 5A vs Master 1A -> -4st pitch shift!
-        assert_eq!(kernel.voice(0).warper_pitch_semitones(StemType::Melody), 0);
-        assert_eq!(kernel.voice(5).warper_pitch_semitones(StemType::Melody), -4);
+        assert_eq!(kernel.voice(0).warper_pitch_semitones(StemType::Instrumental), 0);
+        assert_eq!(kernel.voice(5).warper_pitch_semitones(StemType::Instrumental), -4);
 
         // Switching Master Key to 5A shifts Lane 0 (2A -> 5A = -3st) and relaxes Lane 5 (5A -> 5A = 0st)
         cmd_tx
@@ -5244,8 +5258,8 @@ mod tests {
             })
             .unwrap();
         kernel.process_output(&mut out, 2);
-        assert_eq!(kernel.voice(0).warper_pitch_semitones(StemType::Melody), -3);
-        assert_eq!(kernel.voice(5).warper_pitch_semitones(StemType::Melody), 0);
+        assert_eq!(kernel.voice(0).warper_pitch_semitones(StemType::Instrumental), -3);
+        assert_eq!(kernel.voice(5).warper_pitch_semitones(StemType::Instrumental), 0);
     }
 
     #[test]
@@ -5277,14 +5291,13 @@ mod tests {
         });
         let (cam, cam_len) = LoadedSlotAudio::encode_camelot(Some("8A"));
 
-        // 1. Multi-stem Cue Preview with Drums + Vocals active, then live toggle to silent Bass only!
+        // 1. Multi-stem Cue Preview with Drums + Vocals active, then live toggle to silent Instrumental only!
         cmd_tx
             .push(AudioCommand::StartCuePreview {
                 stem_type: StemType::Drums,
                 audio: LoadedSlotAudio {
                     stem_buffers: [
                         Some(drums_buf.clone()),
-                        Some(silent_buf.clone()),
                         Some(silent_buf.clone()),
                         Some(vocals_buf.clone()),
                     ],
@@ -5323,9 +5336,9 @@ mod tests {
             "Multi-stem cue preview should render Drums+Vocals: energy={active_energy}"
         );
 
-        // Live-switch Cue Preview to silent Bass only -> should smoothly decay to silence!
+        // Live-switch Cue Preview to silent Instrumental only -> should smoothly decay to silence!
         cmd_tx
-            .push(AudioCommand::SetCuePreviewStemMask(StemType::Bass.bit()))
+            .push(AudioCommand::SetCuePreviewStemMask(StemType::Instrumental.bit()))
             .unwrap();
         for _ in 0..4 {
             kernel.process_output(&mut out, 2);
@@ -5336,13 +5349,12 @@ mod tests {
             "Cue preview should fade out unchecked stems: energy={muted_energy}"
         );
 
-        // 2. Multi-stem whole-track preview: start with Drums active, then switch to silent Bass
+        // 2. Multi-stem whole-track preview: start with Drums active, then switch to silent Instrumental
         cmd_tx.push(AudioCommand::StopCuePreview).unwrap();
         cmd_tx
             .push(AudioCommand::LoadTrackPreviewStems {
                 stems: [
                     Some(drums_buf),
-                    Some(silent_buf.clone()),
                     Some(silent_buf),
                     Some(vocals_buf),
                 ],
@@ -5357,7 +5369,7 @@ mod tests {
         assert!(tp_energy > 20.0, "Track preview Drums stem should be audible");
 
         cmd_tx
-            .push(AudioCommand::SetTrackPreviewStemMask(StemType::Bass.bit()))
+            .push(AudioCommand::SetTrackPreviewStemMask(StemType::Instrumental.bit()))
             .unwrap();
         for _ in 0..4 {
             kernel.process_output(&mut out, 2);
@@ -5898,7 +5910,7 @@ mod tests {
         };
 
         // 1. Single-stem drums: first half loud, second half silent
-        let mut buffers: [Option<Arc<StereoBuffer>>; 4] = [None, None, None, None];
+        let mut buffers: [Option<Arc<StereoBuffer>>; 3] = [None, None, None];
         buffers[StemType::Drums.index()] = Some(Arc::clone(&drums_buf));
         let single_wf = compute_slot_waveform_peaks(
             &buffers,
@@ -5938,8 +5950,7 @@ mod tests {
         // Per-stem envelopes preserve exact temporal dominance for djay-style stem coloring
         assert_eq!(multi_wf.stems.drums.len(), 32);
         assert_eq!(multi_wf.stems.vocals.len(), 32);
-        assert!(multi_wf.stems.bass.is_empty());
-        assert!(multi_wf.stems.melody.is_empty());
+        assert!(multi_wf.stems.instrumental.is_empty());
         assert!(multi_wf.stems.drums[..16].iter().all(|&p| p >= 240));
         assert!(multi_wf.stems.drums[16..].iter().all(|&p| p == 0));
         assert!(multi_wf.stems.vocals[..16].iter().all(|&p| p == 0));
@@ -5972,7 +5983,7 @@ mod tests {
             downbeat_indices: vec![0, 4, 8],
             avg_bpm: 128.0,
         };
-        let buffers: [Option<Arc<StereoBuffer>>; 4] = [Some(drums_buf), None, None, None];
+        let buffers: [Option<Arc<StereoBuffer>>; 3] = [Some(drums_buf), None, None];
         let wf = compute_slot_waveform_peaks_with_wings(
             &buffers,
             StemType::Drums.bit(),
@@ -6042,7 +6053,7 @@ mod tests {
                 ColorFxKind::Jet,
             ];
             for lane in 0..NUM_LANES {
-                let stem = StemType::ALL[lane % 4];
+                let stem = StemType::ALL[lane % StemType::ALL.len()];
                 cmd_tx
                     .push(AudioCommand::SetLaneColorFx {
                         lane,
@@ -6599,7 +6610,7 @@ mod tests {
         });
         let (cam, cam_len) = LoadedSlotAudio::encode_camelot(Some("8A"));
         let mut slot_audio = LoadedSlotAudio::single_stem(
-            StemType::Melody,
+            StemType::Instrumental,
             buf,
             grid,
             0,
@@ -6612,7 +6623,7 @@ mod tests {
         );
         slot_audio.key_sync = false;
 
-        // Load Melody sample into Lane 0, set Master Key to 10A (+2 semitones away)
+        // Load Instrumental sample into Lane 0, set Master Key to 10A (+2 semitones away)
         cmd_tx
             .push(AudioCommand::LoadSlot {
                 lane: 0,
@@ -6636,7 +6647,7 @@ mod tests {
         kernel.process_output(&mut out, 2);
         assert_eq!(kernel.voice(0).active_slot, Some(2));
         assert_eq!(
-            kernel.voice(0).warper_pitch_semitones(StemType::Melody),
+            kernel.voice(0).warper_pitch_semitones(StemType::Instrumental),
             0,
             "Sample with key_sync=false should not be pitched to Master Key"
         );
@@ -6650,7 +6661,7 @@ mod tests {
             .unwrap();
         kernel.process_output(&mut out, 2);
         assert_eq!(
-            kernel.voice(0).warper_pitch_semitones(StemType::Melody),
+            kernel.voice(0).warper_pitch_semitones(StemType::Instrumental),
             2,
             "Sample with key_sync=true should pitch-shift +2st from 8A to 10A"
         );
@@ -6691,7 +6702,7 @@ mod tests {
             .push(AudioCommand::LoadSlot {
                 lane: 0,
                 slot: 0,
-                audio: make_slot(StemType::Bass, 0.25),
+                audio: make_slot(StemType::Instrumental, 0.25),
             })
             .unwrap();
         cmd_tx
@@ -6769,12 +6780,12 @@ mod tests {
         assert!(kernel.voice(0).slots[0].is_none());
         assert!(kernel.voice(0).slots[3].is_some());
 
-        // 3. Cross-bank swap: swap Lane 1 Slot 0 (Drums) with Lane 10 Slot 2 (Melody)
+        // 3. Cross-bank swap: swap Lane 1 Slot 0 (Drums) with Lane 10 Slot 2 (Instrumental)
         cmd_tx
             .push(AudioCommand::LoadSlot {
                 lane: 10,
                 slot: 2,
-                audio: make_slot(StemType::Melody, 0.35),
+                audio: make_slot(StemType::Instrumental, 0.35),
             })
             .unwrap();
         cmd_tx
@@ -6788,7 +6799,7 @@ mod tests {
         kernel.process_output(&mut out, 2);
         assert_eq!(
             kernel.voice(1).slots[0].as_ref().unwrap().active_stem_mask,
-            StemType::Melody.bit()
+            StemType::Instrumental.bit()
         );
         assert_eq!(
             kernel.voice(10).slots[2].as_ref().unwrap().active_stem_mask,
@@ -6863,7 +6874,7 @@ mod tests {
         assert!(!engine.load_track_preview_stems_if_current(
             req2,
             "track-2".into(),
-            [Some(Arc::clone(&buf)), None, None, None],
+            [Some(Arc::clone(&buf)), None, None],
             &[StemType::Drums],
             0.0,
             true,
@@ -7206,7 +7217,7 @@ mod tests {
 
         let slot_a = make_pulse_slot(StemType::Drums, 124.0, 0, 16, 0.0, sr, 0);
         let slot_b = make_pulse_slot(StemType::Vocals, 104.0, 0, 16, 0.0, sr, 0);
-        let slot_c = make_pulse_slot(StemType::Melody, 134.0, 0, 16, 0.0, sr, 0);
+        let slot_c = make_pulse_slot(StemType::Instrumental, 134.0, 0, 16, 0.0, sr, 0);
 
         cmd_tx.push(AudioCommand::SetMasterBpm(125.0)).unwrap();
         cmd_tx
@@ -7424,8 +7435,7 @@ mod tests {
             Arc::new(StereoBuffer::new(samples, sr))
         };
         let buf_drums = make_tone(0.3, 120.0);
-        let buf_bass = make_tone(0.0, 60.0); // silent bass to prove muting drums drops output to silence!
-        let buf_melody = make_tone(0.0, 440.0);
+        let buf_inst = make_tone(0.0, 440.0); // silent instrumental to prove muting drums+vocals drops output to silence!
         let buf_vocals = make_tone(0.3, 880.0);
         let grid = Arc::new(BeatGridData {
             beat_times: (0..=8).map(|i| i as f64 * 0.5).collect(),
@@ -7437,11 +7447,10 @@ mod tests {
         let audio = LoadedSlotAudio {
             stem_buffers: [
                 Some(Arc::clone(&buf_drums)),
-                Some(Arc::clone(&buf_bass)),
-                Some(Arc::clone(&buf_melody)),
+                Some(Arc::clone(&buf_inst)),
                 Some(Arc::clone(&buf_vocals)),
             ],
-            active_stem_mask: 0b1111,
+            active_stem_mask: 0b111,
             beatgrid: grid,
             start_beat: 0,
             end_beat: 8,
@@ -7484,15 +7493,15 @@ mod tests {
             kernel.process_output(&mut out, 2);
         }
         let rms_all = (out.iter().map(|s| s * s).sum::<f32>() / out.len() as f32).sqrt();
-        assert!(rms_all > 0.05, "Expected audible audio with all 4 stems active, got {rms_all}");
+        assert!(rms_all > 0.05, "Expected audible audio with all 3 stems active, got {rms_all}");
 
-        // Mute drums & vocals (leaving only silent bass + melody) -> output must drop to ~0
+        // Mute drums & vocals (leaving only silent instrumental) -> output must drop to ~0
         cmd_tx
             .push(AudioCommand::SetSlotActiveStems {
                 lane: 0,
                 slot: 0,
-                active_stem_mask: StemType::Bass.bit() | StemType::Melody.bit(),
-                stem_buffers: [None, None, None, None],
+                active_stem_mask: StemType::Instrumental.bit(),
+                stem_buffers: [None, None, None],
             })
             .unwrap();
         for _ in 0..8 {
@@ -7505,7 +7514,7 @@ mod tests {
         );
         assert_eq!(
             kernel.voice(0).slots[0].as_ref().unwrap().active_stem_mask,
-            StemType::Bass.bit() | StemType::Melody.bit()
+            StemType::Instrumental.bit()
         );
 
         // Re-enable vocals live -> output must come back seamlessly
@@ -7514,7 +7523,7 @@ mod tests {
                 lane: 0,
                 slot: 0,
                 active_stem_mask: StemType::Vocals.bit(),
-                stem_buffers: [None, None, None, None],
+                stem_buffers: [None, None, None],
             })
             .unwrap();
         for _ in 0..8 {
@@ -7657,6 +7666,7 @@ mod tests {
         let buf = Arc::new(StereoBuffer {
             sample_rate: sr,
             samples,
+            start_frame_offset: 0,
         });
         let grid = Arc::new(BeatGridData {
             beat_times: (0..=8).map(|b| b as f64 * 0.5).collect(),
@@ -8022,7 +8032,7 @@ mod tests {
         });
         let (cam, cam_len) = LoadedSlotAudio::encode_camelot(Some("8A"));
         let mut slot = LoadedSlotAudio::single_stem(
-            StemType::Melody,
+            StemType::Instrumental,
             buf,
             grid,
             0,
@@ -8524,9 +8534,9 @@ mod tests {
             track_id: "t1".into(),
             track_title: "Best in The Class".into(),
             stem_type: StemType::Drums,
-            active_stems: vec![StemType::Drums, StemType::Bass],
+            active_stems: vec![StemType::Drums, StemType::Instrumental],
             slot_order: 0,
-            label: "DRM + BAS".into(),
+            label: "DRM + INS".into(),
             lyrics_text: None,
             start_beat,
             end_beat,
@@ -8553,8 +8563,9 @@ mod tests {
             stop_fx_beats: 1.0,
             stop_fx_decay: 0.5,
             integrated_lufs: None,
+            clip_offset_sec: 0.0,
             stem_file_path: String::new(),
-            stem_file_paths: [None, None, None, None],
+            stem_file_paths: [None, None, None],
             beatgrid,
         };
 
@@ -8699,5 +8710,151 @@ mod tests {
             .unwrap()
             .join()
             .unwrap();
+    }
+
+    #[test]
+    fn non_bar_multiple_and_intro_loops_wait_for_loop_end_before_handoff() {
+        let routing = AudioRoutingConfig::default();
+        let sr = 44100u32;
+        let (mut cmd_tx, cmd_rx) = RingBuffer::<AudioCommand>::new(128);
+        let (tel_tx, _tel_rx) = RingBuffer::<AudioStateFrame>::new(256);
+        let (g_tx, _g_rx) = RingBuffer::<DeferredDrop>::new(64);
+
+        let mut kernel = AudioKernel::new(sr, &routing, cmd_rx, tel_tx, g_tx);
+
+        // 120 BPM = 22,050 frames/beat.
+        // Slot 0: odd 7-beat loop (1.75 bars, not a multiple of 4 beats!) -> 154,350 frames.
+        // Slot 1: 4-beat loop queued underneath.
+        // Slot 2: 8-beat loop with a 2-beat intro.
+        let odd_slot = make_pulse_slot(StemType::Drums, 120.0, 1, 8, 0.0, sr, 0);
+        let next_slot = make_pulse_slot(StemType::Drums, 120.0, 8, 12, 0.0, sr, 0);
+        let mut intro_slot = make_pulse_slot(StemType::Drums, 120.0, 4, 12, 0.0, sr, 0);
+        intro_slot.intro_beats = 2.0;
+
+        cmd_tx.push(AudioCommand::SetMasterBpm(120.0)).unwrap();
+        cmd_tx
+            .push(AudioCommand::SetQuantize(QuantizeMode::Bar1))
+            .unwrap();
+        cmd_tx
+            .push(AudioCommand::LoadSlot {
+                lane: 0,
+                slot: 0,
+                audio: odd_slot,
+            })
+            .unwrap();
+        cmd_tx
+            .push(AudioCommand::LoadSlot {
+                lane: 0,
+                slot: 1,
+                audio: next_slot,
+            })
+            .unwrap();
+        cmd_tx
+            .push(AudioCommand::LoadSlot {
+                lane: 0,
+                slot: 2,
+                audio: intro_slot,
+            })
+            .unwrap();
+
+        let block = 512usize;
+        let mut out = vec![0.0_f32; block * 2];
+
+        // Start the 7-beat loop from silence
+        cmd_tx
+            .push(AudioCommand::ToggleSlot {
+                lane: 0,
+                slot: 0,
+                immediate: false,
+            })
+            .unwrap();
+        kernel.process_output(&mut out, 2);
+        assert_eq!(kernel.voice(0).active_slot, Some(0));
+
+        // Queue slot 1 at beat ~1.0 — must wait for all 7 beats instead of cutting off at Bar 1 (beat 4.0)!
+        while kernel.clock.beat_pos < 1.0 {
+            kernel.process_output(&mut out, 2);
+        }
+        cmd_tx
+            .push(AudioCommand::ToggleSlot {
+                lane: 0,
+                slot: 1,
+                immediate: false,
+            })
+            .unwrap();
+        kernel.process_output(&mut out, 2);
+
+        // Past Bar 1 (beat 5.5): slot 0 MUST still be playing and slot 1 MUST still be queued!
+        while kernel.clock.beat_pos < 5.5 {
+            kernel.process_output(&mut out, 2);
+        }
+        assert_eq!(
+            kernel.voice(0).active_slot,
+            Some(0),
+            "7-beat loop should NOT be interrupted at Bar 1 (beat 4.0)"
+        );
+        assert_eq!(kernel.quantizer.queued_slot(0), Some(1));
+
+        // Right after beat 7.0: slot 1 MUST have taken over cleanly on the exact beat boundary!
+        while kernel.clock.beat_pos < 7.2 {
+            kernel.process_output(&mut out, 2);
+        }
+        assert_eq!(kernel.voice(0).active_slot, Some(1));
+        assert_eq!(kernel.quantizer.queued_slot(0), None);
+        let slot1_beat = kernel.voice(0).progress() as f64 * 4.0;
+        let phase_err =
+            ((kernel.clock.beat_pos - 7.0 - slot1_beat) + 0.5).rem_euclid(1.0) - 0.5;
+        assert!(
+            phase_err.abs() < 0.01,
+            "Handed-off slot 1 should remain beat-locked to Master Clock (err={phase_err:.5})"
+        );
+
+        // Also verify queuing a next slot while the active loop is still inside its intro waits
+        // until the intro + loop body completes instead of cutting off the intro at the next bar!
+        cmd_tx.push(AudioCommand::StopAll).unwrap();
+        for _ in 0..8 {
+            kernel.process_output(&mut out, 2);
+        }
+        assert_eq!(kernel.voice(0).active_slot, None);
+
+        cmd_tx
+            .push(AudioCommand::ToggleSlot {
+                lane: 0,
+                slot: 2,
+                immediate: false,
+            })
+            .unwrap();
+        kernel.process_output(&mut out, 2);
+        assert_eq!(kernel.voice(0).active_slot, Some(2));
+        let start_clock_beat = kernel.clock.beat_pos; // ~2.0 (2-beat intro landing Beat 1 at 4.0)
+
+        // Queue slot 1 immediately while slot 2 is still in its 2-beat intro
+        cmd_tx
+            .push(AudioCommand::ToggleSlot {
+                lane: 0,
+                slot: 1,
+                immediate: false,
+            })
+            .unwrap();
+        kernel.process_output(&mut out, 2);
+        assert_eq!(kernel.quantizer.queued_slot(0), Some(1));
+
+        // At Beat 1 + 4 beats (halfway through slot 2's 8-beat loop), slot 2 must still be active!
+        while kernel.clock.beat_pos < start_clock_beat + 6.0 {
+            kernel.process_output(&mut out, 2);
+        }
+        assert_eq!(
+            kernel.voice(0).active_slot,
+            Some(2),
+            "Loop queued during intro should wait until intro + loop body completes"
+        );
+        assert_eq!(kernel.quantizer.queued_slot(0), Some(1));
+
+        // After intro (2 beats) + loop (8 beats) = 10 beats total -> slot 1 starts!
+        while kernel.clock.beat_pos < start_clock_beat + 10.3 {
+            kernel.process_output(&mut out, 2);
+        }
+        assert_eq!(kernel.voice(0).active_slot, Some(1));
+        assert_eq!(kernel.quantizer.queued_slot(0), None);
     }
 }

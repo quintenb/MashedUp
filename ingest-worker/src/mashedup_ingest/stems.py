@@ -1,13 +1,13 @@
-"""2-stage studio-quality stem separation + Apollo neural vocal restoration on Apple Silicon MPS.
+"""2-stage studio-quality 3-stem separation + Apollo neural vocal restoration on Apple Silicon MPS.
 
 Stage 1:   Mel-Band RoFormer (`mel_band_roformer_kim_ft2_bleedless_unwa.ckpt`) -> Bleed-free Vocals + Clean Instrumental
 Stage 1.5: Apollo (Lew's Vocal Enhancer) on isolated Vocals -> Restores 10–20 kHz air & clarity while preserving stereo image
-Stage 2:   BS-RoFormer-SW (`BS-Roformer-SW.ckpt`) on the clean Stage-1 Instrumental -> Drums, Bass, Melody (other + guitar + piano)
+Stage 2:   BS-RoFormer-SW (`BS-Roformer-SW.ckpt`) on the clean Stage-1 Instrumental -> Drums + Instrumental (bass + other + guitar + piano)
 
 Input audio is temporarily attenuated into 32-bit float WAV headroom (`<= 0.45` peak)
 before running separation so `audio-separator` never clips or independently normalizes
 individual stems; exact unity gain and relative stem balance are restored uniformly
-before writing the final 24-bit FLAC stems.
+before writing the final 24-bit FLAC stems (`drums.flac`, `instrumental.flac`, `vocals.flac`).
 """
 
 from __future__ import annotations
@@ -15,6 +15,7 @@ from __future__ import annotations
 import gc
 import logging
 import os
+import re
 import shutil
 import tempfile
 import uuid
@@ -34,19 +35,18 @@ logger = logging.getLogger(__name__)
 
 
 def get_cached_stem_paths(stems_cache_dir: Path, track_id: str) -> StemPaths:
-    """Return canonical StemPaths location for a track inside `stems_cache_dir`."""
+    """Return canonical 3-stem StemPaths location for a track inside `stems_cache_dir`."""
     stems_dir = stems_cache_dir / track_id
     return StemPaths(
         stems_dir=stems_dir,
         drums=stems_dir / "drums.flac",
-        bass=stems_dir / "bass.flac",
-        melody=stems_dir / "melody.flac",
+        instrumental=stems_dir / "instrumental.flac",
         vocals=stems_dir / "vocals.flac",
     )
 
 
 def load_preseparated_stems(stems_dir: Path) -> StemPaths:
-    """Resolve pre-separated stems from a directory (supports .flac or .wav, other -> melody)."""
+    """Resolve pre-separated 3 stems from a directory (supports .flac, .wav, .aiff)."""
     stems_dir = stems_dir.resolve()
 
     def _find(names: tuple[str, ...]) -> Path:
@@ -62,8 +62,7 @@ def load_preseparated_stems(stems_dir: Path) -> StemPaths:
     return StemPaths(
         stems_dir=stems_dir,
         drums=_find(("drums", "drum")),
-        bass=_find(("bass",)),
-        melody=_find(("melody", "other", "instrumental", "synth")),
+        instrumental=_find(("instrumental", "inst", "melody", "other", "synth")),
         vocals=_find(("vocals", "vocal")),
     )
 
@@ -75,13 +74,13 @@ def separate_stems_two_stage(
     config: StemConfig | None = None,
     progress_cb: Callable[[str], None] | None = None,
 ) -> StemPaths:
-    """Run studio 2-stage Mel-Band RoFormer -> BS-RoFormer-SW separation with local 24-bit FLAC caching."""
+    """Run studio 2-stage Mel-Band RoFormer -> BS-RoFormer-SW 3-stem separation with local 24-bit FLAC caching."""
     cfg = config or StemConfig()
     paths = get_cached_stem_paths(stems_cache_dir, track_id)
 
     if paths.all_exist() and not cfg.force_reseparate:
         if progress_cb:
-            progress_cb(f"Using cached 4-stem FLACs in {paths.stems_dir}")
+            progress_cb(f"Using cached 3-stem FLACs in {paths.stems_dir}")
         return paths
 
     paths.stems_dir.mkdir(parents=True, exist_ok=True)
@@ -159,7 +158,7 @@ def separate_stems_two_stage(
         if single_stage:
             # Single-stage multi-stem RoFormer (e.g. BS-Roformer-SW)
             if progress_cb:
-                progress_cb(f"Separating 4 stems in single pass ({stage2_model})...")
+                progress_cb(f"Separating 3 stems in single pass ({stage2_model})...")
             sep2 = _make_separator(stage2_dir)
             try:
                 _load_separator_model(sep2, stage2_model, cfg.model_cache_dir)
@@ -216,11 +215,11 @@ def separate_stems_two_stage(
                 )
 
             # ------------------------------------------------------------------
-            # Stage 2: BS-RoFormer-SW (or HTDemucs_ft) on Clean Instrumental -> Drums / Bass / Melody
+            # Stage 2: BS-RoFormer-SW (or HTDemucs_ft) on Clean Instrumental -> Drums + Instrumental
             # ------------------------------------------------------------------
             if progress_cb:
                 progress_cb(
-                    f"Stage 2/2: Splitting clean instrumental into drums/bass/melody ({stage2_model})..."
+                    f"Stage 2/2: Splitting clean instrumental into drums & instrumental ({stage2_model})..."
                 )
             sep2 = _make_separator(stage2_dir)
             try:
@@ -232,31 +231,11 @@ def separate_stems_two_stage(
                 del sep2
                 _release_mps()
 
-        drums_src = _match_stem_file(stage2_outputs, ("(drums)", "_drums", "drums"))
-        bass_src = _match_stem_file(stage2_outputs, ("(bass)", "_bass", "bass"))
-        excluded_stage2 = {p for p in (drums_src, bass_src) if p is not None}
-        other_src = _match_stem_file(
-            stage2_outputs, ("(other)", "_other", "other", "melody"), exclude=excluded_stage2
+        drums_src, instrumental_sources = _resolve_stage2_stems(
+            stage2_outputs=stage2_outputs,
+            stage2_model=stage2_model,
+            single_stage_vocals=vocals_src if single_stage else None,
         )
-        guitar_src = _match_stem_file(
-            stage2_outputs, ("(guitar)", "_guitar", "guitar"), exclude=excluded_stage2
-        )
-        piano_src = _match_stem_file(
-            stage2_outputs, ("(piano)", "_piano", "piano"), exclude=excluded_stage2
-        )
-
-        if drums_src is None or bass_src is None:
-            raise RuntimeError(
-                f"Stage 2 model {stage2_model} did not produce drums/bass stems. "
-                f"Outputs: {[p.name for p in stage2_outputs]}"
-            )
-
-        melody_sources = [p for p in (other_src, guitar_src, piano_src) if p is not None]
-        if not melody_sources:
-            raise RuntimeError(
-                f"Stage 2 model {stage2_model} did not produce an 'other'/melody stem. "
-                f"Outputs: {[p.name for p in stage2_outputs]}"
-            )
 
         # ------------------------------------------------------------------
         # Stage 1.5 / Vocal Quality Pass: Apollo (Lew's Vocal Enhancer) on MPS
@@ -278,7 +257,7 @@ def separate_stems_two_stage(
                 chunk_pad_seconds=cfg.vocal_restore_pad_seconds,
                 wet_mix=cfg.vocal_restore_mix,
                 # Feed Apollo at unity gain (matching training distribution), then return to
-                # headroom scale so `_write_unified_flacs` scales all 4 stems uniformly.
+                # headroom scale so `_write_unified_flacs` scales all 3 stems uniformly.
                 input_scale=1.0 / max(effective_gain, 1e-6),
                 output_scale=effective_gain,
                 output_format="WAV",
@@ -288,13 +267,12 @@ def separate_stems_two_stage(
             vocals_src = restored_vocals
             _release_mps()
 
-        # Restore exact unity gain & apply one shared headroom limiter across all 4 stems
-        # so relative loudness between drums, bass, melody, and vocals stays 100% faithful.
+        # Restore exact unity gain & apply one shared headroom limiter across all 3 stems
+        # so relative loudness between drums, instrumental, and vocals stays 100% faithful.
         _write_unified_flacs(
             stem_sources={
                 "drums": [drums_src],
-                "bass": [bass_src],
-                "melody": melody_sources,
+                "instrumental": instrumental_sources,
                 "vocals": [vocals_src],
             },
             paths=paths,
@@ -314,7 +292,7 @@ def _prepare_headroom_wav(
     """Write a 32-bit float WAV scaled down to safe headroom (`peak <= 0.45`).
 
     Prevents `audio-separator`'s per-stem peak normalization (`<= 1.0`) from
-    independently attenuating vocals vs. instrumental or drums vs. bass/melody.
+    independently attenuating vocals vs. instrumental or drums vs. instrumental.
     """
     data, sr = sf.read(str(src), dtype="float32", always_2d=True)
     if sr != sample_rate:
@@ -381,7 +359,7 @@ def _write_unified_flacs(
         stem_name, arr = loaded.popitem()
         if shared_scale != 1.0:
             arr *= scale_f32
-        sf.write(str(paths.path_for(stem_name)), arr, sr_out, format="FLAC", subtype="PCM_24")
+        sf.write(str(paths.path_for(stem_name)), arr, sr_out, format="FLAC", subtype="PCM_16")
         del arr
 
 
@@ -526,6 +504,23 @@ def split_lead_backing_vocals(
         shutil.rmtree(work_dir, ignore_errors=True)
 
 
+_NEGATED_PREFIX_RE = re.compile(r"(?:^|[^a-z])no[_ -]?$")
+
+
+def _token_matches_name(lname: str, token: str) -> bool:
+    """Return True if `token` matches `lname` without hitting a negated `no_<stem>` tag."""
+    wants_negated = token.lstrip("(_- ").startswith("no")
+    start = 0
+    while True:
+        idx = lname.find(token, start)
+        if idx == -1:
+            return False
+        if not wants_negated and _NEGATED_PREFIX_RE.search(lname[:idx]):
+            start = idx + 1
+            continue
+        return True
+
+
 def _match_stem_file(
     files: list[Path],
     tokens: tuple[str, ...],
@@ -535,6 +530,79 @@ def _match_stem_file(
     lower_map = [(p, p.name.lower()) for p in files if p not in excluded]
     for token in tokens:
         for p, lname in lower_map:
-            if token in lname:
+            if _token_matches_name(lname, token):
                 return p
     return None
+
+
+def _resolve_stage2_stems(
+    stage2_outputs: list[Path],
+    stage2_model: str,
+    single_stage_vocals: Path | None = None,
+) -> tuple[Path, list[Path]]:
+    """Resolve `(drums_src, instrumental_sources)` from Stage 2 (or single-stage) outputs.
+
+    Note: Stage 1's output filename typically embeds `(Instrumental)` or `(No_Vocals)`,
+    which `audio-separator` carries into every Stage 2 output filename. Therefore we
+    prioritize explicit sub-stems (`bass`, `other`, `guitar`, `piano`) first and sum
+    them into `instrumental`, only falling back to `(no_drums)` / `(instrumental)` when
+    no sub-stems exist.
+    """
+    excluded: set[Path] = set()
+    if single_stage_vocals is not None:
+        excluded.add(single_stage_vocals)
+    else:
+        stage2_vocals = _match_stem_file(stage2_outputs, ("(vocals)", "_vocals", "vocals"))
+        if stage2_vocals is not None:
+            excluded.add(stage2_vocals)
+
+    drums_src = _match_stem_file(
+        stage2_outputs,
+        ("(drums)", "(drum)", "_drums", "_drum", "drums", "drum"),
+        exclude=excluded,
+    )
+    if drums_src is None:
+        raise RuntimeError(
+            f"Stage 2 model {stage2_model} did not produce a drums stem. "
+            f"Outputs: {[p.name for p in stage2_outputs]}"
+        )
+    excluded.add(drums_src)
+
+    instrumental_sources: list[Path] = []
+    for tokens in (
+        ("(bass)", "_bass", "bass"),
+        ("(other)", "_other", "other", "melody"),
+        ("(guitar)", "_guitar", "guitar"),
+        ("(piano)", "_piano", "piano"),
+    ):
+        matched = _match_stem_file(stage2_outputs, tokens, exclude=excluded)
+        if matched is not None:
+            instrumental_sources.append(matched)
+            excluded.add(matched)
+
+    if not instrumental_sources:
+        fallback = _match_stem_file(
+            stage2_outputs,
+            (
+                "(no_drums)",
+                "(no_drum)",
+                "_no_drums",
+                "_no_drum",
+                "(instrumental)",
+                "_instrumental",
+                "no_drums",
+                "no_drum",
+                "instrumental",
+            ),
+            exclude=excluded,
+        )
+        if fallback is not None:
+            instrumental_sources.append(fallback)
+
+    if not instrumental_sources:
+        raise RuntimeError(
+            f"Stage 2 model {stage2_model} did not produce instrumental stems "
+            f"(bass/other/guitar/piano/no_drums). Outputs: {[p.name for p in stage2_outputs]}"
+        )
+
+    return drums_src, instrumental_sources

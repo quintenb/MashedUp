@@ -131,7 +131,7 @@ impl LoopWarper {
 
     /// Create a warper tuned for `stem`:
     /// - Drums use Signalsmith's 2.5×-overlap `preset_cheaper` (tighter transients & ~40% less CPU).
-    /// - Bass, Melody, and Vocals use the full 4×-overlap `preset_default` for phase coherence.
+    /// - Instrumental and Vocals use the full 4×-overlap `preset_default` for phase coherence.
     pub fn new_for_stem(stem: StemType, output_sample_rate: u32) -> Self {
         Self::new_with_preset(output_sample_rate, matches!(stem, StemType::Drums))
     }
@@ -346,10 +346,11 @@ impl LoopWarper {
             (start_beat as f64, end_clamped as f64)
         };
 
-        // Clamp intro & outro beats to actual available audio inside [0.0, buf_dur]
+        // Clamp intro & outro beats to actual available audio inside [buf_start, buf_dur]
+        let buf_start = buffer.start_sec();
         let buf_dur =
-            buffer.num_frames().saturating_sub(1) as f64 / buffer.sample_rate.max(1) as f64;
-        let max_intro = (start_coord - beatgrid.beat_at_time(0.0)).max(0.0);
+            buffer.end_frame().saturating_sub(1) as f64 / buffer.sample_rate.max(1) as f64;
+        let max_intro = (start_coord - beatgrid.beat_at_time(buf_start)).max(0.0);
         let max_outro = (beatgrid.beat_at_time(buf_dur) - end_coord).max(0.0);
         self.intro_beats = if intro_beats.is_finite() && intro_beats > 1e-4 {
             intro_beats.clamp(0.0, 64.0).min(max_intro)
@@ -552,9 +553,10 @@ impl LoopWarper {
             (start_beat as f64, end_clamped as f64)
         };
 
+        let buf_start = buffer.start_sec();
         let buf_dur =
-            buffer.num_frames().saturating_sub(1) as f64 / buffer.sample_rate.max(1) as f64;
-        let max_intro = (start_coord - beatgrid.beat_at_time(0.0)).max(0.0);
+            buffer.end_frame().saturating_sub(1) as f64 / buffer.sample_rate.max(1) as f64;
+        let max_intro = (start_coord - beatgrid.beat_at_time(buf_start)).max(0.0);
         let max_outro = (beatgrid.beat_at_time(buf_dur) - end_coord).max(0.0);
         self.intro_beats = if intro_beats.is_finite() && intro_beats > 1e-4 {
             intro_beats.clamp(0.0, 64.0).min(max_intro)
@@ -694,9 +696,12 @@ impl LoopWarper {
         self.exiting_outro = false;
         if let Some(buf) = &self.buffer {
             let src_sr = buf.sample_rate.max(1) as f64;
-            let max_frame = buf.num_frames().saturating_sub(1) as f64;
-            let start_f = (self.loop_start_sec() * src_sr).clamp(0.0, max_frame - 1.0);
-            let end_f = (self.loop_end_sec() * src_sr).clamp(start_f + 64.0, max_frame);
+            let min_frame = buf.start_frame_offset as f64;
+            let max_frame = buf.end_frame().saturating_sub(1) as f64;
+            let start_f = (self.loop_start_sec() * src_sr)
+                .clamp(min_frame, (max_frame - 1.0).max(min_frame));
+            let end_f = (self.loop_end_sec() * src_sr)
+                .clamp((start_f + 64.0).min(max_frame), max_frame);
             let loop_len = (end_f - start_f).max(64.0);
             let xfade_frames = (0.006 * src_sr).min(loop_len * 0.15).max(8.0);
             if self.read_pos_frames >= end_f - xfade_frames {
@@ -825,14 +830,13 @@ impl LoopWarper {
     }
 
     /// Returns `true` if this running warped loop's current beat phase is aligned with `master_beat`
-    /// (and its octave-scaled loop cycle ends cleanly on a beat/bar boundary).
+    /// (including during a beat-aligned intro/pickup lead-in).
     pub fn is_aligned_to_master_beat(&self, master_beat: f64, master_bpm: f64) -> bool {
         if !self.warp_enabled
             || self.one_shot
             || (self.exiting_outro
                 && (self.outro_beats > 1e-4 || self.loop_beat_pos >= self.loop_len_beats()))
             || self.buffer.is_none()
-            || self.loop_beat_pos < 0.0
         {
             return false;
         }
@@ -1170,21 +1174,24 @@ impl LoopWarper {
             return 0.0;
         };
         let src_sr = buf.sample_rate.max(1) as f64;
-        let max_frame = buf.num_frames().saturating_sub(1) as f64;
-        if max_frame <= 1.0 {
-            return 0.0;
+        if buf.num_frames() <= 2 {
+            return buf.start_frame_offset as f64;
         }
+        let min_frame = buf.start_frame_offset as f64;
+        let max_frame = buf.end_frame().saturating_sub(1) as f64;
         let f = self.loop_beat_to_sec(loop_beat) * src_sr;
         if loop_beat < 0.0 {
-            f.clamp(0.0, max_frame)
+            f.clamp(min_frame, max_frame)
         } else {
-            let start_f = (self.loop_start_sec() * src_sr).clamp(0.0, max_frame - 1.0);
+            let start_f = (self.loop_start_sec() * src_sr)
+                .clamp(min_frame, (max_frame - 1.0).max(min_frame));
             let play_end_sec = if self.is_linear_exit() {
                 self.loop_outro_end_sec()
             } else {
                 self.loop_end_sec()
             };
-            let end_f = (play_end_sec * src_sr).clamp(start_f + 64.0, max_frame);
+            let end_f = (play_end_sec * src_sr)
+                .clamp((start_f + 64.0).min(max_frame), max_frame);
             f.clamp(start_f, end_f)
         }
     }
@@ -1196,12 +1203,15 @@ impl LoopWarper {
             return fallback.max(1.0);
         };
         let src_sr = buf.sample_rate.max(1) as f64;
-        let max_frame = buf.num_frames().saturating_sub(1) as f64;
-        if max_frame <= 1.0 {
+        if buf.num_frames() <= 2 {
             return fallback.max(1.0);
         }
-        let start_f = (self.loop_start_sec() * src_sr).clamp(0.0, max_frame - 1.0);
-        let end_f = (self.loop_end_sec() * src_sr).clamp(start_f + 64.0, max_frame);
+        let min_frame = buf.start_frame_offset as f64;
+        let max_frame = buf.end_frame().saturating_sub(1) as f64;
+        let start_f = (self.loop_start_sec() * src_sr)
+            .clamp(min_frame, (max_frame - 1.0).max(min_frame));
+        let end_f = (self.loop_end_sec() * src_sr)
+            .clamp((start_f + 64.0).min(max_frame), max_frame);
         let loop_len_f = (end_f - start_f).max(64.0);
         let loop_beats = self.loop_len_beats();
 
@@ -1249,21 +1259,24 @@ impl LoopWarper {
             return (frame + delta_src_frames).max(0.0);
         };
         let src_sr = buf.sample_rate.max(1) as f64;
-        let max_frame = buf.num_frames().saturating_sub(1) as f64;
-        if max_frame <= 1.0 {
-            return 0.0;
+        if buf.num_frames() <= 2 {
+            return buf.start_frame_offset as f64;
         }
-        let start_f = (self.loop_start_sec() * src_sr).clamp(0.0, max_frame - 1.0);
-        let end_f = (self.loop_end_sec() * src_sr).clamp(start_f + 64.0, max_frame);
+        let min_frame = buf.start_frame_offset as f64;
+        let max_frame = buf.end_frame().saturating_sub(1) as f64;
+        let start_f = (self.loop_start_sec() * src_sr)
+            .clamp(min_frame, (max_frame - 1.0).max(min_frame));
+        let end_f = (self.loop_end_sec() * src_sr)
+            .clamp((start_f + 64.0).min(max_frame), max_frame);
         let loop_len_f = (end_f - start_f).max(64.0);
 
         let moved = frame + delta_src_frames;
         if self.is_linear_exit() {
             let outro_end_f = (self.loop_outro_end_sec() * src_sr).clamp(end_f, max_frame);
-            return moved.clamp(0.0, outro_end_f);
+            return moved.clamp(min_frame, outro_end_f);
         }
         if moved < start_f {
-            moved.max(0.0)
+            moved.max(min_frame)
         } else if moved >= end_f {
             start_f + (moved - start_f).rem_euclid(loop_len_f)
         } else {
@@ -1286,12 +1299,15 @@ impl LoopWarper {
             return 0.0;
         };
         let src_sr = buf.sample_rate.max(1) as f64;
-        let max_frame = buf.num_frames().saturating_sub(1) as f64;
-        if max_frame <= 1.0 {
+        if buf.num_frames() <= 2 {
             return 0.0;
         }
-        let start_f = (self.loop_start_sec() * src_sr).clamp(0.0, max_frame - 1.0);
-        let end_f = (self.loop_end_sec() * src_sr).clamp(start_f + 64.0, max_frame);
+        let min_frame = buf.start_frame_offset as f64;
+        let max_frame = buf.end_frame().saturating_sub(1) as f64;
+        let start_f = (self.loop_start_sec() * src_sr)
+            .clamp(min_frame, (max_frame - 1.0).max(min_frame));
+        let end_f = (self.loop_end_sec() * src_sr)
+            .clamp((start_f + 64.0).min(max_frame), max_frame);
         let loop_len_f = (end_f - start_f).max(64.0);
 
         if self.is_linear_exit() {
@@ -1300,7 +1316,7 @@ impl LoopWarper {
                 return 0.0;
             }
             let outro_end_f = (self.loop_outro_end_sec() * src_sr).clamp(end_f, max_frame);
-            let linear_target = (target_center_frame + extra_src_offset).clamp(0.0, outro_end_f);
+            let linear_target = (target_center_frame + extra_src_offset).clamp(min_frame, outro_end_f);
             return linear_target - (cur_pos + ideal_span);
         }
 
@@ -1665,20 +1681,23 @@ impl LoopWarper {
         };
 
         let src_sr = buf.sample_rate.max(1) as f64;
-        let max_frame = buf.num_frames().saturating_sub(1) as f64;
-        if max_frame <= 1.0 {
+        if buf.num_frames() <= 2 {
             out_interleaved[..out_frames * 2].fill(0.0);
             return;
         }
+        let min_frame = buf.start_frame_offset as f64;
+        let max_frame = buf.end_frame().saturating_sub(1) as f64;
 
         let linear_exit = self.is_linear_exit();
-        let start_f = (self.loop_start_sec() * src_sr).clamp(0.0, max_frame - 1.0);
+        let start_f = (self.loop_start_sec() * src_sr)
+            .clamp(min_frame, (max_frame - 1.0).max(min_frame));
         let play_end_sec = if linear_exit {
             self.loop_outro_end_sec()
         } else {
             self.loop_end_sec()
         };
-        let end_f = (play_end_sec * src_sr).clamp(start_f + 64.0, max_frame);
+        let end_f = (play_end_sec * src_sr)
+            .clamp((start_f + 64.0).min(max_frame), max_frame);
         let loop_len = (end_f - start_f).max(64.0);
         let xfade_frames = (0.006 * src_sr).min(loop_len * 0.15).max(8.0);
         let step = src_sr / self.output_sample_rate;
@@ -1772,15 +1791,20 @@ impl LoopWarper {
     }
 
     fn loop_intro_start_sec(&self) -> f64 {
+        let min_sec = self
+            .buffer
+            .as_ref()
+            .map(|b| b.start_sec())
+            .unwrap_or(0.0);
         if self.intro_beats > 1e-4 {
             if let Some(grid) = &self.beatgrid {
                 return grid
                     .time_at_beat(self.start_beat_coord() - self.intro_beats)
-                    .max(0.0);
+                    .max(min_sec);
             }
-            return (self.loop_start_sec() - self.intro_beats * 0.5).max(0.0);
+            return (self.loop_start_sec() - self.intro_beats * 0.5).max(min_sec);
         }
-        (self.loop_start_sec() - self.pickup_sec).max(0.0)
+        (self.loop_start_sec() - self.pickup_sec).max(min_sec)
     }
 
     fn loop_outro_end_sec(&self) -> f64 {
@@ -1795,7 +1819,7 @@ impl LoopWarper {
         };
         if let Some(buf) = &self.buffer {
             let buf_dur =
-                buf.num_frames().saturating_sub(1) as f64 / buf.sample_rate.max(1) as f64;
+                buf.end_frame().saturating_sub(1) as f64 / buf.sample_rate.max(1) as f64;
             raw_end.clamp(base_end, buf_dur.max(base_end))
         } else {
             raw_end.max(base_end)
@@ -1835,25 +1859,28 @@ impl LoopWarper {
         };
         let src_sr = buf.sample_rate as f64;
         let step = src_sr / self.output_sample_rate;
-        let max_frame = buf.num_frames().saturating_sub(1) as f64;
-        if max_frame <= 1.0 {
+        if buf.num_frames() <= 2 {
             self.in_scratch[..len * 2].fill(0.0);
             return;
         }
-        let start_f = (self.loop_start_sec() * src_sr).clamp(0.0, max_frame - 1.0);
-        let end_f = (self.loop_end_sec() * src_sr).clamp(start_f + 64.0, max_frame);
+        let min_frame = buf.start_frame_offset as f64;
+        let max_frame = buf.end_frame().saturating_sub(1) as f64;
+        let start_f = (self.loop_start_sec() * src_sr)
+            .clamp(min_frame, (max_frame - 1.0).max(min_frame));
+        let end_f = (self.loop_end_sec() * src_sr)
+            .clamp((start_f + 64.0).min(max_frame), max_frame);
         let loop_len = (end_f - start_f).max(64.0);
         let denom = (len.max(1)) as f32;
 
         for i in 0..len {
             let offset_back = (len - i) as f64 * step;
             let mut pos = trigger_frame - offset_back;
-            if pos < 0.0 {
+            if pos < min_frame {
                 // Wrap into the loop's tail (which naturally precedes Beat 1 on every loop wrap)
-                let rem = (-pos) % loop_len;
+                let rem = (min_frame - pos) % loop_len;
                 pos = (end_f - rem).clamp(start_f, max_frame);
             } else {
-                pos = pos.clamp(0.0, max_frame);
+                pos = pos.clamp(min_frame, max_frame);
             }
             let ramp = (i as f32 / denom).clamp(0.0, 1.0);
             let (l, r) = buf.sample_cubic(pos);
@@ -1882,20 +1909,23 @@ impl LoopWarper {
 
         let src_sr = buf.sample_rate as f64;
         let step = src_sr / self.output_sample_rate;
-        let max_frame = buf.num_frames().saturating_sub(1) as f64;
-        if max_frame <= 1.0 {
+        if buf.num_frames() <= 2 {
             self.in_scratch[dst_frame_offset * 2..(dst_frame_offset + in_frames) * 2].fill(0.0);
             return;
         }
+        let min_frame = buf.start_frame_offset as f64;
+        let max_frame = buf.end_frame().saturating_sub(1) as f64;
 
         let linear_exit = self.is_linear_exit();
-        let start_f = (self.loop_start_sec() * src_sr).clamp(0.0, max_frame - 1.0);
+        let start_f = (self.loop_start_sec() * src_sr)
+            .clamp(min_frame, (max_frame - 1.0).max(min_frame));
         let play_end_sec = if linear_exit {
             self.loop_outro_end_sec()
         } else {
             self.loop_end_sec()
         };
-        let end_f = (play_end_sec * src_sr).clamp(start_f + 64.0, max_frame);
+        let end_f = (play_end_sec * src_sr)
+            .clamp((start_f + 64.0).min(max_frame), max_frame);
         let loop_len = (end_f - start_f).max(64.0);
         let xfade_frames = (0.006 * src_sr).min(loop_len * 0.15).max(8.0); // 6ms equal-power wrap crossfade
 
@@ -1964,14 +1994,15 @@ fn render_direct_chunk_raw(
         return false;
     };
     let src_sr = buf.sample_rate.max(1) as f64;
-    let max_frame = buf.num_frames().saturating_sub(1) as f64;
-    if max_frame <= 1.0 {
+    if buf.num_frames() <= 2 {
         dst[..out_frames * 2].fill(0.0);
         return false;
     }
+    let min_frame = buf.start_frame_offset as f64;
+    let max_frame = buf.end_frame().saturating_sub(1) as f64;
 
-    let start_f = (loop_start_sec * src_sr).clamp(0.0, max_frame - 1.0);
-    let end_f = (loop_end_sec * src_sr).clamp(start_f + 64.0, max_frame);
+    let start_f = (loop_start_sec * src_sr).clamp(min_frame, (max_frame - 1.0).max(min_frame));
+    let end_f = (loop_end_sec * src_sr).clamp((start_f + 64.0).min(max_frame), max_frame);
     let loop_len = (end_f - start_f).max(64.0);
     let xfade_frames = (0.006 * src_sr).min(loop_len * 0.15).max(8.0);
     let mut finished = false;
@@ -2412,8 +2443,8 @@ mod tests {
         let mut drm_125 = LoopWarper::new_for_stem(StemType::Drums, out_sr);
         drm_125.trigger_loop(buf_125.clone(), grid_125.clone(), 0, 8, WarpMode::BeatLock, 0.0, 0, false);
 
-        // Voice C: 125 BPM Bass (stretched +0.8% via preset_default)
-        let mut bas_125 = LoopWarper::new_for_stem(StemType::Bass, out_sr);
+        // Voice C: 125 BPM Instrumental (stretched +0.8% via preset_default)
+        let mut bas_125 = LoopWarper::new_for_stem(StemType::Instrumental, out_sr);
         bas_125.trigger_loop(buf_125, grid_125, 0, 8, WarpMode::BeatLock, 0.0, 0, false);
 
         // Render ~5.5 seconds (>11 master beats, wrapping across the 8-beat loop boundary)
@@ -2629,5 +2660,110 @@ mod tests {
             (phase - 0.25).abs() < 1e-6,
             "Expected phase 0.25 after enabling warp & syncing, got {phase}"
         );
+    }
+
+    #[test]
+    fn offset_sliced_clip_matches_full_track_audio_and_playhead_exactly() {
+        let sr = 44100_u32;
+        // 24 beats at 120 BPM = 12 seconds total
+        let (full_buf, grid) = make_beat_pulse_buffer(120.0, 24, sr);
+
+        // Slice beats 8..16 (4.0s..8.0s) with 1 beat intro (3.5s) and 1 beat outro (8.5s),
+        // padded by 1.0s on each side -> [2.5s .. 9.5s]
+        let slice_start_frame = (2.5 * sr as f64).floor() as usize;
+        let slice_end_frame = ((9.5 * sr as f64).ceil() as usize).min(full_buf.num_frames());
+        let sliced_samples =
+            full_buf.samples[slice_start_frame * 2..slice_end_frame * 2].to_vec();
+        let clip_buf = Arc::new(StereoBuffer::with_offset(
+            sliced_samples,
+            sr,
+            slice_start_frame,
+        ));
+
+        let mut w_full = LoopWarper::new_for_stem(StemType::Instrumental, sr);
+        let mut w_clip = LoopWarper::new_for_stem(StemType::Instrumental, sr);
+
+        w_full.trigger_sample_with_wings(
+            Arc::clone(&full_buf),
+            Arc::clone(&grid),
+            8,
+            16,
+            WarpMode::BeatLock,
+            0.0,
+            1.0,
+            1.0,
+            0,
+            false,
+            false,
+            true,
+            None,
+            None,
+        );
+        w_clip.trigger_sample_with_wings(
+            Arc::clone(&clip_buf),
+            Arc::clone(&grid),
+            8,
+            16,
+            WarpMode::BeatLock,
+            0.0,
+            1.0,
+            1.0,
+            0,
+            false,
+            false,
+            true,
+            None,
+            None,
+        );
+
+        let mut out_full = vec![0.0_f32; 512 * 2];
+        let mut out_clip = vec![0.0_f32; 512 * 2];
+        let mut max_diff = 0.0_f32;
+
+        // Render across intro + full loop + wrap (128 BPM warped!)
+        for _ in 0..450 {
+            w_full.render(128.0, &mut out_full);
+            w_clip.render(128.0, &mut out_clip);
+            for (a, b) in out_full.iter().zip(out_clip.iter()) {
+                max_diff = max_diff.max((a - b).abs());
+            }
+            assert!(
+                (w_full.position_sec() - w_clip.position_sec()).abs() < 1e-6,
+                "Playhead mismatch: full={} vs clip={}",
+                w_full.position_sec(),
+                w_clip.position_sec()
+            );
+        }
+        assert!(
+            max_diff < 1e-5,
+            "Offset-sliced clip audio diverged from full-track buffer (max_diff={max_diff})"
+        );
+
+        // Verify waveform peaks also match identically
+        let wf_full = crate::engine::compute_slot_waveform_peaks_with_wings(
+            &[None, Some(full_buf), None],
+            StemType::Instrumental.bit(),
+            &grid,
+            8,
+            16,
+            None,
+            None,
+            1.0,
+            1.0,
+            128,
+        );
+        let wf_clip = crate::engine::compute_slot_waveform_peaks_with_wings(
+            &[None, Some(clip_buf), None],
+            StemType::Instrumental.bit(),
+            &grid,
+            8,
+            16,
+            None,
+            None,
+            1.0,
+            1.0,
+            128,
+        );
+        assert_eq!(wf_full.peaks, wf_clip.peaks);
     }
 }

@@ -17,8 +17,7 @@ class SyntheticTrackBundle:
     mix_path: Path
     stems_dir: Path
     drums_path: Path
-    bass_path: Path
-    melody_path: Path
+    instrumental_path: Path
     vocals_path: Path
     sr: int
     bpm: float
@@ -243,13 +242,13 @@ def synthetic_track(tmp_path: Path) -> SyntheticTrackBundle:
     _add_vocal_word("up", t_bar28 + 0.52, t_bar28 + 0.90, amp=0.62)
     _add_vocal_word("now", t_bar28 + 0.98, t_bar28 + 1.40, amp=0.65)
 
-    # Normalize & write stems + full mix
-    mix = drums + bass + melody + vocals
+    # Normalize & write 3 stems (drums, instrumental = bass + melody, vocals) + full mix
+    instrumental = bass + melody
+    mix = drums + instrumental + vocals
     peak = float(np.max(np.abs(mix))) + 1e-6
     scale = min(1.0, 0.92 / peak)
     drums *= scale
-    bass *= scale
-    melody *= scale
+    instrumental *= scale
     vocals *= scale
     mix *= scale
 
@@ -257,15 +256,13 @@ def synthetic_track(tmp_path: Path) -> SyntheticTrackBundle:
     stems_dir.mkdir(parents=True, exist_ok=True)
 
     drums_path = stems_dir / "drums.flac"
-    bass_path = stems_dir / "bass.flac"
-    melody_path = stems_dir / "melody.flac"
+    instrumental_path = stems_dir / "instrumental.flac"
     vocals_path = stems_dir / "vocals.flac"
     mix_path = tmp_path / "demo_track.flac"
 
     for p, arr in (
         (drums_path, drums),
-        (bass_path, bass),
-        (melody_path, melody),
+        (instrumental_path, instrumental),
         (vocals_path, vocals),
         (mix_path, mix),
     ):
@@ -276,8 +273,7 @@ def synthetic_track(tmp_path: Path) -> SyntheticTrackBundle:
         mix_path=mix_path,
         stems_dir=stems_dir,
         drums_path=drums_path,
-        bass_path=bass_path,
-        melody_path=melody_path,
+        instrumental_path=instrumental_path,
         vocals_path=vocals_path,
         sr=sr,
         bpm=bpm,

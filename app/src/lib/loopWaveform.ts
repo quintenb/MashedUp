@@ -19,7 +19,7 @@ export function buildLoopWaveformSignature(
   trackId: string,
   beatTimes: readonly number[],
   loops: readonly LoopDto[],
-  readyStemsCount = 4
+  readyStemsCount = 3
 ): string {
   const nBeats = beatTimes.length;
   const b0 = nBeats > 0 ? beatTimes[0].toFixed(4) : "";
@@ -158,7 +158,7 @@ function sampleRangePeak(
 /**
  * Slice a `0..=255` combined + per-stem waveform peak envelope for a sample card.
  * Prefers exact beat-aligned PCM peaks computed by Rust when available, and falls back
- * to slicing the loaded 4-stem track waveforms in beat space while PCM peaks load.
+ * to slicing the loaded 3-stem track waveforms in beat space while PCM peaks load.
  */
 export function extractLoopCardVisual(
   waveforms: StemWaveformsDto | null,

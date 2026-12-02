@@ -62,8 +62,8 @@ LALALAI_VALID_EXTRACTION_LEVELS: tuple[str, ...] = ("deep_extraction", "clear_cu
 DEFAULT_MUSICAI_BASE_URL = "https://api.music.ai/v1"
 DEFAULT_MUSICAI_WORKFLOW = ""
 
-STEM_TYPES: tuple[str, ...] = ("drums", "bass", "melody", "vocals")
-INSTRUMENTAL_STEM_TYPES: tuple[str, ...] = ("drums", "bass", "melody")
+STEM_TYPES: tuple[str, ...] = ("drums", "instrumental", "vocals")
+INSTRUMENTAL_STEM_TYPES: tuple[str, ...] = ("drums", "instrumental")
 
 
 @dataclass(slots=True)
@@ -151,7 +151,7 @@ class BeatGridConfig:
 
 @dataclass(slots=True)
 class InstrumentalLoopConfig:
-    """Configuration for energy-ordered instrumental loop extraction (Drums, Bass, Melody)."""
+    """Configuration for energy-ordered instrumental loop extraction (Drums, Instrumental)."""
 
     max_loops_per_stem: int = 8
     candidate_bar_lengths: tuple[int, ...] = (4, 8, 16)
