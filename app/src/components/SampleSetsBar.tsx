@@ -1469,7 +1469,7 @@ export const SampleSetsBar: React.FC<SampleSetsBarProps> = React.memo(({
 
       {/* Manage Sample Sets Dialog */}
       <Dialog open={manageOpen} onOpenChange={setManageOpen}>
-        <DialogContent className="sm:max-w-md">
+        <DialogContent className="sm:max-w-lg">
           <DialogHeader>
             <DialogTitle>Sample Sets</DialogTitle>
             <DialogDescription>
@@ -1478,8 +1478,9 @@ export const SampleSetsBar: React.FC<SampleSetsBarProps> = React.memo(({
             </DialogDescription>
           </DialogHeader>
 
-          <div className="flex gap-2">
+          <div className="flex min-w-0 gap-2">
             <Input
+              className="min-w-0 flex-1"
               placeholder="New Sample Set name (e.g. Friday Peak Hour)..."
               value={manageSetName}
               onChange={(e) => setManageSetName(e.target.value)}
@@ -1503,8 +1504,8 @@ export const SampleSetsBar: React.FC<SampleSetsBarProps> = React.memo(({
             </Button>
           </div>
 
-          <div className="flex items-center justify-between gap-2 rounded-lg border border-emerald-500/25 bg-emerald-500/[0.06] px-2.5 py-2">
-            <span className="text-[11px] text-emerald-200/90">
+          <div className="flex min-w-0 items-center justify-between gap-2 rounded-lg border border-emerald-500/25 bg-emerald-500/[0.06] px-2.5 py-2">
+            <span className="min-w-0 text-[11px] text-emerald-200/90">
               Have a Sample Set share URL from another DJ?
             </span>
             <Button
@@ -1536,81 +1537,83 @@ export const SampleSetsBar: React.FC<SampleSetsBarProps> = React.memo(({
                     <div
                       key={s.id}
                       className={cn(
-                        "flex items-center gap-2 rounded-lg border p-2.5 transition-colors",
+                        "flex min-w-0 items-center gap-2 rounded-lg border p-2.5 transition-colors",
                         isActive
                           ? "border-primary/60 bg-primary/10"
                           : "border-border bg-card"
                       )}
                     >
                       <div className="min-w-0 flex-1">
-                        <div className="flex items-center gap-1.5">
+                        <div className="flex min-w-0 items-center gap-1.5">
                           <span className="truncate text-xs font-semibold text-foreground">
                             {s.name}
                           </span>
                           {isActive && (
-                            <Badge variant="secondary" className="h-4 px-1.5 text-[10px]">
+                            <Badge variant="secondary" className="h-4 shrink-0 px-1.5 text-[10px]">
                               Active
                             </Badge>
                           )}
                           {s.published_url && (
                             <Badge
                               variant="outline"
-                              className="h-4 border-emerald-500/40 bg-emerald-500/15 px-1.5 text-[9.5px] text-emerald-300"
+                              className="h-4 shrink-0 border-emerald-500/40 bg-emerald-500/15 px-1.5 text-[9.5px] text-emerald-300"
                             >
                               Shared
                             </Badge>
                           )}
                         </div>
-                        <div className="font-mono text-[11px] text-muted-foreground">
+                        <div className="truncate font-mono text-[11px] text-muted-foreground">
                           {s.master_bpm.toFixed(1)} BPM · {s.master_camelot} · {sampleCount}{" "}
                           {sampleCount === 1 ? "sample" : "samples"}
                         </div>
                       </div>
-                      <Button
-                        size="xs"
-                        variant={isActive ? "secondary" : "default"}
-                        disabled={loadingSetId !== null}
-                        onClick={() => void handleLoadSet(s, true)}
-                      >
-                        {isActive ? "Reload" : "Load"}
-                      </Button>
-                      <Button
-                        size="icon-xs"
-                        variant="ghost"
-                        aria-label={`Share ${s.name} online`}
-                        title={s.published_url ? "Manage online share / copy link" : "Share online with URL"}
-                        onClick={() => setShareTargetId(s.id)}
-                        className={cn(s.published_url && "text-emerald-400 hover:text-emerald-300")}
-                      >
-                        <Share2 className="size-3" />
-                      </Button>
-                      <Button
-                        size="icon-xs"
-                        variant="ghost"
-                        aria-label={`Overwrite ${s.name} with current bank`}
-                        title="Overwrite with current bank"
-                        disabled={saving}
-                        onClick={() => void handleUpdateSet(s)}
-                      >
-                        <Save className="size-3" />
-                      </Button>
-                      <Button
-                        size="icon-xs"
-                        variant="ghost"
-                        aria-label={`Rename ${s.name}`}
-                        title="Rename"
-                        onClick={() => handleOpenRename(s)}
-                      >
-                        <Pencil className="size-3" />
-                      </Button>
-                      <Button
-                        size="icon-xs"
-                        variant="destructive"
-                        aria-label={`Delete ${s.name}`}
-                        onClick={() => void handleDeleteSet(s)}
-                      >
-                        <Trash2 className="size-3" />
-                      </Button>
+                      <div className="flex shrink-0 items-center gap-1">
+                        <Button
+                          size="xs"
+                          variant={isActive ? "secondary" : "default"}
+                          disabled={loadingSetId !== null}
+                          onClick={() => void handleLoadSet(s, true)}
+                        >
+                          {isActive ? "Reload" : "Load"}
+                        </Button>
+                        <Button
+                          size="icon-xs"
+                          variant="ghost"
+                          aria-label={`Share ${s.name} online`}
+                          title={s.published_url ? "Manage online share / copy link" : "Share online with URL"}
+                          onClick={() => setShareTargetId(s.id)}
+                          className={cn(s.published_url && "text-emerald-400 hover:text-emerald-300")}
+                        >
+                          <Share2 className="size-3" />
+                        </Button>
+                        <Button
+                          size="icon-xs"
+                          variant="ghost"
+                          aria-label={`Overwrite ${s.name} with current bank`}
+                          title="Overwrite with current bank"
+                          disabled={saving}
+                          onClick={() => void handleUpdateSet(s)}
+                        >
+                          <Save className="size-3" />
+                        </Button>
+                        <Button
+                          size="icon-xs"
+                          variant="ghost"
+                          aria-label={`Rename ${s.name}`}
+                          title="Rename"
+                          onClick={() => handleOpenRename(s)}
+                        >
+                          <Pencil className="size-3" />
+                        </Button>
+                        <Button
+                          size="icon-xs"
+                          variant="destructive"
+                          aria-label={`Delete ${s.name}`}
+                          onClick={() => void handleDeleteSet(s)}
+                        >
+                          <Trash2 className="size-3" />
+                        </Button>
+                      </div>
                     </div>
                   );
                 })

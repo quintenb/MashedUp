@@ -188,9 +188,9 @@ export const ShareSampleSetDialog: React.FC<ShareSampleSetDialogProps> = ({
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent className="sm:max-w-lg">
         <DialogHeader>
-          <DialogTitle className="flex items-center gap-2">
-            <Share2 className="size-4 text-emerald-400" />
-            Share Sample Set: {set.name}
+          <DialogTitle className="flex min-w-0 items-center gap-2">
+            <Share2 className="size-4 shrink-0 text-emerald-400" />
+            <span className="truncate">Share Sample Set: {set.name}</span>
           </DialogTitle>
           <DialogDescription>
             Uploads compact lossless 3-stem clips for every pad in this set ({set.master_bpm.toFixed(1)}{" "}
@@ -199,23 +199,23 @@ export const ShareSampleSetDialog: React.FC<ShareSampleSetDialogProps> = ({
         </DialogHeader>
 
         {shareUrl && (
-          <div className="space-y-2 rounded-lg border border-emerald-500/35 bg-emerald-500/[0.08] p-3">
+          <div className="min-w-0 space-y-2 rounded-lg border border-emerald-500/35 bg-emerald-500/[0.08] p-3">
             <div className="flex items-center justify-between gap-2">
               <span className="flex items-center gap-1.5 text-xs font-semibold text-emerald-300">
-                <Cloud className="size-3.5" />
+                <Cloud className="size-3.5 shrink-0" />
                 Live Share URL
               </span>
               <Button
                 size="xs"
                 variant="default"
                 onClick={() => void handleCopy(shareUrl)}
-                className="h-6 gap-1 bg-emerald-600 px-2.5 text-[11px] text-white hover:bg-emerald-500"
+                className="h-6 shrink-0 gap-1 bg-emerald-600 px-2.5 text-[11px] text-white hover:bg-emerald-500"
               >
                 {copied ? <Check className="size-3" /> : <Copy className="size-3" />}
                 {copied ? "Copied!" : "Copy Link"}
               </Button>
             </div>
-            <div className="flex items-center gap-2 rounded-md border border-emerald-500/20 bg-black/45 px-2.5 py-1.5 font-mono text-[11px] text-emerald-200">
+            <div className="flex min-w-0 items-center gap-2 rounded-md border border-emerald-500/20 bg-black/45 px-2.5 py-1.5 font-mono text-[11px] text-emerald-200">
               <Link2 className="size-3 shrink-0 opacity-75" />
               <span className="min-w-0 flex-1 truncate select-all">{shareUrl}</span>
             </div>
@@ -466,9 +466,11 @@ export const ImportSampleSetDialog: React.FC<ImportSampleSetDialogProps> = ({
     <Dialog open={open} onOpenChange={handleOpenChange}>
       <DialogContent className="sm:max-w-xl">
         <DialogHeader>
-          <DialogTitle className="flex items-center gap-2">
-            <Sliders className="size-4 text-emerald-400" />
-            {manifest ? manifest.name : "Import Sample Set from URL"}
+          <DialogTitle className="flex min-w-0 items-center gap-2">
+            <Sliders className="size-4 shrink-0 text-emerald-400" />
+            <span className="truncate">
+              {manifest ? manifest.name : "Import Sample Set from URL"}
+            </span>
           </DialogTitle>
           <DialogDescription>
             {manifest

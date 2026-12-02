@@ -54,7 +54,7 @@ function DialogContent({
         <DialogPrimitive.Popup
           data-slot="dialog-content"
           className={cn(
-            "pointer-events-auto relative z-50 grid w-full max-w-[calc(100%-2rem)] gap-4 rounded-xl bg-popover p-4 text-sm text-popover-foreground ring-1 ring-foreground/10 outline-none transition-opacity duration-100 sm:max-w-sm data-starting-style:opacity-0 data-ending-style:opacity-0",
+            "pointer-events-auto relative z-50 grid w-full max-w-[calc(100%-2rem)] grid-cols-1 gap-4 rounded-xl bg-popover p-4 text-sm text-popover-foreground ring-1 ring-foreground/10 outline-none transition-opacity duration-100 sm:max-w-sm *:min-w-0 data-starting-style:opacity-0 data-ending-style:opacity-0",
             className
           )}
           {...props}
@@ -123,7 +123,7 @@ function DialogTitle({ className, ...props }: DialogPrimitive.Title.Props) {
     <DialogPrimitive.Title
       data-slot="dialog-title"
       className={cn(
-        "text-base leading-none font-medium",
+        "pr-7 text-base leading-none font-medium",
         className
       )}
       {...props}
