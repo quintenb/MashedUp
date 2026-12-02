@@ -211,7 +211,11 @@ export const api = {
     invoke<void>("play_file_preview", { filePath, startSec: startSec ?? null }),
 
   // Recorder & Routing
-  startRecording: (format: RecorderFormat) => invoke<string>("start_recording", { format }),
+  getRecordingFormat: () => invoke<RecorderFormat>("get_recording_format"),
+  setRecordingFormat: (format: RecorderFormat) =>
+    invoke<RecorderFormat>("set_recording_format", { format }),
+  startRecording: (format?: RecorderFormat) =>
+    invoke<string>("start_recording", { format: format ?? null }),
   stopRecording: () => invoke<string | null>("stop_recording"),
   listRecordings: () => invoke<RecordingDto[]>("list_recordings"),
   renameRecording: (filePath: string, newName: string) =>

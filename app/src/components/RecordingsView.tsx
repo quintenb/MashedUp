@@ -34,11 +34,14 @@ import {
   DropdownMenuSeparator,
 } from "@/components/ui/dropdown-menu";
 import { Input } from "@/components/ui/input";
+import { parseArrowDirection, stepListIndex } from "@/lib/keyboardSelection";
+import { hasOpenOverlay, isTextEntryTarget } from "@/lib/keyboardShortcuts";
 import { liveMeters } from "@/lib/liveMeters";
 import { cn } from "@/lib/utils";
 import type { RecordingDto } from "@/types";
 
 interface RecordingsViewProps {
+  isActive?: boolean;
   recordings: RecordingDto[];
   loading: boolean;
   recording: boolean;
@@ -210,6 +213,7 @@ const RecordingPreviewBar: React.FC<{
 
 export const RecordingsView: React.FC<RecordingsViewProps> = React.memo(
   ({
+    isActive = true,
     recordings,
     loading,
     recording,
@@ -224,6 +228,9 @@ export const RecordingsView: React.FC<RecordingsViewProps> = React.memo(
     const [search, setSearch] = useState("");
     const [sortField, setSortField] = useState<SortField>("created");
     const [sortDir, setSortDir] = useState<SortDir>("desc");
+    const [selectedPath, setSelectedPath] = useState<string | null>(null);
+    const searchInputRef = useRef<HTMLInputElement | null>(null);
+    const rowRefs = useRef<Map<string, HTMLTableRowElement | null>>(new Map());
     const [rowMenu, setRowMenu] = useState<{
       filePath: string;
       anchorEl: HTMLButtonElement;
@@ -329,6 +336,126 @@ export const RecordingsView: React.FC<RecordingsViewProps> = React.memo(
       [trackPreviewTrackId, trackPreviewPlaying, onNotify]
     );
 
+    const displayedRef = useRef(displayed);
+    displayedRef.current = displayed;
+    const selectedPathRef = useRef(selectedPath);
+    selectedPathRef.current = selectedPath;
+    const previewedRecordingRef = useRef(previewedRecording);
+    previewedRecordingRef.current = previewedRecording;
+    const handleTogglePreviewRef = useRef(handleTogglePreview);
+    handleTogglePreviewRef.current = handleTogglePreview;
+    const onOpenSongForPrepareRef = useRef(onOpenSongForPrepare);
+    onOpenSongForPrepareRef.current = onOpenSongForPrepare;
+
+    useEffect(() => {
+      if (!isActive || !selectedPath) return;
+      rowRefs.current.get(selectedPath)?.scrollIntoView({ block: "nearest" });
+    }, [isActive, selectedPath]);
+
+    useEffect(() => {
+      if (!isActive) return;
+      let spaceHandled = false;
+
+      const onKeyDown = (e: KeyboardEvent) => {
+        if (hasOpenOverlay()) return;
+        const inSearch = e.target === searchInputRef.current;
+        if (!inSearch && isTextEntryTarget(e.target)) return;
+
+        if (e.key === "Escape") {
+          if (inSearch && e.target instanceof HTMLElement) {
+            e.preventDefault();
+            e.stopPropagation();
+            e.target.blur();
+            return;
+          }
+          if (selectedPathRef.current !== null) {
+            e.preventDefault();
+            e.stopPropagation();
+            selectedPathRef.current = null;
+            setSelectedPath(null);
+          }
+          return;
+        }
+
+        const dir = parseArrowDirection(e.key);
+        if ((dir === "up" || dir === "down") && !e.metaKey && !e.ctrlKey && !e.altKey) {
+          const list = displayedRef.current;
+          if (list.length === 0) return;
+          e.preventDefault();
+          e.stopPropagation();
+          if (
+            !inSearch &&
+            document.activeElement instanceof HTMLElement &&
+            !isTextEntryTarget(document.activeElement)
+          ) {
+            document.activeElement.blur();
+          }
+          const curIdx = selectedPathRef.current
+            ? list.findIndex((r) => r.file_path === selectedPathRef.current)
+            : -1;
+          const nextIdx = stepListIndex(curIdx, dir === "down" ? 1 : -1, list.length);
+          const nextItem = list[nextIdx];
+          if (nextItem) {
+            selectedPathRef.current = nextItem.file_path;
+            setSelectedPath(nextItem.file_path);
+          }
+          return;
+        }
+
+        if (e.code === "Space" && !e.metaKey && !e.ctrlKey && !e.altKey) {
+          if (inSearch) return;
+          const selected = selectedPathRef.current
+            ? displayedRef.current.find((r) => r.file_path === selectedPathRef.current) ?? null
+            : null;
+          const targetRec = selected ?? previewedRecordingRef.current;
+          if (!targetRec) return;
+          e.preventDefault();
+          e.stopPropagation();
+          spaceHandled = true;
+          if (!e.repeat) {
+            void handleTogglePreviewRef.current(targetRec);
+          }
+          return;
+        }
+
+        if (e.key === "Enter" && !e.metaKey && !e.ctrlKey && !e.altKey && !e.repeat) {
+          if (!selectedPathRef.current) return;
+          const selected = displayedRef.current.find(
+            (r) => r.file_path === selectedPathRef.current
+          );
+          if (!selected) return;
+          e.preventDefault();
+          e.stopPropagation();
+          if (inSearch && e.target instanceof HTMLElement) e.target.blur();
+          if (!selected.is_recording && onOpenSongForPrepareRef.current) {
+            onOpenSongForPrepareRef.current(selected.file_path);
+          } else {
+            void handleTogglePreviewRef.current(selected);
+          }
+        }
+      };
+
+      const onKeyUp = (e: KeyboardEvent) => {
+        if (e.code !== "Space" || !spaceHandled) return;
+        spaceHandled = false;
+        e.preventDefault();
+        e.stopPropagation();
+      };
+
+      const onBlur = () => {
+        spaceHandled = false;
+      };
+
+      window.addEventListener("keydown", onKeyDown, true);
+      window.addEventListener("keyup", onKeyUp, true);
+      window.addEventListener("blur", onBlur);
+      return () => {
+        window.removeEventListener("keydown", onKeyDown, true);
+        window.removeEventListener("keyup", onKeyUp, true);
+        window.removeEventListener("blur", onBlur);
+      };
+    }, [isActive]);
+
     const handleSeekPreview = useCallback(
       async (item: RecordingDto, sec: number) => {
         try {
@@ -419,6 +546,7 @@ export const RecordingsView: React.FC<RecordingsViewProps> = React.memo(
           <div className="relative ml-2 min-w-[160px] max-w-[280px] flex-1">
             <Search className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-zinc-500" />
             <input
+              ref={searchInputRef}
               type="text"
               value={search}
               onChange={(e) => setSearch(e.target.value)}
@@ -550,17 +678,29 @@ export const RecordingsView: React.FC<RecordingsViewProps> = React.memo(
                   const isPlaying = isLoaded && trackPreviewPlaying;
                   const isMenuOpen = rowMenu?.filePath === item.file_path;
 
+                  const isSelected = selectedPath === item.file_path;
+
                   return (
                     <tr
                       key={item.file_path}
+                      ref={(el) => {
+                        if (el) {
+                          rowRefs.current.set(item.file_path, el);
+                        } else {
+                          rowRefs.current.delete(item.file_path);
+                        }
+                      }}
+                      onClick={() => setSelectedPath(item.file_path)}
                       onDoubleClick={() => void handleTogglePreview(item)}
                       className={cn(
-                        "group h-[44px] transition-colors",
-                        isLoaded
-                          ? "bg-[#232635]"
-                          : idx % 2 === 0
-                            ? "bg-[#0a0a0c] hover:bg-[#1a1b20]"
-                            : "bg-[#141417] hover:bg-[#1e1f25]"
+                        "group h-[44px] cursor-pointer transition-colors",
+                        isSelected
+                          ? "bg-emerald-500/14 shadow-[inset_2px_0_0_#34d399]"
+                          : isLoaded
+                            ? "bg-[#232635]"
+                            : idx % 2 === 0
+                              ? "bg-[#0a0a0c] hover:bg-[#1a1b20]"
+                              : "bg-[#141417] hover:bg-[#1e1f25]"
                       )}
                     >
                       {/* # / Play-Pause */}

@@ -62,6 +62,12 @@ import {
 } from "@/components/ui/table";
 import { Toggle } from "@/components/ui/toggle";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
+import {
+  flattenFolderTree,
+  parseArrowDirection,
+  scrollVirtualIndexIntoView,
+  stepListIndex,
+} from "@/lib/keyboardSelection";
 import { hasOpenOverlay, isTextEntryTarget } from "@/lib/keyboardShortcuts";
 import { cn } from "@/lib/utils";
 import type { LibraryDragPayload } from "@/lib/libraryDrag";
@@ -141,6 +147,14 @@ type LibrarySource =
   | { kind: "analyzed" }
   | { kind: "all" }
   | { kind: "loops" };
+
+type LibraryKeyboardPane = "sidebar" | "content";
+
+interface LibrarySidebarItem {
+  key: string;
+  source: LibrarySource;
+  folderNode?: FolderNodeDto;
+}
 
 type SortField = "title" | "color" | "artist" | "time" | "bpm" | "key" | "added";
 type SortDir = "asc" | "desc";
@@ -533,6 +547,7 @@ const FolderTreeNode: React.FC<FolderTreeNodeProps> = ({
       <div
         role="button"
         tabIndex={0}
+        data-library-sidebar-key={`folder:${node.path}`}
         onClick={() => onSelect(node)}
         onKeyDown={(e) => {
           if (e.key === "Enter" || e.key === " ") {
@@ -703,7 +718,7 @@ const TrackTableRow: React.FC<TrackTableRowProps> = React.memo(
           "group cursor-pointer transition-colors",
           isSmallDock ? "h-[34px]" : "h-[46px]",
           isSelected
-            ? "bg-[#282932]"
+            ? "bg-emerald-500/14 shadow-[inset_2px_0_0_#34d399]"
             : idx % 2 === 0
               ? "bg-[#0a0a0c] hover:bg-[#1a1b20]"
               : "bg-[#141417] hover:bg-[#1e1f25]"
@@ -942,6 +957,8 @@ export const LibraryView: React.FC<LibraryViewProps> = React.memo(
     });
     const [loadingRows, setLoadingRows] = useState(false);
     const [selectedFilePath, setSelectedFilePath] = useState<string | null>(null);
+    const [selectedLoopId, setSelectedLoopId] = useState<string | null>(null);
+    const [keyboardPane, setKeyboardPane] = useState<LibraryKeyboardPane | null>(null);
     const [openColorPickerPath, setOpenColorPickerPath] = useState<string | null>(null);
     const [rowMenu, setRowMenu] = useState<{
       filePath: string;
@@ -1000,9 +1017,37 @@ export const LibraryView: React.FC<LibraryViewProps> = React.memo(
     );
     const searchInputRef = useRef<HTMLInputElement | null>(null);
     const loopSearchInputRef = useRef<HTMLInputElement | null>(null);
+    const sidebarRef = useRef<HTMLElement | null>(null);
     const tableScrollRef = useRef<HTMLDivElement | null>(null);
     const loopsScrollRef = useRef<HTMLDivElement | null>(null);
     const pendingFocusSearchRef = useRef(false);
+
+    const visibleSidebarItems = useMemo<LibrarySidebarItem[]>(() => {
+      const items: LibrarySidebarItem[] = [];
+      const visibleFolders = flattenFolderTree(rootFolders, expanded, childrenMap);
+      for (const node of visibleFolders) {
+        items.push({
+          key: `folder:${node.path}`,
+          source: { kind: "folder", path: node.path, name: node.name },
+          folderNode: node,
+        });
+      }
+      items.push(
+        { key: "analyzed", source: { kind: "analyzed" } },
+        { key: "all", source: { kind: "all" } },
+        { key: "loops", source: { kind: "loops" } },
+        { key: "sets", source: { kind: "sets" } },
+        { key: "recordings", source: { kind: "recordings" } },
+        { key: "packs", source: { kind: "packs" } }
+      );
+      for (const pack of samplePacks) {
+        items.push({
+          key: `pack:${pack.id}`,
+          source: { kind: "pack", packId: pack.id, name: pack.name },
+        });
+      }
+      return items;
+    }, [rootFolders, expanded, childrenMap, samplePacks]);
     const visibleLaneIndices = useMemo(
       () => Array.from({ length: visibleLaneCount }, (_, i) => i),
       [visibleLaneCount]
@@ -1590,7 +1635,7 @@ export const LibraryView: React.FC<LibraryViewProps> = React.memo(
       }
     };
 
-    // Spacebar in Library -> Stop/pause active track, recording, or loop audition (or resume paused recording)
+    // Fallback Spacebar action when no row is selected (stops/pauses active audition or resumes paused recording)
     const librarySpaceActionRef = useRef<(() => void) | null>(null);
     if (cuePreviewLoopId) {
       librarySpaceActionRef.current = () => {
@@ -1619,45 +1664,6 @@ export const LibraryView: React.FC<LibraryViewProps> = React.memo(
     } else {
       librarySpaceActionRef.current = null;
     }
-
-    useEffect(() => {
-      if (!isActive || isDocked) return;
-      let spaceHandled = false;
-
-      const onSpaceKeyDown = (e: KeyboardEvent) => {
-        if (e.code !== "Space") return;
-        if (e.metaKey || e.ctrlKey || e.altKey) return;
-        if (!librarySpaceActionRef.current) return;
-        if (isTextEntryTarget(e.target)) return;
-        if (hasOpenOverlay()) return;
-        e.preventDefault();
-        e.stopPropagation();
-        spaceHandled = true;
-        if (!e.repeat) {
-          librarySpaceActionRef.current();
-        }
-      };
-
-      const onSpaceKeyUp = (e: KeyboardEvent) => {
-        if (e.code !== "Space" || !spaceHandled) return;
-        spaceHandled = false;
-        e.preventDefault();
-        e.stopPropagation();
-      };
-
-      const onBlur = () => {
-        spaceHandled = false;
-      };
-
-      window.addEventListener("keydown", onSpaceKeyDown, true);
-      window.addEventListener("keyup", onSpaceKeyUp, true);
-      window.addEventListener("blur", onBlur);
-      return () => {
-        window.removeEventListener("keydown", onSpaceKeyDown, true);
-        window.removeEventListener("keyup", onSpaceKeyUp, true);
-        window.removeEventListener("blur", onBlur);
-      };
-    }, [isActive, isDocked]);
 
     const toggleSort = (field: SortField) => {
       if (sortField === field) {
@@ -1794,6 +1800,403 @@ export const LibraryView: React.FC<LibraryViewProps> = React.memo(
       keyMatchTracksOnly,
       bpmMatchTracksOnly,
     ]);
+
+    // Clear keyboard pane when leaving Library view
+    useEffect(() => {
+      if (!isActive) {
+        setKeyboardPane(null);
+      }
+    }, [isActive]);
+
+    // Auto-scroll active sidebar source into view during keyboard sidebar navigation
+    useEffect(() => {
+      if (!isActive || isDocked || keyboardPane !== "sidebar" || !sidebarRef.current) return;
+      const activeKey = sourceCacheKey(source);
+      const nodes = sidebarRef.current.querySelectorAll<HTMLElement>("[data-library-sidebar-key]");
+      for (let i = 0; i < nodes.length; i++) {
+        if (nodes[i].dataset.librarySidebarKey === activeKey) {
+          nodes[i].scrollIntoView({ block: "nearest" });
+          break;
+        }
+      }
+    }, [isActive, isDocked, keyboardPane, source]);
+
+    // Refs for synchronous keyboard navigation in Library
+    const sourceRef = useRef(source);
+    sourceRef.current = source;
+    const displayedRowsRef = useRef(displayedRows);
+    displayedRowsRef.current = displayedRows;
+    const displayedLoopsRef = useRef(displayedLoops);
+    displayedLoopsRef.current = displayedLoops;
+    const selectedFilePathRef = useRef(selectedFilePath);
+    selectedFilePathRef.current = selectedFilePath;
+    const selectedLoopIdRef = useRef(selectedLoopId);
+    selectedLoopIdRef.current = selectedLoopId;
+    const keyboardPaneRef = useRef(keyboardPane);
+    keyboardPaneRef.current = keyboardPane;
+    const openColorPickerPathRef = useRef(openColorPickerPath);
+    openColorPickerPathRef.current = openColorPickerPath;
+    const expandedRef = useRef(expanded);
+    expandedRef.current = expanded;
+    const visibleSidebarItemsRef = useRef(visibleSidebarItems);
+    visibleSidebarItemsRef.current = visibleSidebarItems;
+    const trackRowHeightRef = useRef(trackRowHeight);
+    trackRowHeightRef.current = trackRowHeight;
+    const effectiveTargetLaneRef = useRef(effectiveTargetLane);
+    effectiveTargetLaneRef.current = effectiveTargetLane;
+    const trackSearchRef = useRef(trackSearch);
+    trackSearchRef.current = trackSearch;
+    const loopSearchTextRef = useRef(loopSearchText);
+    loopSearchTextRef.current = loopSearchText;
+    const handleSelectRowRef = useRef(handleSelectRow);
+    handleSelectRowRef.current = handleSelectRow;
+    const handleToggleRowPreviewRef = useRef(handleToggleRowPreview);
+    handleToggleRowPreviewRef.current = handleToggleRowPreview;
+    const handleLoadLoopRef = useRef(handleLoadLoop);
+    handleLoadLoopRef.current = handleLoadLoop;
+    const toggleCuePreviewRef = useRef(toggleCuePreview);
+    toggleCuePreviewRef.current = toggleCuePreview;
+    const handleToggleExpandRef = useRef(handleToggleExpand);
+    handleToggleExpandRef.current = handleToggleExpand;
+
+    // Keyboard navigation in Library:
+    // - Arrow Up/Down selects tracks / loops / sidebar sources (including from search inputs)
+    // - Arrow Left/Right moves between Sidebar and Content (and expands/collapses folders in Sidebar)
+    // - Space previews/stops the selected track or loop (or stops active audition)
+    // - Enter opens selected track in Prepare Mode / quick-loads selected loop
+    // - Esc deselects
+    useEffect(() => {
+      if (!isActive || isDocked) return;
+      let spaceHandled = false;
+
+      const isTrackTableSource = (s: LibrarySource) =>
+        s.kind === "folder" || s.kind === "pack" || s.kind === "analyzed" || s.kind === "all";
+
+      const blurNonTextFocus = () => {
+        if (
+          document.activeElement instanceof HTMLElement &&
+          !isTextEntryTarget(document.activeElement)
+        ) {
+          document.activeElement.blur();
+        }
+      };
+
+      const stepTrackSelection = (delta: number) => {
+        const list = displayedRowsRef.current;
+        if (list.length === 0) return;
+        const curIdx = selectedFilePathRef.current
+          ? list.findIndex((r) => r.file_path === selectedFilePathRef.current)
+          : -1;
+        const nextIdx = stepListIndex(curIdx, delta, list.length);
+        const nextRow = list[nextIdx];
+        if (!nextRow) return;
+        selectedFilePathRef.current = nextRow.file_path;
+        setSelectedFilePath(nextRow.file_path);
+        keyboardPaneRef.current = "content";
+        setKeyboardPane("content");
+        scrollVirtualIndexIntoView(tableScrollRef.current, nextIdx, trackRowHeightRef.current, 30);
+      };
+
+      const stepLoopSelection = (delta: number) => {
+        const list = displayedLoopsRef.current;
+        if (list.length === 0) return;
+        const curIdx = selectedLoopIdRef.current
+          ? list.findIndex((lp) => lp.id === selectedLoopIdRef.current)
+          : -1;
+        const nextIdx = stepListIndex(curIdx, delta, list.length);
+        const nextLoop = list[nextIdx];
+        if (!nextLoop) return;
+        selectedLoopIdRef.current = nextLoop.id;
+        setSelectedLoopId(nextLoop.id);
+        keyboardPaneRef.current = "content";
+        setKeyboardPane("content");
+        scrollVirtualIndexIntoView(loopsScrollRef.current, nextIdx, 52, 36);
+      };
+
+      const onKeyDown = (e: KeyboardEvent) => {
+        if (hasOpenOverlay()) return;
+
+        const inTrackSearch = e.target === searchInputRef.current;
+        const inLoopSearch = e.target === loopSearchInputRef.current;
+        const inSearch = inTrackSearch || inLoopSearch;
+        const inOtherText = !inSearch && isTextEntryTarget(e.target);
+        if (inOtherText) return;
+
+        const src = sourceRef.current;
+        const pane = keyboardPaneRef.current;
+
+        // Escape -> blur search, close color picker, or deselect keyboard focus
+        if (e.key === "Escape") {
+          if (inSearch && e.target instanceof HTMLElement) {
+            e.preventDefault();
+            e.stopPropagation();
+            e.target.blur();
+            return;
+          }
+          if (openColorPickerPathRef.current) {
+            e.preventDefault();
+            e.stopPropagation();
+            setOpenColorPickerPath(null);
+            return;
+          }
+          if (
+            pane !== null ||
+            selectedFilePathRef.current !== null ||
+            selectedLoopIdRef.current !== null
+          ) {
+            e.preventDefault();
+            e.stopPropagation();
+            keyboardPaneRef.current = null;
+            selectedFilePathRef.current = null;
+            selectedLoopIdRef.current = null;
+            setKeyboardPane(null);
+            setSelectedFilePath(null);
+            setSelectedLoopId(null);
+          }
+          return;
+        }
+
+        // Spacebar -> preview/stop selected track or loop, or fall back to stopping active preview
+        if (e.code === "Space" && !e.metaKey && !e.ctrlKey && !e.altKey) {
+          if (inSearch) return;
+
+          if (pane !== "sidebar" && isTrackTableSource(src) && selectedFilePathRef.current) {
+            const row = displayedRowsRef.current.find(
+              (r) => r.file_path === selectedFilePathRef.current
+            );
+            if (row) {
+              e.preventDefault();
+              e.stopPropagation();
+              spaceHandled = true;
+              if (!e.repeat) {
+                void handleToggleRowPreviewRef.current(row);
+              }
+              return;
+            }
+          }
+
+          if (pane !== "sidebar" && src.kind === "loops" && selectedLoopIdRef.current) {
+            const lp = displayedLoopsRef.current.find((l) => l.id === selectedLoopIdRef.current);
+            if (lp) {
+              e.preventDefault();
+              e.stopPropagation();
+              spaceHandled = true;
+              if (!e.repeat) {
+                void toggleCuePreviewRef.current(lp.id);
+              }
+              return;
+            }
+          }
+
+          if (src.kind === "recordings" && pane !== "sidebar") {
+            return;
+          }
+
+          if (librarySpaceActionRef.current) {
+            e.preventDefault();
+            e.stopPropagation();
+            spaceHandled = true;
+            if (!e.repeat) {
+              librarySpaceActionRef.current();
+            }
+          }
+          return;
+        }
+
+        // Arrow keys
+        const dir = parseArrowDirection(e.key);
+        if (dir && !e.metaKey && !e.ctrlKey && !e.altKey) {
+          if (inSearch) {
+            if (dir === "left" || dir === "right") {
+              const val = inTrackSearch ? trackSearchRef.current : loopSearchTextRef.current;
+              if (val.length > 0) return;
+              if (dir === "left") {
+                e.preventDefault();
+                e.stopPropagation();
+                (e.target as HTMLElement).blur();
+                keyboardPaneRef.current = "sidebar";
+                setKeyboardPane("sidebar");
+              }
+              return;
+            }
+            e.preventDefault();
+            e.stopPropagation();
+            if (inTrackSearch) {
+              stepTrackSelection(dir === "down" ? 1 : -1);
+            } else {
+              stepLoopSelection(dir === "down" ? 1 : -1);
+            }
+            return;
+          }
+
+          if (pane === "sidebar") {
+            const items = visibleSidebarItemsRef.current;
+            if (items.length === 0) return;
+            e.preventDefault();
+            e.stopPropagation();
+            blurNonTextFocus();
+
+            const curKey = sourceCacheKey(src);
+            const curIdx = items.findIndex((it) => it.key === curKey);
+            const curItem = curIdx >= 0 ? items[curIdx] : items[0];
+
+            if (dir === "up" || dir === "down") {
+              const nextIdx = stepListIndex(curIdx, dir === "down" ? 1 : -1, items.length);
+              const nextItem = items[nextIdx];
+              if (nextItem) {
+                sourceRef.current = nextItem.source;
+                setSource(nextItem.source);
+                setOpenColorPickerPath(null);
+                setRowMenu(null);
+              }
+              return;
+            }
+            if (dir === "right") {
+              if (
+                curItem?.folderNode?.has_children &&
+                !expandedRef.current.has(curItem.folderNode.path)
+              ) {
+                void handleToggleExpandRef.current(curItem.folderNode);
+                return;
+              }
+              keyboardPaneRef.current = "content";
+              setKeyboardPane("content");
+              if (isTrackTableSource(src) && !selectedFilePathRef.current && displayedRowsRef.current.length > 0) {
+                stepTrackSelection(1);
+              } else if (src.kind === "loops" && !selectedLoopIdRef.current && displayedLoopsRef.current.length > 0) {
+                stepLoopSelection(1);
+              }
+              return;
+            }
+            if (dir === "left") {
+              if (curItem?.folderNode && expandedRef.current.has(curItem.folderNode.path)) {
+                void handleToggleExpandRef.current(curItem.folderNode);
+              }
+              return;
+            }
+          }
+
+          // Content pane navigation
+          if (isTrackTableSource(src)) {
+            if (dir === "left") {
+              e.preventDefault();
+              e.stopPropagation();
+              blurNonTextFocus();
+              keyboardPaneRef.current = "sidebar";
+              setKeyboardPane("sidebar");
+              return;
+            }
+            if (dir === "up" || dir === "down") {
+              e.preventDefault();
+              e.stopPropagation();
+              blurNonTextFocus();
+              stepTrackSelection(dir === "down" ? 1 : -1);
+              return;
+            }
+            return;
+          }
+
+          if (src.kind === "loops") {
+            if (dir === "left") {
+              e.preventDefault();
+              e.stopPropagation();
+              blurNonTextFocus();
+              keyboardPaneRef.current = "sidebar";
+              setKeyboardPane("sidebar");
+              return;
+            }
+            if (dir === "up" || dir === "down") {
+              e.preventDefault();
+              e.stopPropagation();
+              blurNonTextFocus();
+              stepLoopSelection(dir === "down" ? 1 : -1);
+              return;
+            }
+            return;
+          }
+
+          // In Recordings / Sets / Packs sub-views, Left arrow jumps back to sidebar
+          if (dir === "left") {
+            const targetEl = e.target instanceof HTMLElement ? e.target : null;
+            if (targetEl?.closest('[role="slider"]')) return;
+            e.preventDefault();
+            e.stopPropagation();
+            blurNonTextFocus();
+            keyboardPaneRef.current = "sidebar";
+            setKeyboardPane("sidebar");
+            return;
+          }
+          return;
+        }
+
+        // Enter key -> activate selected item
+        if (e.key === "Enter" && !e.metaKey && !e.ctrlKey && !e.altKey) {
+          if (e.repeat) return;
+
+          if (pane === "sidebar" && !inSearch) {
+            e.preventDefault();
+            e.stopPropagation();
+            const curKey = sourceCacheKey(src);
+            const curItem = visibleSidebarItemsRef.current.find((it) => it.key === curKey);
+            if (curItem?.folderNode?.has_children) {
+              void handleToggleExpandRef.current(curItem.folderNode);
+            } else {
+              keyboardPaneRef.current = "content";
+              setKeyboardPane("content");
+              if (isTrackTableSource(src) && !selectedFilePathRef.current && displayedRowsRef.current.length > 0) {
+                stepTrackSelection(1);
+              } else if (src.kind === "loops" && !selectedLoopIdRef.current && displayedLoopsRef.current.length > 0) {
+                stepLoopSelection(1);
+              }
+            }
+            return;
+          }
+
+          if (isTrackTableSource(src) && selectedFilePathRef.current) {
+            const row = displayedRowsRef.current.find(
+              (r) => r.file_path === selectedFilePathRef.current
+            );
+            if (row) {
+              e.preventDefault();
+              e.stopPropagation();
+              if (inSearch && e.target instanceof HTMLElement) e.target.blur();
+              handleSelectRowRef.current(row.file_path);
+              return;
+            }
+          }
+
+          if (src.kind === "loops" && selectedLoopIdRef.current) {
+            const lp = displayedLoopsRef.current.find((l) => l.id === selectedLoopIdRef.current);
+            if (lp) {
+              e.preventDefault();
+              e.stopPropagation();
+              if (inSearch && e.target instanceof HTMLElement) e.target.blur();
+              void handleLoadLoopRef.current(lp, effectiveTargetLaneRef.current);
+            }
+          }
+        }
+      };
+
+      const onKeyUp = (e: KeyboardEvent) => {
+        if (e.code !== "Space" || !spaceHandled) return;
+        spaceHandled = false;
+        e.preventDefault();
+        e.stopPropagation();
+      };
+
+      const onBlur = () => {
+        spaceHandled = false;
+      };
+
+      window.addEventListener("keydown", onKeyDown, true);
+      window.addEventListener("keyup", onKeyUp, true);
+      window.addEventListener("blur", onBlur);
+      return () => {
+        window.removeEventListener("keydown", onKeyDown, true);
+        window.removeEventListener("keyup", onKeyUp, true);
+        window.removeEventListener("blur", onBlur);
+      };
+    }, [isActive, isDocked]);
 
     // Close floating row menu if dock collapses
     useEffect(() => {
@@ -2072,9 +2475,11 @@ export const LibraryView: React.FC<LibraryViewProps> = React.memo(
       <div className="flex min-h-0 flex-1 overflow-hidden rounded-lg border border-white/[0.08] bg-[#0b0b0d]">
         {/* Left Sidebar — djay Pro "My Files" */}
         <aside
+          ref={sidebarRef}
           className={cn(
-            "flex shrink-0 flex-col border-r border-white/[0.08] bg-[#121215] select-none",
-            isSmallDock ? "w-[208px]" : "w-[248px]"
+            "flex shrink-0 flex-col border-r border-white/[0.08] bg-[#121215] transition-colors select-none",
+            isSmallDock ? "w-[208px]" : "w-[248px]",
+            keyboardPane === "sidebar" && "ring-1 ring-inset ring-emerald-400/50 bg-emerald-500/[0.02]"
           )}
         >
           {/* My Files Header */}
@@ -2140,6 +2545,7 @@ export const LibraryView: React.FC<LibraryViewProps> = React.memo(
             <div className={cn(isSmallDock ? "grid grid-cols-2 gap-0.5" : "flex flex-col gap-0.5")}>
               <button
                 type="button"
+                data-library-sidebar-key="analyzed"
                 onClick={() => setSource({ kind: "analyzed" })}
                 title="Analyzed Stems"
                 className={cn(
@@ -2159,6 +2565,7 @@ export const LibraryView: React.FC<LibraryViewProps> = React.memo(
 
               <button
                 type="button"
+                data-library-sidebar-key="all"
                 onClick={() => setSource({ kind: "all" })}
                 title="All Library Tracks"
                 className={cn(
@@ -2178,6 +2585,7 @@ export const LibraryView: React.FC<LibraryViewProps> = React.memo(
 
               <button
                 type="button"
+                data-library-sidebar-key="loops"
                 onClick={() => setSource({ kind: "loops" })}
                 title="Smart Loops & Lyrics"
                 className={cn(
@@ -2194,6 +2602,7 @@ export const LibraryView: React.FC<LibraryViewProps> = React.memo(
 
               <button
                 type="button"
+                data-library-sidebar-key="sets"
                 onClick={() => {
                   setSource({ kind: "sets" });
                   if (isSmallDock) onChangeDockMode?.("large");
@@ -2218,6 +2627,7 @@ export const LibraryView: React.FC<LibraryViewProps> = React.memo(
 
               <button
                 type="button"
+                data-library-sidebar-key="recordings"
                 onClick={() => setSource({ kind: "recordings" })}
                 title="Recorded Live Sets (WAV / FLAC)"
                 className={cn(
@@ -2242,6 +2652,7 @@ export const LibraryView: React.FC<LibraryViewProps> = React.memo(
               <div className={cn("flex flex-col", isSmallDock && "col-span-2")}>
                 <button
                   type="button"
+                  data-library-sidebar-key="packs"
                   onClick={() => {
                     setSource({ kind: "packs" });
                     if (isSmallDock) onChangeDockMode?.("large");
@@ -2270,6 +2681,7 @@ export const LibraryView: React.FC<LibraryViewProps> = React.memo(
                         <button
                           key={pack.id}
                           type="button"
+                          data-library-sidebar-key={`pack:${pack.id}`}
                           onClick={() =>
                             setSource({ kind: "pack", packId: pack.id, name: pack.name })
                           }
@@ -2363,6 +2775,7 @@ export const LibraryView: React.FC<LibraryViewProps> = React.memo(
             />
           ) : source.kind === "recordings" ? (
             <RecordingsView
+              isActive={isActive && !isDocked && keyboardPane !== "sidebar"}
               recordings={recordings}
               loading={loadingRecordings}
               recording={recording}
@@ -3032,10 +3445,15 @@ export const LibraryView: React.FC<LibraryViewProps> = React.memo(
                       const camColor = lp.track_camelot
                         ? CAMELOT_COLORS[lp.track_camelot.toUpperCase()]
                         : undefined;
+                      const isLoopSelected = selectedLoopId === lp.id;
                       return (
                         <TableRow
                           key={lp.id}
                           draggable={!onStartDrag}
+                          onClick={() => {
+                            setSelectedLoopId(lp.id);
+                            setKeyboardPane("content");
+                          }}
                           onPointerDown={
                             onStartDrag
                               ? (e) => onStartDrag({ kind: "loop", loop: lp }, e)
@@ -3059,7 +3477,11 @@ export const LibraryView: React.FC<LibraryViewProps> = React.memo(
                           }}
                           className={cn(
                             "h-[52px] cursor-grab active:cursor-grabbing",
-                            idx % 2 === 0 ? "bg-[#0a0a0c]" : "bg-[#141417]"
+                            isLoopSelected
+                              ? "bg-emerald-500/14 shadow-[inset_2px_0_0_#34d399]"
+                              : idx % 2 === 0
+                                ? "bg-[#0a0a0c]"
+                                : "bg-[#141417]"
                           )}
                         >
                           <TableCell>

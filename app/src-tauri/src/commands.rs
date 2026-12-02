@@ -26,7 +26,7 @@ use serde::Serialize;
 use tauri::{AppHandle, Emitter, State};
 
 use crate::db::{
-    resolve_stem_file, AddLoopsToSamplePackResult, CreateSamplePackInput, LoopDto,
+    resolve_stem_file, AddLoopsToSamplePackResult, CreateSamplePackInput, LibraryStore, LoopDto,
     LoopFilterQuery, LoopUpdateInput, MashupSceneDto, MashupSetDto, MashupSetSampleDto,
     NewLoopInput, PrepSlotAssignment, SamplePackDto, SectionDto, TrackDetailDto, TrackDto,
     UpdateSamplePackInput,
@@ -630,22 +630,57 @@ pub async fn play_file_preview(
 // Live Set Master WAV / FLAC Recorder & CoreAudio Multi-Channel Routing
 // ============================================================================
 
+pub const RECORDER_FORMAT_SETTINGS_KEY: &str = "recorder_format_v1";
+
+pub fn load_recorder_format(store: &LibraryStore) -> RecorderFormat {
+    store
+        .get_setting(RECORDER_FORMAT_SETTINGS_KEY)
+        .and_then(|raw| serde_json::from_str::<RecorderFormat>(&raw).ok())
+        .unwrap_or_default()
+}
+
+#[tauri::command]
+pub async fn get_recording_format(state: State<'_, AppState>) -> Result<RecorderFormat, String> {
+    let store = Arc::clone(&state.store);
+    blocking(move || Ok(load_recorder_format(&store))).await
+}
+
+#[tauri::command]
+pub async fn set_recording_format(
+    state: State<'_, AppState>,
+    format: RecorderFormat,
+) -> Result<RecorderFormat, String> {
+    let store = Arc::clone(&state.store);
+    blocking(move || {
+        let json = serde_json::to_string(&format).map_err(err_str)?;
+        store
+            .set_setting(RECORDER_FORMAT_SETTINGS_KEY, &json)
+            .map_err(err_str)?;
+        Ok(format)
+    })
+    .await
+}
+
 #[tauri::command]
 pub async fn start_recording(
     state: State<'_, AppState>,
     app: AppHandle,
-    format: RecorderFormat,
+    format: Option<RecorderFormat>,
 ) -> Result<String, String> {
     let engine = Arc::clone(&state.engine);
+    let store = Arc::clone(&state.store);
     let recordings_dir = state.recordings_dir.clone();
     blocking(move || {
-        let ext = match format {
+        let resolved_format = format.unwrap_or_else(|| load_recorder_format(&store));
+        let ext = match resolved_format {
             RecorderFormat::Wav => "wav",
             RecorderFormat::Flac => "flac",
         };
         let stamp = Utc::now().format("%Y%m%d_%H%M%S");
         let out_path = recordings_dir.join(format!("mashedup_set_{stamp}.{ext}"));
-        let res = engine.start_recording(out_path, format).map_err(err_str)?;
+        let res = engine
+            .start_recording(out_path, resolved_format)
+            .map_err(err_str)?;
         let _ = app.emit("mashedup://recordings-updated", true);
         Ok(res)
     })

@@ -1544,7 +1544,7 @@ export const SampleMiniDaw: React.FC<SampleMiniDawProps> = ({
               size="xs"
               variant={isDawPlaying ? "destructive" : "default"}
               onClick={() => void handleToggleDawPlay()}
-              className="h-7 gap-1.5 px-2.5 font-mono text-[11px] font-bold"
+              className="h-7 w-[72px] gap-1.5 px-2.5 font-mono text-[11px] font-bold"
               title="Play / Pause 4-lane Mini DAW timeline (Space)"
             >
               {isDawPlaying ? (
@@ -1555,7 +1555,7 @@ export const SampleMiniDaw: React.FC<SampleMiniDawProps> = ({
               ) : (
                 <>
                   <Play className="size-3 fill-current" />
-                  Play DAW
+                  Play
                 </>
               )}
             </Button>
@@ -1570,16 +1570,26 @@ export const SampleMiniDaw: React.FC<SampleMiniDawProps> = ({
             </Button>
           </div>
 
-          <div className="audio-screen flex h-7 items-center gap-1.5 rounded-md px-2 font-mono text-[11px] ring-1 ring-border/70">
+          <div
+            className="audio-screen flex h-7 items-center gap-1.5 rounded-md px-2 font-mono text-[11px] ring-1 ring-border/70"
+            title={previewRendering ? "Rendering preview…" : undefined}
+          >
             <Led
               size="sm"
-              on={isDawPlaying}
-              label="DAW transport"
-              className={isDawPlaying ? "text-emerald-400" : "text-zinc-500"}
+              on={isDawPlaying || previewRendering}
+              blink={previewRendering}
+              label={previewRendering ? "Rendering preview" : "Transport"}
+              className={
+                previewRendering
+                  ? "text-sky-400"
+                  : isDawPlaying
+                    ? "text-emerald-400"
+                    : "text-zinc-500"
+              }
             />
             <span
               ref={playheadReadoutRef}
-              className="min-w-[40px] font-bold text-foreground tabular-nums"
+              className="min-w-[42px] font-bold text-foreground tabular-nums"
             >
               {formatBarBeat(playheadBeat)}
             </span>
@@ -1587,9 +1597,6 @@ export const SampleMiniDaw: React.FC<SampleMiniDawProps> = ({
             <span className="text-[10px] text-muted-foreground tabular-nums">
               {Math.round(arrangement.bpm * 10) / 10} BPM
             </span>
-            {previewRendering && (
-              <span className="text-[9.5px] text-sky-400">rendering…</span>
-            )}
           </div>
 
           <div className="h-5 w-px bg-white/[0.08]" aria-hidden="true" />
@@ -2692,7 +2699,7 @@ export const SampleMiniDaw: React.FC<SampleMiniDawProps> = ({
               <kbd className="rounded bg-white/10 px-1 font-mono text-[10px] text-foreground">
                 Space
               </kbd>{" "}
-              Play DAW
+              Play
             </span>
             <span className="font-mono text-[10px]">
               {hasPersistedArrangement ? "Custom 4-Lane Edit" : "Original Sample"}

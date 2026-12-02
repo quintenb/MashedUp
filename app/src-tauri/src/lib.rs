@@ -5,6 +5,7 @@ pub mod db;
 pub mod hardware;
 pub mod ingest;
 pub mod library_files;
+pub mod power;
 pub mod sample_clips;
 pub mod sample_daw;
 pub mod sample_packs;
@@ -22,12 +23,14 @@ use tauri::{Emitter, Manager};
 use crate::db::{LibraryStore, MashupSceneDto};
 use crate::hardware::HardwareManager;
 use crate::ingest::IngestManager;
+use crate::power::{telemetry_requires_display_awake, DisplayAwakeManager};
 
 pub struct AppState {
     pub store: Arc<LibraryStore>,
     pub engine: Arc<AudioEngine>,
     pub ingest: Arc<IngestManager>,
     pub hardware: Arc<HardwareManager>,
+    pub display_awake: Arc<DisplayAwakeManager>,
     pub scenes: Arc<Mutex<Vec<MashupSceneDto>>>,
     pub stems_cache_dir: PathBuf,
     pub sample_clips_dir: PathBuf,
@@ -101,11 +104,13 @@ pub fn run() {
         Arc::clone(&store),
         Arc::clone(&engine),
     ));
+    let display_awake = Arc::new(DisplayAwakeManager::new());
     let hardware = Arc::new(HardwareManager::new(
         Arc::clone(&store),
         Arc::clone(&engine),
         Arc::clone(&scenes),
         recordings_dir.clone(),
+        Arc::clone(&display_awake),
     ));
 
     let artwork_protocol_dir = artwork_cache_dir.clone();
@@ -120,6 +125,7 @@ pub fn run() {
         engine: Arc::clone(&engine),
         ingest,
         hardware: Arc::clone(&hardware),
+        display_awake: Arc::clone(&display_awake),
         scenes,
         stems_cache_dir,
         sample_clips_dir,
@@ -233,6 +239,7 @@ pub fn run() {
             // - Structural state (`mashedup://telemetry`): emitted ONLY when state actually changes (0 Hz idle!)
             // - Live meters & clock (`mashedup://meters`): ~200B payload at ~30 Hz ONLY when values change!
             let engine_ref = Arc::clone(&engine);
+            let display_awake_ref = Arc::clone(&display_awake);
             thread::Builder::new()
                 .name("mashedup-telemetry-ui".into())
                 .spawn(move || {
@@ -242,11 +249,21 @@ pub fn run() {
                         tick = tick.wrapping_add(1);
                         let emit_meters = tick % 2 == 0; // ~30 Hz for meters/clock, 60 Hz for structural changes
                         let (full, meters) = engine_ref.poll_updates(&mut sync, emit_meters);
+                        let mut power_sync_due = false;
                         if let Some(snap) = full {
+                            display_awake_ref
+                                .set_audio_active(telemetry_requires_display_awake(&snap));
+                            power_sync_due = true;
                             let _ = handle.emit("mashedup://telemetry", &snap);
                         }
                         if let Some(m) = meters {
                             let _ = handle.emit("mashedup://meters", &m);
+                        }
+                        if power_sync_due
+                            || tick % 60 == 0
+                            || display_awake_ref.has_pending_hardware_activity()
+                        {
+                            display_awake_ref.sync();
                         }
                         thread::sleep(Duration::from_millis(16));
                     }
@@ -303,6 +320,8 @@ pub fn run() {
             commands::seek_track_preview,
             commands::stop_track_preview,
             commands::play_file_preview,
+            commands::get_recording_format,
+            commands::set_recording_format,
             commands::start_recording,
             commands::stop_recording,
             commands::list_recordings,

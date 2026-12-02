@@ -46,6 +46,7 @@ import {
   type KeyboardMappingMode,
   type SampleKeyMap,
 } from "@/lib/keyboardMapping";
+import { STEM_SHORTCUT_KEYS } from "@/lib/keyboardSelection";
 import { countSetSamples, extractSetSlotIds } from "@/lib/sets";
 import { cn } from "@/lib/utils";
 import { DragDeleteMorphOverlay } from "./DragDeleteMorphOverlay";
@@ -53,11 +54,13 @@ import { ImportSampleSetDialog, ShareSampleSetDialog } from "./SampleSetShareDia
 import {
   NUM_LANES,
   SLOTS_PER_LANE,
+  STEM_META,
   VISIBLE_LANE_COUNTS,
   isVisibleLaneCount,
   type LaneSnapshot,
   type MashupSetDto,
   type SlotPage,
+  type StemType,
   type VisibleLaneCount,
 } from "@/types";
 
@@ -200,6 +203,21 @@ interface SampleSetsBarProps {
     slotNumber: number;
     onCancel: () => void;
   } | null;
+  keyboardSelectState?: {
+    laneNumber: number;
+    slotNumber: number;
+    pageNumber: 1 | 2;
+    isEmpty: boolean;
+    isPlaying: boolean;
+    isQueued: boolean;
+    title: string | null;
+    activeStems: StemType[];
+    availableStems: StemType[];
+    onToggleStem: (stem: StemType, solo?: boolean) => void;
+    onFullMix: () => void;
+    onTrigger: () => void;
+    onDeselect: () => void;
+  } | null;
 }
 
 export const SampleSetsBar: React.FC<SampleSetsBarProps> = React.memo(({
@@ -231,6 +249,7 @@ export const SampleSetsBar: React.FC<SampleSetsBarProps> = React.memo(({
   dragDeleteState,
   f1BrowseState,
   keyLearnState,
+  keyboardSelectState,
 }) => {
   const [manageOpen, setManageOpen] = useState(false);
   const [savePopoverOpen, setSavePopoverOpen] = useState(false);
@@ -447,8 +466,16 @@ export const SampleSetsBar: React.FC<SampleSetsBarProps> = React.memo(({
   const isKeyLearnOverlayActive = Boolean(keyLearnState) && !isDragDeleteActive;
   const isF1BrowseOverlayActive =
     Boolean(f1BrowseState) && !isDragDeleteActive && !isKeyLearnOverlayActive;
+  const isKeyboardSelectOverlayActive =
+    Boolean(keyboardSelectState) &&
+    !isDragDeleteActive &&
+    !isKeyLearnOverlayActive &&
+    !isF1BrowseOverlayActive;
   const isOverlayCovering =
-    isDragDeleteActive || isKeyLearnOverlayActive || isF1BrowseOverlayActive;
+    isDragDeleteActive ||
+    isKeyLearnOverlayActive ||
+    isF1BrowseOverlayActive ||
+    isKeyboardSelectOverlayActive;
   const customKeyCount = Object.keys(keyboardConfig.customBindings).length;
   const previewLaneCount = Math.min(8, visibleLaneCount);
 
@@ -463,7 +490,9 @@ export const SampleSetsBar: React.FC<SampleSetsBarProps> = React.memo(({
               ? "border-destructive/50"
               : isKeyLearnOverlayActive || isF1BrowseOverlayActive
                 ? "border-sky-400/55"
-                : "border-border"
+                : isKeyboardSelectOverlayActive
+                  ? "border-emerald-400/60"
+                  : "border-border"
         )}
       >
         <div
@@ -1026,8 +1055,24 @@ export const SampleSetsBar: React.FC<SampleSetsBarProps> = React.memo(({
                       <span className="text-foreground">Shift + Key</span>
                     </div>
                     <div className="flex items-center justify-between">
-                      <span>Stop All Samples</span>
+                      <span>Select Slot / Sample</span>
+                      <span className="text-foreground">← ↑ ↓ →</span>
+                    </div>
+                    <div className="flex items-center justify-between">
+                      <span>Toggle Stems (Selected)</span>
+                      <span className="text-foreground">1–4 / D I V</span>
+                    </div>
+                    <div className="flex items-center justify-between">
+                      <span>Play Selected / Stop All</span>
                       <span className="text-foreground">Space</span>
+                    </div>
+                    <div className="flex items-center justify-between">
+                      <span>Remove Selected Sample</span>
+                      <span className="text-foreground">Backspace</span>
+                    </div>
+                    <div className="flex items-center justify-between">
+                      <span>Deselect Slot</span>
+                      <span className="text-foreground">Esc</span>
                     </div>
                     <div className="flex items-center justify-between">
                       <span>Switch Page 1 / 2</span>
@@ -1199,6 +1244,110 @@ export const SampleSetsBar: React.FC<SampleSetsBarProps> = React.memo(({
                   className="cursor-pointer rounded border border-sky-400/45 bg-sky-500/20 px-2 py-0.5 text-[10px] font-bold text-sky-100 transition-colors hover:bg-sky-500/35"
                 >
                   Exit
+                </button>
+              </div>
+            </>
+          )}
+        </div>
+
+        {/* Keyboard Slot Selection overlay */}
+        <div
+          aria-hidden={!isKeyboardSelectOverlayActive || undefined}
+          className={cn(
+            "absolute inset-0 z-10 flex items-center justify-between gap-2 rounded-[11px] bg-emerald-500/12 px-3 text-xs transition-opacity duration-150",
+            isKeyboardSelectOverlayActive
+              ? "pointer-events-auto opacity-100"
+              : "pointer-events-none opacity-0"
+          )}
+        >
+          {keyboardSelectState && (
+            <>
+              <div className="flex min-w-0 items-center gap-2 font-mono">
+                <span className="inline-flex shrink-0 items-center rounded bg-emerald-500/25 px-1.5 py-0.5 text-[10px] font-bold tracking-wider uppercase text-emerald-200 ring-1 ring-emerald-400/50">
+                  Selected
+                </span>
+                <span className="shrink-0 font-semibold text-foreground">
+                  L{keyboardSelectState.laneNumber} · #{keyboardSelectState.slotNumber}
+                </span>
+                <span className="truncate text-[11px] text-emerald-100/85">
+                  {keyboardSelectState.isEmpty ? "Empty Slot" : keyboardSelectState.title}
+                </span>
+                {!keyboardSelectState.isEmpty && keyboardSelectState.availableStems.length > 0 && (
+                  <div className="ml-1 flex shrink-0 items-center gap-1">
+                    {keyboardSelectState.availableStems.map((stem) => {
+                      const meta = STEM_META[stem];
+                      const keyHint = STEM_SHORTCUT_KEYS[stem];
+                      const isOn = keyboardSelectState.activeStems.includes(stem);
+                      return (
+                        <button
+                          key={stem}
+                          type="button"
+                          onClick={(e) => keyboardSelectState.onToggleStem(stem, e.altKey)}
+                          title={`${isOn ? "Turn OFF" : "Turn ON"} ${meta.label} stem — [${keyHint.digit}] or [${keyHint.letter}] (Alt to solo)`}
+                          className={cn(
+                            "inline-flex cursor-pointer items-center gap-1 rounded border px-1.5 py-0.5 font-mono text-[10px] font-bold leading-none transition-all",
+                            isOn
+                              ? "shadow-xs hover:brightness-115"
+                              : "border-white/15 bg-black/25 text-zinc-500 opacity-65 line-through hover:border-white/30 hover:text-zinc-200 hover:opacity-95"
+                          )}
+                          style={
+                            isOn
+                              ? {
+                                  backgroundColor: meta.bg,
+                                  borderColor: meta.border,
+                                  color: meta.color,
+                                }
+                              : undefined
+                          }
+                        >
+                          <span className="opacity-75">
+                            {keyHint.digit}/{keyHint.letter}
+                          </span>
+                          <span>{meta.short}</span>
+                        </button>
+                      );
+                    })}
+                    {keyboardSelectState.availableStems.length > 1 &&
+                      keyboardSelectState.activeStems.length <
+                        keyboardSelectState.availableStems.length && (
+                        <button
+                          type="button"
+                          onClick={keyboardSelectState.onFullMix}
+                          title="Enable all stem lanes — press [4]"
+                          className="inline-flex cursor-pointer items-center gap-1 rounded border border-emerald-400/40 bg-emerald-500/15 px-1.5 py-0.5 font-mono text-[10px] font-bold leading-none text-emerald-200 transition-colors hover:bg-emerald-500/30"
+                        >
+                          <span className="opacity-75">4</span>
+                          <span>ALL</span>
+                        </button>
+                      )}
+                  </div>
+                )}
+              </div>
+              <div className="flex shrink-0 items-center gap-2 font-mono text-[10.5px] text-emerald-200/85">
+                <span className="hidden lg:inline">
+                  {keyboardSelectState.isEmpty
+                    ? "Arrows: Move · Enter/Space: Load Sample"
+                    : "Arrows: Move · 1–4 / D I V: Stems · ⌫ Remove · Shift+Space: Instant"}
+                </span>
+                <button
+                  type="button"
+                  onClick={keyboardSelectState.onTrigger}
+                  className="cursor-pointer rounded border border-emerald-400/50 bg-emerald-500/20 px-2 py-0.5 text-[10px] font-bold text-emerald-100 transition-colors hover:bg-emerald-500/35"
+                >
+                  {keyboardSelectState.isEmpty
+                    ? "Enter · Load"
+                    : keyboardSelectState.isPlaying
+                      ? "Space · Stop"
+                      : keyboardSelectState.isQueued
+                        ? "Space · Cancel"
+                        : "Space · Start"}
+                </button>
+                <button
+                  type="button"
+                  onClick={keyboardSelectState.onDeselect}
+                  className="cursor-pointer rounded border border-white/20 bg-white/10 px-2 py-0.5 text-[10px] font-bold text-foreground transition-colors hover:bg-white/20"
+                >
+                  Esc
                 </button>
               </div>
             </>

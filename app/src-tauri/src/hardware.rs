@@ -30,6 +30,7 @@ use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter};
 
 use crate::db::{LibraryStore, MashupSceneDto};
+use crate::power::DisplayAwakeManager;
 
 const SETTINGS_MIDI_KEY: &str = "midi_bindings_v4";
 const SETTINGS_MIDI_LEGACY_KEYS: &[&str] = &["midi_bindings_v3", "midi_bindings_v2"];
@@ -82,6 +83,7 @@ pub struct HardwareManager {
     engine: Arc<AudioEngine>,
     scenes: Arc<Mutex<Vec<MashupSceneDto>>>,
     recordings_dir: PathBuf,
+    display_awake: Arc<DisplayAwakeManager>,
 }
 
 impl HardwareManager {
@@ -90,6 +92,7 @@ impl HardwareManager {
         engine: Arc<AudioEngine>,
         scenes: Arc<Mutex<Vec<MashupSceneDto>>>,
         recordings_dir: PathBuf,
+        display_awake: Arc<DisplayAwakeManager>,
     ) -> Self {
         let mut mapper = MidiLearnMapper::default();
         if let Some(raw) = store.get_setting(SETTINGS_MIDI_KEY) {
@@ -132,6 +135,7 @@ impl HardwareManager {
             engine,
             scenes,
             recordings_dir,
+            display_awake,
         };
         mgr.rescan_f1_units();
         mgr
@@ -276,6 +280,7 @@ impl HardwareManager {
         let units_ref = Arc::clone(&self.f1_units);
         let engine = Arc::clone(&self.engine);
         let scenes = Arc::clone(&self.scenes);
+        let display_awake = Arc::clone(&self.display_awake);
 
         thread::Builder::new()
             .name("mashedup-kontrol-f1-hid".into())
@@ -422,6 +427,10 @@ impl HardwareManager {
                             }
                         }
 
+                        if any_input_dispatched {
+                            display_awake.notify_hardware_activity();
+                        }
+
                         let should_check_leds =
                             any_input_dispatched || tick % 6 == 0 || force_led_keepalive;
                         if should_check_leds {
@@ -499,6 +508,7 @@ impl HardwareManager {
         let scenes = Arc::clone(&self.scenes);
         let store = Arc::clone(&self.store);
         let recordings_dir = self.recordings_dir.clone();
+        let display_awake = Arc::clone(&self.display_awake);
 
         let (tx, rx) = std::sync::mpsc::sync_channel::<[u8; 3]>(1024);
 
@@ -509,9 +519,16 @@ impl HardwareManager {
                 move |_stamp, message, _| {
                     // Keep CoreMIDI's real-time MIDIInPortThread lock-free, allocation-free, and
                     // minimal-stack: forward only Channel Voice CC / NoteOn messages to our worker.
-                    if message.len() >= 3 {
+                    if !message.is_empty() {
                         let status = message[0] & 0xF0;
-                        if status == 0xB0 || (status == 0x90 && (message[2] & 0x7F) > 0) {
+                        // Any Channel Voice message (NoteOff/NoteOn/Aftertouch/CC/Program/PitchBend)
+                        // counts as physical controller activity for display wake (ignoring Clock/SysEx).
+                        if (0x80..=0xEF).contains(&status) {
+                            display_awake.notify_hardware_activity();
+                        }
+                        if message.len() >= 3
+                            && (status == 0xB0 || (status == 0x90 && (message[2] & 0x7F) > 0))
+                        {
                             let _ = tx.try_send([message[0], message[1], message[2]]);
                         }
                     }
@@ -979,12 +996,14 @@ fn handle_midi_dispatch(
                             let _ = app.emit("mashedup://recordings-updated", true);
                         }
                     } else {
+                        let format = crate::commands::load_recorder_format(store);
+                        let ext = match format {
+                            RecorderFormat::Wav => "wav",
+                            RecorderFormat::Flac => "flac",
+                        };
                         let stamp = Utc::now().format("%Y%m%d_%H%M%S");
-                        let out_path = recordings_dir.join(format!("mashedup_set_{stamp}.flac"));
-                        if engine
-                            .start_recording(out_path, RecorderFormat::Flac)
-                            .is_ok()
-                        {
+                        let out_path = recordings_dir.join(format!("mashedup_set_{stamp}.{ext}"));
+                        if engine.start_recording(out_path, format).is_ok() {
                             let _ = app.emit("mashedup://recordings-updated", true);
                         }
                     }

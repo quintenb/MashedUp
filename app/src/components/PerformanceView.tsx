@@ -11,6 +11,13 @@ import {
   type KeyboardMappingConfig,
   type KeyboardMappingMode,
 } from "@/lib/keyboardMapping";
+import {
+  parseArrowDirection,
+  resolveStemShortcutAction,
+  stepSelectedSlot,
+  syncSelectedSlotToVisibleGrid,
+  type StemShortcutAction,
+} from "@/lib/keyboardSelection";
 import { hasOpenOverlay, isTextEntryTarget } from "@/lib/keyboardShortcuts";
 import type { SongColorLoadPlan } from "@/lib/samplePlacement";
 import { cn } from "@/lib/utils";
@@ -19,6 +26,7 @@ import {
   NUM_LANES,
   SLOTS_PER_LANE,
   SLOTS_PER_PAGE,
+  STEM_META,
   STEM_TYPES,
   canonicalizeActiveStems,
   getBlockSlotNumber,
@@ -239,7 +247,6 @@ interface PerformanceViewProps {
   onActiveSetChange: (id: string | null) => void;
   samplePacks?: SamplePackDto[];
   dismissPickerSeq?: number;
-  requestedPickerSlot?: { target: SlotPickerTarget; seq: number } | null;
   onSetsChanged: () => void;
   onRefreshLibrary?: () => void;
   onEditSample?: (laneIdx: number, slot: SlotSnapshot) => void;
@@ -274,7 +281,6 @@ export const PerformanceView: React.FC<PerformanceViewProps> = React.memo(
     onActiveSetChange,
     samplePacks,
     dismissPickerSeq = 0,
-    requestedPickerSlot = null,
     onSetsChanged,
     onRefreshLibrary,
     onEditSample,
@@ -289,6 +295,7 @@ export const PerformanceView: React.FC<PerformanceViewProps> = React.memo(
     const [pickerTarget, setPickerTarget] = useState<SlotPickerTarget | null>(null);
     const [f1BrowseSerial, setF1BrowseSerial] = useState<string | null>(null);
     const [f1BrowseSlot, setF1BrowseSlot] = useState<SlotPickerTarget | null>(null);
+    const [selectedSlot, setSelectedSlot] = useState<SlotPickerTarget | null>(null);
     const [keyboardConfig, setKeyboardConfig] = useState<KeyboardMappingConfig>(
       readKeyboardMappingConfig
     );
@@ -299,6 +306,8 @@ export const PerformanceView: React.FC<PerformanceViewProps> = React.memo(
 
     const layout: LaneLayoutVariant =
       visibleLaneCount <= 8 ? "single-row" : stripMode ? "strip" : "multi-row";
+    const layoutRef = useRef(layout);
+    layoutRef.current = layout;
 
     const sampleKeyMap = useMemo(
       () =>
@@ -357,6 +366,8 @@ export const PerformanceView: React.FC<PerformanceViewProps> = React.memo(
         if (!keyboardConfig.enabled) {
           updateKeyboardConfig((prev) => ({ ...prev, enabled: true }));
         }
+        selectedSlotRef.current = null;
+        setSelectedSlot(null);
         setLearningPad({ lane, rowInPage });
       },
       [keyboardConfig.enabled, updateKeyboardConfig]
@@ -387,15 +398,14 @@ export const PerformanceView: React.FC<PerformanceViewProps> = React.memo(
           pickerTargetRef.current = null;
           setPickerTarget(null);
         }
+        if (selectedSlotRef.current !== null) {
+          selectedSlotRef.current = null;
+          setSelectedSlot(null);
+        }
         setLearningPad(null);
       }
     }, [isActive]);
 
-    useEffect(() => {
-      if (!requestedPickerSlot) return;
-      pickerTargetRef.current = requestedPickerSlot.target;
-      setPickerTarget(requestedPickerSlot.target);
-    }, [requestedPickerSlot]);
     const [activeDrag, setActiveDrag] = useState<ActiveSlotDrag | null>(null);
     const [blockPages, setBlockPages] =
       useState<[BlockPageState, BlockPageState, BlockPageState, BlockPageState]>(
@@ -424,6 +434,8 @@ export const PerformanceView: React.FC<PerformanceViewProps> = React.memo(
     f1BrowseSerialRef.current = f1BrowseSerial;
     const f1BrowseSlotRef = useRef(f1BrowseSlot);
     f1BrowseSlotRef.current = f1BrowseSlot;
+    const selectedSlotRef = useRef(selectedSlot);
+    selectedSlotRef.current = selectedSlot;
     const pickerBrowseHandleRef = useRef<F1BrowseModalHandle | null>(null);
     const prevF1MapRef = useRef<Map<string, { blockIdx: number; bank: SlotPage }>>(new Map());
     const dragPageHoverRef = useRef<{ key: string; timer: number } | null>(null);
@@ -435,6 +447,160 @@ export const PerformanceView: React.FC<PerformanceViewProps> = React.memo(
       expectedUntil: number;
     } | null>(null);
     const browseStemQueueRef = useRef<Promise<unknown>>(Promise.resolve());
+
+    const clearSelectedSlot = useCallback(() => {
+      selectedSlotRef.current = null;
+      setSelectedSlot(null);
+    }, []);
+
+    // Escape keyboard slot selection whenever another sample is started/queued externally (e.g. Kontrol F1 / MIDI)
+    const prevLanePlaybackRef = useRef<{ active: number | null; queued: number | null }[]>([]);
+    useEffect(() => {
+      const prev = prevLanePlaybackRef.current;
+      const sel = selectedSlotRef.current;
+      let anotherSampleStarted = false;
+
+      if (sel && prev.length > 0) {
+        for (let laneIdx = 0; laneIdx < lanes.length; laneIdx++) {
+          const curLane = lanes[laneIdx];
+          const prevLane = prev[laneIdx];
+          if (!curLane || !prevLane) continue;
+          const nextActive = curLane.active_slot;
+          const nextQueued = curLane.queued_slot;
+          const newlyStarted =
+            nextActive !== null &&
+            nextActive !== prevLane.active &&
+            nextActive !== prevLane.queued;
+          const newlyQueued = nextQueued !== null && nextQueued !== prevLane.queued;
+
+          if (newlyStarted && (laneIdx !== sel.lane || nextActive !== sel.slot)) {
+            anotherSampleStarted = true;
+            break;
+          }
+          if (newlyQueued && (laneIdx !== sel.lane || nextQueued !== sel.slot)) {
+            anotherSampleStarted = true;
+            break;
+          }
+        }
+      }
+
+      prevLanePlaybackRef.current = lanes.map((l) => ({
+        active: l.active_slot,
+        queued: l.queued_slot,
+      }));
+
+      if (anotherSampleStarted) {
+        clearSelectedSlot();
+      }
+    }, [lanes, clearSelectedSlot]);
+
+    // Keep keyboard-selected slot aligned when pages flip or visible lane count changes
+    useEffect(() => {
+      setSelectedSlot((prev) => {
+        if (!prev) return null;
+        const synced = syncSelectedSlotToVisibleGrid(prev, visibleLaneCount, blockPages);
+        selectedSlotRef.current = synced;
+        return synced;
+      });
+    }, [visibleLaneCount, blockPages]);
+
+    const applySlotStemAction = useCallback(
+      (
+        target: SlotPickerTarget,
+        action: StemShortcutAction,
+        opts?: { notifyUnavailable?: boolean }
+      ) => {
+        const slotSnap = lanesRef.current[target.lane]?.slots.find(
+          (s) => s.slot_order === target.slot
+        );
+        if (!slotSnap || slotSnap.state === "empty") return;
+
+        const primaryStem: StemType = normalizeStemType(slotSnap.stem_type ?? "drums");
+        const baseActive = canonicalizeActiveStems(primaryStem, slotSnap.active_stems);
+        const availableStems =
+          slotSnap.available_stems && slotSnap.available_stems.length > 0
+            ? STEM_TYPES.filter(
+                (st) =>
+                  slotSnap.available_stems!.some((a) => normalizeStemType(a) === st) ||
+                  baseActive.includes(st)
+              )
+            : baseActive;
+
+        const slotKey = `${target.lane}:${target.slot}:${slotSnap.loop_id ?? ""}`;
+        const prevPending = pendingBrowseStemRef.current;
+        const usePending =
+          prevPending !== null &&
+          prevPending.slotKey === slotKey &&
+          (prevPending.inflight > 0 || Date.now() <= prevPending.expectedUntil);
+        const currentStems = usePending ? prevPending.stems : baseActive;
+
+        let next: StemType[];
+        if (action.kind === "full_mix") {
+          if (availableStems.length === 0) return;
+          next = canonicalizeActiveStems(primaryStem, availableStems);
+          if (next.join(",") === currentStems.join(",")) return;
+        } else {
+          const targetStem = normalizeStemType(action.stem);
+          if (!availableStems.includes(targetStem)) {
+            if (opts?.notifyUnavailable) {
+              const stemLabel = STEM_META[targetStem].label;
+              onNotifyRef.current(`${stemLabel} stem is not available on this sample`);
+            }
+            return;
+          }
+          if (action.kind === "solo") {
+            next = [targetStem];
+            if (next.join(",") === currentStems.join(",")) return;
+          } else {
+            const isOn = currentStems.includes(targetStem);
+            if (isOn) {
+              if (currentStems.length <= 1) {
+                onNotifyRef.current("Keep at least one stem lane active");
+                return;
+              }
+              next = currentStems.filter((s) => s !== targetStem);
+            } else {
+              next = canonicalizeActiveStems(primaryStem, [...currentStems, targetStem]);
+            }
+          }
+        }
+
+        const beforeKey = usePending ? prevPending.beforeKey : baseActive.join(",");
+        const nextInflight = (usePending ? prevPending.inflight : 0) + 1;
+        pendingBrowseStemRef.current = {
+          slotKey,
+          beforeKey,
+          stems: next,
+          inflight: nextInflight,
+          expectedUntil: 0,
+        };
+
+        const laneIdx = target.lane;
+        const slotOrder = target.slot;
+        browseStemQueueRef.current = browseStemQueueRef.current.then(async () => {
+          try {
+            await api.setSlotActiveStems(laneIdx, slotOrder, next);
+            const cur = pendingBrowseStemRef.current;
+            if (cur && cur.slotKey === slotKey) {
+              cur.inflight = Math.max(0, cur.inflight - 1);
+              if (cur.inflight === 0) {
+                cur.expectedUntil = Date.now() + 300;
+              }
+            }
+          } catch (err) {
+            const cur = pendingBrowseStemRef.current;
+            if (cur && cur.slotKey === slotKey) {
+              cur.inflight = Math.max(0, cur.inflight - 1);
+              if (cur.inflight === 0) {
+                pendingBrowseStemRef.current = null;
+              }
+            }
+            onNotifyRef.current(`Stem toggle failed: ${String(err)}`);
+          }
+        });
+      },
+      []
+    );
 
     useEffect(() => {
       const pending = pendingBrowseStemRef.current;
@@ -678,90 +844,19 @@ export const PerformanceView: React.FC<PerformanceViewProps> = React.memo(
           if (pickerTargetRef.current !== null) return;
           const target = f1BrowseSlotRef.current;
           if (!target) return;
-          const slotSnap = lanesRef.current[target.lane]?.slots.find(
-            (s) => s.slot_order === target.slot
+          applySlotStemAction(
+            target,
+            ev.kind === "full_mix"
+              ? { kind: "full_mix" }
+              : { kind: "toggle", stem: normalizeStemType(ev.stem) }
           );
-          if (!slotSnap || slotSnap.state === "empty") return;
-
-          const primaryStem: StemType = normalizeStemType(slotSnap.stem_type ?? "drums");
-          const baseActive = canonicalizeActiveStems(primaryStem, slotSnap.active_stems);
-          const availableStems =
-            slotSnap.available_stems && slotSnap.available_stems.length > 0
-              ? STEM_TYPES.filter(
-                  (st) =>
-                    slotSnap.available_stems!.some((a) => normalizeStemType(a) === st) ||
-                    baseActive.includes(st)
-                )
-              : baseActive;
-
-          const slotKey = `${target.lane}:${target.slot}:${slotSnap.loop_id ?? ""}`;
-          const prevPending = pendingBrowseStemRef.current;
-          const usePending =
-            prevPending !== null &&
-            prevPending.slotKey === slotKey &&
-            (prevPending.inflight > 0 || Date.now() <= prevPending.expectedUntil);
-          const currentStems = usePending ? prevPending.stems : baseActive;
-
-          let next: StemType[];
-          if (ev.kind === "full_mix") {
-            if (availableStems.length === 0) return;
-            next = canonicalizeActiveStems(primaryStem, availableStems);
-            if (next.join(",") === currentStems.join(",")) return;
-          } else {
-            const targetStem = normalizeStemType(ev.stem);
-            if (!availableStems.includes(targetStem)) return;
-            const isOn = currentStems.includes(targetStem);
-            if (isOn) {
-              if (currentStems.length <= 1) {
-                onNotifyRef.current("Keep at least one stem lane active");
-                return;
-              }
-              next = currentStems.filter((s) => s !== targetStem);
-            } else {
-              next = canonicalizeActiveStems(primaryStem, [...currentStems, targetStem]);
-            }
-          }
-
-          const beforeKey = usePending ? prevPending.beforeKey : baseActive.join(",");
-          const nextInflight = (usePending ? prevPending.inflight : 0) + 1;
-          pendingBrowseStemRef.current = {
-            slotKey,
-            beforeKey,
-            stems: next,
-            inflight: nextInflight,
-            expectedUntil: 0,
-          };
-
-          const laneIdx = target.lane;
-          const slotOrder = target.slot;
-          browseStemQueueRef.current = browseStemQueueRef.current.then(async () => {
-            try {
-              await api.setSlotActiveStems(laneIdx, slotOrder, next);
-              const cur = pendingBrowseStemRef.current;
-              if (cur && cur.slotKey === slotKey) {
-                cur.inflight = Math.max(0, cur.inflight - 1);
-                if (cur.inflight === 0) {
-                  cur.expectedUntil = Date.now() + 300;
-                }
-              }
-            } catch (err) {
-              const cur = pendingBrowseStemRef.current;
-              if (cur && cur.slotKey === slotKey) {
-                cur.inflight = Math.max(0, cur.inflight - 1);
-                if (cur.inflight === 0) {
-                  pendingBrowseStemRef.current = null;
-                }
-              }
-              onNotifyRef.current(`Stem toggle failed: ${String(err)}`);
-            }
-          });
         }
       });
 
       return () => {
         unlistenPromise.then((u) => u()).catch(() => {});
       };
-    }, [exitF1BrowseMode]);
+    }, [exitF1BrowseMode, applySlotStemAction]);
 
     // Keep browse cursor inside the driving Kontrol F1's active 4-lane block (and visible lanes)
     useEffect(() => {
@@ -919,10 +1014,23 @@ export const PerformanceView: React.FC<PerformanceViewProps> = React.memo(
       return () => window.removeEventListener("keydown", onLearnKeyDown, true);
     }, [isActive, learningPad, updateKeyboardConfig]);
 
-    // Spacebar -> Stop All Samples in Live mode (mirrors the Stop All button in MasterHeader)
+    // Spacebar -> Start/Toggle selected sample when a slot is selected; otherwise Stop All Samples
     useEffect(() => {
       if (!isActive) return;
       let spaceHandled = false;
+      let spacePressedPadKey: string | null = null;
+
+      const releaseSpacePressedPad = () => {
+        if (!spacePressedPadKey) return;
+        const padKey = spacePressedPadKey;
+        spacePressedPadKey = null;
+        setPressedPads((prev) => {
+          if (!prev.has(padKey)) return prev;
+          const next = new Set(prev);
+          next.delete(padKey);
+          return next;
+        });
+      };
 
       const shouldHandleSpace = (target: EventTarget | null): boolean => {
         if (!isActiveRef.current) return false;
@@ -941,20 +1049,44 @@ export const PerformanceView: React.FC<PerformanceViewProps> = React.memo(
         e.preventDefault();
         e.stopPropagation();
         spaceHandled = true;
-        if (!e.repeat) {
-          api.stopAll();
+        if (e.repeat) return;
+
+        const sel = selectedSlotRef.current;
+        if (sel) {
+          const slotSnap = lanesRef.current[sel.lane]?.slots.find(
+            (s) => s.slot_order === sel.slot
+          );
+          if (!slotSnap || slotSnap.state === "empty") {
+            pickerTargetRef.current = sel;
+            setPickerTarget(sel);
+            return;
+          }
+          api.toggleSlot(sel.lane, sel.slot, e.shiftKey);
+          const padKey = padCoordKey(sel.lane, sel.slot % SLOTS_PER_PAGE);
+          spacePressedPadKey = padKey;
+          setPressedPads((prev) => {
+            if (prev.has(padKey)) return prev;
+            const next = new Set(prev);
+            next.add(padKey);
+            return next;
+          });
+          return;
         }
+
+        api.stopAll();
       };
 
       const onSpaceKeyUp = (e: KeyboardEvent) => {
         if (e.code !== "Space" || !spaceHandled) return;
         spaceHandled = false;
+        releaseSpacePressedPad();
         e.preventDefault();
         e.stopPropagation();
       };
 
       const onBlur = () => {
         spaceHandled = false;
+        releaseSpacePressedPad();
       };
 
       window.addEventListener("keydown", onSpaceKeyDown, true);
@@ -964,8 +1096,138 @@ export const PerformanceView: React.FC<PerformanceViewProps> = React.memo(
         window.removeEventListener("keydown", onSpaceKeyDown, true);
         window.removeEventListener("keyup", onSpaceKeyUp, true);
         window.removeEventListener("blur", onBlur);
+        releaseSpacePressedPad();
       };
     }, [isActive]);
+
+    // Keyboard slot selection (Arrow keys select/move, 1-4 / D-I-V toggle stems, Enter loads/toggles, Esc deselects)
+    useEffect(() => {
+      if (!isActive) return;
+
+      const isSelectionKeyboardBlocked = (target: EventTarget | null): boolean => {
+        if (!isActiveRef.current) return true;
+        if (isTextEntryTarget(target)) return true;
+        if (pickerTargetRef.current !== null || learningPadRef.current !== null) {
+          return true;
+        }
+        if (activeDragRef.current !== null) return true;
+        if (hasOpenOverlay()) return true;
+        return false;
+      };
+
+      const onKeyDown = (e: KeyboardEvent) => {
+        if (isSelectionKeyboardBlocked(e.target)) return;
+
+        // Arrow keys -> select / move across visible slots
+        const dir = parseArrowDirection(e.key);
+        if (dir) {
+          if (e.metaKey || e.ctrlKey || e.altKey) return;
+          e.preventDefault();
+          e.stopPropagation();
+          if (
+            document.activeElement instanceof HTMLElement &&
+            !isTextEntryTarget(document.activeElement)
+          ) {
+            document.activeElement.blur();
+          }
+          const next = stepSelectedSlot(
+            selectedSlotRef.current,
+            dir,
+            visibleLaneCountRef.current,
+            layoutRef.current,
+            blockPagesRef.current
+          );
+          selectedSlotRef.current = next;
+          setSelectedSlot(next);
+          return;
+        }
+
+        const sel = selectedSlotRef.current;
+        if (!sel) return;
+
+        // Esc -> deselect the selected slot
+        if (e.key === "Escape") {
+          e.preventDefault();
+          e.stopPropagation();
+          clearSelectedSlot();
+          return;
+        }
+
+        // Enter -> open Sample Picker on empty slot, or toggle play on loaded slot
+        if (e.key === "Enter" && !e.metaKey && !e.ctrlKey && !e.altKey) {
+          e.preventDefault();
+          e.stopPropagation();
+          if (e.repeat) return;
+          const slotSnap = lanesRef.current[sel.lane]?.slots.find(
+            (s) => s.slot_order === sel.slot
+          );
+          if (!slotSnap || slotSnap.state === "empty") {
+            pickerTargetRef.current = sel;
+            setPickerTarget(sel);
+          } else {
+            api.toggleSlot(sel.lane, sel.slot, e.shiftKey);
+          }
+          return;
+        }
+
+        // Backspace / Delete -> remove the selected sample from the deck (with Undo toast)
+        if (
+          (e.key === "Backspace" || e.key === "Delete") &&
+          !e.metaKey &&
+          !e.ctrlKey &&
+          !e.altKey
+        ) {
+          e.preventDefault();
+          e.stopPropagation();
+          if (e.repeat) return;
+          const slotSnap = lanesRef.current[sel.lane]?.slots.find(
+            (s) => s.slot_order === sel.slot
+          );
+          if (!slotSnap || slotSnap.state === "empty") return;
+          const laneIdx = sel.lane;
+          const slotOrder = sel.slot;
+          const sampleLabel = slotSnap.label
+            ? stripTrailingBarTag(slotSnap.label)
+            : slotSnap.track_title?.trim() || "Sample";
+          const locLabel = `Lane ${laneIdx + 1} · #${getBlockSlotNumber(laneIdx, slotOrder)}`;
+          const restoreLoopId = slotSnap.loop_id;
+          api
+            .clearSlot(laneIdx, slotOrder)
+            .then(() => {
+              toast(`Removed “${sampleLabel}” from ${locLabel}`, {
+                action: restoreLoopId
+                  ? {
+                      label: "Undo",
+                      onClick: () => {
+                        api
+                          .loadSampleToSlot(laneIdx, slotOrder, restoreLoopId)
+                          .catch((err) =>
+                            onNotifyRef.current(`Failed to restore sample: ${String(err)}`)
+                          );
+                      },
+                    }
+                  : undefined,
+              });
+            })
+            .catch((err) => {
+              onNotifyRef.current(`Failed to clear slot: ${String(err)}`);
+            });
+          return;
+        }
+
+        // 1/2/3/4 (or Numpad 1-4) and D/I/V -> toggle/solo stem lanes on the selected sample
+        const stemAction = resolveStemShortcutAction(e);
+        if (stemAction) {
+          e.preventDefault();
+          e.stopPropagation();
+          if (e.repeat) return;
+          applySlotStemAction(sel, stemAction, { notifyUnavailable: true });
+        }
+      };
+
+      window.addEventListener("keydown", onKeyDown, true);
+      return () => window.removeEventListener("keydown", onKeyDown, true);
+    }, [isActive, applySlotStemAction, clearSelectedSlot]);
 
     // Global keyboard sample triggers (QWERTYUIOP... mapped to visible pads on active page)
     useEffect(() => {
@@ -987,6 +1249,7 @@ export const PerformanceView: React.FC<PerformanceViewProps> = React.memo(
         if (!keyboardEnabledRef.current) return;
         if (e.repeat || e.metaKey || e.ctrlKey || e.altKey) return;
         if (isTypingOrModalActive(e.target)) return;
+        if (selectedSlotRef.current !== null && resolveStemShortcutAction(e) !== null) return;
 
         const binding = sampleKeyMapRef.current.byCode.get(e.code);
         if (!binding) return;
@@ -1000,6 +1263,10 @@ export const PerformanceView: React.FC<PerformanceViewProps> = React.memo(
         if (!slotSnap || slotSnap.state === "empty") return;
 
         e.preventDefault();
+        const curSel = selectedSlotRef.current;
+        if (curSel && (curSel.lane !== binding.lane || curSel.slot !== slotOrder)) {
+          clearSelectedSlot();
+        }
         api.toggleSlot(binding.lane, slotOrder, e.shiftKey);
 
         const padKey = padCoordKey(binding.lane, binding.rowInPage);
@@ -1042,7 +1309,7 @@ export const PerformanceView: React.FC<PerformanceViewProps> = React.memo(
         pressedCodeToPad.clear();
         setPressedPads(new Set());
       };
-    }, [isActive, keyboardConfig.enabled]);
+    }, [isActive, keyboardConfig.enabled, clearSelectedSlot]);
 
     const pendingDragRef = useRef<{
       source: SlotDragSource;
@@ -1575,6 +1842,52 @@ export const PerformanceView: React.FC<PerformanceViewProps> = React.memo(
       };
     }, [learningPad, blockPages]);
 
+    const keyboardSelectState = useMemo(() => {
+      if (!selectedSlot) return null;
+      const slotSnap =
+        lanes[selectedSlot.lane]?.slots.find((s) => s.slot_order === selectedSlot.slot) ?? null;
+      const isEmpty = !slotSnap || slotSnap.state === "empty";
+      const displayLabel = slotSnap?.label ? stripTrailingBarTag(slotSnap.label) : "";
+      const trackTitle = slotSnap?.track_title?.trim() ?? "";
+      const title = isEmpty ? null : trackTitle || displayLabel || "Sample";
+      const primaryStem: StemType = normalizeStemType(slotSnap?.stem_type ?? "drums");
+      const activeStems = isEmpty
+        ? []
+        : canonicalizeActiveStems(primaryStem, slotSnap.active_stems);
+      const availableStems = isEmpty
+        ? []
+        : slotSnap.available_stems && slotSnap.available_stems.length > 0
+          ? STEM_TYPES.filter(
+              (st) =>
+                slotSnap.available_stems!.some((a) => normalizeStemType(a) === st) ||
+                activeStems.includes(st)
+            )
+          : activeStems;
+      return {
+        laneNumber: selectedSlot.lane + 1,
+        slotNumber: getBlockSlotNumber(selectedSlot.lane, selectedSlot.slot),
+        pageNumber: (selectedSlot.slot >= SLOTS_PER_PAGE ? 2 : 1) as 1 | 2,
+        isEmpty,
+        isPlaying: !isEmpty && slotSnap.state === "playing",
+        isQueued: !isEmpty && slotSnap.state === "queued",
+        title,
+        activeStems,
+        availableStems,
+        onToggleStem: (stem: StemType, solo?: boolean) =>
+          applySlotStemAction(selectedSlot, { kind: solo ? "solo" : "toggle", stem }),
+        onFullMix: () => applySlotStemAction(selectedSlot, { kind: "full_mix" }),
+        onTrigger: () => {
+          if (isEmpty) {
+            pickerTargetRef.current = selectedSlot;
+            setPickerTarget(selectedSlot);
+          } else {
+            api.toggleSlot(selectedSlot.lane, selectedSlot.slot, false);
+          }
+        },
+        onDeselect: clearSelectedSlot,
+      };
+    }, [selectedSlot, lanes, applySlotStemAction, clearSelectedSlot]);
+
     return (
       <div className="flex min-h-0 flex-1 flex-col gap-2">
         <div
@@ -1611,6 +1924,7 @@ export const PerformanceView: React.FC<PerformanceViewProps> = React.memo(
           dragDeleteState={scenesDragDeleteState}
           f1BrowseState={scenesF1BrowseState}
           keyLearnState={keyLearnState}
+          keyboardSelectState={keyboardSelectState}
         />
 
         {fxRackOpen && (
@@ -1644,6 +1958,8 @@ export const PerformanceView: React.FC<PerformanceViewProps> = React.memo(
           dragSourceSlot={dragSourceSlot}
           dragTargetSlot={dragTargetSlot}
           browseSlot={f1BrowseSerial ? f1BrowseSlot : null}
+          selectedSlot={selectedSlot}
+          onClearSelectedSlot={clearSelectedSlot}
           onSlotPointerDown={handleSlotPointerDown}
           sampleKeyMap={sampleKeyMap}
           keyboardEnabled={keyboardConfig.enabled}

@@ -3,9 +3,11 @@ import { cva } from "class-variance-authority";
 import {
   type ChangeEvent,
   type KeyboardEvent,
+  type MouseEvent as ReactMouseEvent,
   type ReactNode,
   type PointerEvent as ReactPointerEvent,
   useCallback,
+  useEffect,
   useMemo,
   useRef,
   useState,
@@ -18,17 +20,23 @@ import {
   InputGroupText,
 } from "@/components/ui/input-group";
 import { cn } from "@/lib/utils";
-import { MoveHorizontalIcon, Minus, Plus } from "lucide-react";
+import { Minus, Plus } from "lucide-react";
 
-const parameterFieldVariants = cva("w-auto min-w-0", {
-  defaultVariants: { size: "default" },
-  variants: {
-    size: {
-      default: "",
-      sm: "h-7 text-xs [&_input]:text-xs [&_input]:font-medium",
+const SCRUB_DRAG_THRESHOLD_PX = 3;
+const SCRUB_SETTLE_TIMEOUT_MS = 150;
+
+const parameterFieldVariants = cva(
+  "w-auto min-w-0 data-[scrubbing]:border-ring data-[scrubbing]:ring-2 data-[scrubbing]:ring-ring/40",
+  {
+    defaultVariants: { size: "default" },
+    variants: {
+      size: {
+        default: "",
+        sm: "h-7 text-xs [&_input]:text-xs [&_input]:font-medium",
+      },
     },
-  },
-});
+  }
+);
 
 /** Enter commits what is typed: the field commits when it loses focus. */
 function commitOnEnter(event: KeyboardEvent<HTMLInputElement>) {
@@ -99,22 +107,369 @@ export interface ParameterFieldProps {
   step?: number;
   /** Adds a decrement and an increment button either side, named "Decrease" and "Increase" and the label, or as given. @default false */
   steppers?: boolean | ParameterFieldSteppers;
+  /** Tooltip text shown on hover. */
+  title?: string;
   /** The unit after the value, such as "dB", "Hz" or "BPM": drag it to scrub. */
   unit?: ReactNode;
   /** The value, when it is held outside. */
   value?: number;
 }
 
-const SCRUB_CURSOR = (
-  <NumberField.ScrubAreaCursor className="drop-shadow-sm">
-    <MoveHorizontalIcon className="size-5" />
-  </NumberField.ScrubAreaCursor>
-);
+interface ScrubDragState {
+  changed: boolean;
+  lastX: number;
+  lastY: number;
+  moved: boolean;
+  origin: "addon" | "input";
+  pointerId: number;
+  startX: number;
+  startY: number;
+}
+
+interface UseParameterScrubOptions {
+  clamp: (next: number) => number;
+  digits?: number;
+  disabled: boolean;
+  isControlled: boolean;
+  largeStep: number;
+  onCommit: (value: number) => void;
+  onStepValue: (next: number) => void;
+  scrub: "horizontal" | "vertical" | false;
+  scrubSensitivity: number;
+  smallStep: number;
+  step: number;
+  value: number;
+}
+
+/**
+ * Reliable click-and-drag scrubbing using pointer capture + `clientX`/`clientY`
+ * deltas (avoiding WebKit's zeroed `movementX`/`movementY` on `pointermove`).
+ * Supports dragging anywhere on the field (label, value, or unit) while still
+ * allowing a plain click (< 3px move) to focus and select the input for typing.
+ */
+function useParameterScrub({
+  clamp,
+  digits,
+  disabled,
+  isControlled,
+  largeStep,
+  onCommit,
+  onStepValue,
+  scrub,
+  scrubSensitivity,
+  smallStep,
+  step,
+  value,
+}: UseParameterScrubOptions) {
+  const inputRef = useRef<HTMLInputElement | null>(null);
+  const [isEditing, setIsEditing] = useState(false);
+  const [isScrubbing, setIsScrubbing] = useState(false);
+  const [scrubValue, setScrubValue] = useState<number | null>(null);
+
+  const isScrubbingRef = useRef(false);
+  const pendingValueRef = useRef<number | null>(null);
+  const settleTimerRef = useRef<number | null>(null);
+  const latestRef = useRef(value);
+  const remainderRef = useRef(0);
+  const dragRef = useRef<ScrubDragState | null>(null);
+  const savedBodyStyleRef = useRef<{
+    cursor: string;
+    userSelect: string;
+  } | null>(null);
+
+  if (!isScrubbingRef.current && pendingValueRef.current === null) {
+    latestRef.current = value;
+  }
+
+  const clearSettleTimer = useCallback(() => {
+    if (settleTimerRef.current !== null) {
+      window.clearTimeout(settleTimerRef.current);
+      settleTimerRef.current = null;
+    }
+  }, []);
+
+  const applyBodyScrubStyle = useCallback(
+    (direction: "horizontal" | "vertical") => {
+      if (typeof document === "undefined" || savedBodyStyleRef.current) {
+        return;
+      }
+      savedBodyStyleRef.current = {
+        cursor: document.body.style.cursor,
+        userSelect: document.body.style.userSelect,
+      };
+      document.body.style.cursor =
+        direction === "vertical" ? "ns-resize" : "ew-resize";
+      document.body.style.userSelect = "none";
+    },
+    []
+  );
+
+  const restoreBodyScrubStyle = useCallback(() => {
+    if (typeof document === "undefined" || !savedBodyStyleRef.current) {
+      return;
+    }
+    document.body.style.cursor = savedBodyStyleRef.current.cursor;
+    document.body.style.userSelect = savedBodyStyleRef.current.userSelect;
+    savedBodyStyleRef.current = null;
+  }, []);
+
+  // Once the controlled value catches up to the released scrub value, clear the optimistic hold.
+  useEffect(() => {
+    if (
+      !isScrubbingRef.current &&
+      pendingValueRef.current !== null &&
+      Math.abs(value - pendingValueRef.current) < 1e-6
+    ) {
+      clearSettleTimer();
+      pendingValueRef.current = null;
+      setScrubValue(null);
+    }
+  }, [clearSettleTimer, value]);
+
+  useEffect(() => {
+    return () => {
+      clearSettleTimer();
+      restoreBodyScrubStyle();
+    };
+  }, [clearSettleTimer, restoreBodyScrubStyle]);
+
+  const startDrag = useCallback(
+    (event: ReactPointerEvent<HTMLElement>, origin: "addon" | "input") => {
+      if (!scrub || disabled || event.button !== 0) {
+        return;
+      }
+      const input = inputRef.current;
+      if (origin === "input" && input && document.activeElement === input) {
+        return;
+      }
+      event.preventDefault();
+      event.stopPropagation();
+      if (origin === "addon" && input && document.activeElement === input) {
+        input.blur();
+      }
+      clearSettleTimer();
+      remainderRef.current = 0;
+      dragRef.current = {
+        changed: false,
+        lastX: event.clientX,
+        lastY: event.clientY,
+        moved: false,
+        origin,
+        pointerId: event.pointerId,
+        startX: event.clientX,
+        startY: event.clientY,
+      };
+      try {
+        event.currentTarget.setPointerCapture(event.pointerId);
+      } catch {
+        // Ignore capture errors on synthetic events.
+      }
+    },
+    [clearSettleTimer, disabled, scrub]
+  );
+
+  const moveDrag = useCallback(
+    (event: ReactPointerEvent<HTMLElement>) => {
+      const drag = dragRef.current;
+      if (!drag || drag.pointerId !== event.pointerId || !scrub) {
+        return;
+      }
+      if (!drag.moved) {
+        const dist =
+          scrub === "vertical"
+            ? Math.abs(event.clientY - drag.startY)
+            : Math.abs(event.clientX - drag.startX);
+        if (dist < SCRUB_DRAG_THRESHOLD_PX) {
+          return;
+        }
+        drag.moved = true;
+        drag.lastX = event.clientX;
+        drag.lastY = event.clientY;
+        isScrubbingRef.current = true;
+        pendingValueRef.current = null;
+        setIsScrubbing(true);
+        setScrubValue(latestRef.current);
+        applyBodyScrubStyle(scrub);
+        return;
+      }
+
+      const moved =
+        scrub === "vertical"
+          ? drag.lastY - event.clientY
+          : event.clientX - drag.lastX;
+      drag.lastX = event.clientX;
+      drag.lastY = event.clientY;
+      remainderRef.current += moved / scrubSensitivity;
+      const whole = Math.trunc(remainderRef.current);
+      if (whole === 0) {
+        return;
+      }
+      remainderRef.current -= whole;
+      let by = step;
+      if (event.shiftKey) {
+        by = largeStep;
+      } else if (event.altKey) {
+        by = smallStep;
+      }
+      const raw = latestRef.current + whole * by;
+      const rounded =
+        digits !== undefined
+          ? Number(raw.toFixed(Math.max(digits, 6)))
+          : raw;
+      const next = clamp(rounded);
+      if (next === latestRef.current) {
+        remainderRef.current = 0;
+        return;
+      }
+      drag.changed = true;
+      latestRef.current = next;
+      setScrubValue(next);
+      onStepValue(next);
+    },
+    [
+      applyBodyScrubStyle,
+      clamp,
+      digits,
+      largeStep,
+      onStepValue,
+      scrub,
+      scrubSensitivity,
+      smallStep,
+      step,
+    ]
+  );
+
+  const endDrag = useCallback(
+    (event: ReactPointerEvent<HTMLElement>, cancelled: boolean) => {
+      const drag = dragRef.current;
+      if (!drag || drag.pointerId !== event.pointerId) {
+        return;
+      }
+      dragRef.current = null;
+      try {
+        if (event.currentTarget.hasPointerCapture?.(event.pointerId)) {
+          event.currentTarget.releasePointerCapture(event.pointerId);
+        }
+      } catch {
+        // Ignore capture errors.
+      }
+      restoreBodyScrubStyle();
+      remainderRef.current = 0;
+
+      if (drag.moved) {
+        isScrubbingRef.current = false;
+        setIsScrubbing(false);
+        if (drag.changed) {
+          const finalValue = latestRef.current;
+          if (isControlled) {
+            pendingValueRef.current = finalValue;
+            clearSettleTimer();
+            settleTimerRef.current = window.setTimeout(() => {
+              settleTimerRef.current = null;
+              pendingValueRef.current = null;
+              setScrubValue(null);
+            }, SCRUB_SETTLE_TIMEOUT_MS);
+          } else {
+            setScrubValue(null);
+          }
+          onCommit(finalValue);
+        } else {
+          setScrubValue(null);
+        }
+      } else if (!cancelled && !disabled) {
+        const input = inputRef.current;
+        if (input) {
+          input.focus();
+          input.select();
+        }
+      }
+    },
+    [clearSettleTimer, disabled, isControlled, onCommit, restoreBodyScrubStyle]
+  );
+
+  const preventMouseDown = useCallback(
+    (event: ReactMouseEvent<HTMLElement>, origin: "addon" | "input") => {
+      if (!scrub || disabled || event.button !== 0) {
+        return;
+      }
+      const input = inputRef.current;
+      if (origin === "input" && input && document.activeElement === input) {
+        return;
+      }
+      event.preventDefault();
+      event.stopPropagation();
+    },
+    [disabled, scrub]
+  );
+
+  const cursorClass =
+    scrub === "vertical" ? "cursor-ns-resize" : "cursor-ew-resize";
+
+  const addonScrubProps =
+    scrub && !disabled
+      ? {
+          className: cn("touch-none select-none", cursorClass),
+          onLostPointerCapture: (e: ReactPointerEvent<HTMLElement>) =>
+            endDrag(e, true),
+          onMouseDown: (e: ReactMouseEvent<HTMLElement>) =>
+            preventMouseDown(e, "addon"),
+          onPointerCancel: (e: ReactPointerEvent<HTMLElement>) =>
+            endDrag(e, true),
+          onPointerDown: (e: ReactPointerEvent<HTMLElement>) =>
+            startDrag(e, "addon"),
+          onPointerMove: moveDrag,
+          onPointerUp: (e: ReactPointerEvent<HTMLElement>) => endDrag(e, false),
+        }
+      : {};
+
+  const inputScrubProps =
+    scrub && !disabled
+      ? {
+          className: cn(
+            !isEditing && "touch-none select-none",
+            isEditing ? "cursor-text" : cursorClass
+          ),
+          onLostPointerCapture: (e: ReactPointerEvent<HTMLInputElement>) =>
+            endDrag(e, true),
+          onMouseDown: (e: ReactMouseEvent<HTMLInputElement>) =>
+            preventMouseDown(e, "input"),
+          onPointerCancel: (e: ReactPointerEvent<HTMLInputElement>) =>
+            endDrag(e, true),
+          onPointerDown: (e: ReactPointerEvent<HTMLInputElement>) =>
+            startDrag(e, "input"),
+          onPointerMove: moveDrag,
+          onPointerUp: (e: ReactPointerEvent<HTMLInputElement>) =>
+            endDrag(e, false),
+        }
+      : {};
+
+  const syncLatest = useCallback(
+    (next: number) => {
+      clearSettleTimer();
+      pendingValueRef.current = null;
+      setScrubValue(null);
+      latestRef.current = next;
+    },
+    [clearSettleTimer]
+  );
+
+  return {
+    addonScrubProps,
+    displayedValue: scrubValue ?? value,
+    inputRef,
+    inputScrubProps,
+    isEditing,
+    isScrubbing,
+    latestRef,
+    setIsEditing,
+    syncLatest,
+  };
+}
 
 /**
  * A parameter's value as a field, the way a DAW shows one: type it and press
  * Enter, step it with the arrows (Shift for a large step, Alt for a small
- * one) and the Page keys, or drag its label or its unit to scrub it, one step
+ * one) and the Page keys, or drag anywhere on the field to scrub it, one step
  * every few pixels, Shift and Alt held for coarse and fine. Typing is held in
  * the field until it is committed, so a half-typed number never reaches
  * `onValueChange`, and the wheel never changes it. Controlled with `value`,
@@ -153,6 +508,7 @@ function NumberParameterField({
   smallStep: smallStepProp,
   step = 1,
   steppers = false,
+  title,
   unit,
   value: valueProp,
 }: ParameterFieldProps) {
@@ -173,15 +529,9 @@ function NumberParameterField({
     }),
     [digits, format, precision]
   );
-  // The latest value, since a scrub sends several moves before the field re-renders.
-  const latest = useRef(value);
-  latest.current = value;
-  // The part of a step the drag has moved but not yet completed.
-  const remainder = useRef(0);
 
   const set = useCallback(
     (next: number) => {
-      latest.current = next;
       if (valueProp === undefined) {
         setOwn(next);
       }
@@ -199,32 +549,36 @@ function NumberParameterField({
     [max, min]
   );
 
-  const handleScrub = useCallback(
-    (event: PointerEvent) => {
-      // The field steps once per pixel moved, too fast to aim with: count the
-      // pointer's own movement, one step per `scrubSensitivity` pixels.
-      const moved = scrub === "vertical" ? -event.movementY : event.movementX;
-      remainder.current += moved / scrubSensitivity;
-      const whole = Math.trunc(remainder.current);
-      if (whole === 0) {
-        return;
-      }
-      remainder.current -= whole;
-      let by = step;
-      if (event.shiftKey) {
-        by = largeStep;
-      } else if (event.altKey) {
-        by = smallStep;
-      }
-      const next = clamp(
-        Number((latest.current + whole * by).toFixed(Math.max(digits, 6)))
-      );
-      if (next !== latest.current) {
-        set(next);
-      }
+  const handleCommitValue = useCallback(
+    (committed: number) => {
+      onValueCommitted?.(committed);
     },
-    [clamp, digits, largeStep, scrub, scrubSensitivity, set, smallStep, step]
+    [onValueCommitted]
   );
+
+  const {
+    addonScrubProps,
+    displayedValue,
+    inputRef,
+    inputScrubProps,
+    isScrubbing,
+    latestRef,
+    setIsEditing,
+    syncLatest,
+  } = useParameterScrub({
+    clamp,
+    digits,
+    disabled,
+    isControlled: valueProp !== undefined,
+    largeStep,
+    onCommit: handleCommitValue,
+    onStepValue: set,
+    scrub,
+    scrubSensitivity,
+    smallStep,
+    step,
+    value,
+  });
 
   const handleValueChange = useCallback(
     (
@@ -239,40 +593,17 @@ function NumberParameterField({
       ) {
         return;
       }
-      if (eventDetails.reason === "scrub") {
-        handleScrub(eventDetails.event as PointerEvent);
-        return;
-      }
-      remainder.current = 0;
-      if (next !== latest.current) {
+      if (next !== latestRef.current) {
+        syncLatest(next);
         set(next);
       }
     },
-    [handleScrub, set]
+    [latestRef, set, syncLatest]
   );
 
-  // The field's own value is not the scrubbed one: what is committed is the latest.
   const handleCommitted = useCallback(() => {
-    remainder.current = 0;
-    onValueCommitted?.(latest.current);
-  }, [onValueCommitted]);
-
-  const scrubbing = (content: ReactNode) =>
-    scrub && !disabled ? (
-      <NumberField.ScrubArea
-        className={cn(
-          "select-none",
-          scrub === "vertical" ? "cursor-ns-resize" : "cursor-ew-resize"
-        )}
-        direction={scrub}
-        pixelSensitivity={1}
-      >
-        {content}
-        {SCRUB_CURSOR}
-      </NumberField.ScrubArea>
-    ) : (
-      content
-    );
+    onValueCommitted?.(latestRef.current);
+  }, [latestRef, onValueCommitted]);
 
   const small = size === "sm";
   const stepperNames =
@@ -296,24 +627,28 @@ function NumberParameterField({
       render={
         <InputGroup
           className={cn(parameterFieldVariants({ size }), className)}
+          data-scrubbing={isScrubbing ? "" : undefined}
+          title={title}
         />
       }
       smallStep={smallStep}
       step={step}
-      value={value}
+      value={displayedValue}
     >
       {hideLabel ? null : (
-        <InputGroupAddon align="inline-start">
-          {scrubbing(
-            <InputGroupText
-              className={cn(
-                "text-muted-foreground text-xs uppercase tracking-wide",
-                small && "text-[10px] font-semibold"
-              )}
-            >
-              {shortLabel ?? label}
-            </InputGroupText>
-          )}
+        <InputGroupAddon
+          align="inline-start"
+          {...addonScrubProps}
+          className={cn(addonScrubProps.className)}
+        >
+          <InputGroupText
+            className={cn(
+              "text-muted-foreground text-xs uppercase tracking-wide",
+              small && "text-[10px] font-semibold"
+            )}
+          >
+            {shortLabel ?? label}
+          </InputGroupText>
         </InputGroupAddon>
       )}
       {steppers ? (
@@ -326,36 +661,40 @@ function NumberParameterField({
               />
             }
           >
-            {stepperIcons?.decrement ?? (
-              <Minus
-              />
-            )}
+            {stepperIcons?.decrement ?? <Minus />}
           </NumberField.Decrement>
         </InputGroupAddon>
       ) : null}
       <NumberField.Input
+        ref={inputRef}
         render={
           <InputGroupInput
             aria-label={label}
-            className="min-w-0 text-end font-mono tabular-nums"
+            {...inputScrubProps}
+            className={cn(
+              "min-w-0 text-end font-mono tabular-nums",
+              inputScrubProps.className
+            )}
+            onBlur={() => setIsEditing(false)}
+            onFocus={() => setIsEditing(true)}
             onKeyDown={commitOnEnter}
           />
         }
       />
       {unit === undefined && !steppers ? null : (
         <InputGroupAddon align="inline-end">
-          {unit === undefined
-            ? null
-            : scrubbing(
-                <InputGroupText
-                  className={cn(
-                    "text-muted-foreground",
-                    small && "text-[11px] font-medium"
-                  )}
-                >
-                  {unit}
-                </InputGroupText>
+          {unit === undefined ? null : (
+            <InputGroupText
+              {...addonScrubProps}
+              className={cn(
+                "text-muted-foreground",
+                small && "text-[11px] font-medium",
+                addonScrubProps.className
               )}
+            >
+              {unit}
+            </InputGroupText>
+          )}
           {steppers ? (
             <NumberField.Increment
               render={
@@ -365,10 +704,7 @@ function NumberParameterField({
                 />
               }
             >
-              {stepperIcons?.increment ?? (
-                <Plus
-                />
-              )}
+              {stepperIcons?.increment ?? <Plus />}
             </NumberField.Increment>
           ) : null}
         </InputGroupAddon>
@@ -379,8 +715,8 @@ function NumberParameterField({
 
 /**
  * The field of a value written as text of its own (`formatValue` and
- * `parseValue`): the same look, the same keys, and the label and the unit
- * scrubbed by a drag, through pointer capture.
+ * `parseValue`): the same look, the same keys, and click-and-drag scrubbing
+ * across the field through pointer capture.
  */
 function TextParameterField({
   className,
@@ -401,6 +737,7 @@ function TextParameterField({
   size = "default",
   smallStep: smallStepProp,
   step = 1,
+  title,
   unit,
   value: valueProp,
 }: ParameterFieldProps & {
@@ -413,32 +750,75 @@ function TextParameterField({
   const smallStep = smallStepProp ?? step / 10;
   // What is typed, held until it is committed; null while the field shows the value.
   const [typed, setTyped] = useState<string | null>(null);
-  const latest = useRef(value);
-  latest.current = value;
-  const remainder = useRef(0);
+
+  const clamp = useCallback(
+    (next: number) =>
+      Math.min(
+        max ?? Number.POSITIVE_INFINITY,
+        Math.max(min ?? Number.NEGATIVE_INFINITY, next)
+      ),
+    [max, min]
+  );
+
+  const emitValue = useCallback(
+    (next: number) => {
+      if (valueProp === undefined) {
+        setOwn(next);
+      }
+      onValueChange?.(next);
+    },
+    [onValueChange, valueProp]
+  );
+
+  const handleCommitValue = useCallback(
+    (committed: number) => {
+      onValueCommitted?.(committed);
+    },
+    [onValueCommitted]
+  );
+
+  const {
+    addonScrubProps,
+    displayedValue,
+    inputRef,
+    inputScrubProps,
+    isScrubbing,
+    latestRef,
+    setIsEditing,
+    syncLatest,
+  } = useParameterScrub({
+    clamp,
+    disabled,
+    isControlled: valueProp !== undefined,
+    largeStep,
+    onCommit: handleCommitValue,
+    onStepValue: emitValue,
+    scrub,
+    scrubSensitivity,
+    smallStep,
+    step,
+    value,
+  });
 
   const set = useCallback(
     (next: number) => {
-      const clamped = Math.min(
-        max ?? Number.POSITIVE_INFINITY,
-        Math.max(min ?? Number.NEGATIVE_INFINITY, next)
-      );
-      if (clamped === latest.current) {
+      const clamped = clamp(next);
+      if (clamped === latestRef.current) {
         return;
       }
-      latest.current = clamped;
-      if (valueProp === undefined) {
-        setOwn(clamped);
-      }
-      onValueChange?.(clamped);
+      syncLatest(clamped);
+      emitValue(clamped);
     },
-    [max, min, onValueChange, valueProp]
+    [clamp, emitValue, latestRef, syncLatest]
   );
+
   const commit = useCallback(
-    () => onValueCommitted?.(latest.current),
-    [onValueCommitted]
+    () => onValueCommitted?.(latestRef.current),
+    [latestRef, onValueCommitted]
   );
+
   const settle = useCallback(() => {
+    setIsEditing(false);
     if (typed !== null) {
       const next = parseValue(typed);
       if (next !== null && Number.isFinite(next)) {
@@ -447,7 +827,7 @@ function TextParameterField({
       }
       setTyped(null);
     }
-  }, [commit, parseValue, set, typed]);
+  }, [commit, parseValue, set, setIsEditing, typed]);
 
   const handleChange = useCallback(
     (event: ChangeEvent<HTMLInputElement>) => setTyped(event.target.value),
@@ -470,75 +850,20 @@ function TextParameterField({
           by = smallStep;
         }
         const move = steps[event.key] as number;
-        set(latest.current + (Math.abs(move) === 1 ? move * by : move));
+        set(latestRef.current + (Math.abs(move) === 1 ? move * by : move));
         commit();
         setTyped(null);
       } else if (event.key === "Enter") {
         event.preventDefault();
         settle();
+        event.currentTarget.blur();
       } else if (event.key === "Escape") {
         setTyped(null);
+        event.currentTarget.blur();
       }
     },
-    [commit, largeStep, set, settle, smallStep, step]
+    [commit, largeStep, latestRef, set, settle, smallStep, step]
   );
-
-  // A drag on the label or the unit scrubs, one step every `scrubSensitivity` pixels.
-  const handlePointerDown = useCallback(
-    (event: ReactPointerEvent<HTMLElement>) => {
-      if (!scrub || disabled || event.button !== 0) {
-        return;
-      }
-      event.preventDefault();
-      remainder.current = 0;
-      event.currentTarget.setPointerCapture(event.pointerId);
-    },
-    [disabled, scrub]
-  );
-  const handlePointerMove = useCallback(
-    (event: ReactPointerEvent<HTMLElement>) => {
-      if (!event.currentTarget.hasPointerCapture(event.pointerId)) {
-        return;
-      }
-      const moved = scrub === "vertical" ? -event.movementY : event.movementX;
-      remainder.current += moved / scrubSensitivity;
-      const whole = Math.trunc(remainder.current);
-      if (whole === 0) {
-        return;
-      }
-      remainder.current -= whole;
-      let by = step;
-      if (event.shiftKey) {
-        by = largeStep;
-      } else if (event.altKey) {
-        by = smallStep;
-      }
-      set(latest.current + whole * by);
-    },
-    [largeStep, scrub, scrubSensitivity, set, smallStep, step]
-  );
-  const handlePointerUp = useCallback(
-    (event: ReactPointerEvent<HTMLElement>) => {
-      if (event.currentTarget.hasPointerCapture(event.pointerId)) {
-        event.currentTarget.releasePointerCapture(event.pointerId);
-        commit();
-      }
-    },
-    [commit]
-  );
-  const scrubProps =
-    scrub && !disabled
-      ? {
-          className: cn(
-            "touch-none select-none",
-            scrub === "vertical" ? "cursor-ns-resize" : "cursor-ew-resize"
-          ),
-          onPointerCancel: handlePointerUp,
-          onPointerDown: handlePointerDown,
-          onPointerMove: handlePointerMove,
-          onPointerUp: handlePointerUp,
-        }
-      : {};
 
   const small = size === "sm";
   return (
@@ -546,16 +871,20 @@ function TextParameterField({
       className={cn(parameterFieldVariants({ size }), className)}
       data-disabled={disabled ? "" : undefined}
       data-part="parameter-field"
+      data-scrubbing={isScrubbing ? "" : undefined}
       data-size={size}
+      title={title}
     >
       {hideLabel ? null : (
-        <InputGroupAddon align="inline-start">
+        <InputGroupAddon
+          align="inline-start"
+          {...addonScrubProps}
+          className={cn(addonScrubProps.className)}
+        >
           <InputGroupText
-            {...scrubProps}
             className={cn(
               "text-muted-foreground text-xs uppercase tracking-wide",
-              small && "text-[10px] font-semibold",
-              scrubProps.className
+              small && "text-[10px] font-semibold"
             )}
           >
             {shortLabel ?? label}
@@ -563,23 +892,29 @@ function TextParameterField({
         </InputGroupAddon>
       )}
       <InputGroupInput
+        ref={inputRef}
         aria-label={label}
-        className="min-w-0 text-end font-mono tabular-nums"
+        {...inputScrubProps}
+        className={cn(
+          "min-w-0 text-end font-mono tabular-nums",
+          inputScrubProps.className
+        )}
         disabled={disabled}
         onBlur={settle}
         onChange={handleChange}
+        onFocus={() => setIsEditing(true)}
         onKeyDown={handleKeyDown}
         spellCheck={false}
-        value={typed ?? formatValue(value)}
+        value={typed ?? formatValue(displayedValue)}
       />
       {unit === undefined ? null : (
         <InputGroupAddon align="inline-end">
           <InputGroupText
-            {...scrubProps}
+            {...addonScrubProps}
             className={cn(
               "text-muted-foreground",
               small && "text-[11px] font-medium",
-              scrubProps.className
+              addonScrubProps.className
             )}
           >
             {unit}

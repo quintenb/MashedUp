@@ -30,6 +30,7 @@ import {
 import { Input } from "@/components/ui/input";
 import { formatBeatSpanCompact } from "@/lib/beatgrid";
 import { padCoordKey, type SampleKeyMap } from "@/lib/keyboardMapping";
+import { STEM_SHORTCUT_KEYS } from "@/lib/keyboardSelection";
 import { liveMeters } from "@/lib/liveMeters";
 import { cn } from "@/lib/utils";
 import { AddToSamplePackSubMenu } from "./AddToSamplePackMenu";
@@ -96,6 +97,8 @@ interface SampleBankProps {
   dragSourceSlot?: { lane: number; slot: number } | null;
   dragTargetSlot?: { lane: number; slot: number; isSwap: boolean } | null;
   browseSlot?: SlotPickerTarget | null;
+  selectedSlot?: SlotPickerTarget | null;
+  onClearSelectedSlot?: () => void;
   onSlotPointerDown?: (laneIdx: number, slot: SlotSnapshot, e: React.PointerEvent) => void;
   sampleKeyMap?: SampleKeyMap;
   keyboardEnabled?: boolean;
@@ -1047,6 +1050,8 @@ export const SampleBank: React.FC<SampleBankProps> = React.memo(
     dragSourceSlot = null,
     dragTargetSlot = null,
     browseSlot = null,
+    selectedSlot = null,
+    onClearSelectedSlot,
     onSlotPointerDown,
     sampleKeyMap,
     keyboardEnabled = true,
@@ -1071,6 +1076,14 @@ export const SampleBank: React.FC<SampleBankProps> = React.memo(
       );
       el?.scrollIntoView({ block: "nearest", inline: "nearest" });
     }, [browseSlot?.lane, browseSlot?.slot]);
+
+    useEffect(() => {
+      if (!selectedSlot || !bankSectionRef.current) return;
+      const el = bankSectionRef.current.querySelector<HTMLElement>(
+        `[data-drop-lane="${selectedSlot.lane}"][data-drop-slot="${selectedSlot.slot}"]`
+      );
+      el?.scrollIntoView({ block: "nearest", inline: "nearest" });
+    }, [selectedSlot?.lane, selectedSlot?.slot]);
 
     const activeFxUnits = useMemo(
       () =>
@@ -1803,6 +1816,12 @@ export const SampleBank: React.FC<SampleBankProps> = React.memo(
                   browseSlot !== null &&
                   browseSlot.lane === laneIdx &&
                   browseSlot.slot === slot.slot_order;
+                const isKeyboardSelected =
+                  !isDragTarget &&
+                  !isBrowseFocused &&
+                  selectedSlot !== null &&
+                  selectedSlot.lane === laneIdx &&
+                  selectedSlot.slot === slot.slot_order;
                 const rowInPage = slot.slot_order % SLOTS_PER_PAGE;
                 const padKey = padCoordKey(laneIdx, rowInPage);
                 const keyBinding = sampleKeyMap?.byPad.get(padKey) ?? null;
@@ -1822,6 +1841,7 @@ export const SampleBank: React.FC<SampleBankProps> = React.memo(
                     tabIndex={0}
                     data-drop-lane={laneIdx}
                     data-drop-slot={slot.slot_order}
+                    data-selected={isKeyboardSelected ? "true" : undefined}
                     onDragOver={(e) => e.preventDefault()}
                     onDrop={(e) => handleDropOnSlot(e, laneIdx, slot.slot_order)}
                     onPointerDown={(e) => {
@@ -1833,6 +1853,12 @@ export const SampleBank: React.FC<SampleBankProps> = React.memo(
                     }}
                     onClick={(e) => {
                       if ((e.target as HTMLElement).closest("[data-slot-control='true']")) return;
+                      if (
+                        selectedSlot &&
+                        (selectedSlot.lane !== laneIdx || selectedSlot.slot !== slot.slot_order)
+                      ) {
+                        onClearSelectedSlot?.();
+                      }
                       if (isEmpty) {
                         onOpenSamplePicker({
                           lane: laneIdx,
@@ -1857,6 +1883,12 @@ export const SampleBank: React.FC<SampleBankProps> = React.memo(
                       if ((e.target as HTMLElement).closest("[data-slot-control='true']")) return;
                       if (e.key !== "Enter" && e.key !== " ") return;
                       e.preventDefault();
+                      if (
+                        selectedSlot &&
+                        (selectedSlot.lane !== laneIdx || selectedSlot.slot !== slot.slot_order)
+                      ) {
+                        onClearSelectedSlot?.();
+                      }
                       if (isEmpty) {
                         onOpenSamplePicker({
                           lane: laneIdx,
@@ -1887,6 +1919,10 @@ export const SampleBank: React.FC<SampleBankProps> = React.memo(
                       (isBrowseFocused || isLearningKey) &&
                         "z-10 !border-solid !border-sky-400 ring-2 ring-sky-400/80 shadow-[0_0_20px_-3px_rgba(56,189,248,0.65)]",
                       (isBrowseFocused || isLearningKey) && isEmpty && "bg-sky-500/15",
+                      isKeyboardSelected &&
+                        !isLearningKey &&
+                        "z-10 !border-solid !border-emerald-400 ring-2 ring-emerald-400/85 shadow-[0_0_20px_-3px_rgba(52,211,153,0.62)]",
+                      isKeyboardSelected && !isLearningKey && isEmpty && "bg-emerald-500/12",
                       isKeyPressed && !isEmpty && "translate-y-[1px] brightness-115 ring-1 ring-white/55"
                     )}
                     style={
@@ -1920,6 +1956,13 @@ export const SampleBank: React.FC<SampleBankProps> = React.memo(
                                           "inset 0 1px 0 rgba(255, 255, 255, 0.14), 0 1px 2px rgba(0, 0, 0, 0.55), 0 6px 14px -4px rgba(0, 0, 0, 0.68)",
                                       }
                                     : {}),
+                              ...(isKeyboardSelected && !isLearningKey
+                                ? {
+                                    borderColor: "#34d399",
+                                    boxShadow:
+                                      "0 0 0 2px rgba(52, 211, 153, 0.88), 0 0 20px -3px rgba(52, 211, 153, 0.62)",
+                                  }
+                                : {}),
                           } as React.CSSProperties & Record<string, string>)
                         : undefined
                     }
@@ -2003,7 +2046,9 @@ export const SampleBank: React.FC<SampleBankProps> = React.memo(
                             isShortRow ? "text-[10px]" : "text-xs",
                             isDragTarget || isBrowseFocused || isLearningKey
                               ? "font-semibold text-sky-300"
-                              : "text-muted-foreground/50 group-hover/slot:text-primary"
+                              : isKeyboardSelected
+                                ? "font-semibold text-emerald-300"
+                                : "text-muted-foreground/50 group-hover/slot:text-primary"
                           )}
                         >
                           {isDragTarget ? (
@@ -2012,6 +2057,8 @@ export const SampleBank: React.FC<SampleBankProps> = React.memo(
                             <span>Press key…</span>
                           ) : isBrowseFocused ? (
                             <span>Push · #{slotNum}</span>
+                          ) : isKeyboardSelected ? (
+                            <span>Enter · #{slotNum}</span>
                           ) : (
                             <>
                               <Plus
@@ -2030,6 +2077,11 @@ export const SampleBank: React.FC<SampleBankProps> = React.memo(
                         {isBrowseFocused && (
                           <span className="pointer-events-none absolute right-1.5 bottom-1.5 z-10 rounded bg-sky-400 px-1.5 py-0.5 font-mono text-[8.5px] font-extrabold tracking-wider uppercase text-slate-950 shadow-md">
                             F1 · Push
+                          </span>
+                        )}
+                        {isKeyboardSelected && !isLearningKey && !isSwapTarget && (
+                          <span className="pointer-events-none absolute right-1.5 bottom-1.5 z-10 rounded bg-emerald-400 px-1.5 py-0.5 font-mono text-[8.5px] font-extrabold tracking-wider uppercase text-slate-950 shadow-md">
+                            {slot.state === "playing" ? "Space · Stop" : "Space · Play"}
                           </span>
                         )}
                         {isSwapTarget && (
@@ -2135,6 +2187,7 @@ export const SampleBank: React.FC<SampleBankProps> = React.memo(
                                 {slotAvailableStems.map((stem) => {
                                   const meta = STEM_META[stem];
                                   const isOn = slotActiveStems.includes(stem);
+                                  const keyHint = STEM_SHORTCUT_KEYS[stem];
                                   return (
                                     <button
                                       key={stem}
@@ -2142,7 +2195,11 @@ export const SampleBank: React.FC<SampleBankProps> = React.memo(
                                       data-slot-control="true"
                                       aria-pressed={isOn}
                                       aria-label={`${isOn ? "Mute" : "Enable"} ${meta.label} stem`}
-                                      title={`${isOn ? "Turn OFF" : "Turn ON"} ${meta.label} stem (Option-click to solo)`}
+                                      title={
+                                        isKeyboardSelected
+                                          ? `${isOn ? "Turn OFF" : "Turn ON"} ${meta.label} stem — press [${keyHint.digit}] or [${keyHint.letter}] (Alt to solo)`
+                                          : `${isOn ? "Turn OFF" : "Turn ON"} ${meta.label} stem (Option-click to solo)`
+                                      }
                                       onClick={(e) => {
                                         e.stopPropagation();
                                         let next: StemType[];

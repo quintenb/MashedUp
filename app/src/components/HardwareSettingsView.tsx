@@ -6,6 +6,7 @@ import {
   CheckCircle2,
   ChevronDown,
   ChevronRight,
+  CircleDot,
   Cloud,
   Cpu,
   Eye,
@@ -68,6 +69,7 @@ import type {
   LalalAiTestResultDto,
   MusicAiTestResultDto,
   OpenRouterTestResultDto,
+  RecorderFormat,
   StemSeparatorBackend,
   StemSeparatorSettingsDto,
 } from "@/types";
@@ -77,6 +79,9 @@ export type SettingsSection = "audio" | "stems" | "ai" | "controllers";
 interface HardwareSettingsViewProps {
   audioRunning: boolean;
   activeDevice: string | null;
+  recording: boolean;
+  recordingFormat: RecorderFormat;
+  onChangeRecordingFormat: (format: RecorderFormat) => void | Promise<void>;
   hardware: HardwareStatusDto | null;
   section?: SettingsSection;
   onChangeSection?: (section: SettingsSection) => void;
@@ -498,6 +503,9 @@ export const HardwareSettingsView: React.FC<HardwareSettingsViewProps> = React.m
   ({
     audioRunning,
     activeDevice,
+    recording,
+    recordingFormat,
+    onChangeRecordingFormat,
     hardware,
     section,
     onChangeSection,
@@ -788,7 +796,7 @@ export const HardwareSettingsView: React.FC<HardwareSettingsViewProps> = React.m
     }[] = [
       {
         id: "audio",
-        label: "Audio Output",
+        label: "Audio & Recording",
         status: audioRunning ? activeDevice ?? "Running" : "Standby",
         dot: audioRunning ? "ok" : "warn",
         icon: AudioWaveform,
@@ -915,11 +923,11 @@ export const HardwareSettingsView: React.FC<HardwareSettingsViewProps> = React.m
                 <div className="flex flex-wrap items-start justify-between gap-3 px-0.5 pt-1">
                   <div>
                     <h2 className="text-base font-semibold tracking-tight text-foreground">
-                      Audio Output &amp; Routing
+                      Audio Output &amp; Recording
                     </h2>
                     <p className="mt-0.5 text-xs text-muted-foreground">
-                      Select your CoreAudio interface, map master and headphone channels, and tune
-                      buffer latency.
+                      Select your CoreAudio interface, map master and headphone channels, tune
+                      buffer latency, and configure live set recording.
                     </p>
                   </div>
                   <Button size="sm" variant="outline" onClick={loadSettings} className="gap-1.5">
@@ -1254,6 +1262,60 @@ export const HardwareSettingsView: React.FC<HardwareSettingsViewProps> = React.m
                     </Card>
                   </>
                 )}
+
+                {/* Live Set Recording */}
+                <Card className="border border-border">
+                  <CardHeader className="border-b border-border/70 pb-3">
+                    <CardTitle className="flex items-center gap-2 text-sm font-semibold">
+                      <CircleDot className="size-4 text-rose-400" />
+                      Recording
+                    </CardTitle>
+                    <CardDescription className="text-xs">
+                      Configure the audio format used when recording the master output from the
+                      header REC button or a MIDI controller.
+                    </CardDescription>
+                  </CardHeader>
+                  <CardContent className="divide-y divide-border/60">
+                    <SettingRow
+                      label="Recording Format"
+                      description={
+                        recording
+                          ? "Stop the active recording before changing the output format."
+                          : "WAV records uncompressed 24-bit PCM; FLAC records lossless compressed 16-bit audio."
+                      }
+                    >
+                      <Select
+                        value={recordingFormat}
+                        disabled={recording}
+                        onValueChange={(val) => {
+                          if (val === "wav" || val === "flac") {
+                            void onChangeRecordingFormat(val);
+                          }
+                        }}
+                      >
+                        <SelectTrigger
+                          size="sm"
+                          className="h-8 w-full bg-background/80 font-mono text-xs"
+                          aria-label="Recording Format"
+                        >
+                          <SelectValue>
+                            {recordingFormat === "flac"
+                              ? "FLAC (16-bit Lossless)"
+                              : "WAV (24-bit PCM)"}
+                          </SelectValue>
+                        </SelectTrigger>
+                        <SelectContent align="end">
+                          <SelectItem value="wav" className="font-mono text-xs">
+                            WAV (24-bit PCM)
+                          </SelectItem>
+                          <SelectItem value="flac" className="font-mono text-xs">
+                            FLAC (16-bit Lossless)
+                          </SelectItem>
+                        </SelectContent>
+                      </Select>
+                    </SettingRow>
+                  </CardContent>
+                </Card>
               </>
             )}
 

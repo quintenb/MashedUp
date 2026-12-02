@@ -7,19 +7,15 @@ import {
   Clock,
   Crown,
   Disc3,
-  Headphones,
   Layers,
   Link2,
   Music2,
   Palette,
-  Pencil,
   Pin,
   Plus,
-  RefreshCw,
   RotateCcw,
   SlidersHorizontal,
   Sparkles,
-  Square,
   Trash2,
   X,
   Zap,
@@ -72,7 +68,6 @@ import {
   canonicalizeActiveStems,
   computeSlotTempoWarp,
   formatActiveStemsShort,
-  getBlockSlotNumber,
   isCamelotAdjacent,
   normalizeStemType,
   resolveSampleAccentColor,
@@ -81,7 +76,6 @@ import {
   type LoopDto,
   type LoopWaveformDataDto,
   type SamplePlayMode,
-  type SlotPickerTarget,
   type SlotSnapshot,
   type StemType,
   type StopFxKind,
@@ -109,7 +103,6 @@ interface SampleEditorViewProps {
   onClose: () => void;
   onSelectTarget?: (next: SampleEditTarget) => void;
   onOpenPrep: (trackId: string) => void;
-  onReplaceSlot?: (slot: SlotPickerTarget) => void;
   onRefreshLibrary: () => void;
   onNotify: (msg: string) => void;
 }
@@ -234,7 +227,6 @@ export const SampleEditorView: React.FC<SampleEditorViewProps> = ({
   onClose,
   onSelectTarget,
   onOpenPrep,
-  onReplaceSlot,
   onRefreshLibrary,
   onNotify,
 }) => {
@@ -986,19 +978,6 @@ export const SampleEditorView: React.FC<SampleEditorViewProps> = ({
 
           <div className="flex min-w-0 flex-col">
             <div className="flex items-center gap-1.5">
-              {laneIdx !== null && slot && (
-                <Badge
-                  variant="outline"
-                  className="h-4.5 shrink-0 px-1.5 font-mono text-[10px] font-bold"
-                  style={{
-                    color: accent.color,
-                    borderColor: accent.border,
-                    background: accent.bg,
-                  }}
-                >
-                  L{laneIdx + 1} · #{getBlockSlotNumber(laneIdx, slot.slot_order)}
-                </Badge>
-              )}
               <StemBadges stems={activeStems} mode="slot" />
               <span className="max-w-[200px] truncate text-xs font-bold tracking-tight text-foreground sm:max-w-[280px] sm:text-sm">
                 {sampleLabel}
@@ -1018,7 +997,7 @@ export const SampleEditorView: React.FC<SampleEditorViewProps> = ({
 
         {/* Hero Stage Mode Switcher: 4-Lane Mini DAW vs. Classic Waveform */}
         <div
-          className="inline-flex items-center rounded-lg border border-border/80 bg-background/70 p-0.5"
+          className="ml-auto inline-flex items-center rounded-lg border border-border/80 bg-background/70 p-0.5"
           role="group"
           aria-label="Sample Editor Mode"
         >
@@ -1056,78 +1035,6 @@ export const SampleEditorView: React.FC<SampleEditorViewProps> = ({
             <AudioWaveform className="size-3.5" />
             Waveform
           </button>
-        </div>
-
-        {/* Right Actions: Cue Play / Prepare / Replace / Clear */}
-        <div className="ml-auto flex shrink-0 items-center gap-1.5">
-          <Button
-            size="xs"
-            variant={isCuePreviewing ? "destructive" : "default"}
-            onClick={(e) => void handleToggleCuePreview(e.shiftKey)}
-            className="h-8 gap-1.5 px-2.5 font-mono text-xs font-bold"
-            title={
-              isCuePreviewing
-                ? cuePreviewExiting
-                  ? "Playing through Outro — click or press Space to cut immediately"
-                  : "Stop Headphone Cue audition (Space stops immediately · Shift+Click skips outro)"
-                : "Play this sample in Headphone Cue (Space · synced to Master Clock)"
-            }
-          >
-            {isCuePreviewing ? (
-              <>
-                <Square className="size-3 fill-current" />
-                {cuePreviewExiting ? "Outro…" : "Stop Cue"}
-              </>
-            ) : (
-              <>
-                <Headphones className="size-3.5" />
-                Play Cue
-              </>
-            )}
-          </Button>
-
-          {resolvedTrackId && (
-            <Button
-              size="xs"
-              variant="outline"
-              onClick={() => onOpenPrep(resolvedTrackId)}
-              className="h-8 gap-1.5 px-2.5 text-xs"
-              title="Open the full song in Prepare to adjust clip trim, beatgrid, or intro/outro handles"
-            >
-              <Pencil className="size-3.5 text-muted-foreground" />
-              <span className="hidden md:inline">Prepare</span>
-            </Button>
-          )}
-
-          {laneIdx !== null && slot && onReplaceSlot && (
-            <Button
-              size="xs"
-              variant="outline"
-              onClick={() => onReplaceSlot({ lane: laneIdx, slot: slot.slot_order })}
-              className="h-8 gap-1.5 px-2.5 text-xs"
-              title="Replace sample in this slot"
-            >
-              <RefreshCw className="size-3.5 text-sky-400" />
-              <span className="hidden lg:inline">Replace</span>
-            </Button>
-          )}
-
-          {laneIdx !== null && slot && (
-            <Button
-              size="xs"
-              variant="ghost"
-              onClick={() => {
-                void api.clearSlot(laneIdx, slot.slot_order);
-                onClose();
-              }}
-              className="h-8 gap-1 px-2 text-xs text-destructive hover:bg-destructive/15 hover:text-destructive"
-              title="Clear sample from this bank slot"
-              aria-label="Clear slot"
-            >
-              <Trash2 className="size-3.5" />
-              <span className="hidden xl:inline">Clear</span>
-            </Button>
-          )}
         </div>
       </div>
 
@@ -2104,9 +2011,11 @@ export const SampleEditorView: React.FC<SampleEditorViewProps> = ({
                           smallStep={0.1}
                           largeStep={5}
                           precision={1}
+                          scrub="vertical"
                           value={bpmDraft}
                           onValueChange={setBpmDraft}
                           onValueCommitted={commitBpm}
+                          title="Drag up/down to adjust BPM · Shift: ±5 · Alt: ±0.1 · Click to type"
                           className="w-[120px] bg-background/80"
                         />
                         <Button

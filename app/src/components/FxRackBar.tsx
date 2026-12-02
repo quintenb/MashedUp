@@ -1,9 +1,13 @@
-import React, { useMemo, useRef } from "react";
-import { ChevronLeft, ChevronRight, Plus, Power, X } from "lucide-react";
+import React, { useCallback, useMemo, useRef, useState } from "react";
+import { ChevronLeft, ChevronRight, Plus, Power, Trash2, Zap } from "lucide-react";
 import { api } from "@/api";
 import { Knob } from "@/components/audio-ui/knob";
 import { Led } from "@/components/audio-ui/led";
-import { Button } from "@/components/ui/button";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+} from "@/components/ui/dropdown-menu";
 import {
   Select,
   SelectContent,
@@ -41,7 +45,10 @@ export const FX_UNIT_STYLES = [
     accent: "#38bdf8",
     badge: "bg-sky-500/20 text-sky-300 border-sky-500/50",
     activeRing: "border-sky-500/65 bg-sky-500/[0.06] shadow-[0_0_16px_-6px_rgba(56,189,248,0.5)]",
-    onBtn: "border-sky-400/80 bg-sky-500 text-slate-950 hover:bg-sky-400",
+    onBtn:
+      "border-sky-300/90 bg-sky-400 text-slate-950 shadow-[inset_0_1px_0_rgba(255,255,255,0.45),0_0_12px_-2px_rgba(56,189,248,0.85)] hover:bg-sky-300",
+    holdBtn:
+      "border-sky-400/50 bg-[linear-gradient(180deg,rgba(56,189,248,0.20)_0%,rgba(56,189,248,0.09)_100%)] text-sky-100 shadow-[inset_0_1px_0_rgba(186,230,253,0.22),0_1px_2px_rgba(0,0,0,0.45)] hover:border-sky-300/80 hover:bg-[linear-gradient(180deg,rgba(56,189,248,0.30)_0%,rgba(56,189,248,0.15)_100%)] hover:text-white",
     laneAssigned: "border-sky-500/55 bg-sky-500/18 text-sky-200 hover:bg-sky-500/28",
     laneActive:
       "border-sky-400 bg-sky-500 text-slate-950 shadow-[0_0_10px_-2px_rgba(56,189,248,0.8)] hover:bg-sky-400",
@@ -57,7 +64,10 @@ export const FX_UNIT_STYLES = [
     accent: "#f59e0b",
     badge: "bg-amber-500/20 text-amber-300 border-amber-500/50",
     activeRing: "border-amber-500/65 bg-amber-500/[0.06] shadow-[0_0_16px_-6px_rgba(245,158,11,0.5)]",
-    onBtn: "border-amber-400/80 bg-amber-500 text-slate-950 hover:bg-amber-400",
+    onBtn:
+      "border-amber-300/90 bg-amber-400 text-slate-950 shadow-[inset_0_1px_0_rgba(255,255,255,0.45),0_0_12px_-2px_rgba(245,158,11,0.85)] hover:bg-amber-300",
+    holdBtn:
+      "border-amber-400/50 bg-[linear-gradient(180deg,rgba(245,158,11,0.20)_0%,rgba(245,158,11,0.09)_100%)] text-amber-100 shadow-[inset_0_1px_0_rgba(253,230,138,0.22),0_1px_2px_rgba(0,0,0,0.45)] hover:border-amber-300/80 hover:bg-[linear-gradient(180deg,rgba(245,158,11,0.30)_0%,rgba(245,158,11,0.15)_100%)] hover:text-white",
     laneAssigned: "border-amber-500/55 bg-amber-500/18 text-amber-200 hover:bg-amber-500/28",
     laneActive:
       "border-amber-400 bg-amber-500 text-slate-950 shadow-[0_0_10px_-2px_rgba(245,158,11,0.8)] hover:bg-amber-400",
@@ -74,7 +84,10 @@ export const FX_UNIT_STYLES = [
     badge: "bg-emerald-500/20 text-emerald-300 border-emerald-500/50",
     activeRing:
       "border-emerald-500/65 bg-emerald-500/[0.06] shadow-[0_0_16px_-6px_rgba(16,185,129,0.5)]",
-    onBtn: "border-emerald-400/80 bg-emerald-500 text-slate-950 hover:bg-emerald-400",
+    onBtn:
+      "border-emerald-300/90 bg-emerald-400 text-slate-950 shadow-[inset_0_1px_0_rgba(255,255,255,0.45),0_0_12px_-2px_rgba(16,185,129,0.85)] hover:bg-emerald-300",
+    holdBtn:
+      "border-emerald-400/50 bg-[linear-gradient(180deg,rgba(16,185,129,0.20)_0%,rgba(16,185,129,0.09)_100%)] text-emerald-100 shadow-[inset_0_1px_0_rgba(167,243,208,0.22),0_1px_2px_rgba(0,0,0,0.45)] hover:border-emerald-300/80 hover:bg-[linear-gradient(180deg,rgba(16,185,129,0.30)_0%,rgba(16,185,129,0.15)_100%)] hover:text-white",
     laneAssigned: "border-emerald-500/55 bg-emerald-500/18 text-emerald-200 hover:bg-emerald-500/28",
     laneActive:
       "border-emerald-400 bg-emerald-500 text-slate-950 shadow-[0_0_10px_-2px_rgba(16,185,129,0.8)] hover:bg-emerald-400",
@@ -124,9 +137,10 @@ const EmptyFxSlotCard: React.FC<{
 const FxModuleCard: React.FC<{
   unit: FxUnitSnapshot;
   visibleLaneCount: VisibleLaneCount;
-  onRemove: (unitIdx: number) => void;
-}> = React.memo(({ unit, visibleLaneCount, onRemove }) => {
+  onContextMenu: (unitIdx: number, clientX: number, clientY: number) => void;
+}> = React.memo(({ unit, visibleLaneCount, onContextMenu }) => {
   const holdActiveRef = useRef(false);
+  const [isHolding, setIsHolding] = useState(false);
   const style = FX_UNIT_STYLES[unit.unit] ?? FX_UNIT_STYLES[0];
   const meta = BEAT_FX_META[unit.kind] ?? BEAT_FX_META.dub_delay;
   const divIdx = Math.max(
@@ -135,6 +149,7 @@ const FxModuleCard: React.FC<{
   );
   const divLabel = BEAT_DIVISIONS[divIdx]?.label ?? "3/4";
   const isMaster = unit.master;
+  const isLatched = unit.enabled && !isHolding;
 
   const assignedLanes = useMemo(() => {
     const list: number[] = [];
@@ -182,17 +197,24 @@ const FxModuleCard: React.FC<{
     if (e.button !== 0) return;
     e.currentTarget.setPointerCapture(e.pointerId);
     holdActiveRef.current = true;
+    setIsHolding(true);
     api.setFxUnitEnabled(unit.unit, true);
   };
 
   const handleHoldEnd = () => {
     if (!holdActiveRef.current) return;
     holdActiveRef.current = false;
+    setIsHolding(false);
     api.setFxUnitEnabled(unit.unit, false);
   };
 
   return (
     <div
+      onContextMenu={(e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        onContextMenu(unit.unit, e.clientX, e.clientY);
+      }}
       className={cn(
         "@container flex min-h-[58px] min-w-0 flex-wrap items-center gap-x-2.5 gap-y-1.5 rounded-[12px] border px-2.5 py-1.5 transition-[background,border-color,box-shadow] duration-150 @[410px]:flex-nowrap",
         !unit.enabled &&
@@ -285,8 +307,10 @@ const FxModuleCard: React.FC<{
               >
                 <SelectTrigger
                   size="sm"
-                  className="w-[46px] justify-center border-0 bg-transparent px-0.5 py-0 font-mono text-[10px] font-bold shadow-none focus-visible:ring-0 data-[size=sm]:h-[18px]"
+                  hideIcon
+                  className="w-[32px] cursor-pointer justify-center gap-0 rounded border-0 bg-transparent px-1 py-0 font-mono text-[10px] font-bold shadow-none hover:bg-white/10 focus-visible:ring-0 data-[size=sm]:h-[18px] data-[size=sm]:rounded dark:bg-transparent dark:hover:bg-white/10"
                   aria-label={`${style.label} Beat Division`}
+                  title="Select beat division"
                 >
                   <SelectValue className="justify-center">{divLabel}</SelectValue>
                 </SelectTrigger>
@@ -353,8 +377,8 @@ const FxModuleCard: React.FC<{
       </div>
 
       {/* Right Cluster: Knobs + Stacked Trigger/Power Pad */}
-      <div className="flex w-full shrink-0 items-center justify-between gap-2.5 border-t border-white/[0.07] pt-1.5 @[410px]:w-auto @[410px]:justify-start @[410px]:border-t-0 @[410px]:border-l @[410px]:border-white/[0.08] @[410px]:pt-0 @[410px]:pl-3">
-        <div className="flex shrink-0 items-center gap-2.5 px-1">
+      <div className="flex w-full shrink-0 items-center justify-between gap-2 border-t border-white/[0.07] pt-1.5 @[410px]:w-auto @[410px]:justify-start @[410px]:border-t-0 @[410px]:border-l @[410px]:border-white/[0.08] @[410px]:pt-0 @[410px]:pl-2.5">
+        <div className="flex shrink-0 items-center gap-2 px-0.5">
           <div className="flex flex-col items-center gap-[2px]">
             <Knob
               aria-label={`${style.label} Dry/Wet`}
@@ -405,66 +429,50 @@ const FxModuleCard: React.FC<{
 
         <span className="hidden h-9 w-px shrink-0 bg-white/[0.08] @[410px]:block" aria-hidden="true" />
 
-        {/* Stacked Power + Momentary Hold */}
-        <div className="flex w-[76px] shrink-0 flex-col gap-1">
-          <div className="flex items-center gap-1">
-            <Tooltip>
-              <TooltipTrigger
-                render={
-                  <Button
-                    size="xs"
-                    variant={unit.enabled ? "default" : "outline"}
-                    onClick={() => api.setFxUnitEnabled(unit.unit, !unit.enabled)}
-                    aria-pressed={unit.enabled}
-                    className={cn(
-                      "h-[22px] min-w-0 flex-1 gap-1 px-1.5 font-mono text-[10px] font-extrabold tracking-wide",
-                      unit.enabled
-                        ? style.onBtn
-                        : "border-white/[0.14] bg-white/[0.05] text-foreground/85 hover:border-white/25 hover:bg-white/[0.10]"
-                    )}
-                  />
-                }
-              >
-                <Power className="size-2.5" />
-                ON
-              </TooltipTrigger>
-              <TooltipContent>
-                Toggle {style.label} ({meta.label} · {meta.modeTag})
-              </TooltipContent>
-            </Tooltip>
-
-            <Tooltip>
-              <TooltipTrigger
-                render={
-                  <Button
-                    size="icon-xs"
-                    variant="ghost"
-                    onClick={() => onRemove(unit.unit)}
-                    aria-label={`Remove ${style.label}`}
-                    className="size-[22px] shrink-0 text-muted-foreground/70 hover:text-destructive"
-                  />
-                }
-              >
-                <X className="size-3" />
-              </TooltipTrigger>
-              <TooltipContent>Remove {style.label}</TooltipContent>
-            </Tooltip>
-          </div>
+        {/* Stacked Latch Power + Momentary Hold */}
+        <div className="flex w-[68px] shrink-0 flex-col gap-1">
+          <Tooltip>
+            <TooltipTrigger
+              render={
+                <button
+                  type="button"
+                  onClick={() => api.setFxUnitEnabled(unit.unit, !unit.enabled)}
+                  aria-pressed={unit.enabled}
+                  className={cn(
+                    "inline-flex h-[22px] w-full cursor-pointer items-center justify-center gap-1 rounded-[6px] border px-1.5 font-mono text-[10px] font-extrabold tracking-wide transition-all outline-none select-none focus-visible:ring-2 focus-visible:ring-ring active:translate-y-px",
+                    isLatched
+                      ? style.onBtn
+                      : "border-white/[0.24] bg-[linear-gradient(180deg,rgba(255,255,255,0.12)_0%,rgba(255,255,255,0.04)_100%)] text-slate-200 shadow-[inset_0_1px_0_rgba(255,255,255,0.16),0_1px_2px_rgba(0,0,0,0.45)] hover:border-white/40 hover:bg-[linear-gradient(180deg,rgba(255,255,255,0.18)_0%,rgba(255,255,255,0.08)_100%)] hover:text-white"
+                  )}
+                />
+              }
+            >
+              <Power className={cn("size-2.5", isLatched ? "stroke-[2.5]" : "opacity-75")} />
+              {isLatched ? "ON" : "OFF"}
+            </TooltipTrigger>
+            <TooltipContent>
+              {isLatched ? "Turn off" : "Latch on"} {style.label} ({meta.label} · {meta.modeTag})
+            </TooltipContent>
+          </Tooltip>
 
           <Tooltip>
             <TooltipTrigger
               render={
-                <Button
-                  size="xs"
-                  variant="outline"
+                <button
+                  type="button"
                   onPointerDown={handleHoldStart}
                   onPointerUp={handleHoldEnd}
                   onPointerCancel={handleHoldEnd}
                   onLostPointerCapture={handleHoldEnd}
-                  className="h-[22px] w-full border-white/[0.14] bg-white/[0.05] px-1.5 font-mono text-[10px] font-bold tracking-wide text-foreground/85 select-none hover:border-white/25 hover:bg-white/[0.10] active:scale-95"
+                  aria-pressed={isHolding}
+                  className={cn(
+                    "inline-flex h-[22px] w-full cursor-pointer items-center justify-center gap-1 rounded-[6px] border px-1.5 font-mono text-[10px] font-extrabold tracking-wide transition-all outline-none select-none focus-visible:ring-2 focus-visible:ring-ring",
+                    isHolding ? cn(style.onBtn, "translate-y-px scale-[0.97]") : style.holdBtn
+                  )}
                 />
               }
             >
+              <Zap className={cn("size-2.5", isHolding ? "fill-current" : "opacity-85")} />
               HOLD
             </TooltipTrigger>
             <TooltipContent>Press &amp; hold for momentary {meta.label}</TooltipContent>
@@ -477,33 +485,112 @@ const FxModuleCard: React.FC<{
 
 export const FxRackBar: React.FC<FxRackBarProps> = React.memo(
   ({ fxUnits, visibleSlots, visibleLaneCount, onAddFx, onRemoveFx }) => {
+    const [fxContextMenu, setFxContextMenu] = useState<{
+      unitIdx: number;
+      clientX: number;
+      clientY: number;
+    } | null>(null);
+
+    const handleOpenContextMenu = useCallback(
+      (unitIdx: number, clientX: number, clientY: number) => {
+        setFxContextMenu({ unitIdx, clientX, clientY });
+      },
+      []
+    );
+
+    const fxContextMenuUnit = useMemo(() => {
+      if (!fxContextMenu || !visibleSlots.includes(fxContextMenu.unitIdx)) return null;
+      return fxUnits.find((u) => u.unit === fxContextMenu.unitIdx) ?? null;
+    }, [fxContextMenu, visibleSlots, fxUnits]);
+
+    const fxContextMenuAnchor = useMemo(() => {
+      if (!fxContextMenu) return null;
+      const x = Math.round(fxContextMenu.clientX);
+      const y = Math.round(fxContextMenu.clientY);
+      return {
+        getBoundingClientRect: () => ({
+          x,
+          y,
+          top: y,
+          left: x,
+          right: x,
+          bottom: y,
+          width: 0,
+          height: 0,
+          toJSON: () => ({}),
+        }),
+      };
+    }, [fxContextMenu]);
+
+    const fxContextMenuStyle = fxContextMenuUnit
+      ? FX_UNIT_STYLES[fxContextMenuUnit.unit] ?? FX_UNIT_STYLES[0]
+      : null;
+    const fxContextMenuMeta = fxContextMenuUnit
+      ? BEAT_FX_META[fxContextMenuUnit.kind] ?? BEAT_FX_META.dub_delay
+      : null;
+
     return (
-      <section
-        aria-label="Global Effects Bar"
-        className="grid shrink-0 grid-cols-1 gap-2 lg:grid-cols-3"
-      >
-        {SLOT_INDICES.map((slotIdx) => {
-          const isPopulated = visibleSlots.includes(slotIdx);
-          const unit = fxUnits.find((u) => u.unit === slotIdx);
-          if (!isPopulated || !unit) {
+      <>
+        <section
+          aria-label="Global Effects Bar"
+          className="grid shrink-0 grid-cols-1 gap-2 lg:grid-cols-3"
+        >
+          {SLOT_INDICES.map((slotIdx) => {
+            const isPopulated = visibleSlots.includes(slotIdx);
+            const unit = fxUnits.find((u) => u.unit === slotIdx);
+            if (!isPopulated || !unit) {
+              return (
+                <EmptyFxSlotCard
+                  key={`empty-${slotIdx}`}
+                  slotIdx={slotIdx}
+                  onAdd={onAddFx}
+                />
+              );
+            }
             return (
-              <EmptyFxSlotCard
-                key={`empty-${slotIdx}`}
-                slotIdx={slotIdx}
-                onAdd={onAddFx}
+              <FxModuleCard
+                key={unit.unit}
+                unit={unit}
+                visibleLaneCount={visibleLaneCount}
+                onContextMenu={handleOpenContextMenu}
               />
             );
-          }
-          return (
-            <FxModuleCard
-              key={unit.unit}
-              unit={unit}
-              visibleLaneCount={visibleLaneCount}
-              onRemove={onRemoveFx}
-            />
-          );
-        })}
-      </section>
+          })}
+        </section>
+
+        <DropdownMenu
+          open={Boolean(fxContextMenuUnit && fxContextMenuAnchor)}
+          onOpenChange={(open) => {
+            if (!open) setFxContextMenu(null);
+          }}
+        >
+          {fxContextMenuUnit && fxContextMenuAnchor && fxContextMenuStyle && fxContextMenuMeta && (
+            <DropdownMenuContent
+              anchor={fxContextMenuAnchor}
+              align="start"
+              side="bottom"
+              sideOffset={4}
+              className="min-w-44"
+              onContextMenu={(e) => e.preventDefault()}
+            >
+              <div className="px-2 py-1 font-mono text-[10px] font-semibold text-muted-foreground">
+                {fxContextMenuStyle.label} · {fxContextMenuMeta.label}
+              </div>
+              <DropdownMenuItem
+                variant="destructive"
+                onClick={() => {
+                  const unitIdx = fxContextMenuUnit.unit;
+                  setFxContextMenu(null);
+                  onRemoveFx(unitIdx);
+                }}
+              >
+                <Trash2 className="size-3.5" />
+                <span>Remove {fxContextMenuStyle.label}</span>
+              </DropdownMenuItem>
+            </DropdownMenuContent>
+          )}
+        </DropdownMenu>
+      </>
     );
   }
 );

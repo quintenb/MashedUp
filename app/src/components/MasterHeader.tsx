@@ -49,6 +49,7 @@ interface MasterHeaderProps {
   masterCamelot: string;
   quantize: QuantizeMode;
   recording: boolean;
+  recordingFormat: RecorderFormat;
   hardware: HardwareStatusDto | null;
   activeIngestCount: number;
   onNotify: (msg: string) => void;
@@ -130,56 +131,6 @@ const RecTimerLabel: React.FC<{ recording: boolean }> = React.memo(({ recording 
   return <>{recording ? `REC ${fmtTime(sec)}` : "REC"}</>;
 });
 
-/** Isolated Master Lookahead Limiter gain-reduction indicator (zero MasterHeader re-renders!). */
-const MasterLimiterBadge: React.FC<{ onClick?: () => void }> = React.memo(({ onClick }) => {
-  const [grDb, setGrDb] = useState(() => liveMeters.getLimiterGrDb());
-
-  useEffect(() => {
-    return liveMeters.subscribeLimiterGr((next) => {
-      setGrDb((prev) => (prev === next ? prev : next));
-    });
-  }, []);
-
-  const active = grDb >= 0.1;
-  const heavy = grDb >= 4.0;
-
-  return (
-    <Tooltip>
-      <TooltipTrigger
-        render={
-          <button
-            type="button"
-            onClick={onClick}
-            aria-label="Master Limiter Gain Reduction"
-            className={cn(
-              "audio-screen flex h-7 items-center gap-1 rounded-md px-1.5 font-mono text-[10px] font-semibold ring-1 transition-colors",
-              heavy
-                ? "text-destructive ring-destructive/60"
-                : active
-                  ? "text-amber-400 ring-amber-400/50"
-                  : "text-muted-foreground ring-border/70 hover:text-foreground"
-            )}
-          />
-        }
-      >
-        <Led
-          size="sm"
-          label="Master Limiter"
-          tone={heavy ? "destructive" : "primary"}
-          on={active}
-          className={active && !heavy ? "text-amber-400" : undefined}
-        />
-        <span className="tabular-nums">{active ? `-${grDb.toFixed(1)}` : "LIM"}</span>
-      </TooltipTrigger>
-      <TooltipContent>
-        {active
-          ? `Master Limiter active: -${grDb.toFixed(1)} dB gain reduction (click for Headroom & Limiter settings)`
-          : "Master Lookahead Limiter armed — prevents clipping when stacking beats (click for settings)"}
-      </TooltipContent>
-    </Tooltip>
-  );
-});
-
 export const MasterHeader: React.FC<MasterHeaderProps> = React.memo(
   ({
     view,
@@ -192,11 +143,11 @@ export const MasterHeader: React.FC<MasterHeaderProps> = React.memo(
     masterCamelot,
     quantize,
     recording,
+    recordingFormat,
     hardware,
     activeIngestCount,
     onNotify,
   }) => {
-    const [recFormat, setRecFormat] = useState<RecorderFormat>("wav");
     const tapTimesRef = useRef<number[]>([]);
 
     const handleTapTempo = () => {
@@ -237,9 +188,9 @@ export const MasterHeader: React.FC<MasterHeaderProps> = React.memo(
             onNotify("Recording stopped");
           }
         } else {
-          const path = await api.startRecording(recFormat);
+          const path = await api.startRecording(recordingFormat);
           const fileName = path.split(/[\\/]/).pop() ?? path;
-          onNotify(`Recording ${recFormat.toUpperCase()}: ${fileName}`);
+          onNotify(`Recording ${recordingFormat.toUpperCase()}: ${fileName}`);
         }
       } catch (e) {
         onNotify(`Recorder error: ${String(e)}`);
@@ -332,8 +283,10 @@ export const MasterHeader: React.FC<MasterHeaderProps> = React.memo(
             smallStep={0.1}
             largeStep={5}
             precision={1}
+            scrub="vertical"
             value={masterBpm}
             onValueChange={(bpm) => api.setMasterBpm(bpm)}
+            title="Drag up/down to adjust BPM · Shift: ±5 · Alt: ±0.1 · Click to type"
             className="w-[106px] bg-background/70"
           />
 
@@ -438,55 +391,36 @@ export const MasterHeader: React.FC<MasterHeaderProps> = React.memo(
             />
           </div>
 
-          <MasterLimiterBadge
-            onClick={() =>
-              onOpenHardwareSettings ? onOpenHardwareSettings() : onChangeView("hardware")
-            }
-          />
-
-          <Select
-            value={recFormat}
-            disabled={recording}
-            onValueChange={(val) => {
-              if (val) setRecFormat(val as RecorderFormat);
-            }}
-          >
-            <SelectTrigger
-              size="sm"
-              className="h-7 w-[64px] bg-background/70 font-mono text-xs font-medium"
-              aria-label="Recorder format"
+          <Tooltip>
+            <TooltipTrigger
+              render={
+                <Button
+                  size="xs"
+                  variant={recording ? "destructive" : "outline"}
+                  onClick={handleToggleRecord}
+                  className={cn(
+                    "gap-1.5 font-mono text-[11px] font-semibold",
+                    recording &&
+                      "border-destructive bg-destructive text-destructive-foreground hover:bg-destructive/90"
+                  )}
+                />
+              }
             >
-              <SelectValue>{recFormat.toUpperCase()}</SelectValue>
-            </SelectTrigger>
-            <SelectContent align="end">
-              <SelectItem value="wav" className="font-mono text-xs">
-                WAV
-              </SelectItem>
-              <SelectItem value="flac" className="font-mono text-xs">
-                FLAC
-              </SelectItem>
-            </SelectContent>
-          </Select>
-
-          <Button
-            size="xs"
-            variant={recording ? "destructive" : "outline"}
-            onClick={handleToggleRecord}
-            className={cn(
-              "gap-1.5 font-mono text-[11px] font-semibold",
-              recording &&
-                "border-destructive bg-destructive text-destructive-foreground hover:bg-destructive/90"
-            )}
-          >
-            <Led
-              size="sm"
-              label="Recording"
-              tone="destructive"
-              blink={recording}
-              on={recording}
-            />
-            <RecTimerLabel recording={recording} />
-          </Button>
+              <Led
+                size="sm"
+                label="Recording"
+                tone="destructive"
+                blink={recording}
+                on={recording}
+              />
+              <RecTimerLabel recording={recording} />
+            </TooltipTrigger>
+            <TooltipContent>
+              {recording
+                ? "Stop Master Recording"
+                : `Record Master Output (${recordingFormat.toUpperCase()} — change in Settings)`}
+            </TooltipContent>
+          </Tooltip>
 
           <Tooltip>
             <TooltipTrigger

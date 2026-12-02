@@ -22,6 +22,7 @@ import {
   type LaneSnapshot,
   type MashupSetDto,
   type PrepareProgressEvent,
+  type RecorderFormat,
   type RecordingDto,
   type SamplePackDto,
   type SlotPickerTarget,
@@ -32,6 +33,17 @@ import {
 } from "./types";
 
 const VISIBLE_LANES_STORAGE_KEY = "mashedup.visibleLaneCount";
+const RECORDING_FORMAT_STORAGE_KEY = "mashedup.recordingFormat";
+
+function readInitialRecordingFormat(): RecorderFormat {
+  try {
+    const raw = window.localStorage.getItem(RECORDING_FORMAT_STORAGE_KEY);
+    if (raw === "wav" || raw === "flac") return raw;
+  } catch {
+    // Ignore storage errors in restricted contexts
+  }
+  return "wav";
+}
 
 function readInitialVisibleLaneCount(): VisibleLaneCount {
   try {
@@ -347,6 +359,9 @@ export default function App() {
   const [visibleLaneCount, setVisibleLaneCount] = useState<VisibleLaneCount>(
     readInitialVisibleLaneCount
   );
+  const [recordingFormat, setRecordingFormat] = useState<RecorderFormat>(
+    readInitialRecordingFormat
+  );
   const [telemetry, setTelemetry] = useState<EngineTelemetry>(createInitialTelemetry);
   const [tracks, setTracks] = useState<TrackDto[]>([]);
   const [samplePacks, setSamplePacks] = useState<SamplePackDto[]>([]);
@@ -356,10 +371,6 @@ export default function App() {
     seq: number;
   } | null>(null);
   const [dismissPickerSeq, setDismissPickerSeq] = useState(0);
-  const [requestedPickerSlot, setRequestedPickerSlot] = useState<{
-    target: SlotPickerTarget;
-    seq: number;
-  } | null>(null);
   const [sampleEditTarget, setSampleEditTarget] = useState<SampleEditTarget | null>(null);
   const [sets, setSets] = useState<MashupSetDto[]>([]);
   const [activeSetId, setActiveSetId] = useState<string | null>(null);
@@ -375,6 +386,33 @@ export default function App() {
       window.localStorage.setItem(VISIBLE_LANES_STORAGE_KEY, String(next));
     } catch {
       // Ignore storage errors
+    }
+  }, []);
+
+  const handleChangeRecordingFormat = useCallback(async (next: RecorderFormat) => {
+    setRecordingFormat(next);
+    try {
+      window.localStorage.setItem(RECORDING_FORMAT_STORAGE_KEY, next);
+    } catch {
+      // Ignore storage errors
+    }
+    if (isTauri()) {
+      try {
+        const saved = await api.setRecordingFormat(next);
+        setRecordingFormat(saved);
+        try {
+          window.localStorage.setItem(RECORDING_FORMAT_STORAGE_KEY, saved);
+        } catch {
+          // Ignore storage errors
+        }
+        toast(`Recording format set to ${saved.toUpperCase()}`);
+      } catch (e) {
+        toast.error(`Failed to save recording format: ${String(e)}`);
+        const current = await api.getRecordingFormat().catch(() => null);
+        if (current) setRecordingFormat(current);
+      }
+    } else {
+      toast(`Recording format set to ${next.toUpperCase()}`);
     }
   }, []);
 
@@ -467,15 +505,6 @@ export default function App() {
       }
       return null;
     });
-  }, []);
-
-  const handleReplaceSlotFromEditor = useCallback((slotTarget: SlotPickerTarget) => {
-    setSampleEditTarget(null);
-    setView("performance");
-    setRequestedPickerSlot((prev) => ({
-      target: slotTarget,
-      seq: (prev?.seq ?? 0) + 1,
-    }));
   }, []);
 
   const handleOpenSongForPrepare = useCallback(
@@ -590,6 +619,17 @@ export default function App() {
     };
 
     api.getTelemetry().then(applyTelemetry).catch(() => {});
+    api
+      .getRecordingFormat()
+      .then((fmt) => {
+        setRecordingFormat(fmt);
+        try {
+          window.localStorage.setItem(RECORDING_FORMAT_STORAGE_KEY, fmt);
+        } catch {
+          // Ignore storage errors
+        }
+      })
+      .catch(() => {});
     refreshLibrary();
 
     const reportedIngestErrors = new Set<string>();
@@ -653,6 +693,7 @@ export default function App() {
           masterCamelot={telemetry.master_camelot}
           quantize={telemetry.quantize}
           recording={telemetry.recording}
+          recordingFormat={recordingFormat}
           hardware={hardware}
           activeIngestCount={activeIngestCount}
           onNotify={notify}
@@ -684,7 +725,6 @@ export default function App() {
               onActiveSetChange={setActiveSetId}
               samplePacks={samplePacks}
               dismissPickerSeq={dismissPickerSeq}
-              requestedPickerSlot={requestedPickerSlot}
               onSetsChanged={refreshSets}
               onRefreshLibrary={refreshLibrary}
               onEditSample={handleOpenSampleFromSlot}
@@ -782,6 +822,9 @@ export default function App() {
             <HardwareSettingsView
               audioRunning={telemetry.audio_running}
               activeDevice={telemetry.active_device}
+              recording={telemetry.recording}
+              recordingFormat={recordingFormat}
+              onChangeRecordingFormat={handleChangeRecordingFormat}
               hardware={hardware}
               section={settingsSection}
               onChangeSection={setSettingsSection}
@@ -802,7 +845,6 @@ export default function App() {
               onClose={handleCloseSampleEditor}
               onSelectTarget={setSampleEditTarget}
               onOpenPrep={handleOpenPrep}
-              onReplaceSlot={handleReplaceSlotFromEditor}
               onRefreshLibrary={refreshLibrary}
               onNotify={notify}
             />

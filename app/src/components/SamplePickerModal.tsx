@@ -29,6 +29,12 @@ import {
   DropdownMenuSeparator,
 } from "@/components/ui/dropdown-menu";
 import { Input } from "@/components/ui/input";
+import {
+  flattenFolderTree,
+  parseArrowDirection,
+  stepGridIndex,
+  stepListIndex,
+} from "@/lib/keyboardSelection";
 import { hasOpenOverlay, isTextEntryTarget } from "@/lib/keyboardShortcuts";
 import {
   buildLoopWaveformSignature,
@@ -102,6 +108,29 @@ type PickerSource =
   | { kind: "all" }
   | { kind: "pack"; packId: string; name: string }
   | { kind: "folder"; path: string; name: string };
+
+type PickerKeyboardPane = "sidebar" | "songs" | "samples";
+
+interface PickerSidebarItem {
+  key: string;
+  source: PickerSource;
+  folderNode?: FolderNodeDto;
+}
+
+function pickerSourceKey(source: PickerSource): string {
+  switch (source.kind) {
+    case "recent":
+      return "recent";
+    case "with_samples":
+      return "with_samples";
+    case "all":
+      return "all";
+    case "pack":
+      return `pack:${source.packId}`;
+    case "folder":
+      return `folder:${source.path}`;
+  }
+}
 
 /** Lightweight client-side caches for decoded 3-stem & per-loop waveform peaks so revisiting a song is instant. */
 const trackWaveformsCache = new Map<string, StemWaveformsDto>();
@@ -253,6 +282,7 @@ const PickerFolderNode: React.FC<{
     return (
       <div>
         <div
+          data-picker-sidebar-key={`folder:${node.path}`}
           style={{ paddingLeft: `${depth * 14 + 6}px` }}
           className={cn(
             "group flex h-[27px] cursor-pointer items-center gap-1 rounded-[6px] pr-2 text-[12px] transition-colors select-none",
@@ -360,6 +390,7 @@ export const SamplePickerModal: React.FC<SamplePickerModalProps> = ({
   const [assigningId, setAssigningId] = useState<string | null>(null);
   const [loadingAll, setLoadingAll] = useState(false);
   const [browseStep, setBrowseStep] = useState<"songs" | "samples">("songs");
+  const [keyboardPane, setKeyboardPane] = useState<PickerKeyboardPane | null>(null);
   const [selectedSampleIdx, setSelectedSampleIdx] = useState(0);
   const [sampleContextMenu, setSampleContextMenu] = useState<{
     sample: LoopDto;
@@ -379,9 +410,34 @@ export const SamplePickerModal: React.FC<SamplePickerModalProps> = ({
   const samplesForTrackIdRef = useRef<string | null>(null);
   const songItemRefs = useRef<Map<string, HTMLButtonElement | null>>(new Map());
   const sampleItemRefs = useRef<Map<string, HTMLDivElement | null>>(new Map());
+  const sampleGridRef = useRef<HTMLDivElement | null>(null);
+  const sidebarRef = useRef<HTMLElement | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
 
   const samplePacks = samplePacksProp ?? localPacks;
+
+  const visibleSidebarItems = useMemo<PickerSidebarItem[]>(() => {
+    const items: PickerSidebarItem[] = [
+      { key: "recent", source: { kind: "recent" } },
+      { key: "with_samples", source: { kind: "with_samples" } },
+      { key: "all", source: { kind: "all" } },
+    ];
+    for (const pack of samplePacks) {
+      items.push({
+        key: `pack:${pack.id}`,
+        source: { kind: "pack", packId: pack.id, name: pack.name },
+      });
+    }
+    const visibleFolders = flattenFolderTree(folders, expandedFolders, folderChildren);
+    for (const node of visibleFolders) {
+      items.push({
+        key: `folder:${node.path}`,
+        source: { kind: "folder", path: node.path, name: node.name },
+        folderNode: node,
+      });
+    }
+    return items;
+  }, [samplePacks, folders, expandedFolders, folderChildren]);
 
   const activePack = useMemo(
     () =>
@@ -476,63 +532,8 @@ export const SamplePickerModal: React.FC<SamplePickerModalProps> = ({
     return () => window.cancelAnimationFrame(id);
   }, [open, f1BrowseActive]);
 
-  // Escape key closes the full-workspace picker and returns to Sample Deck;
-  // Spacebar stops active Headphone Cue audition (when not typing in search or inside an overlay).
   const cuePreviewLoopIdRef = useRef(cuePreviewLoopId);
   cuePreviewLoopIdRef.current = cuePreviewLoopId;
-
-  useEffect(() => {
-    if (!open || !isActive) return;
-    let spaceHandled = false;
-
-    const isPickerVisible = () => {
-      if (!isActiveRef.current) return false;
-      const el = containerRef.current;
-      return Boolean(el && el.getClientRects().length > 0);
-    };
-
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (!isPickerVisible()) return;
-      if (e.key === "Escape") {
-        if (hasOpenOverlay()) return;
-        e.preventDefault();
-        e.stopPropagation();
-        onClose();
-        return;
-      }
-      if (e.code === "Space" && !e.metaKey && !e.ctrlKey && !e.altKey) {
-        if (!cuePreviewLoopIdRef.current) return;
-        if (isTextEntryTarget(e.target)) return;
-        if (hasOpenOverlay()) return;
-        e.preventDefault();
-        e.stopPropagation();
-        spaceHandled = true;
-        if (!e.repeat) {
-          void api.stopCuePreview().catch(() => {});
-        }
-      }
-    };
-
-    const onKeyUp = (e: KeyboardEvent) => {
-      if (e.code !== "Space" || !spaceHandled) return;
-      spaceHandled = false;
-      e.preventDefault();
-      e.stopPropagation();
-    };
-
-    const onBlur = () => {
-      spaceHandled = false;
-    };
-
-    window.addEventListener("keydown", onKeyDown, true);
-    window.addEventListener("keyup", onKeyUp, true);
-    window.addEventListener("blur", onBlur);
-    return () => {
-      window.removeEventListener("keydown", onKeyDown, true);
-      window.removeEventListener("keyup", onKeyUp, true);
-      window.removeEventListener("blur", onBlur);
-    };
-  }, [open, isActive, onClose]);
 
   const handleToggleFolderExpand = useCallback(async (node: FolderNodeDto) => {
     setExpandedFolders((prev) => {
@@ -840,11 +841,12 @@ export const SamplePickerModal: React.FC<SamplePickerModalProps> = ({
     });
   }, [rows, search, keyMatchOnly, bpmMatchOnly, masterCamelot, masterBpm]);
 
-  // Reset F1 browse step whenever picker opens or target changes
+  // Reset browse & keyboard state whenever picker opens or target changes
   useEffect(() => {
     if (open) {
       pendingEnterSamplesRef.current = false;
       setBrowseStep("songs");
+      setKeyboardPane(null);
       setSelectedSampleIdx(0);
     }
   }, [open, target?.lane, target?.slot]);
@@ -867,10 +869,13 @@ export const SamplePickerModal: React.FC<SamplePickerModalProps> = ({
     if (browseStep === "samples" && !pendingEnterSamplesRef.current) {
       setBrowseStep("songs");
     }
+    if (keyboardPane === "samples" && !pendingEnterSamplesRef.current) {
+      setKeyboardPane("songs");
+    }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selectedRow?.file_path]);
 
-  // Resolve deferred entry into "samples" step if user pushed knob while samples were still loading
+  // Resolve deferred entry into "samples" step if user pushed knob or pressed Right/Enter while samples were still loading
   useEffect(() => {
     if (!open || loadingSamples) return;
     if (selectedRow?.track_id && samplesForTrackIdRef.current !== selectedRow.track_id) return;
@@ -878,6 +883,7 @@ export const SamplePickerModal: React.FC<SamplePickerModalProps> = ({
       pendingEnterSamplesRef.current = false;
       if (samples.length === 0) {
         setBrowseStep("songs");
+        setKeyboardPane((prev) => (prev === "samples" ? "songs" : prev));
         if (selectedRow) {
           onNotify?.(`No samples prepared for “${selectedRow.title}” yet`);
         }
@@ -885,29 +891,50 @@ export const SamplePickerModal: React.FC<SamplePickerModalProps> = ({
         setBrowseStep("samples");
         setSelectedSampleIdx(0);
       }
-    } else if (browseStep === "samples") {
+    } else if (browseStep === "samples" || keyboardPane === "samples") {
       if (samples.length === 0) {
         setBrowseStep("songs");
+        setKeyboardPane((prev) => (prev === "samples" ? "songs" : prev));
       } else if (selectedSampleIdx >= samples.length) {
         setSelectedSampleIdx(Math.max(0, samples.length - 1));
       }
     }
-  }, [open, loadingSamples, samples, browseStep, selectedSampleIdx, selectedRow, onNotify]);
+  }, [open, loadingSamples, samples, browseStep, keyboardPane, selectedSampleIdx, selectedRow, onNotify]);
 
-  // Keep active song/sample scrolled into view during F1 hardware browsing
+  // Keep active sidebar source, song, and sample scrolled into view during F1 or keyboard browsing
   useEffect(() => {
-    if (!open || !f1BrowseActive || !selectedRow) return;
+    if (!open || keyboardPane !== "sidebar" || !sidebarRef.current) return;
+    const key = pickerSourceKey(source);
+    const items = sidebarRef.current.querySelectorAll<HTMLElement>("[data-picker-sidebar-key]");
+    for (let i = 0; i < items.length; i++) {
+      if (items[i].dataset.pickerSidebarKey === key) {
+        items[i].scrollIntoView({ block: "nearest" });
+        break;
+      }
+    }
+  }, [open, keyboardPane, source]);
+
+  useEffect(() => {
+    if (!open || (!f1BrowseActive && keyboardPane === null) || !selectedRow) return;
     const el = songItemRefs.current.get(selectedRow.file_path);
     el?.scrollIntoView({ block: "nearest" });
-  }, [open, f1BrowseActive, selectedRow]);
+  }, [open, f1BrowseActive, keyboardPane, selectedRow]);
 
   useEffect(() => {
-    if (!open || !f1BrowseActive || browseStep !== "samples") return;
+    if (
+      !open ||
+      !(
+        (f1BrowseActive && browseStep === "samples") ||
+        keyboardPane === "samples"
+      )
+    ) {
+      return;
+    }
     const activeSample = samples[selectedSampleIdx];
     if (!activeSample) return;
     const el = sampleItemRefs.current.get(activeSample.id);
     el?.scrollIntoView({ block: "nearest" });
-  }, [open, f1BrowseActive, browseStep, selectedSampleIdx, samples]);
+  }, [open, f1BrowseActive, browseStep, keyboardPane, selectedSampleIdx, samples]);
 
   // Auto-audition the focused sample in Headphone Cue while browsing samples with the F1 knob
   useEffect(() => {
@@ -1043,14 +1070,401 @@ export const SamplePickerModal: React.FC<SamplePickerModalProps> = ({
   loadingSamplesRef.current = loadingSamples;
   const browseStepRef = useRef(browseStep);
   browseStepRef.current = browseStep;
+  const keyboardPaneRef = useRef(keyboardPane);
+  keyboardPaneRef.current = keyboardPane;
   const selectedSampleIdxRef = useRef(selectedSampleIdx);
   selectedSampleIdxRef.current = selectedSampleIdx;
+  const sourceRef = useRef(source);
+  sourceRef.current = source;
+  const searchRef = useRef(search);
+  searchRef.current = search;
+  const expandedFoldersRef = useRef(expandedFolders);
+  expandedFoldersRef.current = expandedFolders;
+  const visibleSidebarItemsRef = useRef(visibleSidebarItems);
+  visibleSidebarItemsRef.current = visibleSidebarItems;
+  const targetRef = useRef(target);
+  targetRef.current = target;
   const handleSelectSampleRef = useRef(handleSelectSample);
   handleSelectSampleRef.current = handleSelectSample;
+  const handleToggleFolderExpandRef = useRef(handleToggleFolderExpand);
+  handleToggleFolderExpandRef.current = handleToggleFolderExpand;
+  const onPrepareSongForSlotRef = useRef(onPrepareSongForSlot);
+  onPrepareSongForSlotRef.current = onPrepareSongForSlot;
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
   const onNotifyRef = useRef(onNotify);
   onNotifyRef.current = onNotify;
+
+  // Keyboard navigation for Sample Select:
+  // - Arrow keys move through Sidebar, Songs list, and 2D Sample Cards grid (including Up/Down from search input)
+  // - Space toggles Headphone Cue audition on highlighted sample (or stops active cue preview)
+  // - Enter enters Samples pane / loads highlighted sample / opens Prepare Mode
+  // - Esc closes the picker and returns to Sample Deck
+  useEffect(() => {
+    if (!open || !isActive) return;
+    let spaceHandled = false;
+
+    const isPickerVisible = () => {
+      if (!isActiveRef.current) return false;
+      const el = containerRef.current;
+      return Boolean(el && el.getClientRects().length > 0);
+    };
+
+    const blurNonTextFocus = () => {
+      if (
+        document.activeElement instanceof HTMLElement &&
+        !isTextEntryTarget(document.activeElement)
+      ) {
+        document.activeElement.blur();
+      }
+    };
+
+    const getSampleGridColumns = (): number => {
+      const gridEl = sampleGridRef.current;
+      if (!gridEl) return 1;
+      const template = window.getComputedStyle(gridEl).gridTemplateColumns;
+      if (!template || template === "none") return 1;
+      const count = template.trim().split(/\s+/).filter(Boolean).length;
+      return Math.max(1, count);
+    };
+
+    const enterSamplesPane = (allowPrepareFallback: boolean) => {
+      const row = selectedRowRef.current;
+      if (!row || loadingRowsRef.current) return;
+      if (!row.track_id) {
+        if (allowPrepareFallback && targetRef.current) {
+          onPrepareSongForSlotRef.current(row.file_path, targetRef.current);
+          onCloseRef.current();
+        } else {
+          onNotifyRef.current?.(`No samples prepared for “${row.title}” yet`);
+        }
+        return;
+      }
+      if (loadingSamplesRef.current || samplesForTrackIdRef.current !== row.track_id) {
+        pendingEnterSamplesRef.current = true;
+        keyboardPaneRef.current = "samples";
+        browseStepRef.current = "samples";
+        selectedSampleIdxRef.current = 0;
+        setKeyboardPane("samples");
+        setBrowseStep("samples");
+        setSelectedSampleIdx(0);
+        return;
+      }
+      if (samplesRef.current.length === 0) {
+        if (allowPrepareFallback && targetRef.current && !row.track_id.startsWith("set_")) {
+          onPrepareSongForSlotRef.current(row.file_path, targetRef.current);
+          onCloseRef.current();
+        } else {
+          onNotifyRef.current?.(`No samples prepared for “${row.title}” yet`);
+        }
+        return;
+      }
+      keyboardPaneRef.current = "samples";
+      browseStepRef.current = "samples";
+      selectedSampleIdxRef.current = Math.max(
+        0,
+        Math.min(samplesRef.current.length - 1, selectedSampleIdxRef.current)
+      );
+      setKeyboardPane("samples");
+      setBrowseStep("samples");
+      setSelectedSampleIdx(selectedSampleIdxRef.current);
+    };
+
+    const toggleCueForSample = (sample: LoopDto) => {
+      if (cuePreviewLoopIdRef.current === sample.id) {
+        autoAuditioningRef.current = false;
+        didAuditionRef.current = false;
+        void api.stopCuePreview().catch(() => {});
+      } else {
+        didAuditionRef.current = true;
+        void api.startCuePreview(sample.id, false, true).catch(() => {
+          didAuditionRef.current = false;
+        });
+      }
+    };
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (!isPickerVisible()) return;
+      if (hasOpenOverlay()) return;
+
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        onCloseRef.current();
+        return;
+      }
+
+      const inSearch = e.target === searchInputRef.current;
+      const inOtherTextInput = !inSearch && isTextEntryTarget(e.target);
+      if (inOtherTextInput) return;
+
+      // Spacebar -> Toggle Headphone Cue on focused sample, or stop active cue audition
+      if (e.code === "Space" && !e.metaKey && !e.ctrlKey && !e.altKey) {
+        if (inSearch) return;
+        const pane = keyboardPaneRef.current;
+        const activeSample =
+          pane === "samples" ? samplesRef.current[selectedSampleIdxRef.current] ?? null : null;
+
+        if (activeSample) {
+          e.preventDefault();
+          e.stopPropagation();
+          spaceHandled = true;
+          if (!e.repeat) {
+            toggleCueForSample(activeSample);
+          }
+          return;
+        }
+        if (cuePreviewLoopIdRef.current) {
+          e.preventDefault();
+          e.stopPropagation();
+          spaceHandled = true;
+          if (!e.repeat) {
+            void api.stopCuePreview().catch(() => {});
+          }
+        }
+        return;
+      }
+
+      // Arrow key navigation across Sidebar <-> Songs <-> Samples grid
+      const dir = parseArrowDirection(e.key);
+      if (dir && !e.metaKey && !e.ctrlKey && !e.altKey) {
+        if (inSearch) {
+          if (dir === "left" || dir === "right") {
+            if (searchRef.current.length > 0) return;
+            searchInputRef.current?.blur();
+            e.preventDefault();
+            e.stopPropagation();
+            if (dir === "left") {
+              keyboardPaneRef.current = "sidebar";
+              setKeyboardPane("sidebar");
+            } else {
+              enterSamplesPane(false);
+            }
+            return;
+          }
+          // Up / Down directly steps through the Songs list while keeping search fast
+          e.preventDefault();
+          e.stopPropagation();
+          const list = filteredRowsRef.current;
+          if (list.length === 0) return;
+          const curIdx = selectedRowRef.current
+            ? list.findIndex((r) => r.file_path === selectedRowRef.current!.file_path)
+            : -1;
+          const nextIdx = stepListIndex(curIdx, dir === "down" ? 1 : -1, list.length);
+          const nextRow = list[nextIdx];
+          keyboardPaneRef.current = "songs";
+          browseStepRef.current = "songs";
+          setKeyboardPane("songs");
+          setBrowseStep("songs");
+          if (nextRow) {
+            selectedRowRef.current = nextRow;
+            setSelectedRow(nextRow);
+          }
+          return;
+        }
+
+        e.preventDefault();
+        e.stopPropagation();
+        blurNonTextFocus();
+
+        const pane = keyboardPaneRef.current;
+        if (pane === null) {
+          if (dir === "left") {
+            keyboardPaneRef.current = "sidebar";
+            setKeyboardPane("sidebar");
+            return;
+          }
+          if (dir === "right") {
+            enterSamplesPane(false);
+            return;
+          }
+          const list = filteredRowsRef.current;
+          keyboardPaneRef.current = "songs";
+          browseStepRef.current = "songs";
+          setKeyboardPane("songs");
+          setBrowseStep("songs");
+          if (list.length > 0) {
+            const curIdx = selectedRowRef.current
+              ? list.findIndex((r) => r.file_path === selectedRowRef.current!.file_path)
+              : -1;
+            const nextIdx = stepListIndex(curIdx, dir === "down" ? 1 : -1, list.length);
+            const nextRow = list[nextIdx];
+            if (nextRow) {
+              selectedRowRef.current = nextRow;
+              setSelectedRow(nextRow);
+            }
+          }
+          return;
+        }
+
+        if (pane === "sidebar") {
+          const items = visibleSidebarItemsRef.current;
+          if (items.length === 0) return;
+          const curKey = pickerSourceKey(sourceRef.current);
+          const curIdx = items.findIndex((it) => it.key === curKey);
+          const curItem = curIdx >= 0 ? items[curIdx] : items[0];
+
+          if (dir === "up" || dir === "down") {
+            const nextIdx = stepListIndex(curIdx, dir === "down" ? 1 : -1, items.length);
+            const nextItem = items[nextIdx];
+            if (nextItem) {
+              sourceRef.current = nextItem.source;
+              setSource(nextItem.source);
+            }
+            return;
+          }
+          if (dir === "right") {
+            if (
+              curItem?.folderNode?.has_children &&
+              !expandedFoldersRef.current.has(curItem.folderNode.path)
+            ) {
+              void handleToggleFolderExpandRef.current(curItem.folderNode);
+              return;
+            }
+            keyboardPaneRef.current = "songs";
+            browseStepRef.current = "songs";
+            setKeyboardPane("songs");
+            setBrowseStep("songs");
+            return;
+          }
+          if (dir === "left") {
+            if (
+              curItem?.folderNode &&
+              expandedFoldersRef.current.has(curItem.folderNode.path)
+            ) {
+              void handleToggleFolderExpandRef.current(curItem.folderNode);
+            }
+            return;
+          }
+        }
+
+        if (pane === "songs") {
+          if (dir === "left") {
+            keyboardPaneRef.current = "sidebar";
+            setKeyboardPane("sidebar");
+            return;
+          }
+          if (dir === "right") {
+            enterSamplesPane(false);
+            return;
+          }
+          const list = filteredRowsRef.current;
+          if (list.length === 0) return;
+          const curIdx = selectedRowRef.current
+            ? list.findIndex((r) => r.file_path === selectedRowRef.current!.file_path)
+            : -1;
+          const nextIdx = stepListIndex(curIdx, dir === "down" ? 1 : -1, list.length);
+          const nextRow = list[nextIdx];
+          if (nextRow) {
+            selectedRowRef.current = nextRow;
+            setSelectedRow(nextRow);
+          }
+          return;
+        }
+
+        if (pane === "samples") {
+          const list = samplesRef.current;
+          if (list.length === 0) {
+            keyboardPaneRef.current = "songs";
+            browseStepRef.current = "songs";
+            setKeyboardPane("songs");
+            setBrowseStep("songs");
+            return;
+          }
+          const cols = getSampleGridColumns();
+          const { index, exitedLeft } = stepGridIndex(
+            selectedSampleIdxRef.current,
+            dir,
+            list.length,
+            cols
+          );
+          if (exitedLeft) {
+            keyboardPaneRef.current = "songs";
+            browseStepRef.current = "songs";
+            setKeyboardPane("songs");
+            setBrowseStep("songs");
+            return;
+          }
+          selectedSampleIdxRef.current = index;
+          setSelectedSampleIdx(index);
+          return;
+        }
+      }
+
+      // Enter key -> activate focused item in current pane
+      if (e.key === "Enter" && !e.metaKey && !e.ctrlKey && !e.altKey) {
+        if (e.repeat) return;
+        if (inSearch) {
+          if (filteredRowsRef.current.length === 0) return;
+          e.preventDefault();
+          e.stopPropagation();
+          searchInputRef.current?.blur();
+          enterSamplesPane(true);
+          return;
+        }
+
+        const pane = keyboardPaneRef.current;
+        if (!pane) return;
+        e.preventDefault();
+        e.stopPropagation();
+
+        if (pane === "sidebar") {
+          const items = visibleSidebarItemsRef.current;
+          const curKey = pickerSourceKey(sourceRef.current);
+          const curItem = items.find((it) => it.key === curKey);
+          if (curItem?.folderNode?.has_children) {
+            void handleToggleFolderExpandRef.current(curItem.folderNode);
+          } else {
+            keyboardPaneRef.current = "songs";
+            browseStepRef.current = "songs";
+            setKeyboardPane("songs");
+            setBrowseStep("songs");
+          }
+          return;
+        }
+
+        if (pane === "songs") {
+          enterSamplesPane(true);
+          return;
+        }
+
+        if (pane === "samples") {
+          const row = selectedRowRef.current;
+          if (
+            loadingSamplesRef.current ||
+            !row?.track_id ||
+            samplesForTrackIdRef.current !== row.track_id
+          ) {
+            return;
+          }
+          const sample = samplesRef.current[selectedSampleIdxRef.current];
+          if (sample) {
+            void handleSelectSampleRef.current(sample);
+          }
+        }
+      }
+    };
+
+    const onKeyUp = (e: KeyboardEvent) => {
+      if (e.code !== "Space" || !spaceHandled) return;
+      spaceHandled = false;
+      e.preventDefault();
+      e.stopPropagation();
+    };
+
+    const onBlur = () => {
+      spaceHandled = false;
+    };
+
+    window.addEventListener("keydown", onKeyDown, true);
+    window.addEventListener("keyup", onKeyUp, true);
+    window.addEventListener("blur", onBlur);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown, true);
+      window.removeEventListener("keyup", onKeyUp, true);
+      window.removeEventListener("blur", onBlur);
+    };
+  }, [open, isActive]);
 
   useEffect(() => {
     if (!browseHandleRef) return;
@@ -1249,7 +1663,15 @@ export const SamplePickerModal: React.FC<SamplePickerModalProps> = ({
       {/* Full 3-Pane Library Body: Sidebar | Songs | Sample Deck Cards */}
       <div className="flex min-h-0 flex-1 divide-x divide-white/[0.08]">
         {/* PANE 1: ACTUAL LIBRARY SIDEBAR (Collections + Sample Packs + My Files) */}
-        <aside className="flex w-[216px] shrink-0 flex-col bg-[#121215] select-none lg:w-[236px]">
+        <aside
+          ref={sidebarRef}
+          className={cn(
+            "flex w-[216px] shrink-0 flex-col bg-[#121215] transition-colors select-none lg:w-[236px]",
+            !f1BrowseActive &&
+              keyboardPane === "sidebar" &&
+              "ring-1 ring-inset ring-emerald-400/50 bg-emerald-500/[0.02]"
+          )}
+        >
           {/* Collections (Recent FIRST — never All Songs!) */}
           <div className="shrink-0 border-b border-white/[0.08] p-2">
             <div className="mb-1 px-2 text-[10px] font-semibold tracking-wider text-zinc-500 uppercase">
@@ -1258,6 +1680,7 @@ export const SamplePickerModal: React.FC<SamplePickerModalProps> = ({
             <div className="flex flex-col gap-0.5">
               <button
                 type="button"
+                data-picker-sidebar-key="recent"
                 onClick={() => setSource({ kind: "recent" })}
                 title={`Show ${RECENT_TRACK_LIMIT} most recently touched songs & samples`}
                 className={cn(
@@ -1276,6 +1699,7 @@ export const SamplePickerModal: React.FC<SamplePickerModalProps> = ({
 
               <button
                 type="button"
+                data-picker-sidebar-key="with_samples"
                 onClick={() => setSource({ kind: "with_samples" })}
                 className={cn(
                   "flex h-[29px] items-center gap-2 rounded-[6px] px-2 text-[12.5px] font-medium transition-colors",
@@ -1290,6 +1714,7 @@ export const SamplePickerModal: React.FC<SamplePickerModalProps> = ({
 
               <button
                 type="button"
+                data-picker-sidebar-key="all"
                 onClick={() => setSource({ kind: "all" })}
                 className={cn(
                   "flex h-[29px] items-center gap-2 rounded-[6px] px-2 text-[12.5px] font-medium transition-colors",
@@ -1317,6 +1742,7 @@ export const SamplePickerModal: React.FC<SamplePickerModalProps> = ({
                     <button
                       key={pack.id}
                       type="button"
+                      data-picker-sidebar-key={`pack:${pack.id}`}
                       onClick={() =>
                         setSource({ kind: "pack", packId: pack.id, name: pack.name })
                       }
@@ -1395,7 +1821,10 @@ export const SamplePickerModal: React.FC<SamplePickerModalProps> = ({
             "flex min-h-0 w-[340px] shrink-0 flex-col bg-[#0d0e12] transition-colors lg:w-[390px] xl:w-[430px]",
             f1BrowseActive &&
               browseStep === "songs" &&
-              "ring-1 ring-inset ring-sky-400/50 bg-sky-500/[0.03]"
+              "ring-1 ring-inset ring-sky-400/50 bg-sky-500/[0.03]",
+            !f1BrowseActive &&
+              keyboardPane === "songs" &&
+              "ring-1 ring-inset ring-emerald-400/45 bg-emerald-500/[0.02]"
           )}
         >
           <div className="shrink-0 space-y-2 border-b border-white/[0.08] bg-[#101116] p-2.5">
@@ -1534,6 +1963,7 @@ export const SamplePickerModal: React.FC<SamplePickerModalProps> = ({
                       onClick={() => {
                         setSelectedRow(row);
                         setBrowseStep("songs");
+                        setKeyboardPane("songs");
                       }}
                       onContextMenu={(e) => {
                         e.preventDefault();
@@ -1550,7 +1980,9 @@ export const SamplePickerModal: React.FC<SamplePickerModalProps> = ({
                         isSelected
                           ? f1BrowseActive && browseStep === "songs"
                             ? "border-sky-400/80 bg-sky-500/15 text-foreground ring-1 ring-sky-400/45"
-                            : "border-primary/50 bg-primary/14 text-foreground"
+                            : !f1BrowseActive && keyboardPane === "songs"
+                              ? "border-emerald-400/80 bg-emerald-500/15 text-foreground ring-1 ring-emerald-400/45"
+                              : "border-primary/50 bg-primary/14 text-foreground"
                           : "border-transparent hover:bg-white/[0.04]"
                       )}
                     >
@@ -1616,7 +2048,10 @@ export const SamplePickerModal: React.FC<SamplePickerModalProps> = ({
             "flex min-h-0 min-w-0 flex-1 flex-col bg-[#090a0f] transition-colors",
             f1BrowseActive &&
               browseStep === "samples" &&
-              "ring-1 ring-inset ring-sky-400/55 bg-sky-500/[0.03]"
+              "ring-1 ring-inset ring-sky-400/55 bg-sky-500/[0.03]",
+            !f1BrowseActive &&
+              keyboardPane === "samples" &&
+              "ring-1 ring-inset ring-emerald-400/50 bg-emerald-500/[0.02]"
           )}
         >
           {f1BrowseActive && (
@@ -1776,7 +2211,10 @@ export const SamplePickerModal: React.FC<SamplePickerModalProps> = ({
                     </Button>
                   </div>
                 ) : (
-                  <div className="grid grid-cols-1 gap-2.5 @[560px]:grid-cols-2 @[980px]:grid-cols-3">
+                  <div
+                    ref={sampleGridRef}
+                    className="grid grid-cols-1 gap-2.5 @[560px]:grid-cols-2 @[980px]:grid-cols-3"
+                  >
                     {samples.map((sample, sampleIdx) => {
                       const activeStems = canonicalizeActiveStems(
                         sample.stem_type,
@@ -1789,6 +2227,10 @@ export const SamplePickerModal: React.FC<SamplePickerModalProps> = ({
                       const isF1FocusedSample =
                         f1BrowseActive &&
                         browseStep === "samples" &&
+                        sampleIdx === selectedSampleIdx;
+                      const isKeyboardFocusedSample =
+                        !f1BrowseActive &&
+                        keyboardPane === "samples" &&
                         sampleIdx === selectedSampleIdx;
                       const isOneShot = sample.play_mode === "one_shot";
                       const hasFreeBounds =
@@ -1821,7 +2263,7 @@ export const SamplePickerModal: React.FC<SamplePickerModalProps> = ({
                         ? `${(sample.end_sec! - sample.start_sec!).toFixed(1)}s`
                         : formatBarsShort(beatCount, sample.bar_count);
                       const vis = sampleVisualById.get(sample.id);
-                      const cardStyle: React.CSSProperties = isAuditioning
+                      const baseCardStyle: React.CSSProperties = isAuditioning
                         ? {
                             backgroundImage: `linear-gradient(180deg, color-mix(in srgb, ${accent.color} 26%, #1c2435) 0%, color-mix(in srgb, ${accent.color} 16%, #131926) 100%)`,
                             borderColor: `color-mix(in srgb, ${accent.color} 58%, rgba(255, 255, 255, 0.16))`,
@@ -1835,6 +2277,14 @@ export const SamplePickerModal: React.FC<SamplePickerModalProps> = ({
                                 "inset 0 1px 0 rgba(255, 255, 255, 0.12), 0 4px 12px -3px rgba(0, 0, 0, 0.6)",
                             }
                           : {};
+                      const cardStyle: React.CSSProperties = isKeyboardFocusedSample
+                        ? {
+                            ...baseCardStyle,
+                            borderColor: "#34d399",
+                            boxShadow:
+                              "0 0 0 2px rgba(52, 211, 153, 0.85), 0 0 22px -3px rgba(52, 211, 153, 0.55)",
+                          }
+                        : baseCardStyle;
 
                       return (
                         <div
@@ -1872,7 +2322,9 @@ export const SamplePickerModal: React.FC<SamplePickerModalProps> = ({
                               !sample.color &&
                               "border-white/[0.12] bg-[linear-gradient(180deg,#212838_0%,#171c28_100%)] shadow-[inset_0_1px_0_rgba(255,255,255,0.12),0_4px_12px_-3px_rgba(0,0,0,0.6)] hover:border-white/[0.24] hover:bg-[linear-gradient(180deg,#262f42_0%,#1b2130_100%)]",
                             isF1FocusedSample &&
-                              "!border-sky-400 ring-2 ring-sky-400/75 shadow-[0_0_22px_-3px_rgba(56,189,248,0.6)]"
+                              "!border-sky-400 ring-2 ring-sky-400/75 shadow-[0_0_22px_-3px_rgba(56,189,248,0.6)]",
+                            isKeyboardFocusedSample &&
+                              "z-10 !border-emerald-400 ring-2 ring-emerald-400/80 shadow-[0_0_22px_-3px_rgba(52,211,153,0.55)]"
                           )}
                         >
                           {/* Row 1: Cover Art / Stem Glyph, Sample Title + Lyrics/Song Subtitle, Length/1-Shot Pill, Cue & Load */}
@@ -2067,7 +2519,9 @@ export const SamplePickerModal: React.FC<SamplePickerModalProps> = ({
                                   ? "bg-primary text-primary-foreground opacity-100"
                                   : isF1FocusedSample
                                     ? "bg-sky-400 text-slate-950 opacity-100"
-                                    : "bg-primary/90 text-primary-foreground opacity-0 group-hover/card:opacity-100"
+                                    : isKeyboardFocusedSample
+                                      ? "bg-emerald-400 text-slate-950 opacity-100"
+                                      : "bg-primary/90 text-primary-foreground opacity-0 group-hover/card:opacity-100"
                               )}
                             >
                               {isAssigning ? (
@@ -2079,7 +2533,9 @@ export const SamplePickerModal: React.FC<SamplePickerModalProps> = ({
                                 ? "Loading…"
                                 : isF1FocusedSample
                                   ? "Push to Load"
-                                  : "Load"}
+                                  : isKeyboardFocusedSample
+                                    ? "Enter · Load"
+                                    : "Load"}
                             </span>
                           </div>
                         </div>
@@ -2097,7 +2553,7 @@ export const SamplePickerModal: React.FC<SamplePickerModalProps> = ({
         </div>
       </div>
 
-      {f1BrowseActive && (
+      {f1BrowseActive ? (
         <div className="flex shrink-0 items-center justify-between gap-2 border-t border-sky-500/30 bg-sky-500/10 px-4 py-1.5 font-mono text-[10.5px] text-sky-200">
           <span className="font-bold tracking-wider uppercase text-sky-300">
             F1 Browse · {browseStep === "songs" ? "Step 1: Song" : "Step 2: Sample"}
@@ -2106,6 +2562,23 @@ export const SamplePickerModal: React.FC<SamplePickerModalProps> = ({
             {browseStep === "songs"
               ? "Turn Knob: Scroll Songs · Push Knob: Choose Sample · Shift+Push: Back to Deck · Browse: Exit"
               : "Turn Knob: Audition Sample (Headphone Cue) · Push Knob: Load Sample · Shift+Push: Back to Songs · Browse: Exit"}
+          </span>
+        </div>
+      ) : (
+        <div className="flex shrink-0 items-center justify-between gap-2 border-t border-white/[0.07] bg-[#101014] px-4 py-1 font-mono text-[10px] text-zinc-400">
+          <span className="text-zinc-300">
+            {keyboardPane === "sidebar"
+              ? "Sidebar"
+              : keyboardPane === "samples"
+                ? "Samples"
+                : "Songs"}
+          </span>
+          <span>
+            {keyboardPane === "samples"
+              ? "←↑↓→ Select Sample · Space: Cue Preview · Enter: Load to Slot · ← Songs · Esc: Close"
+              : keyboardPane === "sidebar"
+                ? "↑↓ Source · → Expand / Songs · ← Collapse · Esc: Close"
+                : "↑↓ Songs · → / Enter: Choose Sample · ← Sidebar · Esc: Close"}
           </span>
         </div>
       )}
