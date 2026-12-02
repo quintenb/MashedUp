@@ -988,7 +988,7 @@ const SlotCoverArt: React.FC<{
     const glyph = STEM_META[normalizeStemType(stem)].short[0];
     return (
       <div
-        className="flex size-[34px] shrink-0 items-center justify-center rounded-[7px] border font-sans text-[14px] font-extrabold leading-none text-white select-none"
+        className="hidden @[200px]:flex size-[34px] shrink-0 items-center justify-center rounded-[7px] border font-sans text-[14px] font-extrabold leading-none text-white select-none"
         style={{
           background: `radial-gradient(circle at 38% 30%, color-mix(in srgb, ${accentColor} 62%, #ffffff) 0%, ${accentColor} 48%, color-mix(in srgb, ${accentColor} 35%, #0c1220) 100%)`,
           borderColor: `color-mix(in srgb, ${accentColor} 50%, rgba(255, 255, 255, 0.24))`,
@@ -1011,10 +1011,10 @@ const SlotCoverArt: React.FC<{
       decoding="async"
       onError={() => setFailed(true)}
       className={cn(
-        "shrink-0 bg-[#101622] object-cover select-none",
+        "hidden shrink-0 bg-[#101622] object-cover select-none",
         compact
-          ? "size-4 rounded-[4px] ring-1 ring-white/15"
-          : "size-[34px] rounded-[7px] shadow-[0_2px_6px_rgba(0,0,0,0.45),0_0_0_1px_rgba(255,255,255,0.16)]"
+          ? "@[180px]:block size-4 rounded-[4px] ring-1 ring-white/15"
+          : "@[200px]:block size-[34px] rounded-[7px] shadow-[0_2px_6px_rgba(0,0,0,0.45),0_0_0_1px_rgba(255,255,255,0.16)]"
       )}
     />
   );
@@ -1834,6 +1834,117 @@ export const SampleBank: React.FC<SampleBankProps> = React.memo(
                   isLearningKey || (keyboardEnabled && showKeyBadges && keyBinding)
                 );
 
+                const handleToggleSlotStem = (
+                  stem: StemType,
+                  isOn: boolean,
+                  altKey: boolean
+                ) => {
+                  let next: StemType[];
+                  if (altKey) {
+                    next = [stem];
+                  } else if (isOn) {
+                    if (slotActiveStems.length <= 1) {
+                      onNotify("Keep at least one stem lane active");
+                      return;
+                    }
+                    next = slotActiveStems.filter((s) => s !== stem);
+                  } else {
+                    next = canonicalizeActiveStems(primaryStem, [...slotActiveStems, stem]);
+                  }
+                  void api
+                    .setSlotActiveStems(laneIdx, slot.slot_order, next)
+                    .catch((err) => onNotify(`Stem toggle failed: ${String(err)}`));
+                };
+
+                const stemDotsPill =
+                  slotAvailableStems.length > 1 ? (
+                    <div
+                      data-slot-control="true"
+                      onPointerDown={(e) => e.stopPropagation()}
+                      onClick={(e) => e.stopPropagation()}
+                      className={cn(
+                        "pointer-events-auto items-center rounded-full border border-white/15 bg-[#090e18]/86 shadow-[0_1px_3px_rgba(0,0,0,0.8)] backdrop-blur-[2px]",
+                        isShortRow
+                          ? "inline-flex gap-[1px] px-[3px] py-[1.5px] @[180px]:hidden"
+                          : "inline-flex gap-[1px] px-[3.5px] py-[1.5px] @[200px]:hidden"
+                      )}
+                    >
+                      {slotAvailableStems.map((stem) => {
+                        const meta = STEM_META[stem];
+                        const isOn = slotActiveStems.includes(stem);
+                        const keyHint = STEM_SHORTCUT_KEYS[stem];
+                        return (
+                          <button
+                            key={stem}
+                            type="button"
+                            data-slot-control="true"
+                            aria-pressed={isOn}
+                            aria-label={`${isOn ? "Mute" : "Enable"} ${meta.label} stem`}
+                            title={
+                              isKeyboardSelected
+                                ? `${isOn ? "Turn OFF" : "Turn ON"} ${meta.label} stem — press [${keyHint.digit}] or [${keyHint.letter}] (Alt to solo)`
+                                : `${isOn ? "Turn OFF" : "Turn ON"} ${meta.label} stem (Option-click to solo)`
+                            }
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              handleToggleSlotStem(stem, isOn, e.altKey);
+                            }}
+                            className={cn(
+                              "group/stemdot inline-flex cursor-pointer items-center justify-center rounded-full transition-transform hover:scale-125 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
+                              isShortRow ? "p-[1.5px]" : "p-[2px]"
+                            )}
+                          >
+                            <span
+                              className={cn(
+                                "block rounded-full transition-all",
+                                isShortRow ? "size-[5px]" : "size-[6px]",
+                                !isOn && "opacity-60 group-hover/stemdot:opacity-100"
+                              )}
+                              style={
+                                isOn
+                                  ? {
+                                      backgroundColor: meta.color,
+                                      boxShadow: `0 0 4px ${meta.color}`,
+                                    }
+                                  : {
+                                      backgroundColor: "rgba(9, 14, 24, 0.7)",
+                                      boxShadow: `inset 0 0 0 1px color-mix(in srgb, ${meta.color} 60%, rgba(255, 255, 255, 0.28))`,
+                                    }
+                              }
+                            />
+                          </button>
+                        );
+                      })}
+                    </div>
+                  ) : slotActiveStems.length > 0 ? (
+                    <div
+                      aria-hidden="true"
+                      className={cn(
+                        "pointer-events-none items-center rounded-full border border-white/15 bg-[#090e18]/86 shadow-[0_1px_3px_rgba(0,0,0,0.8)] backdrop-blur-[2px]",
+                        isShortRow
+                          ? "inline-flex gap-[3px] px-[4.5px] py-[2.5px] @[180px]:hidden"
+                          : "inline-flex gap-[3.5px] px-[5px] py-[3px] @[200px]:hidden"
+                      )}
+                    >
+                      {slotActiveStems.map((stem) => {
+                        const meta = STEM_META[stem];
+                        return (
+                          <span
+                            key={stem}
+                            className={cn(
+                              "block rounded-full",
+                              isShortRow ? "size-[5px]" : "size-[6px]"
+                            )}
+                            style={{
+                              backgroundColor: meta.color,
+                              boxShadow: `0 0 4px ${meta.color}`,
+                            }}
+                          />
+                        );
+                      })}
+                    </div>
+                  ) : null;
+
                 return (
                   <div
                     key={slot.slot_order}
@@ -2175,8 +2286,22 @@ export const SampleBank: React.FC<SampleBankProps> = React.memo(
                         <div className="h-px w-full shrink-0 bg-white/[0.09]" />
 
                         {/* Row 2: Soft Stem Chip / Interactive Stem Lane Toggles (Left) + Sharp BPM, Delta & Key Dropdown (Right) */}
-                        <div className="flex shrink-0 items-center justify-between gap-1 font-mono leading-none">
-                          <div className="flex min-w-0 items-center gap-1 overflow-hidden">
+                        <div
+                          className={cn(
+                            "shrink-0 items-center justify-between gap-1 font-mono leading-none",
+                            !tempoWarp && !slot.camelot_key
+                              ? isShortRow
+                                ? "hidden @[180px]:flex"
+                                : "hidden @[200px]:flex"
+                              : "flex"
+                          )}
+                        >
+                          <div
+                            className={cn(
+                              "min-w-0 items-center gap-1 overflow-hidden",
+                              isShortRow ? "hidden @[180px]:flex" : "hidden @[200px]:flex"
+                            )}
+                          >
                             {slotAvailableStems.length > 1 ? (
                               <div
                                 data-slot-control="true"
@@ -2202,26 +2327,7 @@ export const SampleBank: React.FC<SampleBankProps> = React.memo(
                                       }
                                       onClick={(e) => {
                                         e.stopPropagation();
-                                        let next: StemType[];
-                                        if (e.altKey) {
-                                          next = [stem];
-                                        } else if (isOn) {
-                                          if (slotActiveStems.length <= 1) {
-                                            onNotify("Keep at least one stem lane active");
-                                            return;
-                                          }
-                                          next = slotActiveStems.filter((s) => s !== stem);
-                                        } else {
-                                          next = canonicalizeActiveStems(primaryStem, [
-                                            ...slotActiveStems,
-                                            stem,
-                                          ]);
-                                        }
-                                        void api
-                                          .setSlotActiveStems(laneIdx, slot.slot_order, next)
-                                          .catch((err) =>
-                                            onNotify(`Stem toggle failed: ${String(err)}`)
-                                          );
+                                        handleToggleSlotStem(stem, isOn, e.altKey);
                                       }}
                                       className={cn(
                                         "inline-flex cursor-pointer items-center justify-center rounded border font-mono font-bold leading-none transition-all",
@@ -2282,7 +2388,14 @@ export const SampleBank: React.FC<SampleBankProps> = React.memo(
                             )}
                           </div>
 
-                          <div className="flex shrink-0 items-center gap-1 @[230px]:gap-1.5">
+                          <div
+                            className={cn(
+                              "flex shrink-0 items-center gap-1 @[230px]:gap-1.5",
+                              isShortRow
+                                ? "w-full justify-between @[180px]:w-auto @[180px]:justify-start"
+                                : "w-full justify-between @[200px]:w-auto @[200px]:justify-start"
+                            )}
+                          >
                             {tempoWarp && (
                               <SlotBpmBadgeDropdown
                                 laneIdx={laneIdx}
@@ -2305,7 +2418,7 @@ export const SampleBank: React.FC<SampleBankProps> = React.memo(
                           </div>
                         </div>
 
-                        {/* Row 3: Recessed Waveform Well + Top-Right Exit / Stop FX Overlay */}
+                        {/* Row 3: Recessed Waveform Well + Top-Left Keycap, Bottom-Left Compact Stem Dots & Top-Right Exit / Stop FX Overlay */}
                         <div
                           className={cn(
                             "relative flex min-h-0 flex-1 shrink flex-col",
@@ -2333,32 +2446,73 @@ export const SampleBank: React.FC<SampleBankProps> = React.memo(
                                 : "mt-0 h-auto min-h-[34px] flex-1 shrink rounded-[7px] border border-white/[0.08] bg-[rgba(7,10,17,0.88)] shadow-[inset_0_2px_5px_rgba(0,0,0,0.75)] ring-0"
                             }
                           />
-                          {showKeycap && (
-                            <kbd
-                              className={cn(
-                                "pointer-events-none absolute left-1 z-10 inline-flex items-center justify-center rounded-[4px] border font-mono font-extrabold leading-none shadow-[0_1px_3px_rgba(0,0,0,0.75)] backdrop-blur-[2px] select-none transition-all",
-                                isShortRow
-                                  ? "top-1/2 min-w-[14px] -translate-y-1/2 px-1 py-[1.5px] text-[8px]"
-                                  : "top-1 min-w-[18px] px-1.5 py-[2.5px] text-[9.5px]",
-                                isLearningKey
-                                  ? "animate-pulse border-sky-400 bg-sky-500/35 text-sky-100"
-                                  : isKeyPressed
-                                    ? "scale-110 border-white/85 bg-white text-slate-950"
-                                    : slot.state === "playing"
-                                      ? "bg-[#090e18]/88 text-white"
-                                      : "border-white/20 bg-[#090e18]/82 text-zinc-200"
-                              )}
-                              style={
-                                !isLearningKey && !isKeyPressed && slot.state === "playing"
-                                  ? {
-                                      borderColor: `color-mix(in srgb, ${sampleAccent.color} 72%, rgba(255, 255, 255, 0.25))`,
-                                      color: `color-mix(in srgb, ${sampleAccent.color} 55%, #ffffff)`,
+                          {isShortRow ? (
+                            (showKeycap || stemDotsPill) && (
+                              <div
+                                className={cn(
+                                  "pointer-events-none absolute left-1 z-10 flex items-center gap-1",
+                                  showKeycap ? "top-1/2 -translate-y-1/2" : "bottom-[2.5px]"
+                                )}
+                              >
+                                {showKeycap && (
+                                  <kbd
+                                    className={cn(
+                                      "pointer-events-none inline-flex min-w-[14px] items-center justify-center rounded-[4px] border px-1 py-[1.5px] font-mono text-[8px] font-extrabold leading-none shadow-[0_1px_3px_rgba(0,0,0,0.75)] backdrop-blur-[2px] select-none transition-all",
+                                      isLearningKey
+                                        ? "animate-pulse border-sky-400 bg-sky-500/35 text-sky-100"
+                                        : isKeyPressed
+                                          ? "scale-110 border-white/85 bg-white text-slate-950"
+                                          : slot.state === "playing"
+                                            ? "bg-[#090e18]/88 text-white"
+                                            : "border-white/20 bg-[#090e18]/82 text-zinc-200"
+                                    )}
+                                    style={
+                                      !isLearningKey && !isKeyPressed && slot.state === "playing"
+                                        ? {
+                                            borderColor: `color-mix(in srgb, ${sampleAccent.color} 72%, rgba(255, 255, 255, 0.25))`,
+                                            color: `color-mix(in srgb, ${sampleAccent.color} 55%, #ffffff)`,
+                                          }
+                                        : undefined
                                     }
-                                  : undefined
-                              }
-                            >
-                              {isLearningKey ? "KEY?" : keyBinding?.label}
-                            </kbd>
+                                  >
+                                    {isLearningKey ? "KEY?" : keyBinding?.label}
+                                  </kbd>
+                                )}
+                                {stemDotsPill}
+                              </div>
+                            )
+                          ) : (
+                            <>
+                              {showKeycap && (
+                                <kbd
+                                  className={cn(
+                                    "pointer-events-none absolute top-1 left-1 z-10 inline-flex min-w-[18px] items-center justify-center rounded-[4px] border px-1.5 py-[2.5px] font-mono text-[9.5px] font-extrabold leading-none shadow-[0_1px_3px_rgba(0,0,0,0.75)] backdrop-blur-[2px] select-none transition-all",
+                                    isLearningKey
+                                      ? "animate-pulse border-sky-400 bg-sky-500/35 text-sky-100"
+                                      : isKeyPressed
+                                        ? "scale-110 border-white/85 bg-white text-slate-950"
+                                        : slot.state === "playing"
+                                          ? "bg-[#090e18]/88 text-white"
+                                          : "border-white/20 bg-[#090e18]/82 text-zinc-200"
+                                  )}
+                                  style={
+                                    !isLearningKey && !isKeyPressed && slot.state === "playing"
+                                      ? {
+                                          borderColor: `color-mix(in srgb, ${sampleAccent.color} 72%, rgba(255, 255, 255, 0.25))`,
+                                          color: `color-mix(in srgb, ${sampleAccent.color} 55%, #ffffff)`,
+                                        }
+                                      : undefined
+                                  }
+                                >
+                                  {isLearningKey ? "KEY?" : keyBinding?.label}
+                                </kbd>
+                              )}
+                              {stemDotsPill && (
+                                <div className="pointer-events-none absolute bottom-[3px] left-1 z-10 flex items-center">
+                                  {stemDotsPill}
+                                </div>
+                              )}
+                            </>
                           )}
                           {(isExiting || stopFxKind !== "none") && (
                             <div
