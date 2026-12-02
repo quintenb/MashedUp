@@ -1,11 +1,13 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { toast } from "sonner";
 import { api, isTauri } from "./api";
+import { QuickCreateSamplePackDialog } from "./components/AddToSamplePackMenu";
 import { HardwareSettingsView, type SettingsSection } from "./components/HardwareSettingsView";
 import { LibraryView } from "./components/LibraryView";
 import { MasterHeader, type AppView } from "./components/MasterHeader";
 import { PerformanceView } from "./components/PerformanceView";
 import { PrepEditorView } from "./components/PrepEditorView";
+import { SampleEditorView, type SampleEditTarget } from "./components/SampleEditorView";
 import { Toaster } from "./components/ui/sonner";
 import { TooltipProvider } from "./components/ui/tooltip";
 import { pushLiveMeterFrame, syncMetersFromTelemetry } from "./lib/liveMeters";
@@ -23,6 +25,7 @@ import {
   type RecordingDto,
   type SamplePackDto,
   type SlotPickerTarget,
+  type SlotSnapshot,
   type StemSeparatorBackend,
   type TrackDto,
   type VisibleLaneCount,
@@ -353,6 +356,11 @@ export default function App() {
     seq: number;
   } | null>(null);
   const [dismissPickerSeq, setDismissPickerSeq] = useState(0);
+  const [requestedPickerSlot, setRequestedPickerSlot] = useState<{
+    target: SlotPickerTarget;
+    seq: number;
+  } | null>(null);
+  const [sampleEditTarget, setSampleEditTarget] = useState<SampleEditTarget | null>(null);
   const [sets, setSets] = useState<MashupSetDto[]>([]);
   const [activeSetId, setActiveSetId] = useState<string | null>(null);
   const [ingestJobs, setIngestJobs] = useState<IngestJobDto[]>([]);
@@ -416,13 +424,58 @@ export default function App() {
     }
   }, []);
 
+  const IMPORTED_SET_NO_PREP_MSG =
+    "Imported Sample Set clips don't include full-song stems for Prepare Mode — open them in Sample Editor instead.";
+
   const handleChangeView = useCallback((next: AppView) => {
+    setSampleEditTarget(null);
     if (next === "library") {
       setLibraryMounted(true);
-    } else if (next === "performance") {
-      setDismissPickerSeq((s) => s + 1);
     }
+    setDismissPickerSeq((s) => s + 1);
     setView(next);
+  }, []);
+
+  const handleOpenSampleFromSlot = useCallback((laneIdx: number, slot: SlotSnapshot) => {
+    if (!slot.loop_id) return;
+    setDismissPickerSeq((s) => s + 1);
+    setSampleEditTarget({
+      loopId: slot.loop_id,
+      trackId: slot.track_id,
+      laneIdx,
+      slotOrder: slot.slot_order,
+      returnTo: "performance",
+    });
+  }, []);
+
+  const handleOpenSampleFromPrep = useCallback((loopId: string, trackId: string) => {
+    setDismissPickerSeq((s) => s + 1);
+    setSampleEditTarget({
+      loopId,
+      trackId,
+      returnTo: "prep",
+    });
+  }, []);
+
+  const handleCloseSampleEditor = useCallback(() => {
+    setSampleEditTarget((prev) => {
+      if (prev?.returnTo === "prep") {
+        setLibraryMounted(true);
+        setView("library");
+      } else {
+        setView("performance");
+      }
+      return null;
+    });
+  }, []);
+
+  const handleReplaceSlotFromEditor = useCallback((slotTarget: SlotPickerTarget) => {
+    setSampleEditTarget(null);
+    setView("performance");
+    setRequestedPickerSlot((prev) => ({
+      target: slotTarget,
+      seq: (prev?.seq ?? 0) + 1,
+    }));
   }, []);
 
   const handleOpenSongForPrepare = useCallback(
@@ -431,6 +484,13 @@ export default function App() {
       targetSlot?: SlotPickerTarget | null,
       opts?: { forceStems?: boolean; backendOverride?: StemSeparatorBackend | null }
     ) => {
+      const existing = tracks.find((t) => t.file_path === filePath);
+      if (existing && existing.id.startsWith("set_") && !existing.stems_dir) {
+        toast.info(IMPORTED_SET_NO_PREP_MSG);
+        return;
+      }
+      setDismissPickerSeq((s) => s + 1);
+      setSampleEditTarget(null);
       setLibraryMounted(true);
       setPrepareTargetSlot(targetSlot ?? null);
       setView("library");
@@ -455,16 +515,22 @@ export default function App() {
         toast.error(`Failed to open track for prepare: ${e}`);
       }
     },
-    [refreshLibrary]
+    [tracks, refreshLibrary]
   );
 
   const handleOpenPrep = useCallback(
     async (id: string) => {
+      const existing = tracks.find((t) => t.id === id);
+      if (id.startsWith("set_") && !existing?.stems_dir) {
+        toast.info(IMPORTED_SET_NO_PREP_MSG);
+        return;
+      }
+      setDismissPickerSeq((s) => s + 1);
+      setSampleEditTarget(null);
       setLibraryMounted(true);
       setPrepareTargetSlot(null);
       setPrepTrackId(id);
       setView("library");
-      const existing = tracks.find((t) => t.id === id);
       // Re-separate ephemeral full-song Prep stems on demand if missing/pruned or not yet ready
       if (
         existing &&
@@ -493,15 +559,20 @@ export default function App() {
   }, []);
 
   const handleEnsurePerformanceView = useCallback(() => {
+    setSampleEditTarget(null);
     setView("performance");
   }, []);
 
   const handleOpenHardwareSettings = useCallback(() => {
+    setDismissPickerSeq((s) => s + 1);
+    setSampleEditTarget(null);
     setSettingsSection("controllers");
     setView("hardware");
   }, []);
 
   const handleOpenRecordings = useCallback(() => {
+    setDismissPickerSeq((s) => s + 1);
+    setSampleEditTarget(null);
     setLibraryMounted(true);
     setPrepTrackId(null);
     setPrepareTargetSlot(null);
@@ -573,6 +644,7 @@ export default function App() {
       <div className="skin-hardware flex h-screen flex-col overflow-hidden bg-background text-foreground">
         <MasterHeader
           view={view}
+          isLiveView={view === "performance" && !sampleEditTarget}
           onChangeView={handleChangeView}
           onOpenHardwareSettings={handleOpenHardwareSettings}
           onOpenRecordings={handleOpenRecordings}
@@ -588,8 +660,15 @@ export default function App() {
 
         <main className="flex min-h-0 flex-1 flex-col gap-2.5 overflow-auto p-2.5">
           {/* Keep PerformanceView mounted when switching tabs so Sample Bank switches back in < 1 frame! */}
-          <div className={view === "performance" ? "flex min-h-0 flex-1 flex-col" : "hidden"}>
+          <div
+            className={
+              view === "performance" && !sampleEditTarget
+                ? "flex min-h-0 flex-1 flex-col"
+                : "hidden"
+            }
+          >
             <PerformanceView
+              isActive={view === "performance" && !sampleEditTarget}
               lanes={telemetry.lanes}
               fxUnits={telemetry.fx_units}
               f1Units={hardware?.f1_units ?? []}
@@ -605,7 +684,10 @@ export default function App() {
               onActiveSetChange={setActiveSetId}
               samplePacks={samplePacks}
               dismissPickerSeq={dismissPickerSeq}
+              requestedPickerSlot={requestedPickerSlot}
               onSetsChanged={refreshSets}
+              onRefreshLibrary={refreshLibrary}
+              onEditSample={handleOpenSampleFromSlot}
               onOpenPrep={handleOpenPrep}
               onPrepareSongForSlot={(filePath, target) =>
                 handleOpenSongForPrepare(filePath, target)
@@ -617,10 +699,19 @@ export default function App() {
 
           {/* Unified Library & Prepare Workspace */}
           {(libraryMounted || view === "library") && (
-            <div className={view === "library" ? "flex min-h-0 flex-1 flex-col" : "hidden"}>
+            <div
+              className={
+                view === "library" && !sampleEditTarget
+                  ? "flex min-h-0 flex-1 flex-col"
+                  : "hidden"
+              }
+            >
               <div className={prepTrackId ? "hidden" : "flex min-h-0 flex-1 flex-col"}>
                 <LibraryView
+                  isActive={view === "library" && !prepTrackId && !sampleEditTarget}
                   tracks={tracks}
+                  sets={sets}
+                  activeSetId={activeSetId}
                   samplePacks={samplePacks}
                   recordings={recordings}
                   recording={telemetry.recording}
@@ -635,6 +726,10 @@ export default function App() {
                   requestedSource={requestedLibrarySource}
                   onRefreshLibrary={refreshLibrary}
                   onRefreshRecordings={refreshRecordings}
+                  onActiveSetChange={setActiveSetId}
+                  onSetsChanged={refreshSets}
+                  onSwitchToLive={handleEnsurePerformanceView}
+                  onEditSample={handleOpenSampleFromPrep}
                   onOpenPrep={handleOpenPrep}
                   onOpenSongForPrepare={(filePath) => handleOpenSongForPrepare(filePath, null)}
                   onNotify={notify}
@@ -642,8 +737,9 @@ export default function App() {
               </div>
               {prepTrackId && (
                 <PrepEditorView
-                  isActive={view === "library"}
+                  isActive={view === "library" && !sampleEditTarget}
                   tracks={tracks}
+                  samplePacks={samplePacks}
                   ingestJobs={ingestJobs}
                   selectedTrackId={prepTrackId}
                   masterBpm={telemetry.master_bpm}
@@ -656,6 +752,10 @@ export default function App() {
                   targetSlot={prepareTargetSlot}
                   onSelectTrack={(id) => {
                     const trk = tracks.find((t) => t.id === id);
+                    if (id.startsWith("set_") && !trk?.stems_dir) {
+                      toast.info(IMPORTED_SET_NO_PREP_MSG);
+                      return;
+                    }
                     if (trk?.file_path) {
                       handleOpenSongForPrepare(trk.file_path, prepareTargetSlot);
                     } else {
@@ -669,6 +769,7 @@ export default function App() {
                     })
                   }
                   onBackToLibrary={handleBackToLibrary}
+                  onEditSample={handleOpenSampleFromPrep}
                   onSampleLoadedToTargetSlot={handleSampleLoadedToTargetSlot}
                   onRefreshLibrary={refreshLibrary}
                   onNotify={notify}
@@ -677,7 +778,7 @@ export default function App() {
             </div>
           )}
 
-          {view === "hardware" && (
+          {view === "hardware" && !sampleEditTarget && (
             <HardwareSettingsView
               audioRunning={telemetry.audio_running}
               activeDevice={telemetry.active_device}
@@ -688,7 +789,30 @@ export default function App() {
               onNotify={notify}
             />
           )}
+
+          {sampleEditTarget && (
+            <SampleEditorView
+              target={sampleEditTarget}
+              lanes={telemetry.lanes}
+              tracks={tracks}
+              masterBpm={telemetry.master_bpm}
+              masterCamelot={telemetry.master_camelot}
+              cuePreviewLoopId={telemetry.cue_preview_loop_id}
+              cuePreviewExiting={Boolean(telemetry.cue_preview_exiting)}
+              onClose={handleCloseSampleEditor}
+              onSelectTarget={setSampleEditTarget}
+              onOpenPrep={handleOpenPrep}
+              onReplaceSlot={handleReplaceSlotFromEditor}
+              onRefreshLibrary={refreshLibrary}
+              onNotify={notify}
+            />
+          )}
         </main>
+
+        <QuickCreateSamplePackDialog
+          onRefreshLibrary={refreshLibrary}
+          onNotify={notify}
+        />
 
         <Toaster position="bottom-right" richColors />
       </div>

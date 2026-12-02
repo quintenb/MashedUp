@@ -295,6 +295,10 @@ pub fn bake_sample_clip(
     let Some(lp) = detail.loops.iter().find(|l| l.id == loop_id) else {
         return Ok(false);
     };
+    // Never overwrite a Mini DAW baked arrangement with raw full-track slices
+    if lp.arrangement_json.is_some() && has_valid_baked_clip(lp.clip_dir.as_deref()) {
+        return Ok(false);
+    }
 
     let stem_buffers = decode_full_track_stems(&detail, cache, stems_cache_dir);
     if stem_buffers.iter().all(|b| b.is_none()) {
@@ -328,7 +332,14 @@ pub fn bake_track_clips(
     let targets: Vec<&LoopDto> = detail
         .loops
         .iter()
-        .filter(|lp| force_rebake || !has_valid_baked_clip(lp.clip_dir.as_deref()))
+        .filter(|lp| {
+            // Never overwrite a Mini DAW baked arrangement with raw full-track slices,
+            // even when `force_rebake == true`.
+            if lp.arrangement_json.is_some() && has_valid_baked_clip(lp.clip_dir.as_deref()) {
+                return false;
+            }
+            force_rebake || !has_valid_baked_clip(lp.clip_dir.as_deref())
+        })
         .collect();
     if targets.is_empty() {
         return Ok((0, true));
@@ -392,6 +403,23 @@ pub fn copy_sample_clip(
         let _ = std::fs::remove_dir_all(&dst_dir);
         return Ok(false);
     }
+    // Also copy the Mini DAW `origin/` snapshot subdirectory if present so duplicated
+    // DAW-edited samples stay self-contained and resettable.
+    let src_origin = src_dir.join("origin");
+    if src_origin.is_dir() {
+        let dst_origin = dst_dir.join("origin");
+        std::fs::create_dir_all(&dst_origin)?;
+        if let Ok(entries) = std::fs::read_dir(&src_origin) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_file() {
+                    if let Some(name) = p.file_name() {
+                        std::fs::copy(&p, dst_origin.join(name))?;
+                    }
+                }
+            }
+        }
+    }
     let dst_dir_str = dst_dir.to_string_lossy().to_string();
     store.set_loop_clip_info(dst_loop_id, Some(&dst_dir_str), offset_sec)?;
     Ok(true)
@@ -428,6 +456,11 @@ pub fn assemble_sparse_track_stems_from_clips(
     let mut max_end_frame = 0usize;
 
     for lp in &detail.loops {
+        // Skip Mini DAW baked arrangements: their clips live in a 1.0s-padded arrangement
+        // coordinate space (clip_offset_sec = 0.0), not the track's raw timeline.
+        if lp.arrangement_json.is_some() {
+            continue;
+        }
         let Some(clip_dir_str) = lp.clip_dir.as_deref() else {
             continue;
         };
@@ -505,7 +538,10 @@ fn is_regenerable_track(
     file_path: &str,
     stems_cache_dir: &Path,
 ) -> bool {
-    if track_id.starts_with("demo_") || track_id.starts_with("pack_") {
+    if track_id.starts_with("demo_")
+        || track_id.starts_with("pack_")
+        || track_id.starts_with("set_")
+    {
         return false;
     }
     if file_path.trim().is_empty() {
@@ -835,6 +871,155 @@ mod tests {
         let n_stems = assemble_sparse_track_stems_from_clips(&detail, &cache, &sparse_dir).unwrap();
         assert_eq!(n_stems, 3);
         assert!(sparse_dir.join("drums.flac").is_file());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn bake_track_clips_force_rebake_preserves_daw_clips_copy_preserves_origin_and_sparse_skips_daw()
+    {
+        let tmp = std::env::temp_dir().join(format!(
+            "mashedup_clips_daw_guard_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let stems_cache = tmp.join("stems_cache");
+        let sample_clips = tmp.join("sample_clips");
+        let src_dir = tmp.join("music");
+        std::fs::create_dir_all(&stems_cache).unwrap();
+        std::fs::create_dir_all(&sample_clips).unwrap();
+        std::fs::create_dir_all(&src_dir).unwrap();
+
+        let store = LibraryStore::open(tmp.join("library.db")).unwrap();
+        let cache = AudioBufferCache::default();
+        seed_track_with_stems(&store, &stems_cache, &src_dir, "t1", "2026-01-01T00:00:00Z", true);
+
+        // Create two loops on t1: one normal loop (beats 8..16 = 4..8s) and one DAW-arranged loop
+        let normal_id = store
+            .create_custom_loop(&NewLoopInput {
+                track_id: "t1".into(),
+                stem_type: "drums".into(),
+                active_stems: Some(vec!["drums".into()]),
+                label: "Normal Loop".into(),
+                start_beat: 8,
+                end_beat: 16,
+                bar_count: 2,
+                pickup_ms: 0.0,
+                ..Default::default()
+            })
+            .unwrap();
+        let daw_id = store
+            .create_custom_loop(&NewLoopInput {
+                track_id: "t1".into(),
+                stem_type: "vocals".into(),
+                active_stems: Some(vec!["vocals".into()]),
+                label: "DAW Arranged".into(),
+                start_beat: 4,
+                end_beat: 12,
+                bar_count: 2,
+                pickup_ms: 0.0,
+                ..Default::default()
+            })
+            .unwrap();
+
+        // Write a distinctive DAW-baked clip (990 Hz tone, 3.0s) + origin/ snapshot
+        let daw_dir = clip_dir_for_loop(&sample_clips, &daw_id).unwrap();
+        let daw_origin = daw_dir.join("origin");
+        std::fs::create_dir_all(&daw_origin).unwrap();
+        write_test_stem_flac(&daw_dir.join("vocals.flac"), 44100, 3.0, 990.0);
+        write_test_stem_flac(&daw_origin.join("vocals.flac"), 44100, 4.0, 880.0);
+        std::fs::write(daw_origin.join("origin_meta.json"), r#"{"clip_offset_sec":1.0}"#).unwrap();
+
+        let daw_bytes_before = std::fs::read(daw_dir.join("vocals.flac")).unwrap();
+        store
+            .set_loop_arrangement(
+                &daw_id,
+                Some(r#"{"version":1,"bpm":120.0,"length_beats":8.0,"lanes":[],"clips":[]}"#),
+                Some(&daw_dir.to_string_lossy()),
+                0.0,
+                2,
+                Some(120.0),
+                &["vocals".into()],
+                None,
+                None,
+            )
+            .unwrap();
+
+        // 1. `bake_track_clips(..., force_rebake = true)` must bake ONLY `normal_id`, NOT overwrite `daw_id`!
+        let (baked, all_ok) =
+            bake_track_clips(&store, &cache, &sample_clips, &stems_cache, "t1", true).unwrap();
+        assert_eq!(baked, 1, "Only the non-DAW loop should be baked");
+        assert!(all_ok);
+        let daw_bytes_after = std::fs::read(daw_dir.join("vocals.flac")).unwrap();
+        assert_eq!(
+            daw_bytes_before, daw_bytes_after,
+            "DAW-baked clip audio must NOT be overwritten by force_rebake"
+        );
+        let detail = store.get_track_detail("t1").unwrap();
+        let normal_lp = detail.loops.iter().find(|l| l.id == normal_id).unwrap();
+        assert!(
+            has_valid_baked_clip(normal_lp.clip_dir.as_deref()),
+            "Normal loop must have been baked"
+        );
+        let daw_lp = detail.loops.iter().find(|l| l.id == daw_id).unwrap();
+        assert!(daw_lp.arrangement_json.is_some());
+        assert!((daw_lp.clip_offset_sec - 0.0).abs() < 1e-9);
+
+        // 2. `copy_sample_clip` must copy `origin/` subdirectory as well!
+        let dup_id = store
+            .create_custom_loop(&NewLoopInput {
+                track_id: "t1".into(),
+                stem_type: "vocals".into(),
+                active_stems: Some(vec!["vocals".into()]),
+                label: "DAW Copy".into(),
+                start_beat: 4,
+                end_beat: 12,
+                bar_count: 2,
+                pickup_ms: 0.0,
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(copy_sample_clip(&store, &sample_clips, &daw_id, &dup_id).unwrap());
+        let dup_dir = clip_dir_for_loop(&sample_clips, &dup_id).unwrap();
+        assert!(dup_dir.join("vocals.flac").is_file());
+        assert!(
+            dup_dir.join("origin").join("vocals.flac").is_file(),
+            "Duplicated DAW clip must preserve origin/ stem audio"
+        );
+        assert!(
+            dup_dir.join("origin").join("origin_meta.json").is_file(),
+            "Duplicated DAW clip must preserve origin/origin_meta.json"
+        );
+
+        // 3. `assemble_sparse_track_stems_from_clips` must skip DAW-baked loops (frame 0 stays silent!)
+        // Clear `dup_id` first so only `normal_id` (4..8s, offset ~3.0s) and `daw_id` (offset 0.0s) are on t1
+        store.delete_loop(&dup_id).unwrap();
+        let detail2 = store.get_track_detail("t1").unwrap();
+        let sparse_dir = tmp.join("sparse_out");
+        let n_stems =
+            assemble_sparse_track_stems_from_clips(&detail2, &cache, &sparse_dir).unwrap();
+        assert_eq!(n_stems, 3);
+        let assembled_vox = cache
+            .get_or_decode(&sparse_dir.join("vocals.flac"))
+            .unwrap();
+        // First 1.0s (44100 frames) must be pure silence because `normal_id` starts at ~3.0s
+        // and `daw_id` (at offset 0.0s) MUST have been skipped!
+        let early_peak = assembled_vox.samples[..44100 * 2]
+            .iter()
+            .fold(0.0_f32, |m, &s| m.max(s.abs()));
+        assert!(
+            early_peak < 1e-4,
+            "Frame 0..1s of sparse assembled vocals must remain silent when DAW clip is skipped (peak={early_peak})"
+        );
+        // Meanwhile, inside `normal_id`'s window (5.0s..6.0s), vocals must be non-silent!
+        let mid_start = 44100 * 5 * 2;
+        let mid_end = 44100 * 6 * 2;
+        let mid_peak = assembled_vox.samples[mid_start..mid_end]
+            .iter()
+            .fold(0.0_f32, |m, &s| m.max(s.abs()));
+        assert!(
+            mid_peak > 0.1,
+            "Normal baked clip window must still be assembled (peak={mid_peak})"
+        );
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

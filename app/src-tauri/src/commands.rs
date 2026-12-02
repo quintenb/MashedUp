@@ -26,9 +26,10 @@ use serde::Serialize;
 use tauri::{AppHandle, Emitter, State};
 
 use crate::db::{
-    resolve_stem_file, CreateSamplePackInput, LoopDto, LoopFilterQuery, LoopUpdateInput,
-    MashupSceneDto, MashupSetDto, NewLoopInput, PrepSlotAssignment, SamplePackDto, SectionDto,
-    TrackDetailDto, TrackDto, UpdateSamplePackInput,
+    resolve_stem_file, AddLoopsToSamplePackResult, CreateSamplePackInput, LoopDto,
+    LoopFilterQuery, LoopUpdateInput, MashupSceneDto, MashupSetDto, MashupSetSampleDto,
+    NewLoopInput, PrepSlotAssignment, SamplePackDto, SectionDto, TrackDetailDto, TrackDto,
+    UpdateSamplePackInput,
 };
 use crate::hardware::HardwareStatusDto;
 use crate::ingest::{
@@ -41,8 +42,15 @@ use crate::ingest::{
 };
 use crate::library_files::{self, FolderNodeDto, LibraryRowDto, RecordingDto};
 use crate::sample_clips::{self, PruneCacheReport};
+use crate::sample_daw::{
+    self, DawBakeResult, DawClipSourceKind, DawPreviewResult, DawSourceWaveformResult,
+    SampleArrangement,
+};
 use crate::sample_packs::{
     self, HubPackDetailDto, HubPackSummary, PackManifest, PublishPackResultDto,
+};
+use crate::sample_sets::{
+    self, HubSetDetailDto, HubSetSummary, PublishSampleSetOptions, PublishSetResultDto,
 };
 use crate::AppState;
 
@@ -875,6 +883,21 @@ pub async fn list_mashup_sets(state: State<'_, AppState>) -> Result<Vec<MashupSe
 }
 
 #[tauri::command]
+pub async fn get_mashup_set_samples(
+    state: State<'_, AppState>,
+    set_id: String,
+    master_camelot: Option<String>,
+) -> Result<Vec<MashupSetSampleDto>, String> {
+    let store = Arc::clone(&state.store);
+    blocking(move || {
+        store
+            .get_mashup_set_samples(&set_id, master_camelot.as_deref())
+            .map_err(err_str)
+    })
+    .await
+}
+
+#[tauri::command]
 pub async fn save_mashup_set(
     state: State<'_, AppState>,
     name: String,
@@ -897,7 +920,7 @@ pub async fn save_mashup_set(
             .unwrap_or_else(|| format!("set_{}", &uuid::Uuid::new_v4().simple().to_string()[..8]));
 
         let set = MashupSetDto {
-            id: resolved_id,
+            id: resolved_id.clone(),
             name: if name.trim().is_empty() {
                 "Untitled Sample Set".into()
             } else {
@@ -908,9 +931,23 @@ pub async fn save_mashup_set(
             lanes_state: serde_json::to_value(lanes_state).map_err(err_str)?,
             scenes: scenes.lock().unwrap().clone(),
             updated_at: Utc::now().to_rfc3339(),
+            author: String::new(),
+            description: String::new(),
+            tags: Vec::new(),
+            accent_color: None,
+            source_kind: "local".into(),
+            source_url: None,
+            published_set_id: None,
+            published_url: None,
+            published_at: None,
+            has_publish_token: false,
         };
         store.save_mashup_set(&set).map_err(err_str)?;
-        Ok(set)
+        let reloaded = store
+            .get_mashup_set(&resolved_id)
+            .map_err(err_str)?
+            .unwrap_or(set);
+        Ok(reloaded)
     })
     .await
 }
@@ -1154,6 +1191,32 @@ pub async fn delete_track(state: State<'_, AppState>, track_id: String) -> Resul
     .await
 }
 
+fn path_is_inside_dir(path: &Path, dir: &Path) -> bool {
+    if path.starts_with(dir) {
+        return true;
+    }
+    if let (Ok(c_path), Ok(c_dir)) = (std::fs::canonicalize(path), std::fs::canonicalize(dir)) {
+        return c_path.starts_with(&c_dir);
+    }
+    false
+}
+
+fn is_imported_set_or_clip_path(
+    store: &crate::db::LibraryStore,
+    sample_clips_dir: &Path,
+    file_path: &str,
+) -> Result<bool, String> {
+    let is_clip_path = file_path.starts_with("set://")
+        || path_is_inside_dir(Path::new(file_path), sample_clips_dir);
+    let existing = store.find_track_by_file_path(file_path).map_err(err_str)?;
+    Ok(match existing {
+        Some((id, stems_dir)) => id.starts_with("set_") || (is_clip_path && stems_dir.is_none()),
+        None => is_clip_path,
+    })
+}
+
+const IMPORTED_SET_PREPARE_ERR: &str = "Imported Sample Set tracks only contain compact sample clips rather than full-song audio. Edit individual samples in the Sample Editor instead of full-song Prepare Mode.";
+
 #[tauri::command]
 pub async fn enqueue_ingest(
     state: State<'_, AppState>,
@@ -1163,7 +1226,9 @@ pub async fn enqueue_ingest(
     backend_override: Option<String>,
     quick_mode: Option<bool>,
 ) -> Result<Vec<IngestJobDto>, String> {
+    let store = Arc::clone(&state.store);
     let ingest = Arc::clone(&state.ingest);
+    let sample_clips_dir = state.sample_clips_dir.clone();
     let force = force_stems.unwrap_or(false);
     let quick = quick_mode.unwrap_or(false);
     let cleaned_override = backend_override
@@ -1171,8 +1236,22 @@ pub async fn enqueue_ingest(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(normalize_stem_backend);
-    blocking(move || Ok(ingest.enqueue_with_options(paths, force, cleaned_override, quick, app)))
-        .await
+    blocking(move || {
+        let mut allowed_paths = Vec::with_capacity(paths.len());
+        let mut skipped_set_clip = false;
+        for p in paths {
+            if is_imported_set_or_clip_path(&store, &sample_clips_dir, &p)? {
+                skipped_set_clip = true;
+            } else {
+                allowed_paths.push(p);
+            }
+        }
+        if allowed_paths.is_empty() && skipped_set_clip {
+            return Err(IMPORTED_SET_PREPARE_ERR.to_string());
+        }
+        Ok(ingest.enqueue_with_options(allowed_paths, force, cleaned_override, quick, app))
+    })
+    .await
 }
 
 #[tauri::command]
@@ -1502,6 +1581,10 @@ pub async fn open_track_for_prepare(
     let force = force_stems.unwrap_or(false);
 
     blocking(move || {
+        if is_imported_set_or_clip_path(&store, &sample_clips_dir, &file_path)? {
+            ingest.cancel_prepare();
+            return Err(IMPORTED_SET_PREPARE_ERR.to_string());
+        }
         let (track_id, stems_ready, has_beatgrid) = store
             .ensure_track_for_prepare(&file_path, &stems_cache_dir)
             .map_err(err_str)?;
@@ -1772,11 +1855,14 @@ pub async fn get_track_loop_waveforms(
     state: State<'_, AppState>,
     track_id: String,
     bins: Option<usize>,
+    loop_id: Option<String>,
+    include_all_stems: Option<bool>,
 ) -> Result<HashMap<String, SlotWaveformData>, String> {
     let store = Arc::clone(&state.store);
     let engine = Arc::clone(&state.engine);
     let state_stems_dir = state.stems_cache_dir.clone();
     let n_bins = bins.unwrap_or(SLOT_WAVEFORM_BINS).clamp(64, 1024);
+    let all_stems_mode = include_all_stems.unwrap_or(false);
 
     blocking(move || {
         let detail = store.get_track_detail(&track_id).map_err(err_str)?;
@@ -1836,8 +1922,13 @@ pub async fn get_track_loop_waveforms(
         };
         let mix_buffers: [Option<Arc<StereoBuffer>>; 3] = [mix_fallback, None, None];
 
-        let mut out = HashMap::with_capacity(detail.loops.len());
+        let mut out = HashMap::with_capacity(if loop_id.is_some() { 1 } else { detail.loops.len() });
         for lp in &detail.loops {
+            if let Some(ref only_id) = loop_id {
+                if &lp.id != only_id {
+                    continue;
+                }
+            }
             let eff_grid = effective_beatgrid_for_loop(
                 &base_grid,
                 lp.start_beat,
@@ -1853,11 +1944,63 @@ pub async fn get_track_loop_waveforms(
                 .collect();
             let active = canonicalize_active_stems(primary, &parsed);
             let mask = stems_to_mask(&active);
+            let wf_mask = if all_stems_mode {
+                stems_to_mask(&StemType::ALL)
+            } else {
+                mask
+            };
+
+            // If this loop was baked from a Mini DAW arrangement, ALWAYS read from its baked clip_dir
+            // with its synthesized uniform beatgrid rather than the raw full-song stems!
+            if let (Some(arr_json), Some(clip_dir_str)) = (
+                lp.arrangement_json.as_deref(),
+                lp.clip_dir.as_deref().filter(|s| !s.trim().is_empty()),
+            ) {
+                if let Some((arr_grid, len_beats, arr_ss, arr_es, _)) =
+                    crate::db::synthesized_arrangement_grid(arr_json)
+                {
+                    let clip_dir = Path::new(clip_dir_str);
+                    let mut clip_buffers: [Option<Arc<StereoBuffer>>; 3] = [None, None, None];
+                    for st in StemType::ALL {
+                        if (wf_mask & st.bit()) != 0 {
+                            if let Ok(p) = resolve_stem_file(clip_dir, st) {
+                                clip_buffers[st.index()] =
+                                    cache.get_or_decode_with_offset(&p, 0.0).ok();
+                            }
+                        }
+                    }
+                    if clip_buffers.iter().any(|b| b.is_some()) {
+                        let arr_end_beat = len_beats.round().max(1.0) as usize;
+                        let eff_arr_grid = effective_beatgrid_for_loop(
+                            &arr_grid,
+                            0,
+                            arr_end_beat,
+                            lp.bpm_override,
+                        );
+                        let wf = compute_slot_waveform_peaks_with_wings(
+                            &clip_buffers,
+                            wf_mask,
+                            &eff_arr_grid,
+                            0,
+                            arr_end_beat,
+                            arr_ss,
+                            arr_es,
+                            lp.intro_beats,
+                            lp.outro_beats,
+                            n_bins,
+                        );
+                        if !wf.peaks.is_empty() {
+                            out.insert(lp.id.clone(), wf);
+                            continue;
+                        }
+                    }
+                }
+            }
 
             if has_any_stem {
                 let wf = compute_slot_waveform_peaks_with_wings(
                     &stem_buffers,
-                    mask,
+                    wf_mask,
                     &eff_grid,
                     lp.start_beat,
                     lp.end_beat,
@@ -1874,7 +2017,7 @@ pub async fn get_track_loop_waveforms(
                 let clip_dir = Path::new(clip_dir_str);
                 let mut clip_buffers: [Option<Arc<StereoBuffer>>; 3] = [None, None, None];
                 for st in StemType::ALL {
-                    if (mask & st.bit()) != 0 {
+                    if (wf_mask & st.bit()) != 0 {
                         if let Ok(p) = resolve_stem_file(clip_dir, st) {
                             clip_buffers[st.index()] =
                                 cache.get_or_decode_with_offset(&p, lp.clip_offset_sec).ok();
@@ -1884,7 +2027,7 @@ pub async fn get_track_loop_waveforms(
                 if clip_buffers.iter().any(|b| b.is_some()) {
                     let wf = compute_slot_waveform_peaks_with_wings(
                         &clip_buffers,
-                        mask,
+                        wf_mask,
                         &eff_grid,
                         lp.start_beat,
                         lp.end_beat,
@@ -2398,6 +2541,42 @@ pub async fn remove_track_from_sample_pack(
 }
 
 #[tauri::command]
+pub async fn add_loops_to_sample_pack(
+    state: State<'_, AppState>,
+    app: AppHandle,
+    pack_id: String,
+    loop_ids: Vec<String>,
+) -> Result<AddLoopsToSamplePackResult, String> {
+    let store = Arc::clone(&state.store);
+    let res = blocking(move || {
+        store
+            .add_loops_to_sample_pack(&pack_id, &loop_ids)
+            .map_err(err_str)
+    })
+    .await?;
+    let _ = app.emit("mashedup://library-updated", true);
+    Ok(res)
+}
+
+#[tauri::command]
+pub async fn remove_loop_from_sample_pack(
+    state: State<'_, AppState>,
+    app: AppHandle,
+    pack_id: String,
+    loop_id: String,
+) -> Result<SamplePackDto, String> {
+    let store = Arc::clone(&state.store);
+    let pack = blocking(move || {
+        store
+            .remove_loop_from_sample_pack(&pack_id, &loop_id)
+            .map_err(err_str)
+    })
+    .await?;
+    let _ = app.emit("mashedup://library-updated", true);
+    Ok(pack)
+}
+
+#[tauri::command]
 pub async fn delete_sample_pack(
     state: State<'_, AppState>,
     app: AppHandle,
@@ -2584,4 +2763,288 @@ pub async fn install_hub_sample_pack(
     .await?;
     let _ = app.emit("mashedup://library-updated", true);
     Ok(pack)
+}
+
+// ============================================================================
+// Sample Sets: Online Hub Sharing & URL Import (Vercel Blob)
+// ============================================================================
+
+#[tauri::command]
+pub async fn publish_sample_set(
+    state: State<'_, AppState>,
+    app: AppHandle,
+    set_id: String,
+    options: Option<PublishSampleSetOptions>,
+) -> Result<PublishSetResultDto, String> {
+    let store = Arc::clone(&state.store);
+    let stems_dir = state.stems_cache_dir.clone();
+    let clips_dir = state.sample_clips_dir.clone();
+    let art_dir = state.artwork_cache_dir.clone();
+    let app_clone = app.clone();
+    let opts = options.unwrap_or_default();
+    let res = blocking(move || {
+        sample_sets::publish_sample_set_to_hub(
+            &store,
+            &stems_dir,
+            &clips_dir,
+            &art_dir,
+            &set_id,
+            &opts,
+            Some(&app_clone),
+        )
+        .map_err(err_str)
+    })
+    .await?;
+    let _ = app.emit("mashedup://library-updated", true);
+    Ok(res)
+}
+
+#[tauri::command]
+pub async fn unpublish_sample_set(
+    state: State<'_, AppState>,
+    app: AppHandle,
+    set_id: String,
+) -> Result<MashupSetDto, String> {
+    let store = Arc::clone(&state.store);
+    let set = blocking(move || {
+        sample_sets::unpublish_sample_set_from_hub(&store, &set_id).map_err(err_str)
+    })
+    .await?;
+    let _ = app.emit("mashedup://library-updated", true);
+    Ok(set)
+}
+
+#[tauri::command]
+pub async fn list_hub_sample_sets(
+    state: State<'_, AppState>,
+    query: Option<String>,
+) -> Result<Vec<HubSetSummary>, String> {
+    let store = Arc::clone(&state.store);
+    blocking(move || sample_sets::list_hub_sample_sets(&store, query.as_deref()).map_err(err_str))
+        .await
+}
+
+#[tauri::command]
+pub async fn fetch_hub_sample_set(
+    state: State<'_, AppState>,
+    id_or_url: String,
+) -> Result<HubSetDetailDto, String> {
+    let store = Arc::clone(&state.store);
+    blocking(move || sample_sets::fetch_hub_sample_set(&store, &id_or_url).map_err(err_str)).await
+}
+
+#[tauri::command]
+pub async fn install_hub_sample_set(
+    state: State<'_, AppState>,
+    app: AppHandle,
+    id_or_url: String,
+) -> Result<MashupSetDto, String> {
+    let store = Arc::clone(&state.store);
+    let clips_dir = state.sample_clips_dir.clone();
+    let art_dir = state.artwork_cache_dir.clone();
+    let app_clone = app.clone();
+    let set = blocking(move || {
+        sample_sets::install_sample_set_from_hub(
+            &store,
+            &clips_dir,
+            &art_dir,
+            &id_or_url,
+            Some(&app_clone),
+        )
+        .map_err(err_str)
+    })
+    .await?;
+    let _ = app.emit("mashedup://library-updated", true);
+    Ok(set)
+}
+
+// ============================================================================
+// Sample Editor 4-Lane Mini DAW Commands
+// ============================================================================
+
+#[tauri::command]
+pub async fn preview_sample_arrangement(
+    state: State<'_, AppState>,
+    loop_id: String,
+    arrangement: SampleArrangement,
+    start_beat: Option<f64>,
+    autoplay: Option<bool>,
+) -> Result<DawPreviewResult, String> {
+    let store = Arc::clone(&state.store);
+    let engine = Arc::clone(&state.engine);
+    let clips_dir = state.sample_clips_dir.clone();
+    let stems_dir = state.stems_cache_dir.clone();
+    let should_play = autoplay.unwrap_or(true);
+    blocking(move || {
+        sample_daw::preview_arrangement(
+            &store,
+            &engine,
+            &clips_dir,
+            &stems_dir,
+            &loop_id,
+            &arrangement,
+            start_beat,
+            should_play,
+        )
+        .map_err(err_str)
+    })
+    .await
+}
+
+#[tauri::command]
+pub fn seek_daw_preview(state: State<'_, AppState>, position_sec: f64) {
+    state.engine.seek_track_preview(position_sec.max(0.0));
+}
+
+#[tauri::command]
+pub async fn bake_sample_arrangement(
+    state: State<'_, AppState>,
+    app: AppHandle,
+    loop_id: String,
+    arrangement: SampleArrangement,
+    save_as_new: Option<bool>,
+    new_label: Option<String>,
+) -> Result<DawBakeResult, String> {
+    let store = Arc::clone(&state.store);
+    let engine = Arc::clone(&state.engine);
+    let clips_dir = state.sample_clips_dir.clone();
+    let stems_dir = state.stems_cache_dir.clone();
+    let as_new = save_as_new.unwrap_or(false);
+    let res = blocking(move || {
+        sample_daw::bake_arrangement(
+            &store,
+            &engine,
+            &clips_dir,
+            &stems_dir,
+            &loop_id,
+            &arrangement,
+            as_new,
+            new_label.as_deref(),
+        )
+        .map_err(err_str)
+    })
+    .await?;
+    let _ = app.emit("mashedup://library-updated", true);
+    Ok(res)
+}
+
+#[tauri::command]
+pub async fn reset_sample_arrangement(
+    state: State<'_, AppState>,
+    app: AppHandle,
+    loop_id: String,
+) -> Result<(), String> {
+    let store = Arc::clone(&state.store);
+    let engine = Arc::clone(&state.engine);
+    let clips_dir = state.sample_clips_dir.clone();
+    blocking(move || {
+        sample_daw::reset_arrangement(&store, &engine, &clips_dir, &loop_id).map_err(err_str)
+    })
+    .await?;
+    let _ = app.emit("mashedup://library-updated", true);
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn get_daw_source_waveform(
+    state: State<'_, AppState>,
+    source_kind: DawClipSourceKind,
+    target_loop_id: Option<String>,
+    source_loop_id: Option<String>,
+    source_track_id: Option<String>,
+    bins: Option<usize>,
+) -> Result<DawSourceWaveformResult, String> {
+    let store = Arc::clone(&state.store);
+    let engine = Arc::clone(&state.engine);
+    let clips_dir = state.sample_clips_dir.clone();
+    let stems_dir = state.stems_cache_dir.clone();
+    let n_bins = bins.unwrap_or(512);
+    blocking(move || {
+        let cache = engine.buffer_cache();
+        sample_daw::get_source_waveform(
+            &store,
+            &cache,
+            &clips_dir,
+            &stems_dir,
+            source_kind,
+            target_loop_id.as_deref(),
+            source_loop_id.as_deref(),
+            source_track_id.as_deref(),
+            n_bins,
+        )
+        .map_err(err_str)
+    })
+    .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prepare_guard_blocks_imported_sample_set_tracks_and_clip_paths() {
+        let tmp = std::env::temp_dir().join(format!(
+            "mashedup_cmd_prepare_guard_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let clips_dir = tmp.join("sample_clips");
+        let clip_loop_dir = clips_dir.join("setloop_abcdef123456");
+        std::fs::create_dir_all(&clip_loop_dir).unwrap();
+        let clip_drums = clip_loop_dir.join("drums.flac");
+        std::fs::write(&clip_drums, b"dummy").unwrap();
+
+        let normal_audio = tmp.join("my_song.flac");
+        std::fs::write(&normal_audio, b"dummy").unwrap();
+
+        let store = crate::db::LibraryStore::open(tmp.join("library.db")).unwrap();
+        store
+            .upsert_set_imported_track(
+                "set_1234567890ab",
+                &clip_drums.to_string_lossy(),
+                "Imported Set Track",
+                "DJ",
+                8.0,
+                124.0,
+                "A minor",
+                "8A",
+                false,
+                None,
+                &[0.0, 0.5],
+                &[0],
+                &[],
+                &[],
+            )
+            .unwrap();
+
+        // Imported set_ track pointing to drums.flac inside sample_clips_dir is blocked
+        assert!(is_imported_set_or_clip_path(
+            &store,
+            &clips_dir,
+            &clip_drums.to_string_lossy()
+        )
+        .unwrap());
+
+        // Synthetic set:// path is blocked
+        assert!(is_imported_set_or_clip_path(&store, &clips_dir, "set://abc/track1").unwrap());
+
+        // Any raw file inside sample_clips_dir is blocked
+        let raw_clip = clips_dir.join("some_clip.flac");
+        std::fs::write(&raw_clip, b"dummy").unwrap();
+        assert!(is_imported_set_or_clip_path(
+            &store,
+            &clips_dir,
+            &raw_clip.to_string_lossy()
+        )
+        .unwrap());
+
+        // Normal song outside sample_clips_dir is allowed
+        assert!(!is_imported_set_or_clip_path(
+            &store,
+            &clips_dir,
+            &normal_audio.to_string_lossy()
+        )
+        .unwrap());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }

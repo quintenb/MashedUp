@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import {
+  BlobStorageError,
   deletePackCompletely,
   getPackManifest,
   getRawCatalogEntry,
@@ -38,7 +39,7 @@ export async function GET(
       getRawCatalogEntry(id),
     ]);
 
-    if (!manifest) {
+    if (!catalog || !manifest) {
       return NextResponse.json(
         { error: "Sample pack not found" },
         { status: 404, headers: CORS_HEADERS }
@@ -48,12 +49,18 @@ export async function GET(
     return NextResponse.json(
       {
         manifest,
-        summary: catalog ? toPublicSummary(catalog) : null,
+        summary: toPublicSummary(catalog),
       },
       { headers: CORS_HEADERS }
     );
   } catch (err) {
     console.error("GET /api/packs/[id] failed:", err);
+    if (err instanceof BlobStorageError) {
+      return NextResponse.json(
+        { error: "Storage temporarily unavailable, please retry" },
+        { status: 503, headers: CORS_HEADERS }
+      );
+    }
     return NextResponse.json(
       { error: "Failed to load sample pack" },
       { status: 500, headers: CORS_HEADERS }
@@ -97,6 +104,12 @@ export async function DELETE(
     );
   } catch (err) {
     console.error("DELETE /api/packs/[id] failed:", err);
+    if (err instanceof BlobStorageError) {
+      return NextResponse.json(
+        { error: "Storage temporarily unavailable, please retry" },
+        { status: 503, headers: CORS_HEADERS }
+      );
+    }
     return NextResponse.json(
       { error: "Failed to delete sample pack" },
       { status: 500, headers: CORS_HEADERS }

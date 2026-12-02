@@ -796,7 +796,9 @@ fn build_rows_for_tracks(
 ) -> Result<Vec<LibraryRowDto>> {
     let existing_paths: Vec<PathBuf> = tracks
         .iter()
-        .filter(|t| !t.id.starts_with("demo_") && !t.id.starts_with("pack_"))
+        .filter(|t| {
+            !t.id.starts_with("demo_") && !t.id.starts_with("pack_") && !t.id.starts_with("set_")
+        })
         .map(|t| PathBuf::from(&t.file_path))
         .filter(|p| p.is_file())
         .collect();

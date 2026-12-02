@@ -6,11 +6,15 @@ import { Check, Copy, Link2, Terminal } from "lucide-react";
 interface PackShareActionsProps {
   packId: string;
   shareUrl: string;
+  copyLabel?: string;
+  copiedLabel?: string;
 }
 
 export const PackShareActions: React.FC<PackShareActionsProps> = ({
   packId,
   shareUrl,
+  copyLabel = "Copy Share / Install Link",
+  copiedLabel = "Install Link Copied!",
 }) => {
   const [copiedUrl, setCopiedUrl] = useState(false);
   const [copiedId, setCopiedId] = useState(false);
@@ -40,12 +44,12 @@ export const PackShareActions: React.FC<PackShareActionsProps> = ({
         {copiedUrl ? (
           <>
             <Check className="size-3.5" />
-            Install Link Copied!
+            {copiedLabel}
           </>
         ) : (
           <>
             <Link2 className="size-3.5" />
-            Copy Share / Install Link
+            {copyLabel}
           </>
         )}
       </button>

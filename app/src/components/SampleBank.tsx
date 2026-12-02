@@ -15,20 +15,9 @@ import {
   Zap,
 } from "lucide-react";
 import { api, artworkUrl } from "@/api";
-import { Fader } from "@/components/audio-ui/fader";
 import { Knob } from "@/components/audio-ui/knob";
-import { ValueDisplay } from "@/components/audio-ui/value-display";
 import { VolumeKnob } from "@/components/audio-ui/volume-knob";
-import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-} from "@/components/ui/dialog";
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -39,19 +28,11 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { Input } from "@/components/ui/input";
-import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from "@/components/ui/select";
-import { Switch } from "@/components/ui/switch";
-import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { formatBeatSpanCompact } from "@/lib/beatgrid";
 import { padCoordKey, type SampleKeyMap } from "@/lib/keyboardMapping";
 import { liveMeters } from "@/lib/liveMeters";
 import { cn } from "@/lib/utils";
+import { AddToSamplePackSubMenu } from "./AddToSamplePackMenu";
 import { FX_UNIT_STYLES } from "./FxRackBar";
 import { SlotWaveform } from "./SlotWaveform";
 import { StemBadges } from "./StemBadges";
@@ -64,8 +45,6 @@ import {
   SLOTS_PER_PAGE,
   STEM_META,
   STEM_TYPES,
-  STOP_FX_BEAT_OPTIONS,
-  STOP_FX_DECAY_PRESETS,
   STOP_FX_LIST,
   STOP_FX_META,
   TRACK_COLOR_PALETTE,
@@ -86,7 +65,7 @@ import {
   type KontrolF1UnitState,
   type LaneLayoutVariant,
   type LaneSnapshot,
-  type SamplePlayMode,
+  type SamplePackDto,
   type SlotPage,
   type SlotPickerTarget,
   type SlotSnapshot,
@@ -105,10 +84,13 @@ interface SampleBankProps {
   masterBpm: number;
   masterCamelot: string;
   trackArtworkById?: ReadonlyMap<string, string | null>;
+  samplePacks?: SamplePackDto[];
+  onRefreshLibrary?: () => void;
   f1Units: KontrolF1UnitState[];
   blockPages: readonly BlockPageState[];
   onSetBlockPage: (blockIdx: number, page: SlotPage) => void;
   onOpenSamplePicker: (target: SlotPickerTarget) => void;
+  onEditSample?: (laneIdx: number, slot: SlotSnapshot) => void;
   onOpenPrep?: (trackId: string) => void;
   onNotify: (msg: string) => void;
   dragSourceSlot?: { lane: number; slot: number } | null;
@@ -150,14 +132,6 @@ function stripTrailingBarTag(label: string): string {
   const cleaned = label.replace(/\s*·\s*\d+b$/i, "").trim();
   return cleaned || label;
 }
-
-const SEMITONE_MARKS = [
-  { label: "-12", value: -12 },
-  -6,
-  { label: "0", value: 0 },
-  6,
-  { label: "+12", value: 12 },
-] as const;
 
 const BLOCK_BADGE_STYLES = [
   "bg-sky-500/20 text-sky-300 ring-1 ring-sky-500/35",
@@ -1061,10 +1035,13 @@ export const SampleBank: React.FC<SampleBankProps> = React.memo(
     masterBpm,
     masterCamelot,
     trackArtworkById,
+    samplePacks = [],
+    onRefreshLibrary,
     f1Units,
     blockPages,
     onSetBlockPage,
     onOpenSamplePicker,
+    onEditSample,
     onOpenPrep,
     onNotify,
     dragSourceSlot = null,
@@ -1103,10 +1080,6 @@ export const SampleBank: React.FC<SampleBankProps> = React.memo(
       [fxUnits, visibleFxSlots]
     );
 
-    const [editingSlot, setEditingSlot] = useState<{
-      laneIdx: number;
-      slot: SlotSnapshot;
-    } | null>(null);
     const [slotMenuState, setSlotMenuState] = useState<{
       laneIdx: number;
       slot: SlotSnapshot;
@@ -1116,26 +1089,22 @@ export const SampleBank: React.FC<SampleBankProps> = React.memo(
     const [editingLaneIdx, setEditingLaneIdx] = useState<number | null>(null);
     const [laneLabelDraft, setLaneLabelDraft] = useState("");
 
-    // Sample edit dialog local fields
-    const [editLabelDraft, setEditLabelDraft] = useState("");
-    const [editBpmDraft, setEditBpmDraft] = useState("");
-    const [editKeyDraft, setEditKeyDraft] = useState("");
-
-    useEffect(() => {
-      if (!editingSlot) return;
-      setEditLabelDraft(editingSlot.slot.label ?? "");
-      setEditBpmDraft(editingSlot.slot.bpm ? editingSlot.slot.bpm.toFixed(1) : "");
-      setEditKeyDraft(editingSlot.slot.camelot_key ?? "");
-    }, [editingSlot?.slot.loop_id, editingSlot?.laneIdx, editingSlot?.slot.slot_order]);
-
-    useEffect(() => {
-      if (!slotMenuState) return;
-      const close = () => setSlotMenuState(null);
-      window.addEventListener("pointerdown", close);
-      window.addEventListener("keydown", close);
-      return () => {
-        window.removeEventListener("pointerdown", close);
-        window.removeEventListener("keydown", close);
+    const slotMenuAnchor = useMemo(() => {
+      if (!slotMenuState) return null;
+      const x = Math.round(slotMenuState.x);
+      const y = Math.round(slotMenuState.y);
+      return {
+        getBoundingClientRect: () => ({
+          x,
+          y,
+          top: y,
+          left: x,
+          right: x,
+          bottom: y,
+          width: 0,
+          height: 0,
+          toJSON: () => ({}),
+        }),
       };
     }, [slotMenuState]);
 
@@ -1206,11 +1175,6 @@ export const SampleBank: React.FC<SampleBankProps> = React.memo(
       try {
         await api.updateLoop(
           color ? { id: slot.loop_id, color } : { id: slot.loop_id, clear_color: true }
-        );
-        setEditingSlot((prev) =>
-          prev && prev.slot.loop_id === slot.loop_id
-            ? { ...prev, slot: { ...prev.slot, color } }
-            : prev
         );
       } catch (err) {
         onNotify(`Failed to update sample color: ${String(err)}`);
@@ -2371,7 +2335,7 @@ export const SampleBank: React.FC<SampleBankProps> = React.memo(
                                   onPointerDown={(e) => e.stopPropagation()}
                                   onClick={(e) => {
                                     e.stopPropagation();
-                                    setEditingSlot({ laneIdx, slot });
+                                    onEditSample?.(laneIdx, slot);
                                   }}
                                   className={cn(
                                     "pointer-events-auto inline-flex shrink-0 cursor-pointer items-center rounded-[4px] border font-mono font-extrabold leading-none tracking-[0.05em] uppercase shadow-[0_1px_4px_rgba(0,0,0,0.65)] backdrop-blur-[2px] transition-all hover:brightness-125",
@@ -2445,1064 +2409,277 @@ export const SampleBank: React.FC<SampleBankProps> = React.memo(
         )}
 
         {/* Right-click / … Floating Slot Context Menu */}
-        {slotMenuState && (() => {
-          const menuIsEmpty = slotMenuState.slot.state === "empty";
-          const menuRowInPage = slotMenuState.slot.slot_order % SLOTS_PER_PAGE;
-          const menuKeyBinding =
-            sampleKeyMap?.byPad.get(padCoordKey(slotMenuState.laneIdx, menuRowInPage)) ?? null;
+        {(() => {
+          const menuIsEmpty = slotMenuState ? slotMenuState.slot.state === "empty" : true;
+          const menuRowInPage = slotMenuState
+            ? slotMenuState.slot.slot_order % SLOTS_PER_PAGE
+            : 0;
+          const menuKeyBinding = slotMenuState
+            ? sampleKeyMap?.byPad.get(padCoordKey(slotMenuState.laneIdx, menuRowInPage)) ?? null
+            : null;
+          const sampleDisplayName = slotMenuState
+            ? stripTrailingBarTag(
+                slotMenuState.slot.label ?? slotMenuState.slot.track_title ?? "Sample"
+              )
+            : "Sample";
           return (
-          <div
-            role="menu"
-            className="fixed z-50 min-w-[216px] rounded-lg border border-border bg-popover p-1 text-xs shadow-2xl"
-            style={{
-              left: Math.max(
-                8,
-                Math.min(
-                  slotMenuState.x,
-                  (typeof window !== "undefined" ? window.innerWidth : 1200) - 232
-                )
-              ),
-              top: Math.max(
-                8,
-                Math.min(
-                  slotMenuState.y,
-                  (typeof window !== "undefined" ? window.innerHeight : 800) - (menuIsEmpty ? 120 : 280)
-                )
-              ),
-            }}
-            onPointerDown={(e) => e.stopPropagation()}
-          >
-            <div className="px-2 py-1 font-mono text-[10px] font-semibold text-muted-foreground">
-              Lane {slotMenuState.laneIdx + 1} · Slot #
-              {getBlockSlotNumber(slotMenuState.laneIdx, slotMenuState.slot.slot_order)}
-            </div>
-            <button
-              type="button"
-              className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left hover:bg-accent"
-              onClick={() => {
-                const { laneIdx, slot } = slotMenuState;
-                setSlotMenuState(null);
-                onOpenSamplePicker({ lane: laneIdx, slot: slot.slot_order });
+            <DropdownMenu
+              open={Boolean(slotMenuState && slotMenuAnchor)}
+              onOpenChange={(open) => {
+                if (!open) setSlotMenuState(null);
               }}
             >
-              {menuIsEmpty ? (
-                <>
-                  <Plus className="size-3.5 text-sky-400" />
-                  <span>Load Sample…</span>
-                </>
-              ) : (
-                <>
-                  <RefreshCw className="size-3.5 text-sky-400" />
-                  <span>Replace Sample…</span>
-                </>
-              )}
-            </button>
-            {!menuIsEmpty && (
-              <button
-                type="button"
-                className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left hover:bg-accent"
-                onClick={() => {
-                  const { laneIdx, slot } = slotMenuState;
-                  setSlotMenuState(null);
-                  setEditingSlot({ laneIdx, slot });
-                }}
-              >
-                <SlidersHorizontal className="size-3.5 text-primary" />
-                <span>Edit Sample…</span>
-              </button>
-            )}
-            {onOpenPrep && !menuIsEmpty && slotMenuState.slot.track_id && (
-              <button
-                type="button"
-                className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left hover:bg-accent"
-                onClick={() => {
-                  const tid = slotMenuState.slot.track_id;
-                  setSlotMenuState(null);
-                  if (tid) onOpenPrep(tid);
-                }}
-              >
-                <Pencil className="size-3.5 text-muted-foreground" />
-                <span>Open Song in Prepare</span>
-              </button>
-            )}
-            {onStartKeyLearn && (
-              <div className="flex items-center gap-1">
-                <button
-                  type="button"
-                  className="flex min-w-0 flex-1 items-center gap-2 rounded-md px-2 py-1.5 text-left hover:bg-accent"
-                  onClick={() => {
-                    const { laneIdx } = slotMenuState;
-                    setSlotMenuState(null);
-                    onStartKeyLearn(laneIdx, menuRowInPage);
-                  }}
+              {slotMenuState && slotMenuAnchor && (
+                <DropdownMenuContent
+                  anchor={slotMenuAnchor}
+                  side="bottom"
+                  align="start"
+                  sideOffset={4}
+                  className="min-w-[224px]"
+                  onContextMenu={(e) => e.preventDefault()}
                 >
-                  <Keyboard className="size-3.5 shrink-0 text-sky-400" />
-                  <span className="truncate">
-                    {menuKeyBinding ? "Change Key…" : "Assign Key…"}
-                  </span>
-                  {menuKeyBinding && (
-                    <kbd className="ml-auto inline-flex min-w-[18px] items-center justify-center rounded border border-border bg-background/80 px-1 py-[1px] font-mono text-[10px] font-bold text-foreground">
-                      {menuKeyBinding.label}
-                    </kbd>
-                  )}
-                </button>
-                {menuKeyBinding?.isCustom && onClearCustomKey && (
-                  <button
-                    type="button"
-                    title="Reset pad key to default"
-                    className="shrink-0 rounded-md px-1.5 py-1.5 font-mono text-[10px] text-muted-foreground hover:bg-accent hover:text-foreground"
+                  <div className="px-2 py-1 font-mono text-[10px] font-semibold text-muted-foreground">
+                    Lane {slotMenuState.laneIdx + 1} · Slot #
+                    {getBlockSlotNumber(slotMenuState.laneIdx, slotMenuState.slot.slot_order)}
+                  </div>
+                  <DropdownMenuItem
                     onClick={() => {
-                      const { laneIdx } = slotMenuState;
+                      const { laneIdx, slot } = slotMenuState;
                       setSlotMenuState(null);
-                      onClearCustomKey(laneIdx, menuRowInPage);
+                      onOpenSamplePicker({ lane: laneIdx, slot: slot.slot_order });
                     }}
                   >
-                    <RotateCcw className="size-3" />
-                  </button>
-                )}
-              </div>
-            )}
-            {slotMenuState.slot.loop_id && (
-              <>
-                <div className="my-1 h-px bg-border/70" />
-                <div className="px-2 py-1.5">
-                  <div className="mb-1.5 flex items-center justify-between">
-                    <span className="font-mono text-[10px] font-semibold text-muted-foreground">
-                      Color
-                    </span>
-                    {slotMenuState.slot.color && (
-                      <button
-                        type="button"
-                        className="rounded px-1 py-0.5 font-mono text-[9.5px] text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
-                        onClick={() => void handleSetSlotColor(slotMenuState.slot, null)}
-                      >
-                        Auto
-                      </button>
+                    {menuIsEmpty ? (
+                      <>
+                        <Plus className="size-3.5 text-sky-400" />
+                        <span>Load Sample…</span>
+                      </>
+                    ) : (
+                      <>
+                        <RefreshCw className="size-3.5 text-sky-400" />
+                        <span>Replace Sample…</span>
+                      </>
                     )}
-                  </div>
-                  <div className="grid grid-cols-8 gap-1.5">
-                    {TRACK_COLOR_PALETTE.map((c) => {
-                      const isActive = slotMenuState.slot.color === c.id;
-                      return (
-                        <button
-                          key={c.id}
-                          type="button"
-                          title={isActive ? `${c.label} (click to reset)` : c.label}
-                          aria-label={`Set color to ${c.label}`}
-                          aria-pressed={isActive}
-                          onClick={() =>
-                            void handleSetSlotColor(
-                              slotMenuState.slot,
-                              isActive ? null : c.id
-                            )
-                          }
-                          className={cn(
-                            "flex size-4.5 cursor-pointer items-center justify-center rounded-full transition-transform hover:scale-115 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
-                            isActive && "ring-2 ring-white ring-offset-1 ring-offset-popover"
-                          )}
-                          style={{ backgroundColor: c.hex }}
-                        >
-                          {isActive && <Check className="size-2.5 stroke-[3] text-slate-950" />}
-                        </button>
-                      );
-                    })}
-                  </div>
-                </div>
-                <div className="my-1 h-px bg-border/70" />
-                <div className="px-2 py-1.5">
-                  <div className="mb-1.5 flex items-center justify-between">
-                    <span className="font-mono text-[10px] font-semibold text-muted-foreground">
-                      Stop FX
-                    </span>
-                    <span className="font-mono text-[9.5px] text-muted-foreground/80">
-                      {STOP_FX_META[slotMenuState.slot.stop_fx ?? "none"].label}
-                    </span>
-                  </div>
-                  <div className="grid grid-cols-3 gap-1">
-                    {STOP_FX_LIST.map((kind) => {
-                      const meta = STOP_FX_META[kind];
-                      const isActive = (slotMenuState.slot.stop_fx ?? "none") === kind;
-                      return (
-                        <button
-                          key={kind}
-                          type="button"
-                          title={meta.description}
-                          onClick={() => {
-                            const { laneIdx, slot } = slotMenuState;
-                            const beats =
-                              slot.stop_fx === kind
-                                ? (slot.stop_fx_beats ?? meta.defaultBeats)
-                                : meta.defaultBeats;
-                            const decay =
-                              slot.stop_fx === kind
-                                ? (slot.stop_fx_decay ?? meta.defaultDecay)
-                                : meta.defaultDecay;
-                            api.setSlotStopFx(laneIdx, slot.slot_order, kind, beats, decay);
-                            if (slot.loop_id) {
-                              void api
-                                .updateLoop({
-                                  id: slot.loop_id,
-                                  stop_fx: kind,
-                                  stop_fx_beats: beats,
-                                  stop_fx_decay: decay,
-                                })
-                                .catch((err) => {
-                                  onNotify(`Failed to save Stop FX: ${String(err)}`);
-                                });
-                            }
-                            setSlotMenuState({
-                              ...slotMenuState,
-                              slot: {
-                                ...slot,
-                                stop_fx: kind,
-                                stop_fx_beats: beats,
-                                stop_fx_decay: decay,
-                              },
-                            });
-                          }}
-                          className={cn(
-                            "rounded border px-1.5 py-1 font-mono text-[9.5px] font-bold uppercase transition-colors",
-                            isActive
-                              ? "text-white"
-                              : "border-border/60 bg-background/40 text-muted-foreground hover:border-border hover:text-foreground"
-                          )}
-                          style={
-                            isActive
-                              ? {
-                                  backgroundColor: `color-mix(in srgb, ${meta.accent} 32%, #131926)`,
-                                  borderColor: meta.accent,
-                                }
-                              : undefined
-                          }
-                        >
-                          {meta.short}
-                        </button>
-                      );
-                    })}
-                  </div>
-                </div>
-              </>
-            )}
-            {!menuIsEmpty && (
-              <>
-                <div className="my-1 h-px bg-border/70" />
-                <button
-                  type="button"
-                  className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-destructive hover:bg-destructive/15"
-                  onClick={() => {
-                    const { laneIdx, slot } = slotMenuState;
-                    setSlotMenuState(null);
-                    api.clearSlot(laneIdx, slot.slot_order);
-                  }}
-                >
-                  <Trash2 className="size-3.5" />
-                  <span>Clear Slot</span>
-                </button>
-              </>
-            )}
-          </div>
-          );
-        })()}
-
-        {/* Per-Slot Sample Inspector Dialog */}
-        <Dialog open={editingSlot !== null} onOpenChange={(open) => !open && setEditingSlot(null)}>
-          <DialogContent className="sm:max-w-md">
-            {editingSlot && (() => {
-              const { laneIdx, slot } = editingSlot;
-              const primaryStem: StemType = normalizeStemType(slot.stem_type ?? "drums");
-              const accent = resolveSampleAccentColor(primaryStem, slot.color);
-              const activeStems = canonicalizeActiveStems(primaryStem, slot.active_stems);
-              const availableStems =
-                slot.available_stems && slot.available_stems.length > 0
-                  ? STEM_TYPES.filter(
-                      (st) =>
-                        slot.available_stems!.some((a) => normalizeStemType(a) === st) ||
-                        activeStems.includes(st)
-                    )
-                  : activeStems;
-              const isOneShot = slot.play_mode === "one_shot";
-              const isKeySyncOn = slot.key_sync !== false;
-              const hasFreeBounds =
-                typeof slot.start_sec === "number" &&
-                Number.isFinite(slot.start_sec) &&
-                typeof slot.end_sec === "number" &&
-                Number.isFinite(slot.end_sec) &&
-                slot.end_sec > slot.start_sec;
-              const isWarpOn = slot.warp_enabled !== false;
-
-              const persistMetaUpdate = async (patch: Parameters<typeof api.updateLoop>[0]) => {
-                if (!slot.loop_id) return;
-                try {
-                  await api.updateLoop(patch);
-                } catch (err) {
-                  onNotify(`Failed to update sample: ${String(err)}`);
-                }
-              };
-
-              return (
-                <>
-                  <DialogHeader>
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      <Badge
-                        variant="outline"
-                        style={{
-                          color: accent.color,
-                          borderColor: accent.border,
-                          background: accent.bg,
+                  </DropdownMenuItem>
+                  {!menuIsEmpty && onEditSample && (
+                    <DropdownMenuItem
+                      onClick={() => {
+                        const { laneIdx, slot } = slotMenuState;
+                        setSlotMenuState(null);
+                        onEditSample(laneIdx, slot);
+                      }}
+                    >
+                      <SlidersHorizontal className="size-3.5 text-primary" />
+                      <span>Edit Sample…</span>
+                    </DropdownMenuItem>
+                  )}
+                  {!menuIsEmpty && slotMenuState.slot.loop_id && (
+                    <AddToSamplePackSubMenu
+                      target={{
+                        kind: "loop",
+                        loopId: slotMenuState.slot.loop_id,
+                        trackId: slotMenuState.slot.track_id,
+                        label: sampleDisplayName,
+                      }}
+                      samplePacks={samplePacks}
+                      onRefreshLibrary={onRefreshLibrary}
+                      onNotify={onNotify}
+                      onAfterSelect={() => setSlotMenuState(null)}
+                    />
+                  )}
+                  {onOpenPrep && !menuIsEmpty && slotMenuState.slot.track_id && (
+                    <DropdownMenuItem
+                      onClick={() => {
+                        const tid = slotMenuState.slot.track_id;
+                        setSlotMenuState(null);
+                        if (tid) onOpenPrep(tid);
+                      }}
+                    >
+                      <Pencil className="size-3.5 text-muted-foreground" />
+                      <span>Open Song in Prepare</span>
+                    </DropdownMenuItem>
+                  )}
+                  {onStartKeyLearn && (
+                    <div className="flex items-center gap-1">
+                      <DropdownMenuItem
+                        className="min-w-0 flex-1"
+                        onClick={() => {
+                          const { laneIdx } = slotMenuState;
+                          setSlotMenuState(null);
+                          onStartKeyLearn(laneIdx, menuRowInPage);
                         }}
                       >
-                        LANE {laneIdx + 1} · SLOT #{getBlockSlotNumber(laneIdx, slot.slot_order)}
-                      </Badge>
-                      <StemBadges stems={activeStems} mode="full" />
-                      <Badge variant="outline" className="font-mono text-[10px]">
-                        {isOneShot
-                          ? "ONE-SHOT"
-                          : formatLoopLength(slot.beat_count, slot.bar_count).compact}
-                      </Badge>
+                        <Keyboard className="size-3.5 shrink-0 text-sky-400" />
+                        <span className="truncate">
+                          {menuKeyBinding ? "Change Key…" : "Assign Key…"}
+                        </span>
+                        {menuKeyBinding && (
+                          <kbd className="ml-auto inline-flex min-w-[18px] items-center justify-center rounded border border-border bg-background/80 px-1 py-[1px] font-mono text-[10px] font-bold text-foreground">
+                            {menuKeyBinding.label}
+                          </kbd>
+                        )}
+                      </DropdownMenuItem>
+                      {menuKeyBinding?.isCustom && onClearCustomKey && (
+                        <button
+                          type="button"
+                          title="Reset pad key to default"
+                          className="shrink-0 rounded-md px-1.5 py-1.5 font-mono text-[10px] text-muted-foreground hover:bg-accent hover:text-foreground"
+                          onClick={() => {
+                            const { laneIdx } = slotMenuState;
+                            setSlotMenuState(null);
+                            onClearCustomKey(laneIdx, menuRowInPage);
+                          }}
+                        >
+                          <RotateCcw className="size-3" />
+                        </button>
+                      )}
                     </div>
-                    <DialogTitle className="text-sm">Edit Sample</DialogTitle>
-                    <DialogDescription className="text-xs">
-                      {slot.track_title
-                        ? `From “${slot.track_title}” — changes update this sample's BPM, Key & playback rules.`
-                        : "Configure this sample's BPM, Key, Key-Sync, and Loop / One-Shot behavior."}
-                    </DialogDescription>
-                  </DialogHeader>
-
-                  <div className="flex flex-col gap-3.5 py-1">
-                    {/* Label */}
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-xs font-medium text-muted-foreground">Name</span>
-                      <Input
-                        value={editLabelDraft}
-                        onChange={(e) => setEditLabelDraft(e.target.value)}
-                        onBlur={() => {
-                          const clean = editLabelDraft.trim();
-                          if (clean && clean !== slot.label && slot.loop_id) {
-                            void persistMetaUpdate({ id: slot.loop_id, label: clean });
-                            setEditingSlot({
-                              ...editingSlot,
-                              slot: { ...slot, label: clean },
-                            });
-                          }
-                        }}
-                        className="h-7 w-[220px] text-xs"
-                      />
-                    </div>
-
-                    {/* Active Stem Lanes (turn individual stems on/off) */}
-                    {availableStems.length > 1 && (
-                      <div className="flex flex-col gap-1.5 rounded-lg border border-border/80 bg-card/60 p-2.5">
-                        <div className="flex items-center justify-between">
-                          <span className="text-[11px] font-medium text-muted-foreground">
-                            Active Stem Lanes
+                  )}
+                  {slotMenuState.slot.loop_id && (
+                    <>
+                      <DropdownMenuSeparator />
+                      <div className="px-2 py-1.5">
+                        <div className="mb-1.5 flex items-center justify-between">
+                          <span className="font-mono text-[10px] font-semibold text-muted-foreground">
+                            Color
                           </span>
-                          {activeStems.length < availableStems.length && (
+                          {slotMenuState.slot.color && (
                             <button
                               type="button"
-                              onClick={() => {
-                                const allNext = [...availableStems];
-                                void api
-                                  .setSlotActiveStems(laneIdx, slot.slot_order, allNext)
-                                  .catch((err) =>
-                                    onNotify(`Stem update failed: ${String(err)}`)
-                                  );
-                                if (slot.loop_id) {
-                                  void persistMetaUpdate({
-                                    id: slot.loop_id,
-                                    active_stems: allNext,
-                                  });
-                                }
-                                setEditingSlot({
-                                  ...editingSlot,
-                                  slot: { ...slot, active_stems: allNext },
-                                });
-                              }}
-                              className="cursor-pointer rounded px-1.5 py-0.5 font-mono text-[10px] font-bold text-sky-400 hover:bg-sky-500/15"
+                              className="rounded px-1 py-0.5 font-mono text-[9.5px] text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+                              onClick={() => void handleSetSlotColor(slotMenuState.slot, null)}
                             >
-                              ALL ON
+                              Auto
                             </button>
                           )}
                         </div>
-                        <div className="grid grid-cols-3 gap-1.5">
-                          {availableStems.map((stem) => {
-                            const meta = STEM_META[stem];
-                            const isOn = activeStems.includes(stem);
+                        <div className="grid grid-cols-8 gap-1.5">
+                          {TRACK_COLOR_PALETTE.map((c) => {
+                            const isActive = slotMenuState.slot.color === c.id;
                             return (
                               <button
-                                key={stem}
+                                key={c.id}
                                 type="button"
-                                aria-pressed={isOn}
-                                title={`${isOn ? "Disable" : "Enable"} ${meta.label} (Option-click to solo)`}
-                                onClick={(e) => {
-                                  let next: StemType[];
-                                  if (e.altKey) {
-                                    next = [stem];
-                                  } else if (isOn) {
-                                    if (activeStems.length <= 1) {
-                                      onNotify("Keep at least one stem lane active");
-                                      return;
-                                    }
-                                    next = activeStems.filter((s) => s !== stem);
-                                  } else {
-                                    next = canonicalizeActiveStems(primaryStem, [
-                                      ...activeStems,
-                                      stem,
-                                    ]);
-                                  }
-                                  void api
-                                    .setSlotActiveStems(laneIdx, slot.slot_order, next)
-                                    .catch((err) =>
-                                      onNotify(`Stem update failed: ${String(err)}`)
-                                    );
-                                  if (slot.loop_id) {
-                                    void persistMetaUpdate({
-                                      id: slot.loop_id,
-                                      active_stems: next,
-                                    });
-                                  }
-                                  setEditingSlot({
-                                    ...editingSlot,
-                                    slot: { ...slot, active_stems: next },
-                                  });
-                                }}
-                                className={cn(
-                                  "flex h-7 cursor-pointer items-center justify-center gap-1 rounded border font-mono text-[10.5px] font-bold transition-all",
-                                  isOn
-                                    ? "shadow-xs"
-                                    : "border-white/10 bg-white/[0.03] text-zinc-500 hover:border-white/25 hover:text-zinc-200"
-                                )}
-                                style={
-                                  isOn
-                                    ? {
-                                        backgroundColor: meta.bg,
-                                        borderColor: meta.border,
-                                        color: meta.color,
-                                      }
-                                    : undefined
+                                title={isActive ? `${c.label} (click to reset)` : c.label}
+                                aria-label={`Set color to ${c.label}`}
+                                aria-pressed={isActive}
+                                onClick={() =>
+                                  void handleSetSlotColor(
+                                    slotMenuState.slot,
+                                    isActive ? null : c.id
+                                  )
                                 }
+                                className={cn(
+                                  "flex size-4.5 cursor-pointer items-center justify-center rounded-full transition-transform hover:scale-115 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                                  isActive && "ring-2 ring-white ring-offset-1 ring-offset-popover"
+                                )}
+                                style={{ backgroundColor: c.hex }}
                               >
-                                {isOn && <Check className="size-3" />}
-                                <span>{meta.short}</span>
+                                {isActive && (
+                                  <Check className="size-2.5 stroke-[3] text-slate-950" />
+                                )}
                               </button>
                             );
                           })}
                         </div>
                       </div>
-                    )}
-
-                    {/* Per-Sample BPM & Key Overrides */}
-                    <div className="grid grid-cols-2 gap-2.5 rounded-lg border border-border/80 bg-card/60 p-2.5">
-                      <div className="space-y-1">
-                        <span className="text-[11px] font-medium text-muted-foreground">
-                          Sample BPM
-                        </span>
-                        <div className="flex items-center gap-1">
-                          <Input
-                            type="number"
-                            step="0.1"
-                            min={40}
-                            max={240}
-                            value={editBpmDraft}
-                            onChange={(e) => setEditBpmDraft(e.target.value)}
-                            onBlur={() => {
-                              const val = Number(editBpmDraft);
-                              if (
-                                slot.loop_id &&
-                                Number.isFinite(val) &&
-                                val >= 40 &&
-                                val <= 240
-                              ) {
-                                void persistMetaUpdate({ id: slot.loop_id, bpm_override: val });
-                                setEditingSlot({
-                                  ...editingSlot,
-                                  slot: { ...slot, bpm: val },
-                                });
-                              }
-                            }}
-                            className="h-7 font-mono text-xs"
-                          />
-                          <Button
-                            size="xs"
-                            variant="ghost"
-                            className="h-7 px-1.5 text-[10px] text-muted-foreground"
-                            title="Reset to song BPM"
-                            onClick={() => {
-                              if (slot.loop_id) {
-                                void persistMetaUpdate({
-                                  id: slot.loop_id,
-                                  clear_bpm_override: true,
-                                });
-                              }
-                            }}
-                          >
-                            Auto
-                          </Button>
-                        </div>
-                      </div>
-
-                      <div className="space-y-1">
-                        <span className="text-[11px] font-medium text-muted-foreground">
-                          Sample Key
-                        </span>
-                        <Select
-                          value={editKeyDraft || "__auto__"}
-                          onValueChange={(val) => {
-                            if (!val || !slot.loop_id) return;
-                            if (val === "__auto__") {
-                              setEditKeyDraft("");
-                              void persistMetaUpdate({
-                                id: slot.loop_id,
-                                clear_camelot_override: true,
-                              });
-                            } else {
-                              setEditKeyDraft(val);
-                              void persistMetaUpdate({
-                                id: slot.loop_id,
-                                camelot_override: val,
-                              });
-                              setEditingSlot({
-                                ...editingSlot,
-                                slot: { ...slot, camelot_key: val },
-                              });
-                            }
-                          }}
-                        >
-                          <SelectTrigger size="sm" className="h-7 font-mono text-xs">
-                            <SelectValue>
-                              {editKeyDraft ? (
-                                <span
-                                  className="font-bold"
-                                  style={{ color: CAMELOT_COLORS[editKeyDraft] }}
-                                >
-                                  {editKeyDraft}
-                                </span>
-                              ) : (
-                                "Song Key"
-                              )}
-                            </SelectValue>
-                          </SelectTrigger>
-                          <SelectContent>
-                            <SelectItem value="__auto__" className="text-xs">
-                              Inherit Song Key
-                            </SelectItem>
-                            {CAMELOT_KEYS.map((k) => (
-                              <SelectItem key={k.code} value={k.code} className="text-xs">
-                                <span
-                                  className="font-mono font-bold"
-                                  style={{ color: CAMELOT_COLORS[k.code] }}
-                                >
-                                  {k.code}
-                                </span>{" "}
-                                <span className="text-muted-foreground">· {k.name}</span>
-                              </SelectItem>
-                            ))}
-                          </SelectContent>
-                        </Select>
-                      </div>
-                    </div>
-
-                    {/* Playback Mode: Loop vs One-Shot */}
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-xs font-medium text-muted-foreground">
-                        Playback Mode
-                      </span>
-                      <ToggleGroup
-                        spacing={0}
-                        variant="outline"
-                        size="sm"
-                        value={[isOneShot ? "one_shot" : "loop"]}
-                        onValueChange={(vals) => {
-                          const nextMode = vals[0] as SamplePlayMode | undefined;
-                          if (!nextMode) return;
-                          const autoEnableQuantize =
-                            nextMode === "one_shot" && isWarpOn && !slot.quantize_oneshot;
-                          api.setSlotPlayMode(laneIdx, slot.slot_order, nextMode);
-                          if (autoEnableQuantize) {
-                            api.setSlotQuantizeOneshot(laneIdx, slot.slot_order, true);
-                          }
-                          if (slot.loop_id) {
-                            void persistMetaUpdate({
-                              id: slot.loop_id,
-                              play_mode: nextMode,
-                              ...(autoEnableQuantize ? { quantize_oneshot: true } : {}),
-                            });
-                          }
-                          setEditingSlot({
-                            ...editingSlot,
-                            slot: {
-                              ...slot,
-                              play_mode: nextMode,
-                              ...(autoEnableQuantize ? { quantize_oneshot: true } : {}),
-                            },
-                          });
-                        }}
-                      >
-                        <ToggleGroupItem
-                          value="loop"
-                          className="h-7 px-2.5 text-xs data-pressed:bg-primary data-pressed:text-primary-foreground"
-                        >
-                          Loop
-                        </ToggleGroupItem>
-                        <ToggleGroupItem
-                          value="one_shot"
-                          className="h-7 gap-1 px-2.5 text-xs data-pressed:bg-amber-500 data-pressed:text-slate-950"
-                        >
-                          <Zap className="size-3" />
-                          One-Shot
-                        </ToggleGroupItem>
-                      </ToggleGroup>
-                    </div>
-
-                    {/* One-Shot Quantize Option */}
-                    {isOneShot && (
-                      <div className="flex flex-col gap-2 rounded-lg border border-amber-500/30 bg-amber-500/[0.06] p-2.5">
-                        <div className="flex items-center justify-between">
-                          <div>
-                            <div className="text-xs font-medium text-foreground">
-                              Quantize One-Shot Trigger
-                            </div>
-                            <div className="text-[10.5px] text-muted-foreground">
-                              Off = fires immediately; On = waits for global Quantize grid
-                            </div>
-                          </div>
-                          <Switch
-                            checked={Boolean(slot.quantize_oneshot)}
-                            onCheckedChange={(checked) => {
-                              api.setSlotQuantizeOneshot(laneIdx, slot.slot_order, checked);
-                              if (slot.loop_id) {
-                                void persistMetaUpdate({
-                                  id: slot.loop_id,
-                                  quantize_oneshot: checked,
-                                });
-                              }
-                              setEditingSlot({
-                                ...editingSlot,
-                                slot: { ...slot, quantize_oneshot: checked },
-                              });
-                            }}
-                          />
-                        </div>
-                      </div>
-                    )}
-
-                    {/* Tempo Warp Toggle (Loops & One-Shots) */}
-                    <div className="flex items-center justify-between rounded-lg border border-border bg-card/70 p-3">
-                      <div>
-                        <div className="text-xs font-medium text-foreground">
-                          Tempo Warp to Master BPM ({formatBpmCompact(masterBpm)})
-                        </div>
-                        <div className="text-[10.5px] text-muted-foreground">
-                          Off = plays at original native speed (RAW)
-                        </div>
-                      </div>
-                      <Switch
-                        checked={isWarpOn}
-                        onCheckedChange={(checked) => {
-                          api.setSlotWarpEnabled(laneIdx, slot.slot_order, checked);
-                          if (slot.loop_id) {
-                            void persistMetaUpdate({
-                              id: slot.loop_id,
-                              warp_enabled: checked,
-                            });
-                          }
-                          setEditingSlot({
-                            ...editingSlot,
-                            slot: { ...slot, warp_enabled: checked },
-                          });
-                        }}
-                      />
-                    </div>
-
-                    {/* Dynamic Beatgrid Warp (when warping enabled on beat-snapped clips) */}
-                    {isWarpOn && !hasFreeBounds && (
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="text-xs font-medium text-muted-foreground">
-                          Beatgrid Warp
-                        </span>
-                        <ToggleGroup
-                          spacing={0}
-                          variant="outline"
-                          size="sm"
-                          value={[slot.warp_mode]}
-                          onValueChange={(vals) => {
-                            const mode = vals[0] as "beat_lock" | "bar_lock" | undefined;
-                            if (!mode) return;
-                            api.setSlotWarpMode(laneIdx, slot.slot_order, mode);
-                            if (slot.loop_id) {
-                              void persistMetaUpdate({ id: slot.loop_id, warp_mode: mode });
-                            }
-                            setEditingSlot({
-                              ...editingSlot,
-                              slot: { ...slot, warp_mode: mode },
-                            });
-                          }}
-                        >
-                          <ToggleGroupItem
-                            value="beat_lock"
-                            className="h-7 px-2.5 text-xs data-pressed:bg-primary data-pressed:text-primary-foreground"
-                          >
-                            Beat-Lock
-                          </ToggleGroupItem>
-                          <ToggleGroupItem
-                            value="bar_lock"
-                            className="h-7 px-2.5 text-xs data-pressed:bg-primary data-pressed:text-primary-foreground"
-                          >
-                            Bar-Lock (Swing)
-                          </ToggleGroupItem>
-                        </ToggleGroup>
-                      </div>
-                    )}
-
-                    {/* Per-Sample Stop FX (Echo Out / Reverb Out / Dub Wash / Soft Fade / Tape Stop) */}
-                    {(() => {
-                      const activeStopFx: StopFxKind = slot.stop_fx ?? "none";
-                      const stopMeta = STOP_FX_META[activeStopFx];
-                      const activeBeats = slot.stop_fx_beats ?? stopMeta.defaultBeats;
-                      const activeDecay = slot.stop_fx_decay ?? stopMeta.defaultDecay;
-                      const applyStopFx = (nextKind: StopFxKind, nextBeats: number, nextDecay: number) => {
-                        api.setSlotStopFx(laneIdx, slot.slot_order, nextKind, nextBeats, nextDecay);
-                        if (slot.loop_id) {
-                          void persistMetaUpdate({
-                            id: slot.loop_id,
-                            stop_fx: nextKind,
-                            stop_fx_beats: nextBeats,
-                            stop_fx_decay: nextDecay,
-                          });
-                        }
-                        setEditingSlot({
-                          ...editingSlot,
-                          slot: {
-                            ...slot,
-                            stop_fx: nextKind,
-                            stop_fx_beats: nextBeats,
-                            stop_fx_decay: nextDecay,
-                          },
-                        });
-                      };
-                      const nearestDecay = STOP_FX_DECAY_PRESETS.reduce((best, p) =>
-                        Math.abs(p.value - activeDecay) < Math.abs(best.value - activeDecay)
-                          ? p
-                          : best
-                      );
-                      return (
-                        <div className="flex flex-col gap-2.5 rounded-lg border border-border bg-card/70 p-3">
-                          <div className="flex items-center justify-between gap-2">
-                            <div>
-                              <div className="text-xs font-medium text-foreground">
-                                Stop Transition FX
-                              </div>
-                              <div className="text-[10.5px] text-muted-foreground">
-                                {stopMeta.description}
-                              </div>
-                            </div>
-                            <span
-                              className="rounded border px-1.5 py-0.5 font-mono text-[10px] font-bold uppercase"
-                              style={{
-                                borderColor: `color-mix(in srgb, ${stopMeta.accent} 50%, transparent)`,
-                                backgroundColor: `color-mix(in srgb, ${stopMeta.accent} 16%, transparent)`,
-                                color:
-                                  activeStopFx === "none"
-                                    ? "var(--muted-foreground)"
-                                    : stopMeta.accent,
-                              }}
-                            >
-                              {stopMeta.label}
-                            </span>
-                          </div>
-
-                          <div className="grid grid-cols-3 gap-1.5">
-                            {STOP_FX_LIST.map((kind) => {
-                              const m = STOP_FX_META[kind];
-                              const selected = activeStopFx === kind;
-                              return (
-                                <button
-                                  key={kind}
-                                  type="button"
-                                  onClick={() => {
-                                    const nextBeats =
-                                      kind === activeStopFx ? activeBeats : m.defaultBeats;
-                                    const nextDecay =
-                                      kind === activeStopFx ? activeDecay : m.defaultDecay;
-                                    applyStopFx(kind, nextBeats, nextDecay);
-                                  }}
-                                  className={cn(
-                                    "rounded-md border px-2 py-1.5 text-center font-mono text-[11px] font-semibold transition-colors",
-                                    selected
-                                      ? "text-white shadow-sm"
-                                      : "border-border/70 bg-background/50 text-muted-foreground hover:border-border hover:text-foreground"
-                                  )}
-                                  style={
-                                    selected
-                                      ? {
-                                          backgroundColor: `color-mix(in srgb, ${m.accent} 28%, #131926)`,
-                                          borderColor: m.accent,
-                                        }
-                                      : undefined
-                                  }
-                                >
-                                  {m.label}
-                                </button>
-                              );
-                            })}
-                          </div>
-
-                          {(stopMeta.showsBeats || stopMeta.showsDecay) && (
-                            <div className="flex flex-col gap-2 border-t border-border/60 pt-2">
-                              {stopMeta.showsBeats && (
-                                <div className="flex items-center justify-between gap-2">
-                                  <span className="text-[11px] font-medium text-muted-foreground">
-                                    {stopMeta.beatsLabel} (beats)
-                                  </span>
-                                  <div className="inline-flex gap-1">
-                                    {STOP_FX_BEAT_OPTIONS.map((opt) => {
-                                      const on = Math.abs(activeBeats - opt.value) < 0.05;
-                                      return (
-                                        <button
-                                          key={opt.value}
-                                          type="button"
-                                          onClick={() => applyStopFx(activeStopFx, opt.value, activeDecay)}
-                                          className={cn(
-                                            "h-6 min-w-[30px] rounded border px-1.5 font-mono text-[10.5px] font-semibold transition-colors",
-                                            on
-                                              ? "border-primary bg-primary text-primary-foreground"
-                                              : "border-border/70 bg-background/50 text-muted-foreground hover:text-foreground"
-                                          )}
-                                        >
-                                          {opt.label}
-                                        </button>
-                                      );
-                                    })}
-                                  </div>
-                                </div>
-                              )}
-                              {stopMeta.showsDecay && (
-                                <div className="flex items-center justify-between gap-2">
-                                  <span className="text-[11px] font-medium text-muted-foreground">
-                                    {stopMeta.decayLabel}
-                                  </span>
-                                  <div className="inline-flex gap-1">
-                                    {STOP_FX_DECAY_PRESETS.map((preset) => {
-                                      const on = nearestDecay.value === preset.value;
-                                      return (
-                                        <button
-                                          key={preset.label}
-                                          type="button"
-                                          onClick={() =>
-                                            applyStopFx(activeStopFx, activeBeats, preset.value)
-                                          }
-                                          className={cn(
-                                            "h-6 rounded border px-2 font-mono text-[10.5px] font-semibold transition-colors",
-                                            on
-                                              ? "border-primary bg-primary text-primary-foreground"
-                                              : "border-border/70 bg-background/50 text-muted-foreground hover:text-foreground"
-                                          )}
-                                        >
-                                          {preset.label}
-                                        </button>
-                                      );
-                                    })}
-                                  </div>
-                                </div>
-                              )}
-                            </div>
-                          )}
-                        </div>
-                      );
-                    })()}
-
-                    {/* Per-Sample Key-Sync Toggle & Semitone Override */}
-                    <div className="flex flex-col gap-3 rounded-lg border border-border bg-card/70 p-3">
-                        <div className="flex items-center justify-between">
-                          <div>
-                            <div className="text-xs font-medium text-foreground">
-                              Auto Key-Sync to Master ({masterCamelot})
-                            </div>
-                            <div className="text-[10.5px] text-muted-foreground">
-                              Turn off to keep original pitch (e.g. FX / unpitched chops)
-                            </div>
-                          </div>
-                          <Switch
-                            checked={isKeySyncOn}
-                            onCheckedChange={(checked) => {
-                              api.setSlotKeySync(laneIdx, slot.slot_order, checked);
-                              if (slot.loop_id) {
-                                void persistMetaUpdate({ id: slot.loop_id, key_sync: checked });
-                              }
-                              setEditingSlot({
-                                ...editingSlot,
-                                slot: { ...slot, key_sync: checked },
-                              });
-                            }}
-                          />
-                        </div>
-
-                        <div className="flex items-center justify-between">
-                          <span className="text-xs font-medium text-muted-foreground">
-                            Manual Semitone Override
+                      <DropdownMenuSeparator />
+                      <div className="px-2 py-1.5">
+                        <div className="mb-1.5 flex items-center justify-between">
+                          <span className="font-mono text-[10px] font-semibold text-muted-foreground">
+                            Stop FX
                           </span>
-                          <ValueDisplay
-                            kind="semitones"
-                            size="sm"
-                            value={slot.semitone_override}
-                            className="font-bold text-primary"
-                          />
+                          <span className="font-mono text-[9.5px] text-muted-foreground/80">
+                            {STOP_FX_META[slotMenuState.slot.stop_fx ?? "none"].label}
+                          </span>
                         </div>
-
-                        <div className="px-1">
-                          <Fader
-                            aria-label="Manual Semitone Override"
-                            orientation="horizontal"
-                            size="sm"
-                            min={-12}
-                            max={12}
-                            step={1}
-                            anchor={0}
-                            defaultValue={0}
-                            marks={SEMITONE_MARKS}
-                            value={Math.max(-12, Math.min(12, slot.semitone_override))}
-                            formatValue={(v) => `${v > 0 ? "+" : ""}${v} st`}
-                            onValueChange={(st) => {
-                              api.setSlotSemitoneOverride(laneIdx, slot.slot_order, st);
-                              setEditingSlot({
-                                ...editingSlot,
-                                slot: { ...slot, semitone_override: st },
-                              });
-                            }}
-                          />
-                        </div>
-
-                        <div className="flex items-center justify-end gap-1.5">
-                          <Button
-                            size="xs"
-                            variant="outline"
-                            onClick={() => {
-                              const next = Math.max(-24, slot.semitone_override - 12);
-                              api.setSlotSemitoneOverride(laneIdx, slot.slot_order, next);
-                              setEditingSlot({
-                                ...editingSlot,
-                                slot: { ...slot, semitone_override: next },
-                              });
-                            }}
-                          >
-                            -12 (Oct)
-                          </Button>
-                          <Button
-                            size="xs"
-                            variant="secondary"
-                            onClick={() => {
-                              api.setSlotSemitoneOverride(laneIdx, slot.slot_order, 0);
-                              setEditingSlot({
-                                ...editingSlot,
-                                slot: { ...slot, semitone_override: 0 },
-                              });
-                            }}
-                          >
-                            Reset
-                          </Button>
-                          <Button
-                            size="xs"
-                            variant="outline"
-                            onClick={() => {
-                              const next = Math.min(24, slot.semitone_override + 12);
-                              api.setSlotSemitoneOverride(laneIdx, slot.slot_order, next);
-                              setEditingSlot({
-                                ...editingSlot,
-                                slot: { ...slot, semitone_override: next },
-                              });
-                            }}
-                          >
-                            +12 (Oct)
-                          </Button>
+                        <div className="grid grid-cols-3 gap-1">
+                          {STOP_FX_LIST.map((kind) => {
+                            const meta = STOP_FX_META[kind];
+                            const isActive = (slotMenuState.slot.stop_fx ?? "none") === kind;
+                            return (
+                              <button
+                                key={kind}
+                                type="button"
+                                title={meta.description}
+                                onClick={() => {
+                                  const { laneIdx, slot } = slotMenuState;
+                                  const beats =
+                                    slot.stop_fx === kind
+                                      ? (slot.stop_fx_beats ?? meta.defaultBeats)
+                                      : meta.defaultBeats;
+                                  const decay =
+                                    slot.stop_fx === kind
+                                      ? (slot.stop_fx_decay ?? meta.defaultDecay)
+                                      : meta.defaultDecay;
+                                  api.setSlotStopFx(laneIdx, slot.slot_order, kind, beats, decay);
+                                  if (slot.loop_id) {
+                                    void api
+                                      .updateLoop({
+                                        id: slot.loop_id,
+                                        stop_fx: kind,
+                                        stop_fx_beats: beats,
+                                        stop_fx_decay: decay,
+                                      })
+                                      .catch((err) => {
+                                        onNotify(`Failed to save Stop FX: ${String(err)}`);
+                                      });
+                                  }
+                                  setSlotMenuState({
+                                    ...slotMenuState,
+                                    slot: {
+                                      ...slot,
+                                      stop_fx: kind,
+                                      stop_fx_beats: beats,
+                                      stop_fx_decay: decay,
+                                    },
+                                  });
+                                }}
+                                className={cn(
+                                  "rounded border px-1.5 py-1 font-mono text-[9.5px] font-bold uppercase transition-colors",
+                                  isActive
+                                    ? "text-white"
+                                    : "border-border/60 bg-background/40 text-muted-foreground hover:border-border hover:text-foreground"
+                                )}
+                                style={
+                                  isActive
+                                    ? {
+                                        backgroundColor: `color-mix(in srgb, ${meta.accent} 32%, #131926)`,
+                                        borderColor: meta.accent,
+                                      }
+                                    : undefined
+                                }
+                              >
+                                {meta.short}
+                              </button>
+                            );
+                          })}
                         </div>
                       </div>
-
-                    {/* Custom Pad & LED Color */}
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-xs font-medium text-muted-foreground">
-                        Pad &amp; F1 LED Color
-                      </span>
-                      <div className="flex items-center gap-1">
-                        <button
-                          type="button"
-                          onClick={() => {
-                            if (slot.loop_id) {
-                              void persistMetaUpdate({ id: slot.loop_id, clear_color: true });
-                            }
-                            setEditingSlot({
-                              ...editingSlot,
-                              slot: { ...slot, color: null },
-                            });
-                          }}
-                          className={cn(
-                            "rounded border px-1.5 py-0.5 font-mono text-[10px]",
-                            !slot.color
-                              ? "border-primary bg-primary/20 text-primary"
-                              : "border-border text-muted-foreground hover:text-foreground"
-                          )}
-                        >
-                          Auto
-                        </button>
-                        {TRACK_COLOR_PALETTE.map((c) => (
-                          <button
-                            key={c.id}
-                            type="button"
-                            title={c.label}
-                            onClick={() => {
-                              if (slot.loop_id) {
-                                void persistMetaUpdate({ id: slot.loop_id, color: c.id });
-                              }
-                              setEditingSlot({
-                                ...editingSlot,
-                                slot: { ...slot, color: c.id },
-                              });
-                            }}
-                            className={cn(
-                              "size-4 rounded-full transition-transform hover:scale-110",
-                              slot.color === c.id &&
-                                "ring-2 ring-white ring-offset-1 ring-offset-background"
-                            )}
-                            style={{ backgroundColor: c.hex }}
-                          />
-                        ))}
-                      </div>
-                    </div>
-                  </div>
-
-                  <DialogFooter className="sm:justify-between">
-                    <div className="flex items-center gap-1.5">
-                      <Button
-                        size="sm"
-                        variant="outline"
-                        onClick={() => {
-                          setEditingSlot(null);
-                          onOpenSamplePicker({
-                            lane: laneIdx,
-                            slot: slot.slot_order,
-                          });
-                        }}
-                      >
-                        Replace…
-                      </Button>
-                      <Button
-                        size="sm"
+                    </>
+                  )}
+                  {!menuIsEmpty && (
+                    <>
+                      <DropdownMenuSeparator />
+                      <DropdownMenuItem
                         variant="destructive"
                         onClick={() => {
+                          const { laneIdx, slot } = slotMenuState;
+                          setSlotMenuState(null);
                           api.clearSlot(laneIdx, slot.slot_order);
-                          setEditingSlot(null);
                         }}
                       >
-                        Clear Slot
-                      </Button>
-                    </div>
-                    <Button size="sm" onClick={() => setEditingSlot(null)}>
-                      Done
-                    </Button>
-                  </DialogFooter>
-                </>
-              );
-            })()}
-          </DialogContent>
-        </Dialog>
+                        <Trash2 className="size-3.5" />
+                        <span>Clear Slot</span>
+                      </DropdownMenuItem>
+                    </>
+                  )}
+                </DropdownMenuContent>
+              )}
+            </DropdownMenu>
+          );
+        })()}
+
       </section>
     );
   }

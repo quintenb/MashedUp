@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Check,
   Cloud,
@@ -9,6 +9,7 @@ import {
   Edit3,
   FileArchive,
   Globe,
+  Headphones,
   ImagePlus,
   Layers,
   Link2,
@@ -22,6 +23,8 @@ import {
   RefreshCw,
   Search,
   Share2,
+  Sliders,
+  Square,
   Trash2,
   Upload,
   Wand2,
@@ -38,16 +41,34 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuSeparator,
+} from "@/components/ui/dropdown-menu";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Progress } from "@/components/ui/progress";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { Textarea } from "@/components/ui/textarea";
+import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { cn } from "@/lib/utils";
+import { AddToSamplePackSubMenu } from "./AddToSamplePackMenu";
+import { ImportSampleSetDialog } from "./SampleSetShareDialogs";
 import {
   CAMELOT_COLORS,
+  STEM_META,
+  canonicalizeActiveStems,
+  formatActiveStemsShort,
+  getBlockSlotNumber,
+  isMultiStemSelection,
+  normalizeStemType,
+  resolveSampleAccentColor,
   type HubPackDetailDto,
   type HubPackSummary,
+  type HubSetDetailDto,
+  type LoopDto,
   type PackManifest,
   type PackProgressEvent,
   type SamplePackDto,
@@ -59,9 +80,12 @@ interface SamplePacksViewProps {
   tracks: TrackDto[];
   samplePacks: SamplePackDto[];
   visibleLaneCount: VisibleLaneCount;
+  cuePreviewLoopId?: string | null;
   trackPreviewTrackId: string | null;
   trackPreviewPlaying: boolean;
   onRefreshLibrary: () => void;
+  onActiveSetChange?: (setId: string | null) => void;
+  onEditSample?: (loopId: string, trackId: string) => void;
   onOpenPrep: (trackId: string) => void;
   onNotify: (msg: string) => void;
   /** Optional dock resize/close controls when rendered inside the PerformanceView bottom Library drawer. */
@@ -127,9 +151,12 @@ export const SamplePacksView: React.FC<SamplePacksViewProps> = React.memo(
     tracks,
     samplePacks,
     visibleLaneCount,
+    cuePreviewLoopId = null,
     trackPreviewTrackId,
     trackPreviewPlaying,
     onRefreshLibrary,
+    onActiveSetChange,
+    onEditSample,
     onOpenPrep,
     onNotify,
     dockControls,
@@ -137,9 +164,16 @@ export const SamplePacksView: React.FC<SamplePacksViewProps> = React.memo(
     const [tab, setTab] = useState<"mine" | "hub">(() =>
       samplePacks.length > 0 ? "mine" : "hub"
     );
+    const [detailView, setDetailView] = useState<"samples" | "tracks">("samples");
+    const [targetLane, setTargetLane] = useState<number>(0);
     const [selectedPackId, setSelectedPackId] = useState<string | null>(
       () => samplePacks[0]?.id ?? null
     );
+    const [sampleContextMenu, setSampleContextMenu] = useState<{
+      loop: LoopDto;
+      clientX: number;
+      clientY: number;
+    } | null>(null);
     const [progress, setProgress] = useState<PackProgressEvent | null>(null);
     const [busyOp, setBusyOp] = useState<string | null>(null);
 
@@ -151,6 +185,7 @@ export const SamplePacksView: React.FC<SamplePacksViewProps> = React.memo(
     const [hubQuery, setHubQuery] = useState("");
     const [installLinkInput, setInstallLinkInput] = useState("");
     const [inspectPreview, setInspectPreview] = useState<InspectPreviewState | null>(null);
+    const [inspectSetDetail, setInspectSetDetail] = useState<HubSetDetailDto | null>(null);
     const [copiedLink, setCopiedLink] = useState<string | null>(null);
 
     // Create / Edit Pack modal state
@@ -169,6 +204,52 @@ export const SamplePacksView: React.FC<SamplePacksViewProps> = React.memo(
     const [deleteTarget, setDeleteTarget] = useState<SamplePackDto | null>(null);
 
     const visibleLaneBlocks = LANE_BLOCK_TARGETS.slice(0, visibleLaneCount / 4);
+    const visibleLaneIndices = useMemo(
+      () => Array.from({ length: visibleLaneCount }, (_, i) => i),
+      [visibleLaneCount]
+    );
+    const effectiveTargetLane = targetLane < visibleLaneCount ? targetLane : 0;
+
+    const pendingSelectIdRef = useRef<string | null>(null);
+    const hubReqIdRef = useRef(0);
+
+    const trackById = useMemo(
+      () => new Map<string, TrackDto>(tracks.map((t) => [t.id, t])),
+      [tracks]
+    );
+
+    const isSetClipOnlyTrack = useCallback(
+      (trackId: string): boolean => {
+        if (!trackId.startsWith("set_")) return false;
+        const trk = trackById.get(trackId);
+        return !trk?.stems_dir;
+      },
+      [trackById]
+    );
+
+    const trackArtworkById = useMemo(
+      () => new Map<string, string | null>(tracks.map((t) => [t.id, t.artwork_key])),
+      [tracks]
+    );
+
+    const sampleContextMenuAnchor = useMemo(() => {
+      if (!sampleContextMenu) return null;
+      const x = Math.round(sampleContextMenu.clientX);
+      const y = Math.round(sampleContextMenu.clientY);
+      return {
+        getBoundingClientRect: () => ({
+          x,
+          y,
+          top: y,
+          left: x,
+          right: x,
+          bottom: y,
+          width: 0,
+          height: 0,
+          toJSON: () => ({}),
+        }),
+      };
+    }, [sampleContextMenu]);
 
     const readyTracks = useMemo(
       () => tracks.filter((t) => t.analysis_status === "ready"),
@@ -181,13 +262,25 @@ export const SamplePacksView: React.FC<SamplePacksViewProps> = React.memo(
     );
 
     useEffect(() => {
-      if (!selectedPackId && samplePacks.length > 0) {
-        setSelectedPackId(samplePacks[0].id);
-      } else if (
-        selectedPackId &&
-        samplePacks.length > 0 &&
-        !samplePacks.some((p) => p.id === selectedPackId)
-      ) {
+      if (pendingSelectIdRef.current) {
+        if (samplePacks.some((p) => p.id === pendingSelectIdRef.current)) {
+          const targetId = pendingSelectIdRef.current;
+          pendingSelectIdRef.current = null;
+          if (selectedPackId !== targetId) {
+            setSelectedPackId(targetId);
+          }
+          return;
+        }
+        if (selectedPackId === pendingSelectIdRef.current) {
+          return;
+        }
+        pendingSelectIdRef.current = null;
+      }
+      if (samplePacks.length === 0) {
+        if (selectedPackId !== null) setSelectedPackId(null);
+        return;
+      }
+      if (!selectedPackId || !samplePacks.some((p) => p.id === selectedPackId)) {
         setSelectedPackId(samplePacks[0].id);
       }
     }, [samplePacks, selectedPackId]);
@@ -221,15 +314,20 @@ export const SamplePacksView: React.FC<SamplePacksViewProps> = React.memo(
 
     const fetchHubCatalog = useCallback(async (q?: string) => {
       if (!isTauri()) return;
+      const reqId = ++hubReqIdRef.current;
       setHubLoading(true);
       setHubError(null);
       try {
         const list = await api.listHubSamplePacks(q ?? null);
+        if (hubReqIdRef.current !== reqId) return;
         setHubPacks(list);
       } catch (e) {
+        if (hubReqIdRef.current !== reqId) return;
         setHubError(String(e));
       } finally {
-        setHubLoading(false);
+        if (hubReqIdRef.current === reqId) {
+          setHubLoading(false);
+        }
       }
     }, []);
 
@@ -302,6 +400,7 @@ export const SamplePacksView: React.FC<SamplePacksViewProps> = React.memo(
             accent_color: formAccent,
             track_ids: formTrackIds,
           });
+          pendingSelectIdRef.current = created.id;
           setSelectedPackId(created.id);
           setTab("mine");
           onNotify(`Created sample pack "${created.name}" (${created.track_count} tracks)`);
@@ -328,8 +427,8 @@ export const SamplePacksView: React.FC<SamplePacksViewProps> = React.memo(
     };
 
     const handleExportMupack = async (pack: SamplePackDto) => {
-      if (pack.track_count === 0) {
-        onNotify("Add at least one analyzed track before exporting");
+      if (pack.track_count === 0 && pack.loop_count === 0) {
+        onNotify("Add at least one sample or track before exporting");
         return;
       }
       try {
@@ -360,8 +459,8 @@ export const SamplePacksView: React.FC<SamplePacksViewProps> = React.memo(
     };
 
     const handlePublishPack = async (pack: SamplePackDto) => {
-      if (pack.track_count === 0) {
-        onNotify("Add at least one analyzed track before publishing online");
+      if (pack.track_count === 0 && pack.loop_count === 0) {
+        onNotify("Add at least one sample or track before publishing online");
         return;
       }
       setBusyOp("publish");
@@ -410,10 +509,31 @@ export const SamplePacksView: React.FC<SamplePacksViewProps> = React.memo(
       if (!cleaned) return;
       setBusyOp("inspect");
       try {
-        const detail = await api.fetchHubSamplePack(cleaned);
-        setInspectPreview({ kind: "hub", detail });
+        const looksLikeSetUrl =
+          /\/(set|api\/sets)\//i.test(cleaned) || /install-set/i.test(cleaned);
+        if (looksLikeSetUrl) {
+          const setDetail = await api.fetchHubSampleSet(cleaned);
+          setInspectSetDetail(setDetail);
+          return;
+        }
+        try {
+          const detail = await api.fetchHubSamplePack(cleaned);
+          setInspectPreview({ kind: "hub", detail });
+        } catch (packErr) {
+          // If the user pasted a bare ID that belongs to a Sample Set, try set lookup as fallback!
+          if (!/\/(pack|api\/packs)\//i.test(cleaned)) {
+            try {
+              const setDetail = await api.fetchHubSampleSet(cleaned);
+              setInspectSetDetail(setDetail);
+              return;
+            } catch {
+              // Fall through to report original pack error
+            }
+          }
+          throw packErr;
+        }
       } catch (e) {
-        onNotify(`Pack lookup failed: ${String(e)}`);
+        onNotify(`Lookup failed: ${String(e)}`);
       } finally {
         setBusyOp(null);
       }
@@ -431,6 +551,7 @@ export const SamplePacksView: React.FC<SamplePacksViewProps> = React.memo(
         }
         setInspectPreview(null);
         setInstallLinkInput("");
+        pendingSelectIdRef.current = installed.id;
         onRefreshLibrary();
         setSelectedPackId(installed.id);
         setTab("mine");
@@ -448,6 +569,7 @@ export const SamplePacksView: React.FC<SamplePacksViewProps> = React.memo(
       setBusyOp("install");
       try {
         const installed = await api.installHubSamplePack(idOrUrl);
+        pendingSelectIdRef.current = installed.id;
         onRefreshLibrary();
         setSelectedPackId(installed.id);
         setTab("mine");
@@ -505,6 +627,43 @@ export const SamplePacksView: React.FC<SamplePacksViewProps> = React.memo(
         await api.playTrackPreview(trackId, 0);
       } catch (e) {
         onNotify(`Preview error: ${String(e)}`);
+      }
+    };
+
+    const handleToggleLoopCue = async (loopId: string) => {
+      if (cuePreviewLoopId === loopId) {
+        await api.stopCuePreview();
+        return;
+      }
+      try {
+        await api.startCuePreview(loopId);
+      } catch (e) {
+        onNotify(`Cue preview error: ${String(e)}`);
+      }
+    };
+
+    const handleLoadPackLoopToLane = async (lp: LoopDto, laneIdx: number) => {
+      try {
+        const telemetry = await api.getTelemetry();
+        const lane = telemetry.lanes[laneIdx];
+        const emptySlot = lane?.slots.find((s) => s.state === "empty");
+        const slotIdx = emptySlot ? emptySlot.slot_order : 0;
+        await api.loadSampleToSlot(laneIdx, slotIdx, lp.id);
+        onNotify(
+          `Loaded "${lp.label}" into Lane ${laneIdx + 1} · Slot #${getBlockSlotNumber(laneIdx, slotIdx)}`
+        );
+      } catch (e) {
+        onNotify(`Load error: ${String(e)}`);
+      }
+    };
+
+    const handleRemoveLoopFromSelectedPack = async (packId: string, lp: LoopDto) => {
+      try {
+        await api.removeLoopFromSamplePack(packId, lp.id);
+        onRefreshLibrary();
+        onNotify(`Removed "${lp.label}" from pack`);
+      } catch (e) {
+        onNotify(`Remove failed: ${String(e)}`);
       }
     };
 
@@ -693,9 +852,15 @@ export const SamplePacksView: React.FC<SamplePacksViewProps> = React.memo(
                               {pack.author}
                             </div>
                             <div className="mt-0.5 flex items-center gap-1.5 font-mono text-[10px] text-zinc-400">
-                              <span>{pack.track_count} tracks</span>
+                              <span>
+                                {pack.loop_count}{" "}
+                                {pack.loop_count === 1 ? "sample" : "samples"}
+                              </span>
                               <span>·</span>
-                              <span>{pack.loop_count} loops</span>
+                              <span>
+                                {pack.track_count}{" "}
+                                {pack.track_count === 1 ? "track" : "tracks"}
+                              </span>
                               {bpm && (
                                 <>
                                   <span>·</span>
@@ -794,13 +959,14 @@ export const SamplePacksView: React.FC<SamplePacksViewProps> = React.memo(
                       </div>
 
                       <div className="flex flex-wrap items-center gap-1.5 font-mono text-[11px]">
+                        <span className="inline-flex items-center gap-1 rounded bg-black/40 px-2 py-0.5 text-zinc-200 ring-1 ring-white/10">
+                          <Layers className="size-3 text-emerald-400" />
+                          {selectedPack.loop_count}{" "}
+                          {selectedPack.loop_count === 1 ? "sample" : "samples"}
+                        </span>
                         <span className="rounded bg-black/40 px-2 py-0.5 text-zinc-200 ring-1 ring-white/10">
                           {selectedPack.track_count}{" "}
                           {selectedPack.track_count === 1 ? "track" : "tracks"}
-                        </span>
-                        <span className="inline-flex items-center gap-1 rounded bg-black/40 px-2 py-0.5 text-zinc-200 ring-1 ring-white/10">
-                          <Layers className="size-3 text-emerald-400" />
-                          {selectedPack.loop_count} loops
                         </span>
                         {formatBpmRange(selectedPack.bpm_min, selectedPack.bpm_max) && (
                           <span className="rounded bg-black/40 px-2 py-0.5 text-zinc-200 ring-1 ring-white/10">
@@ -952,24 +1118,320 @@ export const SamplePacksView: React.FC<SamplePacksViewProps> = React.memo(
                     </div>
                   </div>
 
-                  {/* Tracks inside Pack */}
-                  <div className="flex shrink-0 items-center justify-between border-b border-white/[0.06] bg-[#111115] px-3 py-1.5">
-                    <span className="text-xs font-semibold text-zinc-300">
-                      Tracks in Pack ({selectedPack.tracks.length})
-                    </span>
-                    <Button
-                      size="xs"
-                      variant="outline"
-                      onClick={() => openEditModal(selectedPack)}
-                      className="h-6 gap-1 text-[11px]"
-                    >
-                      <Plus className="size-3" />
-                      Add / Manage Tracks
-                    </Button>
+                  {/* Pack Contents Header (Samples / Tracks toggle + Quick-Load Lane) */}
+                  <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-white/[0.06] bg-[#111115] px-3 py-1.5">
+                    <div className="flex items-center gap-1.5">
+                      <div className="flex items-center rounded-md border border-white/[0.08] bg-[#18181d] p-0.5">
+                        <button
+                          type="button"
+                          onClick={() => setDetailView("samples")}
+                          className={cn(
+                            "flex h-6 items-center gap-1.5 rounded px-2 text-[11px] font-semibold transition-colors",
+                            detailView === "samples"
+                              ? "bg-[#3b82f6] text-white"
+                              : "text-zinc-400 hover:text-white"
+                          )}
+                        >
+                          <Layers className="size-3" />
+                          Samples ({selectedPack.loops?.length ?? 0})
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setDetailView("tracks")}
+                          className={cn(
+                            "flex h-6 items-center gap-1.5 rounded px-2 text-[11px] font-semibold transition-colors",
+                            detailView === "tracks"
+                              ? "bg-[#3b82f6] text-white"
+                              : "text-zinc-400 hover:text-white"
+                          )}
+                        >
+                          <Music2 className="size-3" />
+                          Tracks ({selectedPack.tracks.length})
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="flex items-center gap-2">
+                      {detailView === "samples" && (
+                        <div className="flex items-center gap-1.5">
+                          <span className="text-[11px] text-zinc-400">Load Lane:</span>
+                          <ToggleGroup
+                            spacing={0}
+                            variant="outline"
+                            size="sm"
+                            value={[String(effectiveTargetLane)]}
+                            onValueChange={(vals) => {
+                              const next = vals[0];
+                              if (next !== undefined) {
+                                const parsed = Number(next);
+                                if (Number.isInteger(parsed)) setTargetLane(parsed);
+                              }
+                            }}
+                          >
+                            {visibleLaneIndices.map((laneIdx) => (
+                              <ToggleGroupItem
+                                key={laneIdx}
+                                value={String(laneIdx)}
+                                className="h-6 px-1.5 font-mono text-[10.5px] data-pressed:bg-primary data-pressed:text-primary-foreground"
+                                title={`Quick-load target: Lane ${laneIdx + 1}`}
+                              >
+                                {laneIdx + 1}
+                              </ToggleGroupItem>
+                            ))}
+                          </ToggleGroup>
+                        </div>
+                      )}
+                      <Button
+                        size="xs"
+                        variant="outline"
+                        onClick={() => openEditModal(selectedPack)}
+                        className="h-6 gap-1 text-[11px]"
+                      >
+                        <Plus className="size-3" />
+                        Add / Manage Tracks
+                      </Button>
+                    </div>
                   </div>
 
                   <div className="min-h-0 flex-1 overflow-auto">
-                    {selectedPack.tracks.length === 0 ? (
+                    {detailView === "samples" ? (
+                      (selectedPack.loops?.length ?? 0) === 0 ? (
+                        <div className="flex flex-col items-center justify-center gap-2 py-12 text-center text-xs text-zinc-500">
+                          <Layers className="size-8 text-zinc-700" />
+                          <span>This pack has no samples yet.</span>
+                          <span className="max-w-sm text-[11px] text-zinc-500">
+                            Right-click any sample in Live View, Sample Picker, Prepare Mode, or
+                            Library and choose <strong className="text-zinc-300">Add to Sample Pack</strong>.
+                          </span>
+                          <Button
+                            size="xs"
+                            variant="outline"
+                            onClick={() => openEditModal(selectedPack)}
+                          >
+                            Or Add Analyzed Tracks
+                          </Button>
+                        </div>
+                      ) : (
+                        <table className="w-full border-collapse text-left text-xs">
+                          <thead className="sticky top-0 z-10 bg-[#0d0d10] text-[11px] text-zinc-400">
+                            <tr className="h-8 border-b border-white/[0.08]">
+                              <th className="w-10 px-2 text-center font-normal">Cue</th>
+                              <th className="px-2 font-normal">Sample</th>
+                              <th className="w-[26%] px-2 font-normal">Source Track</th>
+                              <th className="w-16 px-2 font-normal">BPM</th>
+                              <th className="w-16 px-2 font-normal">Key</th>
+                              <th className="w-36 px-2 text-right font-normal">Actions</th>
+                            </tr>
+                          </thead>
+                          <tbody>
+                            {selectedPack.loops.map((lp, idx) => {
+                              const primaryStem = normalizeStemType(lp.stem_type);
+                              const stemMeta = STEM_META[primaryStem] ?? STEM_META.instrumental;
+                              const activeStems = canonicalizeActiveStems(
+                                lp.stem_type,
+                                lp.active_stems
+                              );
+                              const isMultiStem = isMultiStemSelection(lp.stem_type, activeStems);
+                              const accent = resolveSampleAccentColor(primaryStem, lp.color);
+                              const isPreviewing = cuePreviewLoopId === lp.id;
+                              const effectiveBpm = lp.bpm ?? lp.track_bpm;
+                              const effectiveKey = lp.camelot_key ?? lp.track_camelot;
+                              const keyColor = effectiveKey
+                                ? CAMELOT_COLORS[effectiveKey.toUpperCase()]
+                                : undefined;
+                              const art = artworkUrl(trackArtworkById.get(lp.track_id) ?? null);
+                              const beats =
+                                lp.end_beat > lp.start_beat
+                                  ? lp.end_beat - lp.start_beat
+                                  : Math.max(1, lp.bar_count) * 4;
+                              const bars = Number((beats / 4).toFixed(2));
+                              return (
+                                <tr
+                                  key={lp.id}
+                                  onContextMenu={(e) => {
+                                    e.preventDefault();
+                                    e.stopPropagation();
+                                    setSampleContextMenu({
+                                      loop: lp,
+                                      clientX: e.clientX,
+                                      clientY: e.clientY,
+                                    });
+                                  }}
+                                  className={cn(
+                                    "group h-12 border-b border-white/[0.04] transition-colors",
+                                    idx % 2 === 0
+                                      ? "bg-[#0a0a0d] hover:bg-[#17181f]"
+                                      : "bg-[#111116] hover:bg-[#1a1b22]"
+                                  )}
+                                >
+                                  <td className="px-2 text-center">
+                                    <Button
+                                      size="icon-xs"
+                                      variant={isPreviewing ? "default" : "outline"}
+                                      onClick={() => void handleToggleLoopCue(lp.id)}
+                                      title={
+                                        isPreviewing
+                                          ? "Stop cue preview"
+                                          : "Pre-listen in Headphone Cue"
+                                      }
+                                    >
+                                      {isPreviewing ? (
+                                        <Square className="size-2.5 fill-current" />
+                                      ) : (
+                                        <Headphones className="size-3" />
+                                      )}
+                                    </Button>
+                                  </td>
+                                  <td className="max-w-0 px-2">
+                                    <div className="flex min-w-0 items-center gap-2">
+                                      {art ? (
+                                        <img
+                                          src={art}
+                                          alt={lp.track_title}
+                                          className="size-8 shrink-0 rounded object-cover ring-1 ring-white/10"
+                                        />
+                                      ) : (
+                                        <div className="flex size-8 shrink-0 items-center justify-center rounded bg-zinc-800 text-zinc-500">
+                                          <Music2 className="size-3.5" />
+                                        </div>
+                                      )}
+                                      <div className="min-w-0 flex-1">
+                                        <div className="flex min-w-0 items-center gap-1.5">
+                                          <span
+                                            className="inline-flex h-4 shrink-0 items-center rounded border px-1 font-mono text-[9.5px] font-semibold"
+                                            style={{
+                                              backgroundColor: accent.bg,
+                                              borderColor: accent.border,
+                                              color: accent.color,
+                                            }}
+                                            title={`Active stems: ${formatActiveStemsShort(activeStems)}`}
+                                          >
+                                            {stemMeta.short}
+                                          </span>
+                                          {isMultiStem && (
+                                            <span
+                                              className="inline-flex shrink-0 items-center gap-[3px] rounded border border-white/10 bg-zinc-900/90 px-1 py-0.5"
+                                              title={`Active stems: ${formatActiveStemsShort(activeStems)}`}
+                                            >
+                                              {activeStems.map((st) => (
+                                                <span
+                                                  key={st}
+                                                  className="size-1.5 rounded-full"
+                                                  style={{ backgroundColor: STEM_META[st].color }}
+                                                />
+                                              ))}
+                                            </span>
+                                          )}
+                                          <span
+                                            className="truncate font-medium text-zinc-100"
+                                            title={lp.label}
+                                          >
+                                            {lp.label}
+                                          </span>
+                                          <span className="shrink-0 font-mono text-[10px] text-zinc-500">
+                                            {lp.play_mode === "one_shot" ? "1-SHOT" : `${bars}b`}
+                                          </span>
+                                        </div>
+                                        {lp.lyrics_text && (
+                                          <div
+                                            className="truncate text-[11px] text-purple-300/90"
+                                            title={lp.lyrics_text}
+                                          >
+                                            “{lp.lyrics_text}”
+                                          </div>
+                                        )}
+                                      </div>
+                                    </div>
+                                  </td>
+                                  <td className="max-w-0 px-2">
+                                    <div
+                                      className="truncate text-zinc-200"
+                                      title={lp.track_title}
+                                    >
+                                      {lp.track_title}
+                                    </div>
+                                    {lp.track_artist && (
+                                      <div
+                                        className="truncate text-[11px] text-zinc-400"
+                                        title={lp.track_artist}
+                                      >
+                                        {lp.track_artist}
+                                      </div>
+                                    )}
+                                  </td>
+                                  <td className="px-2 font-mono text-zinc-200">
+                                    {effectiveBpm ? Math.round(effectiveBpm) : "—"}
+                                  </td>
+                                  <td
+                                    className="px-2 font-mono font-semibold"
+                                    style={{ color: keyColor }}
+                                  >
+                                    {effectiveKey ?? "—"}
+                                  </td>
+                                  <td className="px-2 text-right">
+                                    <div className="flex items-center justify-end gap-1">
+                                      <Button
+                                        size="xs"
+                                        onClick={() =>
+                                          void handleLoadPackLoopToLane(lp, effectiveTargetLane)
+                                        }
+                                        className="h-6 px-2 font-mono text-[10.5px]"
+                                        title={`Load into Lane ${effectiveTargetLane + 1}`}
+                                      >
+                                        → L{effectiveTargetLane + 1}
+                                      </Button>
+                                      {isSetClipOnlyTrack(lp.track_id) ? (
+                                        onEditSample ? (
+                                          <button
+                                            type="button"
+                                            onClick={() => onEditSample(lp.id, lp.track_id)}
+                                            className="flex size-6 items-center justify-center rounded border border-white/10 bg-white/[0.04] text-zinc-400 hover:bg-white/10 hover:text-white"
+                                            title="Open sample in Sample Editor (imported Sample Set clips don't include full-song stems for Prepare Mode)"
+                                          >
+                                            <Sliders className="size-3" />
+                                          </button>
+                                        ) : (
+                                          <button
+                                            type="button"
+                                            disabled
+                                            className="flex size-6 cursor-not-allowed items-center justify-center rounded border border-white/10 bg-white/[0.02] text-zinc-600 opacity-50"
+                                            title="Imported Sample Set clips don't include full-song stems for Prepare Mode — open them in Sample Editor instead."
+                                          >
+                                            <Wand2 className="size-3" />
+                                          </button>
+                                        )
+                                      ) : (
+                                        <button
+                                          type="button"
+                                          onClick={() => onOpenPrep(lp.track_id)}
+                                          className="flex size-6 items-center justify-center rounded border border-white/10 bg-white/[0.04] text-zinc-400 hover:bg-white/10 hover:text-white"
+                                          title="Open song in Prepare Mode"
+                                        >
+                                          <Wand2 className="size-3" />
+                                        </button>
+                                      )}
+                                      <button
+                                        type="button"
+                                        onClick={() =>
+                                          void handleRemoveLoopFromSelectedPack(
+                                            selectedPack.id,
+                                            lp
+                                          )
+                                        }
+                                        className="flex size-6 items-center justify-center rounded text-zinc-500 hover:bg-red-500/15 hover:text-red-400"
+                                        title="Remove sample from this pack"
+                                      >
+                                        <X className="size-3" />
+                                      </button>
+                                    </div>
+                                  </td>
+                                </tr>
+                              );
+                            })}
+                          </tbody>
+                        </table>
+                      )
+                    ) : selectedPack.tracks.length === 0 ? (
                       <div className="flex flex-col items-center justify-center gap-2 py-12 text-center text-xs text-zinc-500">
                         <Music2 className="size-8 text-zinc-700" />
                         <span>This pack has no tracks yet.</span>
@@ -1090,20 +1552,33 @@ export const SamplePacksView: React.FC<SamplePacksViewProps> = React.memo(
                                     ))}
                                     <button
                                       type="button"
+                                      disabled={isSetClipOnlyTrack(trk.id)}
                                       onClick={() => onOpenPrep(trk.id)}
-                                      className="flex size-6 items-center justify-center rounded border border-white/10 bg-white/[0.04] text-zinc-400 hover:bg-white/10 hover:text-white"
-                                      title="Open in Prep / Loop Editor"
+                                      className={cn(
+                                        "flex size-6 items-center justify-center rounded border border-white/10 bg-white/[0.04] text-zinc-400 hover:bg-white/10 hover:text-white",
+                                        isSetClipOnlyTrack(trk.id) &&
+                                          "cursor-not-allowed opacity-45 hover:bg-white/[0.04] hover:text-zinc-400"
+                                      )}
+                                      title={
+                                        isSetClipOnlyTrack(trk.id)
+                                          ? "Imported Sample Set clips don't include full-song stems for Prepare Mode — open them in Sample Editor instead."
+                                          : "Open in Prep / Loop Editor"
+                                      }
                                     >
                                       <Wand2 className="size-3" />
                                     </button>
                                     <button
                                       type="button"
                                       onClick={async () => {
-                                        await api.removeTrackFromSamplePack(
-                                          selectedPack.id,
-                                          trk.id
-                                        );
-                                        onRefreshLibrary();
+                                        try {
+                                          await api.removeTrackFromSamplePack(
+                                            selectedPack.id,
+                                            trk.id
+                                          );
+                                          onRefreshLibrary();
+                                        } catch (e) {
+                                          onNotify(`Remove failed: ${String(e)}`);
+                                        }
                                       }}
                                       className="flex size-6 items-center justify-center rounded text-zinc-500 hover:bg-red-500/15 hover:text-red-400"
                                       title="Remove track from this pack"
@@ -1139,7 +1614,7 @@ export const SamplePacksView: React.FC<SamplePacksViewProps> = React.memo(
                         void handleInspectHubLink(installLinkInput);
                       }
                     }}
-                    placeholder={`Paste share link (e.g. ${hubUrl}/pack/...) or pack ID...`}
+                    placeholder={`Paste share link (${hubUrl}/pack/... or /set/...) or ID...`}
                     className="h-8 bg-[#0b0b0e] pl-8 text-xs"
                   />
                 </div>
@@ -1709,6 +2184,140 @@ export const SamplePacksView: React.FC<SamplePacksViewProps> = React.memo(
             </DialogFooter>
           </DialogContent>
         </Dialog>
+
+        {/* Right-click Sample Row Context Menu inside Sample Packs */}
+        <DropdownMenu
+          open={Boolean(sampleContextMenu && sampleContextMenuAnchor && selectedPack)}
+          onOpenChange={(open) => {
+            if (!open) setSampleContextMenu(null);
+          }}
+        >
+          {sampleContextMenu && sampleContextMenuAnchor && selectedPack && (
+            <DropdownMenuContent
+              anchor={sampleContextMenuAnchor}
+              side="bottom"
+              align="start"
+              sideOffset={4}
+              className="min-w-[216px]"
+              onContextMenu={(e) => e.preventDefault()}
+            >
+              <div className="max-w-[220px] truncate px-2 py-1 font-mono text-[10px] font-semibold text-muted-foreground">
+                {sampleContextMenu.loop.label}
+              </div>
+              <DropdownMenuItem
+                onClick={() => {
+                  const lp = sampleContextMenu.loop;
+                  setSampleContextMenu(null);
+                  void handleLoadPackLoopToLane(lp, effectiveTargetLane);
+                }}
+              >
+                <Plus className="size-3.5 text-sky-400" />
+                <span>Load → Lane {effectiveTargetLane + 1}</span>
+              </DropdownMenuItem>
+              <DropdownMenuItem
+                onClick={() => {
+                  const lp = sampleContextMenu.loop;
+                  setSampleContextMenu(null);
+                  void handleToggleLoopCue(lp.id);
+                }}
+              >
+                {cuePreviewLoopId === sampleContextMenu.loop.id ? (
+                  <>
+                    <Square className="size-3 fill-current text-sky-400" />
+                    <span>Stop Cue Preview</span>
+                  </>
+                ) : (
+                  <>
+                    <Headphones className="size-3.5 text-zinc-300" />
+                    <span>Audition in Headphones</span>
+                  </>
+                )}
+              </DropdownMenuItem>
+              {isSetClipOnlyTrack(sampleContextMenu.loop.track_id) ? (
+                onEditSample ? (
+                  <DropdownMenuItem
+                    onClick={() => {
+                      const lp = sampleContextMenu.loop;
+                      setSampleContextMenu(null);
+                      onEditSample(lp.id, lp.track_id);
+                    }}
+                  >
+                    <Sliders className="size-3.5 text-zinc-300" />
+                    <span>Open in Sample Editor</span>
+                  </DropdownMenuItem>
+                ) : (
+                  <DropdownMenuItem
+                    disabled
+                    title="Imported Sample Set clips don't include full-song stems for Prepare Mode — open them in Sample Editor instead."
+                  >
+                    <Wand2 className="size-3.5 text-zinc-500" />
+                    <span>Prepare Mode Unavailable (Clip Only)</span>
+                  </DropdownMenuItem>
+                )
+              ) : (
+                <DropdownMenuItem
+                  onClick={() => {
+                    const tid = sampleContextMenu.loop.track_id;
+                    setSampleContextMenu(null);
+                    onOpenPrep(tid);
+                  }}
+                >
+                  <Wand2 className="size-3.5 text-zinc-300" />
+                  <span>Open Song in Prepare</span>
+                </DropdownMenuItem>
+              )}
+              <DropdownMenuSeparator />
+              <AddToSamplePackSubMenu
+                target={{
+                  kind: "loop",
+                  loopId: sampleContextMenu.loop.id,
+                  trackId: sampleContextMenu.loop.track_id,
+                  label: sampleContextMenu.loop.label,
+                }}
+                samplePacks={samplePacks}
+                onRefreshLibrary={onRefreshLibrary}
+                onNotify={onNotify}
+                onAfterSelect={() => setSampleContextMenu(null)}
+              />
+              <DropdownMenuSeparator />
+              <DropdownMenuItem
+                variant="destructive"
+                onClick={() => {
+                  const lp = sampleContextMenu.loop;
+                  const packId = selectedPack.id;
+                  setSampleContextMenu(null);
+                  void handleRemoveLoopFromSelectedPack(packId, lp);
+                }}
+              >
+                <Trash2 className="size-3.5" />
+                <span>Remove from “{selectedPack.name}”</span>
+              </DropdownMenuItem>
+            </DropdownMenuContent>
+          )}
+        </DropdownMenu>
+
+        {/* Smart Sample Set URL Import Dialog (when user pastes a /set/ URL here) */}
+        <ImportSampleSetDialog
+          open={inspectSetDetail !== null}
+          onOpenChange={(open) => {
+            if (!open) setInspectSetDetail(null);
+          }}
+          initialDetail={inspectSetDetail}
+          onImported={(installed, loadedIntoBank) => {
+            setInspectSetDetail(null);
+            setInstallLinkInput("");
+            if (loadedIntoBank) {
+              onActiveSetChange?.(installed.id);
+            }
+            onRefreshLibrary();
+            onNotify(
+              loadedIntoBank
+                ? `Imported & loaded Sample Set "${installed.name}"!`
+                : `Imported Sample Set "${installed.name}"!`
+            );
+          }}
+          onNotify={onNotify}
+        />
       </div>
     );
   }

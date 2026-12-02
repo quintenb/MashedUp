@@ -618,10 +618,10 @@ pub fn build_f1_led_report(
             let is_exiting = lane_snap.exiting_slot == Some(slot_idx);
             let scale: f32 = match slot_snap.state {
                 SlotState::Empty => 0.0,
-                SlotState::Loaded => 0.10,
+                SlotState::Loaded => 0.32,
                 SlotState::Playing => {
                     if lane_snap.muted {
-                        0.28
+                        0.48
                     } else if is_exiting {
                         if blink_on {
                             1.0
@@ -862,9 +862,12 @@ mod tests {
         assert_eq!(r_on[23], 0x7F);
         assert_eq!(r_on[24], 0x7F);
         // Playing muted Lane 0 slot 0 dimmed Blue; unmuted Lane 1 slot 0 full bright Amber (R=127, G=74, B=0)
-        assert!(r_on[25] > 0 && r_on[25] < 127);
+        assert!(r_on[25] > r_on[49] && r_on[25] < 127);
         assert_eq!(r_on[29], 127);
         assert_eq!(r_on[30], 74);
+        // Loaded (idle) Lane 0 slot 2 is clearly lit Blue, dimmer than muted/active playing
+        assert_eq!(r_on[49], 41);
+        assert_eq!(r_on[51], 18);
         // Queued Lane 0 slot 1 blinks between bright and dim
         assert!(r_on[37] > r_off[37]);
         // Empty slot 3 is off

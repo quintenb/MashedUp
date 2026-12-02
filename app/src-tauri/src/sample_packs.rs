@@ -2,7 +2,7 @@
 //! - Portable `.mupack` ZIP archive export, inspection, and installation.
 //! - Online Sample Pack Hub integration (Vercel + Vercel Blob direct & multipart uploads/downloads).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -32,6 +32,12 @@ pub const PACK_FORMAT_VERSION: u32 = 1;
 const BLOB_MULTIPART_THRESHOLD_BYTES: u64 = 4_500_000;
 /// 8 MiB per multipart part (Vercel Blob / S3 requires >= 5 MiB for non-final parts).
 const BLOB_PART_SIZE_BYTES: usize = 8 * 1024 * 1024;
+/// Hard per-file download cap (512 MiB) so a malicious manifest cannot exhaust local disk space.
+pub(crate) const MAX_DOWNLOAD_FILE_BYTES: u64 = 512 * 1024 * 1024;
+
+fn is_zero_f64(v: &f64) -> bool {
+    *v == 0.0
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PackLoopEntry {
@@ -39,6 +45,8 @@ pub struct PackLoopEntry {
     pub stem_type: String,
     #[serde(default)]
     pub active_stems: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub available_stems: Option<Vec<String>>,
     pub slot_order: usize,
     pub label: String,
     pub lyrics_text: Option<String>,
@@ -61,12 +69,46 @@ pub struct PackLoopEntry {
     pub is_hidden: bool,
     #[serde(default)]
     pub section_index: Option<usize>,
+    #[serde(default)]
+    pub bpm_override: Option<f64>,
+    #[serde(default)]
+    pub camelot_override: Option<String>,
+    #[serde(default = "default_true_pack")]
+    pub key_sync: bool,
+    #[serde(default = "default_play_mode_loop")]
+    pub play_mode: String,
+    #[serde(default)]
+    pub quantize_oneshot: bool,
+    #[serde(default = "default_true_pack")]
+    pub warp_enabled: bool,
+    #[serde(default)]
+    pub start_sec: Option<f64>,
+    #[serde(default)]
+    pub end_sec: Option<f64>,
+    #[serde(default)]
+    pub color: Option<String>,
+    #[serde(default)]
+    pub prep_slot: Option<usize>,
     #[serde(default = "default_stop_fx_none")]
     pub stop_fx: String,
     #[serde(default = "default_stop_fx_beats_pack")]
     pub stop_fx_beats: f32,
     #[serde(default = "default_stop_fx_decay_pack")]
     pub stop_fx_decay: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arrangement_json: Option<String>,
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub clip_offset_sec: f64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub clip_stems: Vec<PackStemAsset>,
+}
+
+fn default_true_pack() -> bool {
+    true
+}
+
+fn default_play_mode_loop() -> String {
+    "loop".to_string()
 }
 
 fn default_warp_mode() -> String {
@@ -225,7 +267,7 @@ pub struct PackProgressEvent {
     pub bytes_total: u64,
 }
 
-fn emit_progress(app: Option<&AppHandle>, evt: PackProgressEvent) {
+pub(crate) fn emit_progress(app: Option<&AppHandle>, evt: PackProgressEvent) {
     if let Some(h) = app {
         let _ = h.emit("mashedup://pack-progress", &evt);
     }
@@ -253,7 +295,7 @@ pub fn set_hub_url(store: &LibraryStore, url: &str) -> Result<String> {
     Ok(final_url)
 }
 
-fn slugify(input: &str, max_len: usize) -> String {
+pub(crate) fn slugify(input: &str, max_len: usize) -> String {
     let mut out = String::new();
     let mut prev_dash = false;
     for ch in input.chars() {
@@ -276,7 +318,7 @@ fn slugify(input: &str, max_len: usize) -> String {
     }
 }
 
-fn sanitize_key(raw: &str) -> String {
+pub(crate) fn sanitize_key(raw: &str) -> String {
     let cleaned: String = raw
         .chars()
         .map(|c| {
@@ -294,7 +336,7 @@ fn sanitize_key(raw: &str) -> String {
     }
 }
 
-fn ext_to_mime(ext: &str) -> &'static str {
+pub(crate) fn ext_to_mime(ext: &str) -> &'static str {
     match ext.to_ascii_lowercase().as_str() {
         "flac" => "audio/flac",
         "wav" => "audio/wav",
@@ -355,6 +397,7 @@ pub fn set_sample_pack_cover_image(
         version: None,
         cover_artwork_key: Some(Some(key)),
         track_ids: None,
+        loop_ids: None,
     })
 }
 
@@ -372,6 +415,8 @@ struct PreparedPackBundle {
     track_artworks: HashMap<usize, PreparedExportAsset>,
     /// `(track_index, stem_index_in_manifest, stem_asset)`
     stem_assets: Vec<(usize, usize, PreparedExportAsset)>,
+    /// `(track_index, loop_index_in_track, clip_stem_index, clip_stem_asset)` for DAW-baked loops
+    loop_clip_assets: Vec<(usize, usize, usize, PreparedExportAsset)>,
     total_bytes: u64,
     /// Temporary directories holding sparse-assembled stems for pruned tracks (auto-cleaned on drop).
     temp_dirs: Vec<PathBuf>,
@@ -392,9 +437,12 @@ fn prepare_pack_bundle(
     manifest_id_override: Option<&str>,
 ) -> Result<PreparedPackBundle> {
     let pack = store.get_sample_pack(pack_id)?;
-    if pack.tracks.is_empty() {
-        anyhow::bail!("Sample pack \"{}\" has no tracks to package", pack.name);
+    if pack.tracks.is_empty() && pack.loops.is_empty() {
+        anyhow::bail!("Sample pack \"{}\" has no samples or tracks to package", pack.name);
     }
+
+    let whole_track_set: HashSet<&str> = pack.track_ids.iter().map(String::as_str).collect();
+    let pack_loop_set: HashSet<&str> = pack.loop_ids.iter().map(String::as_str).collect();
 
     let colors = store.get_all_track_colors();
     let mut total_bytes = 0u64;
@@ -425,11 +473,23 @@ fn prepare_pack_bundle(
     let mut manifest_tracks = Vec::with_capacity(pack.tracks.len());
     let mut track_artworks = HashMap::new();
     let mut stem_assets = Vec::new();
+    let mut loop_clip_assets = Vec::new();
     let mut temp_dirs = Vec::new();
     let clip_cache = AudioBufferCache::default();
 
-    for (t_idx, trk) in pack.tracks.iter().enumerate() {
-        let detail = store.get_track_detail(&trk.id)?;
+    for trk in &pack.tracks {
+        let mut detail = store.get_track_detail(&trk.id)?;
+        let is_whole_track = whole_track_set.contains(trk.id.as_str());
+        if !is_whole_track {
+            detail
+                .loops
+                .retain(|l| !l.is_hidden && pack_loop_set.contains(l.id.as_str()));
+            if detail.loops.is_empty() {
+                continue;
+            }
+        }
+        let t_idx = manifest_tracks.len();
+
         let existing_stems_dir = detail
             .track
             .stems_dir
@@ -442,11 +502,42 @@ fn prepare_pack_bundle(
                         .any(|st| resolve_stem_file(p, st).is_ok())
             });
 
-        let resolved_stems_dir = if let Some(dir) = existing_stems_dir {
-            dir
+        // For partial tracks (individual samples picked from a song), prefer sparse FLAC stems
+        // assembled strictly from those samples' baked clips when available so the exported pack
+        // stays compact and only carries audio for the selected samples.
+        let all_loops_baked = !detail.loops.is_empty()
+            && detail
+                .loops
+                .iter()
+                .all(|l| sample_clips::has_valid_baked_clip(l.clip_dir.as_deref()));
+
+        let prefer_sparse = !is_whole_track && all_loops_baked;
+
+        let resolved_stems_dir = if !prefer_sparse {
+            if let Some(dir) = existing_stems_dir {
+                dir
+            } else {
+                let tmp_dir = std::env::temp_dir().join(format!(
+                    "mashedup_pack_sparse_{}_{}",
+                    sanitize_key(&detail.track.id),
+                    &uuid::Uuid::new_v4().simple().to_string()[..8]
+                ));
+                let assembled = sample_clips::assemble_sparse_track_stems_from_clips(
+                    &detail,
+                    &clip_cache,
+                    &tmp_dir,
+                )?;
+                if assembled == 0 {
+                    let _ = std::fs::remove_dir_all(&tmp_dir);
+                    anyhow::bail!(
+                        "Track \"{}\" has no analyzed stems or baked sample clips on disk",
+                        detail.track.title
+                    );
+                }
+                temp_dirs.push(tmp_dir.clone());
+                tmp_dir
+            }
         } else {
-            // Ephemeral Prep stems were pruned: assemble compact sparse 16-bit FLAC stems
-            // directly from this track's baked sample clips!
             let tmp_dir = std::env::temp_dir().join(format!(
                 "mashedup_pack_sparse_{}_{}",
                 sanitize_key(&detail.track.id),
@@ -457,15 +548,18 @@ fn prepare_pack_bundle(
                 &clip_cache,
                 &tmp_dir,
             )?;
-            if assembled == 0 {
+            if assembled > 0 {
+                temp_dirs.push(tmp_dir.clone());
+                tmp_dir
+            } else {
                 let _ = std::fs::remove_dir_all(&tmp_dir);
-                anyhow::bail!(
-                    "Track \"{}\" has no analyzed stems or baked sample clips on disk",
-                    detail.track.title
-                );
+                existing_stems_dir.ok_or_else(|| {
+                    anyhow!(
+                        "Track \"{}\" has no analyzed stems or baked sample clips on disk",
+                        detail.track.title
+                    )
+                })?
             }
-            temp_dirs.push(tmp_dir.clone());
-            tmp_dir
         };
 
         let track_key = format!("{:02}_{}", t_idx + 1, slugify(&detail.track.title, 28));
@@ -533,13 +627,63 @@ fn prepare_pack_bundle(
             }
         }
 
-        let loops: Vec<PackLoopEntry> = detail
-            .loops
-            .into_iter()
-            .map(|l| PackLoopEntry {
+        let mut loops: Vec<PackLoopEntry> = Vec::with_capacity(detail.loops.len());
+        for (l_idx, l) in detail.loops.into_iter().enumerate() {
+            let mut clip_stems: Vec<PackStemAsset> = Vec::new();
+            let mut clip_offset_sec = 0.0;
+            // For Mini DAW baked arrangements, bundle the loop's own baked clip stems so
+            // importing the pack restores both `arrangement_json` and its exact DAW audio.
+            if l.arrangement_json.is_some()
+                && sample_clips::has_valid_baked_clip(l.clip_dir.as_deref())
+            {
+                if let Some(ref clip_dir_str) = l.clip_dir {
+                    let clip_dir = Path::new(clip_dir_str);
+                    let loop_key = format!("l{:02}_{}", l_idx + 1, slugify(&l.label, 20));
+                    for st in StemType::ALL {
+                        if let Ok(stem_path) = resolve_stem_file(clip_dir, st) {
+                            let ext = stem_path
+                                .extension()
+                                .and_then(|e| e.to_str())
+                                .unwrap_or("flac")
+                                .to_ascii_lowercase();
+                            let sz = std::fs::metadata(&stem_path).map(|m| m.len()).unwrap_or(0);
+                            let filename = format!(
+                                "tracks/{track_key}/clips/{loop_key}/{}.{ext}",
+                                st.as_str()
+                            );
+                            let cs_idx = clip_stems.len();
+                            clip_stems.push(PackStemAsset {
+                                stem_type: st.as_str().to_string(),
+                                filename: filename.clone(),
+                                ext: ext.clone(),
+                                size_bytes: sz,
+                                url: None,
+                            });
+                            loop_clip_assets.push((
+                                t_idx,
+                                l_idx,
+                                cs_idx,
+                                PreparedExportAsset {
+                                    archive_path: filename,
+                                    disk_path: stem_path,
+                                    ext,
+                                    size_bytes: sz,
+                                },
+                            ));
+                            total_bytes += sz;
+                        }
+                    }
+                    if !clip_stems.is_empty() {
+                        clip_offset_sec = l.clip_offset_sec.max(0.0);
+                    }
+                }
+            }
+
+            loops.push(PackLoopEntry {
                 id: l.id,
                 stem_type: l.stem_type,
                 active_stems: l.active_stems,
+                available_stems: l.available_stems,
                 slot_order: l.slot_order,
                 label: l.label,
                 lyrics_text: l.lyrics_text,
@@ -555,11 +699,24 @@ fn prepare_pack_bundle(
                 is_pinned: l.is_pinned,
                 is_hidden: l.is_hidden,
                 section_index: l.section_index,
+                bpm_override: l.bpm_override,
+                camelot_override: l.camelot_override,
+                key_sync: l.key_sync,
+                play_mode: l.play_mode,
+                quantize_oneshot: l.quantize_oneshot,
+                warp_enabled: l.warp_enabled,
+                start_sec: l.start_sec,
+                end_sec: l.end_sec,
+                color: l.color,
+                prep_slot: l.prep_slot,
                 stop_fx: l.stop_fx,
                 stop_fx_beats: l.stop_fx_beats,
                 stop_fx_decay: l.stop_fx_decay,
-            })
-            .collect();
+                arrangement_json: l.arrangement_json,
+                clip_offset_sec,
+                clip_stems,
+            });
+        }
 
         manifest_tracks.push(PackTrackManifest {
             track_key,
@@ -604,6 +761,7 @@ fn prepare_pack_bundle(
         cover_asset,
         track_artworks,
         stem_assets,
+        loop_clip_assets,
         total_bytes,
         temp_dirs,
     })
@@ -704,6 +862,16 @@ pub fn export_sample_pack_to_file(
         )?;
     }
 
+    for (t_idx, l_idx, cs_idx, asset) in &bundle.loop_clip_assets {
+        let track = &bundle.manifest.tracks[*t_idx];
+        let lp = &track.loops[*l_idx];
+        let stem = &lp.clip_stems[*cs_idx];
+        write_asset(
+            asset,
+            format!("Packaging {} clip ({})...", lp.label, stem.stem_type),
+        )?;
+    }
+
     zip.finish()?;
     emit_progress(
         app,
@@ -754,11 +922,28 @@ pub fn install_sample_pack_from_file(
     std::fs::create_dir_all(artwork_cache_dir)?;
 
     let local_pack_id = normalize_installed_pack_id(&manifest.id);
+    if let Ok(existing) = store.get_sample_pack(&local_pack_id) {
+        if existing.source_kind == "local" {
+            anyhow::bail!(
+                "This Sample Pack is already your local pack (\"{}\") — edit or publish updates from My Packs instead of re-importing.",
+                existing.name
+            );
+        }
+    }
+
     let total_bytes: u64 = manifest
         .tracks
         .iter()
-        .flat_map(|t| t.stems.iter())
-        .map(|s| s.size_bytes)
+        .flat_map(|t| {
+            t.stems
+                .iter()
+                .map(|s| s.size_bytes)
+                .chain(
+                    t.loops
+                        .iter()
+                        .flat_map(|l| l.clip_stems.iter().map(|cs| cs.size_bytes)),
+                )
+        })
         .sum::<u64>()
         .max(1);
     let mut bytes_done = 0u64;
@@ -766,11 +951,7 @@ pub fn install_sample_pack_from_file(
     let mut cover_artwork_key: Option<String> = None;
     if let Some(ref cover_entry) = manifest.cover_filename {
         if let Ok(mut entry) = archive.by_name(cover_entry) {
-            let ext = Path::new(cover_entry)
-                .extension()
-                .and_then(|e| e.to_str())
-                .unwrap_or("jpg")
-                .to_ascii_lowercase();
+            let ext = sanitize_artwork_ext(cover_entry);
             let key = format!("packcover_{}.{}", sanitize_key(&local_pack_id), ext);
             let out_path = artwork_cache_dir.join(&key);
             let mut out = File::create(&out_path)?;
@@ -786,6 +967,7 @@ pub fn install_sample_pack_from_file(
         let local_track_id = make_installed_track_id(&local_pack_id, &trk.track_key, t_idx);
         let track_stems_dir = stems_cache_dir.join(&local_track_id);
         std::fs::create_dir_all(&track_stems_dir)?;
+        clear_stale_stem_files(&track_stems_dir);
 
         let mut primary_file_path: Option<PathBuf> = None;
         let (stem_dests, legacy_inst_paths) = plan_stem_install_dests(&trk.stems, &track_stems_dir);
@@ -838,14 +1020,46 @@ pub fn install_sample_pack_from_file(
             }
         }
 
+        // Extract any DAW-baked per-loop clip stems bundled with this track
+        let mut loop_clip_dirs: HashMap<usize, PathBuf> = HashMap::new();
+        for (li, lp) in trk.loops.iter().enumerate() {
+            if lp.clip_stems.is_empty() {
+                continue;
+            }
+            let local_loop_id =
+                make_installed_pack_loop_id(&local_track_id, &lp.stem_type, lp.slot_order, li);
+            let clip_dir = track_stems_dir.join("clips").join(&local_loop_id);
+            std::fs::create_dir_all(&clip_dir)?;
+            clear_stale_stem_files(&clip_dir);
+            let mut extracted_any = false;
+            for cstem in &lp.clip_stems {
+                let Ok(mut entry) = archive.by_name(&cstem.filename) else {
+                    continue;
+                };
+                let stem_type = StemType::from_str_name(&cstem.stem_type).unwrap_or(StemType::Drums);
+                let ext = sanitize_ext(&cstem.ext);
+                let dest = clip_dir.join(format!("{}.{}", stem_type.as_str(), ext));
+                let mut out = File::create(&dest)?;
+                let mut buf = vec![0u8; 256 * 1024];
+                loop {
+                    let n = entry.read(&mut buf)?;
+                    if n == 0 {
+                        break;
+                    }
+                    out.write_all(&buf[..n])?;
+                    bytes_done = bytes_done.saturating_add(n as u64);
+                }
+                extracted_any = true;
+            }
+            if extracted_any {
+                loop_clip_dirs.insert(li, clip_dir);
+            }
+        }
+
         let mut track_art_key: Option<String> = None;
         if let Some(ref art_entry) = trk.artwork_filename {
             if let Ok(mut entry) = archive.by_name(art_entry) {
-                let ext = Path::new(art_entry)
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .unwrap_or("jpg")
-                    .to_ascii_lowercase();
+                let ext = sanitize_artwork_ext(art_entry);
                 let key = format!("packart_{}.{}", sanitize_key(&local_track_id), ext);
                 let out_path = artwork_cache_dir.join(&key);
                 let mut out = File::create(&out_path)?;
@@ -862,6 +1076,7 @@ pub fn install_sample_pack_from_file(
             &primary_path,
             &track_stems_dir,
             trk,
+            &loop_clip_dirs,
             track_art_key.or_else(|| cover_artwork_key.clone()),
             &mut cached_metas,
         )?;
@@ -955,39 +1170,156 @@ struct GetHubPackResponse {
     summary: Option<HubPackSummary>,
 }
 
-fn build_http_client() -> Result<reqwest::blocking::Client> {
+fn is_forbidden_ipv4(ip: std::net::Ipv4Addr) -> bool {
+    let [a, b, _, _] = ip.octets();
+    ip.is_private()
+        || ip.is_loopback()
+        || ip.is_link_local()
+        || ip.is_unspecified()
+        || ip.is_broadcast()
+        || ip.is_multicast()
+        || a == 0
+        || (a == 100 && (b & 0b1100_0000) == 64) // CGNAT 100.64.0.0/10
+}
+
+fn is_forbidden_ipv6(ip: std::net::Ipv6Addr) -> bool {
+    if let Some(v4) = ip.to_ipv4_mapped() {
+        return is_forbidden_ipv4(v4);
+    }
+    let s0 = ip.segments()[0];
+    ip.is_loopback()
+        || ip.is_unspecified()
+        || ip.is_multicast()
+        || (s0 & 0xfe00) == 0xfc00 // Unique Local fc00::/7
+        || (s0 & 0xffc0) == 0xfe80 // Link-Local fe80::/10
+}
+
+fn is_loopback_host(host: &url::Host<&str>) -> bool {
+    match host {
+        url::Host::Domain(d) => d.eq_ignore_ascii_case("localhost"),
+        url::Host::Ipv4(ip) => ip.is_loopback(),
+        url::Host::Ipv6(ip) => ip.is_loopback(),
+    }
+}
+
+/// Validate a remote download or Hub API URL against SSRF and insecure schemes:
+/// - Always allows `https://` to public hosts.
+/// - Rejects private, link-local, metadata, CGNAT, and loopback hosts/IPs, EXCEPT when
+///   the host is explicitly loopback (`localhost` / `127.0.0.1` / `[::1]`) AND its exact
+///   `scheme://host[:port]` origin matches `allowed_local_origin` (local dev Hub).
+/// - Rejects `http://` unless it matches that loopback `allowed_local_origin`.
+pub(crate) fn validate_download_url(
+    raw_url: &str,
+    allowed_local_origin: Option<&str>,
+) -> Result<Url> {
+    let parsed = Url::parse(raw_url).with_context(|| format!("Invalid URL: {raw_url}"))?;
+    let scheme = parsed.scheme();
+    if scheme != "https" && scheme != "http" {
+        anyhow::bail!("Disallowed URL scheme \"{scheme}\" for {raw_url}");
+    }
+    let host = parsed
+        .host()
+        .ok_or_else(|| anyhow!("URL is missing host: {raw_url}"))?;
+
+    let matches_local_dev_hub = if let Some(allowed) = allowed_local_origin
+        .map(|s| s.trim().trim_end_matches('/'))
+        .filter(|s| !s.is_empty())
+    {
+        if is_loopback_host(&host) {
+            extract_origin(raw_url)
+                .map(|orig| orig.eq_ignore_ascii_case(allowed))
+                .unwrap_or(false)
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+
+    if scheme == "http" {
+        if matches_local_dev_hub {
+            return Ok(parsed);
+        }
+        anyhow::bail!("Insecure http:// URL rejected (must use https://): {raw_url}");
+    }
+
+    // scheme == "https"
+    if matches_local_dev_hub {
+        return Ok(parsed);
+    }
+    match host {
+        url::Host::Ipv4(ip) => {
+            if is_forbidden_ipv4(ip) {
+                anyhow::bail!("Disallowed private/local IP address in URL: {raw_url}");
+            }
+        }
+        url::Host::Ipv6(ip) => {
+            if is_forbidden_ipv6(ip) {
+                anyhow::bail!("Disallowed private/local IPv6 address in URL: {raw_url}");
+            }
+        }
+        url::Host::Domain(d) => {
+            let lower = d.trim_end_matches('.').to_ascii_lowercase();
+            if lower == "localhost"
+                || lower.ends_with(".localhost")
+                || lower.ends_with(".local")
+                || lower == "metadata.google.internal"
+                || lower == "metadata.goog"
+            {
+                anyhow::bail!("Disallowed local/metadata hostname in URL: {raw_url}");
+            }
+        }
+    }
+
+    Ok(parsed)
+}
+
+pub(crate) fn build_http_client_for_origin(
+    allowed_local_origin: Option<String>,
+) -> Result<reqwest::blocking::Client> {
+    let allowed_owned = allowed_local_origin
+        .map(|s| s.trim().trim_end_matches('/').to_string())
+        .filter(|s| !s.is_empty());
+    let redirect_policy = reqwest::redirect::Policy::custom(move |attempt| {
+        if attempt.previous().len() >= 10 {
+            return attempt.error("Too many HTTP redirects");
+        }
+        match validate_download_url(attempt.url().as_str(), allowed_owned.as_deref()) {
+            Ok(_) => attempt.follow(),
+            Err(e) => attempt.error(e.to_string()),
+        }
+    });
     reqwest::blocking::Client::builder()
         .connect_timeout(std::time::Duration::from_secs(20))
         .timeout(std::time::Duration::from_secs(600))
+        .redirect(redirect_policy)
         .user_agent("MashedUp-Studio/0.1")
         .build()
         .context("Failed to create HTTP client")
 }
 
-fn upload_file_to_vercel_blob(
+/// Upload a local file to Vercel Blob by requesting a scoped client token from `token_endpoint`
+/// (e.g. `{hub_url}/api/packs/upload-token` or `{hub_url}/api/sets/upload-token`) and uploading
+/// via direct PUT (<= 4.5 MB) or S3-compatible Multipart Upload (> 4.5 MB).
+pub(crate) fn upload_blob_with_token_endpoint(
     client: &reqwest::blocking::Client,
-    hub_url: &str,
-    published_pack_id: &str,
+    token_endpoint: &str,
+    token_body: &serde_json::Value,
     owner_token: Option<&str>,
-    asset: &PreparedExportAsset,
+    disk_path: &Path,
+    ext: &str,
+    size_bytes: u64,
     on_bytes: &mut impl FnMut(u64),
 ) -> Result<String> {
-    let pathname = format!("packs/{}/{}", published_pack_id, asset.archive_path);
-    let content_type = ext_to_mime(&asset.ext);
+    let content_type = ext_to_mime(ext);
 
-    let mut token_req = client
-        .post(format!("{hub_url}/api/packs/upload-token"))
-        .json(&serde_json::json!({
-            "pack_id": published_pack_id,
-            "pathname": pathname,
-            "content_type": content_type,
-        }));
+    let mut token_req = client.post(token_endpoint).json(token_body);
     if let Some(tok) = owner_token.filter(|s| !s.trim().is_empty()) {
         token_req = token_req.header("x-pack-token", tok);
     }
     let token_res = token_req
         .send()
-        .context("Failed to contact Sample Packs Hub for upload token")?;
+        .context("Failed to contact MashedUp Hub for upload token")?;
     if !token_res.status().is_success() {
         let status = token_res.status();
         let body = token_res.text().unwrap_or_default();
@@ -998,8 +1330,8 @@ fn upload_file_to_vercel_blob(
     let mut blob_url = Url::parse(&tok.blob_api_url)
         .unwrap_or_else(|_| Url::parse("https://vercel.com/api/blob").unwrap());
 
-    if asset.size_bytes <= BLOB_MULTIPART_THRESHOLD_BYTES {
-        let bytes = std::fs::read(&asset.disk_path)?;
+    if size_bytes <= BLOB_MULTIPART_THRESHOLD_BYTES {
+        let bytes = std::fs::read(disk_path)?;
         let len = bytes.len() as u64;
         let mut put_url = blob_url;
         put_url.set_path(&format!(
@@ -1052,7 +1384,7 @@ fn upload_file_to_vercel_blob(
     let encoded_key: String =
         url::form_urlencoded::byte_serialize(mpu.key.as_bytes()).collect();
 
-    let mut file = File::open(&asset.disk_path)?;
+    let mut file = File::open(disk_path)?;
     let mut completed_parts = Vec::new();
     let mut part_number = 1usize;
 
@@ -1117,6 +1449,34 @@ fn upload_file_to_vercel_blob(
     Ok(final_blob.url)
 }
 
+fn upload_file_to_vercel_blob(
+    client: &reqwest::blocking::Client,
+    hub_url: &str,
+    published_pack_id: &str,
+    owner_token: Option<&str>,
+    asset: &PreparedExportAsset,
+    on_bytes: &mut impl FnMut(u64),
+) -> Result<String> {
+    let pathname = format!("packs/{}/{}", published_pack_id, asset.archive_path);
+    let content_type = ext_to_mime(&asset.ext);
+    let token_endpoint = format!("{hub_url}/api/packs/upload-token");
+    let token_body = serde_json::json!({
+        "pack_id": published_pack_id,
+        "pathname": pathname,
+        "content_type": content_type,
+    });
+    upload_blob_with_token_endpoint(
+        client,
+        &token_endpoint,
+        &token_body,
+        owner_token,
+        &asset.disk_path,
+        &asset.ext,
+        asset.size_bytes,
+        on_bytes,
+    )
+}
+
 pub fn publish_sample_pack_to_hub(
     store: &LibraryStore,
     artwork_cache_dir: &Path,
@@ -1141,7 +1501,7 @@ pub fn publish_sample_pack_to_hub(
 
     let mut bundle =
         prepare_pack_bundle(store, artwork_cache_dir, pack_id, Some(&published_pack_id))?;
-    let client = build_http_client()?;
+    let client = build_http_client_for_origin(extract_origin(&hub_url))?;
 
     let total_bytes = bundle.total_bytes.max(1);
     let mut bytes_done = 0u64;
@@ -1240,6 +1600,36 @@ pub fn publish_sample_pack_to_hub(
         bundle.manifest.tracks[*t_idx].stems[*s_idx].url = Some(url);
     }
 
+    for (t_idx, l_idx, cs_idx, asset) in &bundle.loop_clip_assets {
+        let lp_label = bundle.manifest.tracks[*t_idx].loops[*l_idx].label.clone();
+        let stem_name = bundle.manifest.tracks[*t_idx].loops[*l_idx].clip_stems[*cs_idx]
+            .stem_type
+            .clone();
+        let stage = format!("Uploading {lp_label} clip ({stem_name})...");
+        let url = upload_file_to_vercel_blob(
+            &client,
+            &hub_url,
+            &published_pack_id,
+            existing_token.as_deref(),
+            asset,
+            &mut |delta| {
+                bytes_done = bytes_done.saturating_add(delta);
+                emit_progress(
+                    app,
+                    PackProgressEvent {
+                        operation: "publish".into(),
+                        pack_name: pack_name.clone(),
+                        stage: stage.clone(),
+                        progress: (bytes_done as f32 / total_bytes as f32).clamp(0.03, 0.96),
+                        bytes_done,
+                        bytes_total: total_bytes,
+                    },
+                );
+            },
+        )?;
+        bundle.manifest.tracks[*t_idx].loops[*l_idx].clip_stems[*cs_idx].url = Some(url);
+    }
+
     emit_progress(
         app,
         PackProgressEvent {
@@ -1313,7 +1703,7 @@ pub fn unpublish_sample_pack_from_hub(
         .and_then(extract_origin)
         .unwrap_or_else(|| get_hub_url(store));
 
-    let client = build_http_client()?;
+    let client = build_http_client_for_origin(extract_origin(&hub_url))?;
     let res = client
         .delete(format!("{hub_url}/api/packs/{published_id}"))
         .header("x-pack-token", token)
@@ -1334,7 +1724,7 @@ pub fn list_hub_sample_packs(
     query: Option<&str>,
 ) -> Result<Vec<HubPackSummary>> {
     let hub_url = get_hub_url(store);
-    let client = build_http_client()?;
+    let client = build_http_client_for_origin(extract_origin(&hub_url))?;
     let mut url = Url::parse(&format!("{hub_url}/api/packs"))?;
     if let Some(q) = query.map(str::trim).filter(|s| !s.is_empty()) {
         url.query_pairs_mut().append_pair("q", q);
@@ -1352,7 +1742,7 @@ pub fn list_hub_sample_packs(
     Ok(parsed.packs)
 }
 
-fn extract_origin(raw_url: &str) -> Option<String> {
+pub(crate) fn extract_origin(raw_url: &str) -> Option<String> {
     let parsed = Url::parse(raw_url).ok()?;
     let host = parsed.host_str()?;
     let mut origin = format!("{}://{}", parsed.scheme(), host);
@@ -1362,27 +1752,67 @@ fn extract_origin(raw_url: &str) -> Option<String> {
     Some(origin)
 }
 
+/// If `trimmed` looks like a scheme-less URL containing a host/domain and a `/` path
+/// (e.g. `mashedup-packs.vercel.app/pack/abc` or `localhost:3090/set/abc`), return it with
+/// an explicit `http://` (for loopback) or `https://` scheme prepended.
+pub(crate) fn prepend_scheme_if_schemeless_url(trimmed: &str) -> Option<String> {
+    if trimmed.contains("://") || !trimmed.contains('/') {
+        return None;
+    }
+    let host_part = trimmed.split('/').next().unwrap_or("").trim();
+    if host_part.is_empty() {
+        return None;
+    }
+    let lower_host = host_part.to_ascii_lowercase();
+    let is_local = lower_host == "localhost"
+        || lower_host.starts_with("localhost:")
+        || lower_host == "127.0.0.1"
+        || lower_host.starts_with("127.0.0.1:");
+    if is_local {
+        return Some(format!("http://{trimmed}"));
+    }
+    if host_part.contains('.') {
+        return Some(format!("https://{trimmed}"));
+    }
+    None
+}
+
 /// Resolve a raw pack ID, a `/pack/<id>` share URL, an `/api/packs/<id>` URL,
-/// or a `mashedup://install-pack?...` deep link into `(hub_origin, pack_id)`.
+/// a scheme-less URL (`mashedup-packs.vercel.app/pack/<id>`),
+/// or a `mashedup://install-pack?...` / `mashedup://install-pack/<id>` deep link into `(hub_origin, pack_id)`.
 fn resolve_hub_pack_target(default_hub_url: &str, id_or_url: &str) -> Result<(String, String)> {
     let trimmed = id_or_url.trim();
     if trimmed.is_empty() {
         anyhow::bail!("Enter a sample pack link or pack ID");
     }
 
-    if trimmed.starts_with("mashedup://") {
-        if let Ok(parsed) = Url::parse(trimmed) {
-            for (k, v) in parsed.query_pairs() {
-                if k == "url" || k == "pack" || k == "id" {
-                    return resolve_hub_pack_target(default_hub_url, &v);
-                }
+    if trimmed.len() >= 11 && trimmed[..11].eq_ignore_ascii_case("mashedup://") {
+        let parsed = Url::parse(trimmed).context("Invalid mashedup:// deep link")?;
+        for (k, v) in parsed.query_pairs() {
+            if (k == "url" || k == "pack" || k == "id") && !v.trim().is_empty() {
+                return resolve_hub_pack_target(default_hub_url, &v);
             }
         }
+        let segments: Vec<&str> = parsed
+            .path_segments()
+            .map(|it| it.filter(|s| !s.is_empty()).collect())
+            .unwrap_or_default();
+        if let Some(last) = segments.last().copied() {
+            let clean_id = last.trim_end_matches(".json").to_string();
+            return Ok((default_hub_url.to_string(), clean_id));
+        }
+        anyhow::bail!("Could not extract pack ID from deep link: {trimmed}");
     }
 
-    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
-        let parsed = Url::parse(trimmed).context("Invalid pack URL")?;
-        let origin = extract_origin(trimmed)
+    let normalized_url = if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        Some(trimmed.to_string())
+    } else {
+        prepend_scheme_if_schemeless_url(trimmed)
+    };
+
+    if let Some(url_str) = normalized_url {
+        let parsed = Url::parse(&url_str).context("Invalid pack URL")?;
+        let origin = extract_origin(&url_str)
             .ok_or_else(|| anyhow!("Invalid pack URL origin: {trimmed}"))?;
         let segments: Vec<&str> = parsed
             .path_segments()
@@ -1404,9 +1834,11 @@ pub fn fetch_hub_sample_pack(
     id_or_url: &str,
 ) -> Result<HubPackDetailDto> {
     let default_hub = get_hub_url(store);
+    let allowed_local_origin = extract_origin(&default_hub);
     let (origin, pack_id) = resolve_hub_pack_target(&default_hub, id_or_url)?;
-    let client = build_http_client()?;
     let api_url = format!("{origin}/api/packs/{pack_id}");
+    validate_download_url(&api_url, allowed_local_origin.as_deref())?;
+    let client = build_http_client_for_origin(allowed_local_origin)?;
     let res = client
         .get(&api_url)
         .send()
@@ -1427,19 +1859,47 @@ pub fn fetch_hub_sample_pack(
     })
 }
 
-fn download_url_to_file(
+pub(crate) fn download_url_to_file(
     client: &reqwest::blocking::Client,
     url: &str,
     dest: &Path,
+    allowed_local_origin: Option<&str>,
     on_bytes: &mut impl FnMut(u64),
 ) -> Result<u64> {
+    download_url_to_file_with_limit(
+        client,
+        url,
+        dest,
+        allowed_local_origin,
+        MAX_DOWNLOAD_FILE_BYTES,
+        on_bytes,
+    )
+}
+
+pub(crate) fn download_url_to_file_with_limit(
+    client: &reqwest::blocking::Client,
+    url: &str,
+    dest: &Path,
+    allowed_local_origin: Option<&str>,
+    max_bytes: u64,
+    on_bytes: &mut impl FnMut(u64),
+) -> Result<u64> {
+    validate_download_url(url, allowed_local_origin)?;
     let mut res = client
         .get(url)
         .send()
         .with_context(|| format!("Failed downloading {url}"))?;
+    validate_download_url(res.url().as_str(), allowed_local_origin)?;
     if !res.status().is_success() {
         let status = res.status();
         anyhow::bail!("Download failed ({status}) for {url}");
+    }
+    if let Some(cl) = res.content_length() {
+        if cl > max_bytes {
+            anyhow::bail!(
+                "Download size ({cl} bytes) exceeds maximum allowed limit ({max_bytes} bytes) for {url}"
+            );
+        }
     }
     if let Some(parent) = dest.parent() {
         std::fs::create_dir_all(parent)?;
@@ -1447,16 +1907,29 @@ fn download_url_to_file(
     let mut out = File::create(dest)?;
     let mut buf = vec![0u8; 128 * 1024];
     let mut total = 0u64;
-    loop {
-        let n = res.read(&mut buf)?;
-        if n == 0 {
-            break;
+    let res_copy: Result<u64> = (|| {
+        loop {
+            let n = res.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            let next_total = total.saturating_add(n as u64);
+            if next_total > max_bytes {
+                anyhow::bail!(
+                    "Download exceeded maximum allowed limit ({max_bytes} bytes) for {url}"
+                );
+            }
+            out.write_all(&buf[..n])?;
+            total = next_total;
+            on_bytes(n as u64);
         }
-        out.write_all(&buf[..n])?;
-        total += n as u64;
-        on_bytes(n as u64);
+        Ok(total)
+    })();
+    if res_copy.is_err() {
+        drop(out);
+        let _ = std::fs::remove_file(dest);
     }
-    Ok(total)
+    res_copy
 }
 
 pub fn install_sample_pack_from_hub(
@@ -1472,19 +1945,47 @@ pub fn install_sample_pack_from_hub(
         anyhow::bail!("Sample pack \"{}\" has no tracks", manifest.name);
     }
 
-    let client = build_http_client()?;
+    if let Some(ref existing_id) = detail.installed_pack_id {
+        if let Ok(existing) = store.get_sample_pack(existing_id) {
+            if existing.source_kind == "local" {
+                anyhow::bail!(
+                    "This Sample Pack is already your local pack (\"{}\") — edit or publish updates from My Packs instead of re-importing.",
+                    existing.name
+                );
+            }
+        }
+    }
+
+    let allowed_local_origin = extract_origin(&get_hub_url(store));
+    let client = build_http_client_for_origin(allowed_local_origin.clone())?;
     std::fs::create_dir_all(stems_cache_dir)?;
     std::fs::create_dir_all(artwork_cache_dir)?;
 
     let local_pack_id = detail
         .installed_pack_id
         .unwrap_or_else(|| normalize_installed_pack_id(&manifest.id));
+    if let Ok(existing) = store.get_sample_pack(&local_pack_id) {
+        if existing.source_kind == "local" {
+            anyhow::bail!(
+                "This Sample Pack is already your local pack (\"{}\") — edit or publish updates from My Packs instead of re-importing.",
+                existing.name
+            );
+        }
+    }
 
     let total_bytes: u64 = manifest
         .tracks
         .iter()
-        .flat_map(|t| t.stems.iter())
-        .map(|s| s.size_bytes)
+        .flat_map(|t| {
+            t.stems
+                .iter()
+                .map(|s| s.size_bytes)
+                .chain(
+                    t.loops
+                        .iter()
+                        .flat_map(|l| l.clip_stems.iter().map(|cs| cs.size_bytes)),
+                )
+        })
         .sum::<u64>()
         .max(1);
     let mut bytes_done = 0u64;
@@ -1507,7 +2008,15 @@ pub fn install_sample_pack_from_hub(
         let ext = guess_ext_from_url(cover_url, "jpg");
         let key = format!("packcover_{}.{}", sanitize_key(&local_pack_id), ext);
         let out_path = artwork_cache_dir.join(&key);
-        if download_url_to_file(&client, cover_url, &out_path, &mut |_| {}).is_ok() {
+        if download_url_to_file(
+            &client,
+            cover_url,
+            &out_path,
+            allowed_local_origin.as_deref(),
+            &mut |_| {},
+        )
+        .is_ok()
+        {
             cover_artwork_key = Some(key);
         }
     }
@@ -1519,6 +2028,7 @@ pub fn install_sample_pack_from_hub(
         let local_track_id = make_installed_track_id(&local_pack_id, &trk.track_key, t_idx);
         let track_stems_dir = stems_cache_dir.join(&local_track_id);
         std::fs::create_dir_all(&track_stems_dir)?;
+        clear_stale_stem_files(&track_stems_dir);
 
         let mut primary_file_path: Option<PathBuf> = None;
         let (stem_dests, legacy_inst_paths) = plan_stem_install_dests(&trk.stems, &track_stems_dir);
@@ -1537,23 +2047,32 @@ pub fn install_sample_pack_from_hub(
             let stem_type = StemType::from_str_name(&stem.stem_type).unwrap_or(StemType::Drums);
             let stage = format!("Downloading {} ({})...", trk.title, stem.stem_type);
             let mut last_emit = 0u64;
-            download_url_to_file(&client, stem_url, &dest, &mut |delta| {
-                bytes_done = bytes_done.saturating_add(delta);
-                if bytes_done.saturating_sub(last_emit) >= 256 * 1024 || bytes_done >= total_bytes {
-                    last_emit = bytes_done;
-                    emit_progress(
-                        app,
-                        PackProgressEvent {
-                            operation: "install_hub".into(),
-                            pack_name: pack_name.clone(),
-                            stage: stage.clone(),
-                            progress: (bytes_done as f32 / total_bytes as f32).clamp(0.03, 0.96),
-                            bytes_done,
-                            bytes_total: total_bytes,
-                        },
-                    );
-                }
-            })?;
+            download_url_to_file(
+                &client,
+                stem_url,
+                &dest,
+                allowed_local_origin.as_deref(),
+                &mut |delta| {
+                    bytes_done = bytes_done.saturating_add(delta);
+                    if bytes_done.saturating_sub(last_emit) >= 256 * 1024
+                        || bytes_done >= total_bytes
+                    {
+                        last_emit = bytes_done;
+                        emit_progress(
+                            app,
+                            PackProgressEvent {
+                                operation: "install_hub".into(),
+                                pack_name: pack_name.clone(),
+                                stage: stage.clone(),
+                                progress: (bytes_done as f32 / total_bytes as f32)
+                                    .clamp(0.03, 0.96),
+                                bytes_done,
+                                bytes_total: total_bytes,
+                            },
+                        );
+                    }
+                },
+            )?;
 
             if !legacy_inst_paths.contains(&dest)
                 && (primary_file_path.is_none() || stem_type == StemType::Drums)
@@ -1570,12 +2089,74 @@ pub fn install_sample_pack_from_hub(
             }
         }
 
+        // Download any DAW-baked per-loop clip stems bundled with this track
+        let mut loop_clip_dirs: HashMap<usize, PathBuf> = HashMap::new();
+        for (li, lp) in trk.loops.iter().enumerate() {
+            if lp.clip_stems.is_empty() {
+                continue;
+            }
+            let local_loop_id =
+                make_installed_pack_loop_id(&local_track_id, &lp.stem_type, lp.slot_order, li);
+            let clip_dir = track_stems_dir.join("clips").join(&local_loop_id);
+            std::fs::create_dir_all(&clip_dir)?;
+            clear_stale_stem_files(&clip_dir);
+            let mut downloaded_any = false;
+            for cstem in &lp.clip_stems {
+                let Some(cstem_url) = cstem.url.as_deref() else {
+                    continue;
+                };
+                let stem_type = StemType::from_str_name(&cstem.stem_type).unwrap_or(StemType::Drums);
+                let ext = sanitize_ext(&cstem.ext);
+                let dest = clip_dir.join(format!("{}.{}", stem_type.as_str(), ext));
+                let stage = format!("Downloading {} clip ({})...", lp.label, cstem.stem_type);
+                let mut last_emit = 0u64;
+                download_url_to_file(
+                    &client,
+                    cstem_url,
+                    &dest,
+                    allowed_local_origin.as_deref(),
+                    &mut |delta| {
+                        bytes_done = bytes_done.saturating_add(delta);
+                        if bytes_done.saturating_sub(last_emit) >= 256 * 1024
+                            || bytes_done >= total_bytes
+                        {
+                            last_emit = bytes_done;
+                            emit_progress(
+                                app,
+                                PackProgressEvent {
+                                    operation: "install_hub".into(),
+                                    pack_name: pack_name.clone(),
+                                    stage: stage.clone(),
+                                    progress: (bytes_done as f32 / total_bytes as f32)
+                                        .clamp(0.03, 0.96),
+                                    bytes_done,
+                                    bytes_total: total_bytes,
+                                },
+                            );
+                        }
+                    },
+                )?;
+                downloaded_any = true;
+            }
+            if downloaded_any {
+                loop_clip_dirs.insert(li, clip_dir);
+            }
+        }
+
         let mut track_art_key: Option<String> = None;
         if let Some(ref art_url) = trk.artwork_url {
             let ext = guess_ext_from_url(art_url, "jpg");
             let key = format!("packart_{}.{}", sanitize_key(&local_track_id), ext);
             let out_path = artwork_cache_dir.join(&key);
-            if download_url_to_file(&client, art_url, &out_path, &mut |_| {}).is_ok() {
+            if download_url_to_file(
+                &client,
+                art_url,
+                &out_path,
+                allowed_local_origin.as_deref(),
+                &mut |_| {},
+            )
+            .is_ok()
+            {
                 track_art_key = Some(key);
             }
         }
@@ -1588,6 +2169,7 @@ pub fn install_sample_pack_from_hub(
             &primary_path,
             &track_stems_dir,
             trk,
+            &loop_clip_dirs,
             track_art_key.or_else(|| cover_artwork_key.clone()),
             &mut cached_metas,
         )?;
@@ -1651,7 +2233,62 @@ fn make_installed_track_id(local_pack_id: &str, track_key: &str, idx: usize) -> 
     format!("pack_{:012x}", hash & 0xFFFF_FFFF_FFFF)
 }
 
-fn sanitize_ext(ext: &str) -> String {
+fn make_installed_pack_loop_id(
+    local_track_id: &str,
+    raw_stem_type: &str,
+    slot_order: usize,
+    loop_idx: usize,
+) -> String {
+    let primary_stem = StemType::from_str_name(raw_stem_type).unwrap_or(StemType::Drums);
+    format!(
+        "{local_track_id}_{}_{}_{loop_idx}",
+        primary_stem.as_str(),
+        slot_order
+    )
+}
+
+/// Whitelist artwork file extensions extracted from `.mupack` archives.
+pub(crate) fn sanitize_artwork_ext(raw_path: &str) -> &'static str {
+    match Path::new(raw_path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("png") => "png",
+        Some("webp") => "webp",
+        Some("jpg") | Some("jpeg") => "jpg",
+        _ => "jpg",
+    }
+}
+
+/// Remove stale stem audio files (`drums.*`, `instrumental.*`, `vocals.*`, `audio.*`, and
+/// legacy `bass.*`/`melody.*`/`other.*`) from a clip or stems directory before writing fresh
+/// downloads so old `.flac` files cannot shadow newly written `.wav` files or removed stems.
+pub(crate) fn clear_stale_stem_files(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if !p.is_file() {
+            continue;
+        }
+        let stem = p
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if matches!(
+            stem.as_str(),
+            "drums" | "instrumental" | "vocals" | "audio" | "bass" | "melody" | "other"
+        ) {
+            let _ = std::fs::remove_file(&p);
+        }
+    }
+}
+
+pub(crate) fn sanitize_ext(ext: &str) -> String {
     let lower = ext.trim().trim_start_matches('.').to_ascii_lowercase();
     if matches!(lower.as_str(), "flac" | "wav" | "aiff" | "aif" | "m4a" | "mp3" | "ogg") {
         lower
@@ -1660,7 +2297,7 @@ fn sanitize_ext(ext: &str) -> String {
     }
 }
 
-fn guess_ext_from_url(url: &str, fallback: &str) -> String {
+pub(crate) fn guess_ext_from_url(url: &str, fallback: &str) -> String {
     let path_part = url.split('?').next().unwrap_or(url);
     Path::new(path_part)
         .extension()
@@ -1784,12 +2421,14 @@ fn merge_legacy_instrumental_stems(
     Ok(out_path)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn persist_installed_track(
     store: &LibraryStore,
     local_track_id: &str,
     primary_file_path: &Path,
     track_stems_dir: &Path,
     trk: &PackTrackManifest,
+    loop_clip_dirs: &HashMap<usize, PathBuf>,
     artwork_key: Option<String>,
     cached_metas: &mut Vec<CachedFileMeta>,
 ) -> Result<()> {
@@ -1810,33 +2449,42 @@ fn persist_installed_track(
                     .map(|s| s.as_str().to_string())
                     .collect();
             let canonical_stem = primary_stem.as_str().to_string();
+            let clip_dir_opt = loop_clip_dirs
+                .get(&li)
+                .map(|p| p.to_string_lossy().to_string());
+            let clip_offset = if clip_dir_opt.is_some() {
+                lp.clip_offset_sec.max(0.0)
+            } else {
+                0.0
+            };
             LoopDto {
-                id: format!("{local_track_id}_{canonical_stem}_{}_{li}", lp.slot_order),
+                id: make_installed_pack_loop_id(local_track_id, &lp.stem_type, lp.slot_order, li),
                 track_id: local_track_id.to_string(),
                 track_title: trk.title.clone(),
                 track_artist: trk.artist.clone(),
                 track_bpm: trk.avg_bpm,
                 track_camelot: trk.camelot_key.clone(),
                 track_musical_key: trk.musical_key.clone(),
-                bpm: trk.avg_bpm,
-                camelot_key: trk.camelot_key.clone(),
+                bpm: lp.bpm_override.or(trk.avg_bpm),
+                camelot_key: lp.camelot_override.clone().or_else(|| trk.camelot_key.clone()),
                 musical_key: trk.musical_key.clone(),
-                bpm_override: None,
-                camelot_override: None,
-                key_sync: true,
-                play_mode: "loop".into(),
-                quantize_oneshot: false,
-                warp_enabled: true,
-                start_sec: None,
-                end_sec: None,
-                color: None,
+                bpm_override: lp.bpm_override,
+                camelot_override: lp.camelot_override.clone(),
+                key_sync: lp.key_sync,
+                play_mode: lp.play_mode.clone(),
+                quantize_oneshot: lp.quantize_oneshot,
+                warp_enabled: lp.warp_enabled,
+                start_sec: lp.start_sec,
+                end_sec: lp.end_sec,
+                color: lp.color.clone(),
                 stop_fx: lp.stop_fx.clone(),
                 stop_fx_beats: lp.stop_fx_beats,
                 stop_fx_decay: lp.stop_fx_decay,
                 stem_type: canonical_stem,
                 active_stems: canonical_active,
+                available_stems: lp.available_stems.clone(),
                 slot_order: lp.slot_order,
-                prep_slot: None,
+                prep_slot: lp.prep_slot,
                 label: lp.label.clone(),
                 lyrics_text: lp.lyrics_text.clone(),
                 start_beat: lp.start_beat,
@@ -1845,8 +2493,9 @@ fn persist_installed_track(
                 pickup_ms: lp.pickup_ms,
                 intro_beats: lp.intro_beats,
                 outro_beats: lp.outro_beats,
-                clip_dir: None,
-                clip_offset_sec: 0.0,
+                clip_dir: clip_dir_opt,
+                clip_offset_sec: clip_offset,
+                arrangement_json: lp.arrangement_json.clone(),
                 energy_score: lp.energy_score,
                 seam_score: lp.seam_score,
                 warp_mode: lp.warp_mode.clone(),
@@ -1946,6 +2595,7 @@ mod tests {
                 accent_color: Some("purple".into()),
                 version: Some("1.0.0".into()),
                 track_ids: vec!["demo_sunset_8a".into(), "demo_neon_10a".into()],
+                loop_ids: vec![],
             })
             .unwrap();
         assert_eq!(pack.track_count, 2);
@@ -2055,6 +2705,7 @@ mod tests {
                         id: "l_bass".into(),
                         stem_type: "bass".into(),
                         active_stems: vec!["bass".into()],
+                        available_stems: None,
                         slot_order: 0,
                         label: "Bassline".into(),
                         lyrics_text: None,
@@ -2070,14 +2721,28 @@ mod tests {
                         is_pinned: false,
                         is_hidden: false,
                         section_index: None,
+                        bpm_override: None,
+                        camelot_override: None,
+                        key_sync: true,
+                        play_mode: "loop".into(),
+                        quantize_oneshot: false,
+                        warp_enabled: true,
+                        start_sec: None,
+                        end_sec: None,
+                        color: None,
+                        prep_slot: None,
                         stop_fx: "none".into(),
                         stop_fx_beats: 0.75,
                         stop_fx_decay: 0.62,
+                        arrangement_json: None,
+                        clip_offset_sec: 0.0,
+                        clip_stems: Vec::new(),
                     },
                     PackLoopEntry {
                         id: "l_combo".into(),
                         stem_type: "melody".into(),
                         active_stems: vec!["drums".into(), "bass".into(), "melody".into()],
+                        available_stems: None,
                         slot_order: 1,
                         label: "Full Groove".into(),
                         lyrics_text: None,
@@ -2093,9 +2758,22 @@ mod tests {
                         is_pinned: false,
                         is_hidden: false,
                         section_index: None,
+                        bpm_override: None,
+                        camelot_override: None,
+                        key_sync: true,
+                        play_mode: "loop".into(),
+                        quantize_oneshot: false,
+                        warp_enabled: true,
+                        start_sec: None,
+                        end_sec: None,
+                        color: None,
+                        prep_slot: None,
                         stop_fx: "none".into(),
                         stop_fx_beats: 0.75,
                         stop_fx_decay: 0.62,
+                        arrangement_json: None,
+                        clip_offset_sec: 0.0,
+                        clip_stems: Vec::new(),
                     },
                 ],
                 stems: vec![
@@ -2193,6 +2871,385 @@ mod tests {
         assert_eq!(metas.len(), 2);
         assert!(metas[0].stem_file_paths.iter().all(|p| p.is_some()));
 
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn individual_samples_dedup_recents_remove_and_partial_export() {
+        let tmp = std::env::temp_dir().join(format!(
+            "mashedup_sample_pack_loops_test_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let src_dir = tmp.join("src");
+        let src_stems = src_dir.join("stems_cache");
+        let src_art = src_dir.join("artwork_cache");
+        std::fs::create_dir_all(&src_stems).unwrap();
+        std::fs::create_dir_all(&src_art).unwrap();
+
+        let store = LibraryStore::open(src_dir.join("library.db")).unwrap();
+        let seeded = seed_demo_tracks(&store, &src_stems).unwrap();
+        assert_eq!(seeded, 2);
+
+        let sunset = store.get_track_detail("demo_sunset_8a").unwrap();
+        let neon = store.get_track_detail("demo_neon_10a").unwrap();
+        assert!(sunset.loops.len() >= 2);
+        assert!(neon.loops.len() >= 2);
+
+        let loop_a = sunset.loops[0].id.clone();
+        let loop_b = sunset.loops[1].id.clone();
+        let loop_c = neon.loops[0].id.clone();
+
+        // Create two packs: Pack 1 (empty) and Pack 2 (whole track demo_sunset_8a)
+        let pack1 = store
+            .create_sample_pack(&CreateSamplePackInput {
+                name: "Live Picks".into(),
+                author: Some("DJ".into()),
+                description: None,
+                tags: None,
+                accent_color: Some("teal".into()),
+                version: None,
+                track_ids: vec![],
+                loop_ids: vec![],
+            })
+            .unwrap();
+        assert_eq!(pack1.loop_count, 0);
+        assert_eq!(pack1.track_count, 0);
+
+        let pack2 = store
+            .create_sample_pack(&CreateSamplePackInput {
+                name: "Whole Track Pack".into(),
+                author: Some("DJ".into()),
+                description: None,
+                tags: None,
+                accent_color: Some("blue".into()),
+                version: None,
+                track_ids: vec!["demo_sunset_8a".into()],
+                loop_ids: vec![],
+            })
+            .unwrap();
+        assert_eq!(pack2.loop_count, sunset.loops.len());
+        assert!(pack2.loop_ids.contains(&loop_a));
+
+        // Adding loop_a to pack2 must be rejected as already present (whole track covers it)
+        let dup_whole = store
+            .add_loops_to_sample_pack(&pack2.id, &[loop_a.clone()])
+            .unwrap();
+        assert!(dup_whole.added_loop_ids.is_empty());
+        assert_eq!(dup_whole.already_present_loop_ids, vec![loop_a.clone()]);
+
+        // Add loop_a and loop_c (with an intra-batch duplicate) to pack1
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        let added = store
+            .add_loops_to_sample_pack(&pack1.id, &[loop_a.clone(), loop_c.clone(), loop_a.clone()])
+            .unwrap();
+        assert_eq!(added.added_loop_ids, vec![loop_a.clone(), loop_c.clone()]);
+        assert!(added.already_present_loop_ids.is_empty());
+        assert_eq!(added.pack.loop_count, 2);
+        assert_eq!(added.pack.track_count, 2);
+        assert!(added.pack.track_ids.is_empty()); // not whole-track links!
+        assert!(added.pack.last_added_at.is_some());
+
+        // Re-adding loop_a to pack1 must report already present and keep count at 2
+        let dup = store
+            .add_loops_to_sample_pack(&pack1.id, &[loop_a.clone()])
+            .unwrap();
+        assert!(dup.added_loop_ids.is_empty());
+        assert_eq!(dup.already_present_loop_ids, vec![loop_a.clone()]);
+        assert_eq!(dup.pack.loop_count, 2);
+
+        // Recents ordering: pack1 was just added to most recently, so it must be first
+        let packs = store.list_sample_packs().unwrap();
+        assert_eq!(packs[0].id, pack1.id);
+
+        // Export pack1 and verify ONLY the 2 selected samples are exported (not all track loops!)
+        let mupack_path = tmp.join("live_picks.mupack");
+        export_sample_pack_to_file(&store, &src_art, &pack1.id, &mupack_path, None).unwrap();
+        let manifest = inspect_sample_pack_file(&mupack_path).unwrap();
+        assert_eq!(manifest.tracks.len(), 2);
+        let exported_loops: usize = manifest.tracks.iter().map(|t| t.loops.len()).sum();
+        assert_eq!(exported_loops, 2);
+
+        // Removing a single sample from whole-track pack2 expands remaining loops and removes only loop_a
+        let after_remove = store
+            .remove_loop_from_sample_pack(&pack2.id, &loop_a)
+            .unwrap();
+        assert_eq!(after_remove.loop_count, sunset.loops.len() - 1);
+        assert!(!after_remove.loop_ids.contains(&loop_a));
+        assert!(after_remove.loop_ids.contains(&loop_b));
+        assert!(after_remove.track_ids.is_empty());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn self_reimport_guard_daw_arrangement_and_artwork_ext_sanitization() {
+        let tmp = std::env::temp_dir().join(format!(
+            "mashedup_pack_guard_test_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let src_dir = tmp.join("src");
+        let dst_dir = tmp.join("dst");
+        let src_stems = src_dir.join("stems_cache");
+        let src_art = src_dir.join("artwork_cache");
+        let src_clips = src_dir.join("sample_clips");
+        std::fs::create_dir_all(&src_stems).unwrap();
+        std::fs::create_dir_all(&src_art).unwrap();
+        std::fs::create_dir_all(&src_clips).unwrap();
+        std::fs::create_dir_all(&dst_dir).unwrap();
+
+        let src_store = LibraryStore::open(src_dir.join("library.db")).unwrap();
+        seed_demo_tracks(&src_store, &src_stems).unwrap();
+
+        // Give demo_sunset_8a's first loop a baked clip_dir and arrangement_json
+        let sunset = src_store.get_track_detail("demo_sunset_8a").unwrap();
+        let lp0_id = sunset.loops[0].id.clone();
+        let clip_dir = src_clips.join(&lp0_id);
+        std::fs::create_dir_all(&clip_dir).unwrap();
+        let src_drums = resolve_stem_file(
+            Path::new(sunset.track.stems_dir.as_deref().unwrap()),
+            StemType::Drums,
+        )
+        .unwrap();
+        let src_ext = src_drums
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("wav");
+        std::fs::copy(&src_drums, clip_dir.join(format!("drums.{src_ext}"))).unwrap();
+        let arr_json = r#"{"version":1,"bpm":124.0,"length_beats":8.0,"snap_beats":0.25,"lanes":[],"clips":[]}"#;
+        src_store
+            .set_loop_arrangement(
+                &lp0_id,
+                Some(arr_json),
+                Some(&clip_dir.to_string_lossy()),
+                0.0,
+                2,
+                Some(124.0),
+                &["drums".into()],
+                None,
+                None,
+            )
+            .unwrap();
+
+        let pack = src_store
+            .create_sample_pack(&CreateSamplePackInput {
+                name: "Local Pack".into(),
+                author: Some("Author".into()),
+                description: None,
+                tags: None,
+                accent_color: None,
+                version: None,
+                track_ids: vec!["demo_sunset_8a".into()],
+                loop_ids: vec![],
+            })
+            .unwrap();
+
+        let mupack_path = tmp.join("local_pack.mupack");
+        export_sample_pack_to_file(&src_store, &src_art, &pack.id, &mupack_path, None).unwrap();
+
+        // Self-reimport guard: installing our own local pack back into src_store must fail cleanly!
+        let self_res =
+            install_sample_pack_from_file(&src_store, &src_stems, &src_art, &mupack_path, None);
+        assert!(self_res.is_err());
+        assert!(
+            self_res
+                .unwrap_err()
+                .to_string()
+                .contains("already your local pack")
+        );
+
+        // Installing onto a fresh destination store preserves arrangement_json AND baked DAW clip_dir
+        let dst_store = LibraryStore::open(dst_dir.join("library.db")).unwrap();
+        let dst_stems = dst_dir.join("stems_cache");
+        let dst_art = dst_dir.join("artwork_cache");
+        let installed =
+            install_sample_pack_from_file(&dst_store, &dst_stems, &dst_art, &mupack_path, None)
+                .unwrap();
+        let detail = dst_store.get_track_detail(&installed.tracks[0].id).unwrap();
+        let daw_lp = detail
+            .loops
+            .iter()
+            .find(|l| l.arrangement_json.as_deref() == Some(arr_json))
+            .expect("expected DAW arrangement_json to be preserved across pack roundtrip");
+        assert!(
+            daw_lp.clip_dir.is_some(),
+            "expected DAW baked clip_dir to be extracted and linked"
+        );
+        assert!(resolve_stem_file(
+            Path::new(daw_lp.clip_dir.as_deref().unwrap()),
+            StemType::Drums
+        )
+        .is_ok());
+
+        // Artwork extension sanitization whitelist
+        assert_eq!(sanitize_artwork_ext("cover.png"), "png");
+        assert_eq!(sanitize_artwork_ext("cover.JPG"), "jpg");
+        assert_eq!(sanitize_artwork_ext("cover.jpeg"), "jpg");
+        assert_eq!(sanitize_artwork_ext("cover.webp"), "webp");
+        assert_eq!(sanitize_artwork_ext("cover.exe"), "jpg");
+        assert_eq!(sanitize_artwork_ext("tracks/01/art.sh"), "jpg");
+        assert_eq!(sanitize_artwork_ext("cover"), "jpg");
+
+        // Stale stem cleanup leaves subdirectories intact while removing old audio stem files
+        let stale_dir = tmp.join("stale_test");
+        let origin_sub = stale_dir.join("origin");
+        std::fs::create_dir_all(&origin_sub).unwrap();
+        std::fs::write(stale_dir.join("drums.flac"), b"old").unwrap();
+        std::fs::write(stale_dir.join("vocals.wav"), b"old").unwrap();
+        std::fs::write(stale_dir.join("audio.mp3"), b"old").unwrap();
+        std::fs::write(origin_sub.join("drums.flac"), b"keep").unwrap();
+        clear_stale_stem_files(&stale_dir);
+        assert!(!stale_dir.join("drums.flac").exists());
+        assert!(!stale_dir.join("vocals.wav").exists());
+        assert!(!stale_dir.join("audio.mp3").exists());
+        assert!(origin_sub.join("drums.flac").is_file());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn resolve_hub_pack_target_and_validate_download_url_security() {
+        let default_hub = "https://mashedup-packs.vercel.app";
+
+        assert_eq!(
+            resolve_hub_pack_target(default_hub, "mashedup://install-pack/my-pack-abc123").unwrap(),
+            (default_hub.to_string(), "my-pack-abc123".to_string())
+        );
+        assert_eq!(
+            resolve_hub_pack_target(default_hub, "mashedup-packs.vercel.app/pack/my-pack-abc123")
+                .unwrap(),
+            (
+                "https://mashedup-packs.vercel.app".to_string(),
+                "my-pack-abc123".to_string()
+            )
+        );
+        assert_eq!(
+            resolve_hub_pack_target(default_hub, "localhost:3090/pack/my-pack-abc123").unwrap(),
+            (
+                "http://localhost:3090".to_string(),
+                "my-pack-abc123".to_string()
+            )
+        );
+        assert!(resolve_hub_pack_target(default_hub, "mashedup://install-pack").is_err());
+
+        // URL validation: allow public HTTPS
+        assert!(validate_download_url(
+            "https://public.blob.vercel-storage.com/packs/abc/drums.flac",
+            None
+        )
+        .is_ok());
+
+        // Reject arbitrary HTTP, metadata IPs, private RFC1918, loopback without matching origin, non-HTTP schemes
+        assert!(validate_download_url("http://example.com/a.flac", None).is_err());
+        assert!(validate_download_url("https://169.254.169.254/latest/meta-data/", None).is_err());
+        assert!(validate_download_url("https://10.0.0.1/secret.flac", None).is_err());
+        assert!(validate_download_url("https://192.168.1.1/secret.flac", None).is_err());
+        assert!(validate_download_url("https://172.16.0.1/secret.flac", None).is_err());
+        assert!(validate_download_url("https://[::1]/secret.flac", None).is_err());
+        assert!(validate_download_url("http://127.0.0.1:3090/a.flac", None).is_err());
+        assert!(validate_download_url("file:///etc/passwd", None).is_err());
+
+        // Local dev hub origin explicitly allowed ONLY when host is loopback & matches exact origin
+        assert!(validate_download_url(
+            "http://localhost:3090/api/packs/demo",
+            Some("http://localhost:3090")
+        )
+        .is_ok());
+        assert!(validate_download_url(
+            "http://localhost:9999/api/packs/demo",
+            Some("http://localhost:3090")
+        )
+        .is_err());
+        assert!(validate_download_url(
+            "http://169.254.169.254/latest",
+            Some("http://169.254.169.254")
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn download_url_to_file_enforces_max_bytes_and_blocks_ssrf_redirects() {
+        use std::io::{BufRead, BufReader};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let origin = format!("http://127.0.0.1:{}", addr.port());
+
+        // Spawn tiny HTTP server handling 3 requests: /small, /too-big, /evil-redirect
+        let server = std::thread::spawn(move || {
+            for _ in 0..3 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut req_line = String::new();
+                let _ = reader.read_line(&mut req_line);
+                if req_line.contains(" /small ") {
+                    let body = b"hello world";
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                    let _ = stream.write_all(body);
+                } else if req_line.contains(" /too-big ") {
+                    let body = vec![b'X'; 4096];
+                    let resp = "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n";
+                    let _ = stream.write_all(resp.as_bytes());
+                    let _ = stream.write_all(&body);
+                } else if req_line.contains(" /evil-redirect ") {
+                    let resp = "HTTP/1.1 302 Found\r\nLocation: http://169.254.169.254/latest/meta-data/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let _ = stream.write_all(resp.as_bytes());
+                }
+            }
+        });
+
+        let tmp = std::env::temp_dir().join(format!(
+            "mashedup_dl_guard_test_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let client = build_http_client_for_origin(Some(origin.clone())).unwrap();
+
+        // 1. Small download succeeds
+        let small_dst = tmp.join("small.bin");
+        let n = download_url_to_file_with_limit(
+            &client,
+            &format!("{origin}/small"),
+            &small_dst,
+            Some(&origin),
+            1024,
+            &mut |_| {},
+        )
+        .unwrap();
+        assert_eq!(n, 11);
+        assert_eq!(std::fs::read(&small_dst).unwrap(), b"hello world");
+
+        // 2. Streamed download exceeding max_bytes fails and cleans up partial file
+        let big_dst = tmp.join("big.bin");
+        let big_res = download_url_to_file_with_limit(
+            &client,
+            &format!("{origin}/too-big"),
+            &big_dst,
+            Some(&origin),
+            512,
+            &mut |_| {},
+        );
+        assert!(big_res.is_err());
+        assert!(!big_dst.exists(), "partial file should be removed on cap overflow");
+
+        // 3. Redirect to metadata IP is blocked by custom redirect policy
+        let redir_dst = tmp.join("redir.bin");
+        let redir_res = download_url_to_file_with_limit(
+            &client,
+            &format!("{origin}/evil-redirect"),
+            &redir_dst,
+            Some(&origin),
+            1024,
+            &mut |_| {},
+        );
+        assert!(redir_res.is_err());
+        assert!(!redir_dst.exists());
+
+        let _ = server.join();
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

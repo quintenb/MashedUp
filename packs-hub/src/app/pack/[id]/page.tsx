@@ -10,8 +10,10 @@ import {
   Sparkles,
 } from "lucide-react";
 import { PackShareActions } from "@/components/PackShareActions";
+import { resolveRequestOrigin } from "@/lib/request";
 import { getPackManifest, getRawCatalogEntry } from "@/lib/storage";
 import { CAMELOT_COLORS, formatBytes, formatDuration } from "@/lib/types";
+import { deduplicateTags } from "@/lib/validation";
 
 export const dynamic = "force-dynamic";
 
@@ -21,8 +23,11 @@ export async function generateMetadata({
   params: Promise<{ id: string }>;
 }): Promise<Metadata> {
   const { id } = await params;
-  const manifest = await getPackManifest(id);
-  if (!manifest) {
+  const [manifest, catalog] = await Promise.all([
+    getPackManifest(id).catch(() => null),
+    getRawCatalogEntry(id).catch(() => null),
+  ]);
+  if (!catalog || !manifest) {
     return { title: "Sample Pack Not Found · MashedUp" };
   }
   const desc =
@@ -60,21 +65,20 @@ export default async function PackDetailPage({
     getRawCatalogEntry(id),
   ]);
 
-  if (!manifest) {
+  if (!catalog || !manifest) {
     notFound();
   }
 
   const hdrs = await headers();
-  const host = hdrs.get("host") ?? "mashedup-packs.vercel.app";
-  const proto = hdrs.get("x-forwarded-proto") ?? "https";
-  const shareUrl = `${proto}://${host}/pack/${manifest.id}`;
+  const origin = resolveRequestOrigin(hdrs, "mashedup-packs.vercel.app");
+  const shareUrl = `${origin}/pack/${manifest.id}`;
 
   const totalSize = manifest.tracks.reduce(
     (sum, t) => sum + t.stems.reduce((s, st) => s + (st.size_bytes || 0), 0),
     0
   );
   const totalLoops = manifest.tracks.reduce(
-    (sum, t) => sum + t.loops.filter((l) => !l.is_hidden).length,
+    (sum, t) => sum + (t.loops ?? []).filter((l) => !l.is_hidden).length,
     0
   );
   const bpms = manifest.tracks
@@ -86,6 +90,8 @@ export default async function PackDetailPage({
         ? `${Math.round(bpms[0])} BPM`
         : `${Math.round(Math.min(...bpms))}–${Math.round(Math.max(...bpms))} BPM`
       : null;
+
+  const uniqueTags = deduplicateTags(manifest.tags, 12);
 
   return (
     <div className="space-y-6">
@@ -118,12 +124,11 @@ export default async function PackDetailPage({
               <Sparkles className="size-3" />
               MashedUp Sample Pack v{manifest.version}
             </span>
-            {catalog && (
-              <span className="inline-flex items-center gap-1 font-mono text-xs text-zinc-400">
-                <Download className="size-3" />
-                {catalog.installs} installs
-              </span>
-            )}
+            <span className="inline-flex items-center gap-1 font-mono text-xs text-zinc-400">
+              <Download className="size-3" />
+              {catalog.installs}{" "}
+              {catalog.installs === 1 ? "install" : "installs"}
+            </span>
           </div>
 
           <div>
@@ -158,11 +163,11 @@ export default async function PackDetailPage({
             </span>
           </div>
 
-          {manifest.tags.length > 0 && (
+          {uniqueTags.length > 0 && (
             <div className="flex flex-wrap gap-1.5">
-              {manifest.tags.map((tag) => (
+              {uniqueTags.map((tag) => (
                 <span
-                  key={tag}
+                  key={tag.toLowerCase()}
                   className="rounded-full bg-sky-500/10 px-2.5 py-0.5 text-[11px] text-sky-300"
                 >
                   #{tag}
@@ -191,7 +196,7 @@ export default async function PackDetailPage({
 
         <div className="space-y-2.5">
           {manifest.tracks.map((track, idx) => {
-            const visibleLoops = track.loops.filter((l) => !l.is_hidden);
+            const visibleLoops = (track.loops ?? []).filter((l) => !l.is_hidden);
             const camColor = track.camelot_key
               ? CAMELOT_COLORS[track.camelot_key.toUpperCase()] ?? "#d4d4d8"
               : "#a1a1aa";
@@ -231,7 +236,7 @@ export default async function PackDetailPage({
                   </div>
 
                   <div className="flex flex-wrap items-center gap-2 font-mono text-xs">
-                    {track.avg_bpm && (
+                    {track.avg_bpm != null && track.avg_bpm > 0 && (
                       <span className="rounded bg-white/[0.06] px-2 py-0.5 text-zinc-200">
                         {Math.round(track.avg_bpm)} BPM
                       </span>
@@ -257,7 +262,7 @@ export default async function PackDetailPage({
                   <div className="mt-3 flex flex-wrap gap-1.5 pl-9">
                     {visibleLoops.slice(0, 16).map((lp) => {
                       const badge = STEM_BADGE[lp.stem_type] ?? {
-                        label: lp.stem_type.toUpperCase().slice(0, 3),
+                        label: (lp.stem_type ?? "").toUpperCase().slice(0, 3),
                         color: "#a1a1aa",
                       };
                       return (

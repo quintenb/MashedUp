@@ -55,6 +55,13 @@ pub enum AudioCommand {
         slot: usize,
         audio: LoadedSlotAudio,
     },
+    /// Atomically replace a loaded slot's audio/beatgrid/stems and cleanly transition any
+    /// actively playing warpers onto the updated buffers at the preserved loop beat phase.
+    RefreshSlot {
+        lane: usize,
+        slot: usize,
+        audio: LoadedSlotAudio,
+    },
     ClearSlot {
         lane: usize,
         slot: usize,
@@ -207,11 +214,13 @@ pub enum AudioCommand {
     /// Musical stop for Cue Preview: if auditioning a loop with an outro, finish loop and play outro;
     /// calling again while exiting hard-stops immediately.
     StopCuePreviewWithOutro,
-    /// Load a decoded full-track stereo buffer into the Prep Editor whole-track player.
+    /// Load a decoded full-track stereo buffer into the Prep Editor whole-track player
+    /// (or Mini DAW arrangement preview player when `looping` is `true`).
     LoadTrackPreview {
         buffer: Arc<StereoBuffer>,
         start_sec: f64,
         autoplay: bool,
+        looping: bool,
         seq: u32,
     },
     /// Load 3 separated stem buffers into the Prep Editor whole-track player with live stem checkboxes.
@@ -224,6 +233,8 @@ pub enum AudioCommand {
     },
     /// Smoothly toggle active stems on the Prep Editor whole-track preview player (6ms ramp).
     SetTrackPreviewStemMask(u8),
+    /// Enable or disable seamless looping on the preview player (used by Sample Editor Mini DAW).
+    SetTrackPreviewLoop(bool),
     SetTrackPreviewPlaying {
         playing: bool,
         seq: u32,
@@ -359,6 +370,7 @@ pub struct AudioKernel {
     track_preview_playing: bool,
     track_preview_env: f32,
     track_preview_env_step: f32,
+    track_preview_loop: bool,
     track_preview_seq: u32,
     master_buf: Vec<f32>,
     cue_buf: Vec<f32>,
@@ -427,6 +439,7 @@ impl AudioKernel {
             track_preview_playing: false,
             track_preview_env: 0.0,
             track_preview_env_step: 1.0 / (0.006 * sr as f32).max(32.0),
+            track_preview_loop: false,
             track_preview_seq: 0,
             master_buf: vec![0.0; MAX_CALLBACK_FRAMES * 2],
             cue_buf: vec![0.0; MAX_CALLBACK_FRAMES * 2],
@@ -814,10 +827,31 @@ impl AudioKernel {
             match cmd {
                 AudioCommand::LoadSlot { lane, slot, audio } => {
                     if lane >= NUM_LANES {
+                        self.defer_drop((audio.stem_buffers, Some(audio.beatgrid)));
                         continue;
                     }
                     let old = self.voice_mut(lane).load_slot(slot, audio);
                     self.defer_drop(old);
+                }
+                AudioCommand::RefreshSlot { lane, slot, audio } => {
+                    if lane >= NUM_LANES {
+                        self.defer_drop((audio.stem_buffers, Some(audio.beatgrid)));
+                        continue;
+                    }
+                    let (cam, len) = self.master_camelot();
+                    let cam_str = std::str::from_utf8(&cam[..len as usize]).unwrap_or("8A");
+                    let allow_adjacent = self.allow_adjacent_key;
+                    let master_bpm = self.clock.bpm;
+                    let (old_slot, old_warper) = self.voice_mut(lane).refresh_slot(
+                        slot,
+                        audio,
+                        cam_str,
+                        true,
+                        allow_adjacent,
+                        master_bpm,
+                    );
+                    self.defer_drop(old_slot);
+                    self.defer_drop(old_warper);
                 }
                 AudioCommand::ClearSlot { lane, slot } => {
                     if lane >= NUM_LANES {
@@ -1278,6 +1312,7 @@ impl AudioKernel {
                     buffer,
                     start_sec,
                     autoplay,
+                    looping,
                     seq,
                 } => {
                     self.track_preview_seq = seq;
@@ -1294,6 +1329,7 @@ impl AudioKernel {
                     self.track_preview_pos_frames =
                         (start_sec.max(0.0) * src_sr).clamp(0.0, max_frame);
                     self.track_preview_env = 0.0;
+                    self.track_preview_loop = looping;
                     self.track_preview_playing = autoplay;
                     if autoplay {
                         self.cue_preview.stop();
@@ -1327,6 +1363,7 @@ impl AudioKernel {
                         self.track_preview_pos_frames =
                             (start_sec.max(0.0) * src_sr).clamp(0.0, max_frame);
                         self.track_preview_env = 0.0;
+                        self.track_preview_loop = false;
                         self.track_preview_playing = autoplay;
                         if autoplay {
                             self.cue_preview.stop();
@@ -1345,6 +1382,9 @@ impl AudioKernel {
                             self.track_preview_stem_gains[si].set_target(target);
                         }
                     }
+                }
+                AudioCommand::SetTrackPreviewLoop(looping) => {
+                    self.track_preview_loop = looping;
                 }
                 AudioCommand::SetTrackPreviewPlaying { playing, seq } => {
                     self.track_preview_seq = seq;
@@ -1763,8 +1803,12 @@ impl AudioKernel {
                             self.cue_buf[i * 2 + 1] += r * self.track_preview_env;
                             self.track_preview_pos_frames += step;
                             if self.track_preview_pos_frames >= max_frame {
-                                self.track_preview_pos_frames = max_frame;
-                                self.track_preview_playing = false;
+                                if self.track_preview_loop && max_frame > 0.0 {
+                                    self.track_preview_pos_frames %= max_frame + 1.0;
+                                } else {
+                                    self.track_preview_pos_frames = max_frame;
+                                    self.track_preview_playing = false;
+                                }
                             }
                         } else if self.track_preview_env > 1e-5 {
                             self.track_preview_env =
@@ -1799,8 +1843,12 @@ impl AudioKernel {
                             self.cue_buf[i * 2 + 1] += sum_r * self.track_preview_env;
                             self.track_preview_pos_frames += step;
                             if self.track_preview_pos_frames >= max_frame {
-                                self.track_preview_pos_frames = max_frame;
-                                self.track_preview_playing = false;
+                                if self.track_preview_loop && max_frame > 0.0 {
+                                    self.track_preview_pos_frames %= max_frame + 1.0;
+                                } else {
+                                    self.track_preview_pos_frames = max_frame;
+                                    self.track_preview_playing = false;
+                                }
                             }
                         } else if self.track_preview_env > 1e-5 {
                             self.track_preview_env =
@@ -2567,7 +2615,7 @@ impl AudioEngine {
             inner.lanes[lane].set_slot(slot, slot_meta, waveform.clone());
             let _ = inner
                 .cmd_tx
-                .push(AudioCommand::LoadSlot { lane, slot, audio });
+                .push(AudioCommand::RefreshSlot { lane, slot, audio });
         }
         self.bump_waveform_rev();
         self.bump_rev();
@@ -3225,7 +3273,26 @@ impl AudioEngine {
                 .ok_or_else(|| anyhow!("Slot ({lane}, {slot}) is empty"))?
         };
 
-        let canonical = canonicalize_active_stems(meta_clone.stem_type, &active_stems);
+        let has_any_stem_paths = meta_clone.stem_file_paths.iter().any(|p| p.is_some());
+        let filtered_requested: Vec<StemType> = if has_any_stem_paths {
+            active_stems
+                .into_iter()
+                .filter(|st| meta_clone.stem_file_paths[st.index()].is_some())
+                .collect()
+        } else {
+            active_stems
+        };
+        let fallback_primary = if !has_any_stem_paths
+            || meta_clone.stem_file_paths[meta_clone.stem_type.index()].is_some()
+        {
+            meta_clone.stem_type
+        } else {
+            StemType::ALL
+                .into_iter()
+                .find(|st| meta_clone.stem_file_paths[st.index()].is_some())
+                .unwrap_or(meta_clone.stem_type)
+        };
+        let canonical = canonicalize_active_stems(fallback_primary, &filtered_requested);
         meta_clone.active_stems = canonical.clone();
 
         let stem_buffers = decode_meta_stem_buffers(&self.buffer_cache, &meta_clone, false)?;
@@ -3599,6 +3666,11 @@ impl AudioEngine {
         self.track_preview_gen.fetch_add(1, Ordering::SeqCst) + 1
     }
 
+    /// Returns `true` if `req_gen` has not been superseded or cancelled yet.
+    pub fn is_track_preview_request_current(&self, req_gen: u64) -> bool {
+        self.track_preview_gen.load(Ordering::SeqCst) == req_gen
+    }
+
     /// Load a decoded full-track stereo buffer into the Prep Editor whole-track preview player.
     pub fn load_track_preview(
         &self,
@@ -3611,6 +3683,81 @@ impl AudioEngine {
         self.load_track_preview_if_current(req_gen, track_id, buffer, start_sec, autoplay);
     }
 
+    /// Load a rendered stereo buffer into the preview player with optional seamless looping
+    /// (used by the Sample Editor 4-lane Mini DAW for live timeline auditioning).
+    pub fn load_track_preview_looping(
+        &self,
+        preview_id: String,
+        buffer: Arc<StereoBuffer>,
+        start_sec: Option<f64>,
+        autoplay: bool,
+        looping: bool,
+    ) {
+        let req_gen = self.begin_track_preview_request();
+        self.load_track_preview_looping_if_current(
+            req_gen, preview_id, buffer, start_sec, autoplay, looping,
+        );
+    }
+
+    /// Commit a rendered stereo buffer with optional seamless looping only if `req_gen` is still
+    /// the latest track-preview request. Sets `looping` atomically inside `LoadTrackPreview` so
+    /// there is no two-command race between loading the buffer and enabling looping.
+    pub fn load_track_preview_looping_if_current(
+        &self,
+        req_gen: u64,
+        preview_id: String,
+        buffer: Arc<StereoBuffer>,
+        start_sec: Option<f64>,
+        autoplay: bool,
+        looping: bool,
+    ) -> bool {
+        if self.track_preview_gen.load(Ordering::SeqCst) != req_gen {
+            return false;
+        }
+        let duration_sec = buffer.duration_sec();
+        let wrap_dur = duration_sec.max(1e-3);
+        let mut inner = self.inner.lock().unwrap();
+        if self.track_preview_gen.load(Ordering::SeqCst) != req_gen {
+            return false;
+        }
+        let resolved_start = match start_sec {
+            Some(s) if s.is_finite() => s.clamp(0.0, duration_sec),
+            _ => {
+                if inner.track_preview_track_id.as_deref() == Some(preview_id.as_str()) {
+                    inner.track_preview_position_sec.rem_euclid(wrap_dur)
+                } else {
+                    0.0
+                }
+            }
+        };
+        drain_garbage(&mut inner);
+        inner.track_preview_seq = inner.track_preview_seq.wrapping_add(1);
+        let seq = inner.track_preview_seq;
+        inner.track_preview_track_id = Some(preview_id);
+        inner.track_preview_duration_sec = duration_sec;
+        inner.track_preview_position_sec = resolved_start;
+        inner.track_preview_playing = autoplay;
+        if autoplay {
+            self.cue_preview_gen.fetch_add(1, Ordering::SeqCst);
+            inner.cue_preview_loop_id = None;
+            inner.cue_preview_loaded_mask = 0;
+        }
+        let _ = inner.cmd_tx.push(AudioCommand::LoadTrackPreview {
+            buffer,
+            start_sec: resolved_start,
+            autoplay,
+            looping,
+            seq,
+        });
+        self.bump_rev();
+        true
+    }
+
+    /// Current playback position (seconds) of the preview player.
+    pub fn track_preview_position_sec(&self) -> f64 {
+        self.inner.lock().unwrap().track_preview_position_sec
+    }
+
     /// Commit a decoded full-track stereo buffer only if `req_gen` is still the latest track-preview request.
     pub fn load_track_preview_if_current(
         &self,
@@ -3620,35 +3767,15 @@ impl AudioEngine {
         start_sec: f64,
         autoplay: bool,
     ) -> bool {
-        if self.track_preview_gen.load(Ordering::SeqCst) != req_gen {
-            return false;
-        }
-        let duration_sec = buffer.duration_sec();
-        let clamped_start = start_sec.clamp(0.0, duration_sec);
-        let mut inner = self.inner.lock().unwrap();
-        if self.track_preview_gen.load(Ordering::SeqCst) != req_gen {
-            return false;
-        }
-        drain_garbage(&mut inner);
-        inner.track_preview_seq = inner.track_preview_seq.wrapping_add(1);
-        let seq = inner.track_preview_seq;
-        inner.track_preview_track_id = Some(track_id);
-        inner.track_preview_duration_sec = duration_sec;
-        inner.track_preview_position_sec = clamped_start;
-        inner.track_preview_playing = autoplay;
-        if autoplay {
-            self.cue_preview_gen.fetch_add(1, Ordering::SeqCst);
-            inner.cue_preview_loop_id = None;
-            inner.cue_preview_loaded_mask = 0;
-        }
-        let _ = inner.cmd_tx.push(AudioCommand::LoadTrackPreview {
+        let safe_start = if start_sec.is_finite() { start_sec } else { 0.0 };
+        self.load_track_preview_looping_if_current(
+            req_gen,
+            track_id,
             buffer,
-            start_sec: clamped_start,
+            Some(safe_start),
             autoplay,
-            seq,
-        });
-        self.bump_rev();
-        true
+            false,
+        )
     }
 
     /// Load 3 separated stem buffers into the Prep Editor whole-track preview player with live stem checkboxes.
@@ -4998,6 +5125,7 @@ mod tests {
                 buffer: buf,
                 start_sec: 0.25,
                 autoplay: true,
+                looping: false,
                 seq: 1,
             })
             .unwrap();
@@ -5800,6 +5928,7 @@ mod tests {
                 buffer: buf,
                 start_sec: 0.1,
                 autoplay: true,
+                looping: false,
                 seq: 7,
             })
             .unwrap();
@@ -8856,5 +8985,271 @@ mod tests {
         }
         assert_eq!(kernel.voice(0).active_slot, Some(1));
         assert_eq!(kernel.quantizer.queued_slot(0), None);
+    }
+
+    #[test]
+    fn load_track_preview_looping_if_current_is_atomic_and_cancellable() {
+        let routing = AudioRoutingConfig::default();
+        let (cmd_tx, cmd_rx) = RingBuffer::<AudioCommand>::new(64);
+        let (tel_tx, tel_rx) = RingBuffer::<AudioStateFrame>::new(32);
+        let (g_tx, g_rx) = RingBuffer::<DeferredDrop>::new(32);
+        let kernel = Arc::new(Mutex::new(AudioKernel::new(
+            44100, &routing, cmd_rx, tel_tx, g_tx,
+        )));
+
+        let engine = AudioEngine {
+            inner: Mutex::new(EngineInner {
+                stream: None,
+                kernel: Arc::clone(&kernel),
+                active_device: None,
+                routing,
+                cmd_tx,
+                telemetry_rx: tel_rx,
+                garbage_rx: g_rx,
+                last_frame: AudioStateFrame::default(),
+                master_bpm: 124.0,
+                master_camelot: "8A".into(),
+                allow_adjacent_key: true,
+                quantize: QuantizeMode::Bar1,
+                playing: true,
+                lanes: std::array::from_fn(|_| MirrorLane::new()),
+                fx_units: std::array::from_fn(FxUnitSnapshot::default_unit),
+                cue_preview_loop_id: None,
+                cue_preview_loaded_mask: 0,
+                cue_preview_position_sec: 0.0,
+                cue_preview_seq: 0,
+                track_preview_track_id: None,
+                track_preview_playing: false,
+                track_preview_position_sec: 0.0,
+                track_preview_duration_sec: 0.0,
+                track_preview_seq: 0,
+                recorder: None,
+                last_recording_path: None,
+            }),
+            buffer_cache: Arc::new(AudioBufferCache::default()),
+            structural_rev: AtomicU64::new(1),
+            waveform_rev: AtomicU64::new(1),
+            cue_preview_gen: AtomicU64::new(0),
+            track_preview_gen: AtomicU64::new(0),
+        };
+
+        // 0.1s constant tone buffer
+        let buf = Arc::new(StereoBuffer::new(vec![0.3_f32; 4410 * 2], 44100));
+
+        // 1. Stale DAW preview request cancelled by stop_track_preview must NOT commit or play
+        let stale_req = engine.begin_track_preview_request();
+        assert!(engine.is_track_preview_request_current(stale_req));
+        engine.stop_track_preview();
+        assert!(!engine.is_track_preview_request_current(stale_req));
+        assert!(!engine.load_track_preview_looping_if_current(
+            stale_req,
+            "daw:lp1".into(),
+            Arc::clone(&buf),
+            Some(0.0),
+            true,
+            true,
+        ));
+        assert!(!engine.is_track_preview_loaded("daw:lp1"));
+        assert!(!engine.telemetry().track_preview_playing);
+
+        // 2. Current DAW preview request atomically enables looping inside LoadTrackPreview
+        let cur_req = engine.begin_track_preview_request();
+        assert!(engine.load_track_preview_looping_if_current(
+            cur_req,
+            "daw:lp1".into(),
+            Arc::clone(&buf),
+            Some(0.08),
+            true,
+            true,
+        ));
+
+        // Process 0.15s (> remaining 0.02s of 0.1s buffer) -> must wrap and KEEP playing!
+        let mut out = vec![0.0_f32; 2048 * 2];
+        {
+            let mut k = kernel.lock().unwrap();
+            for _ in 0..4 {
+                k.process_output(&mut out, 2);
+            }
+            assert!(
+                k.track_preview_loop,
+                "LoadTrackPreview must set track_preview_loop atomically"
+            );
+            assert!(
+                k.track_preview_playing,
+                "Looping preview must keep playing across buffer end"
+            );
+        }
+        let energy: f32 = out.iter().map(|v| v.abs()).sum();
+        assert!(energy > 10.0, "Looped DAW preview should keep outputting audio");
+    }
+
+    #[test]
+    fn refresh_slot_transitions_all_running_stems_atomically_without_hybrid_audio() {
+        let routing = AudioRoutingConfig::default();
+        let (mut cmd_tx, cmd_rx) = RingBuffer::<AudioCommand>::new(64);
+        let (tel_tx, _tel_rx) = RingBuffer::<AudioStateFrame>::new(32);
+        let (g_tx, mut g_rx) = RingBuffer::<DeferredDrop>::new(64);
+        let mut kernel = AudioKernel::new(44100, &routing, cmd_rx, tel_tx, g_tx);
+
+        // 120 BPM, 8-beat track (4.0s)
+        let grid = Arc::new(BeatGridData {
+            beat_times: (0..=8).map(|b| b as f64 * 0.5).collect(),
+            downbeat_indices: vec![0, 4, 8],
+            avg_bpm: 120.0,
+        });
+
+        let sr = 44100u32;
+        let make_sine_buf = |freq_hz: f32, amp: f32| -> Arc<StereoBuffer> {
+            let frames = sr as usize * 4;
+            let mut samples = Vec::with_capacity(frames * 2);
+            for i in 0..frames {
+                let s = (2.0 * std::f32::consts::PI * freq_hz * i as f32 / sr as f32).sin() * amp;
+                samples.push(s);
+                samples.push(s);
+            }
+            Arc::new(StereoBuffer::new(samples, sr))
+        };
+        let dft_mag = |interleaved: &[f32], freq_hz: f32| -> f32 {
+            let n = interleaved.len() / 2;
+            let mut re = 0.0_f32;
+            let mut im = 0.0_f32;
+            for i in 0..n {
+                let s = interleaved[i * 2];
+                let ang = 2.0 * std::f32::consts::PI * freq_hz * i as f32 / sr as f32;
+                re += s * ang.cos();
+                im -= s * ang.sin();
+            }
+            (re * re + im * im).sqrt() / n.max(1) as f32
+        };
+
+        // Match master BPM = 120.0 so tones play at exact unstretched frequencies (220 Hz vs 1100 Hz)
+        cmd_tx.push(AudioCommand::SetMasterBpm(120.0)).unwrap();
+
+        // Old slot: drums = 220 Hz, instrumental = 330 Hz (vocals absent)
+        let old_drums = make_sine_buf(220.0, 0.35);
+        let old_inst = make_sine_buf(330.0, 0.35);
+        let (cam, cam_len) = LoadedSlotAudio::encode_camelot(None);
+        let old_audio = LoadedSlotAudio {
+            stem_buffers: [Some(Arc::clone(&old_drums)), Some(Arc::clone(&old_inst)), None],
+            active_stem_mask: StemType::Drums.bit() | StemType::Instrumental.bit(),
+            beatgrid: Arc::clone(&grid),
+            start_beat: 0,
+            end_beat: 4,
+            start_sec: None,
+            end_sec: None,
+            intro_beats: 0.0,
+            outro_beats: 0.0,
+            pickup_ms: 0.0,
+            warp_mode: WarpMode::BeatLock,
+            camelot_bytes: cam,
+            camelot_len: cam_len,
+            key_sync: false,
+            semitone_override: 0,
+            auto_gain_linear: 1.0,
+            play_mode: SamplePlayMode::Loop,
+            quantize_oneshot: false,
+            warp_enabled: true,
+            stop_fx: StopFxKind::None,
+            stop_fx_beats: 1.0,
+            stop_fx_decay: 0.5,
+        };
+
+        cmd_tx
+            .push(AudioCommand::LoadSlot {
+                lane: 0,
+                slot: 0,
+                audio: old_audio,
+            })
+            .unwrap();
+        cmd_tx
+            .push(AudioCommand::TriggerSlot { lane: 0, slot: 0 })
+            .unwrap();
+
+        let mut out = vec![0.0_f32; 2048 * 2];
+        for _ in 0..4 {
+            kernel.process_output(&mut out, 2);
+        }
+        assert_eq!(kernel.voice(0).active_slot, Some(0));
+        let pre_progress = kernel.voice(0).progress();
+        assert!(pre_progress > 0.02, "Voice should have advanced mid-loop");
+        let pre_old_mag = dft_mag(&out, 220.0);
+        let pre_new_mag = dft_mag(&out, 1100.0);
+        assert!(
+            pre_old_mag > 0.05 && pre_new_mag < 0.01,
+            "Pre-refresh output should contain old 220Hz drums ({pre_old_mag}) and no 1100Hz ({pre_new_mag})"
+        );
+
+        // New slot after edit/DAW bake: drums = 1100 Hz, vocals = 1760 Hz (instrumental removed!)
+        let new_drums = make_sine_buf(1100.0, 0.35);
+        let new_vocals = make_sine_buf(1760.0, 0.35);
+        let new_grid = Arc::new(BeatGridData {
+            beat_times: (0..=8).map(|b| b as f64 * 0.5).collect(),
+            downbeat_indices: vec![0, 4, 8],
+            avg_bpm: 120.0,
+        });
+        let new_audio = LoadedSlotAudio {
+            stem_buffers: [Some(Arc::clone(&new_drums)), None, Some(Arc::clone(&new_vocals))],
+            active_stem_mask: StemType::Drums.bit() | StemType::Vocals.bit(),
+            beatgrid: Arc::clone(&new_grid),
+            start_beat: 0,
+            end_beat: 4,
+            start_sec: None,
+            end_sec: None,
+            intro_beats: 0.0,
+            outro_beats: 0.0,
+            pickup_ms: 0.0,
+            warp_mode: WarpMode::BeatLock,
+            camelot_bytes: cam,
+            camelot_len: cam_len,
+            key_sync: false,
+            semitone_override: 0,
+            auto_gain_linear: 1.0,
+            play_mode: SamplePlayMode::Loop,
+            quantize_oneshot: false,
+            warp_enabled: true,
+            stop_fx: StopFxKind::None,
+            stop_fx_beats: 1.0,
+            stop_fx_decay: 0.5,
+        };
+
+        cmd_tx
+            .push(AudioCommand::RefreshSlot {
+                lane: 0,
+                slot: 0,
+                audio: new_audio,
+            })
+            .unwrap();
+
+        // Render several blocks to finish the 6ms click-free fade-in
+        for _ in 0..4 {
+            kernel.process_output(&mut out, 2);
+        }
+
+        assert_eq!(kernel.voice(0).active_slot, Some(0));
+        let post_progress = kernel.voice(0).progress();
+        assert!(
+            post_progress > pre_progress,
+            "Refreshed slot should continue from preserved phase ({pre_progress}) -> ({post_progress})"
+        );
+
+        let post_old_drums_mag = dft_mag(&out, 220.0);
+        let post_old_inst_mag = dft_mag(&out, 330.0);
+        let post_new_drums_mag = dft_mag(&out, 1100.0);
+        let post_new_vocals_mag = dft_mag(&out, 1760.0);
+        assert!(
+            post_old_drums_mag < 0.01 && post_old_inst_mag < 0.01,
+            "Old 220Hz ({post_old_drums_mag}) and 330Hz ({post_old_inst_mag}) stems must be completely replaced"
+        );
+        assert!(
+            post_new_drums_mag > 0.05 && post_new_vocals_mag > 0.05,
+            "New 1100Hz drums ({post_new_drums_mag}) and 1760Hz vocals ({post_new_vocals_mag}) must both play"
+        );
+
+        // Old buffers & beatgrid must have been deferred to garbage_tx (RT-safe)
+        let mut dropped_count = 0usize;
+        while g_rx.pop().is_ok() {
+            dropped_count += 1;
+        }
+        assert!(dropped_count >= 2, "Replaced slot/warper resources must be deferred off-thread");
     }
 }

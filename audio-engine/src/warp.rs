@@ -2048,6 +2048,96 @@ fn render_direct_chunk_raw(
     finished
 }
 
+/// Offline high-quality time-stretching and/or pitch-shifting for interleaved stereo `f32` audio
+/// using `Signalsmith Stretch`, with exact input/output latency compensation so transients stay
+/// sample-aligned at frame 0.
+///
+/// - When `semitones == 0` and `target_frames == input.len() / 2`, returns an exact copy with 0 DSP overhead.
+/// - Drums use `preset_cheaper` (tighter transients); Instrumental & Vocals use `preset_default`.
+/// - Vocals enable formant preservation automatically when pitch-shifted.
+pub fn offline_stretch_and_pitch_stereo(
+    input: &[f32],
+    sample_rate: u32,
+    target_frames: usize,
+    semitones: i32,
+    stem: StemType,
+) -> Vec<f32> {
+    let in_frames = input.len() / 2;
+    if target_frames == 0 || in_frames == 0 {
+        return vec![0.0; target_frames * 2];
+    }
+    let clamped_st = semitones.clamp(-24, 24);
+    if clamped_st == 0 && target_frames == in_frames {
+        return input[..in_frames * 2].to_vec();
+    }
+
+    let sr = sample_rate.max(8000);
+    let mut stretch = if matches!(stem, StemType::Drums) {
+        Stretch::preset_cheaper(2, sr)
+    } else {
+        Stretch::preset_default(2, sr)
+    };
+
+    let tonality_limit = if clamped_st != 0 {
+        Some((8000.0 / sr as f32).clamp(0.05, 0.45))
+    } else {
+        None
+    };
+    stretch.set_transpose_factor_semitones(clamped_st as f32, tonality_limit);
+    if stem.preserve_formants() && clamped_st != 0 {
+        stretch.set_formant_factor_semitones(0.0, true);
+    } else {
+        stretch.set_formant_factor(1.0, false);
+    }
+
+    let in_lat = stretch.input_latency();
+    let out_lat = stretch.output_latency();
+    let rate = in_frames as f64 / target_frames as f64;
+
+    // Pad input with `in_lat` silent pre-roll and `in_lat + ceil(out_lat * rate)` silent post-roll
+    // so the analysis window centers cleanly on frame 0 and drains the full output latency.
+    let seek_pre = in_lat;
+    let seek_post = in_lat;
+    let mut seek_buf = vec![0.0_f32; (seek_pre + seek_post) * 2];
+    let copy_seek = seek_post.min(in_frames);
+    seek_buf[seek_pre * 2..(seek_pre + copy_seek) * 2].copy_from_slice(&input[..copy_seek * 2]);
+    stretch.seek(&seek_buf, rate.clamp(0.25, 4.0));
+
+    let total_out_needed = target_frames + out_lat;
+    let mut raw_out = vec![0.0_f32; total_out_needed * 2];
+
+    // Feed audio in 1024-frame output blocks while mapping input cursor proportionally.
+    const OUT_BLOCK: usize = 1024;
+    let mut in_cursor: f64 = seek_post as f64;
+    let mut out_written = 0usize;
+    let mut in_chunk = Vec::<f32>::with_capacity(4096 * 2);
+
+    while out_written < total_out_needed {
+        let out_n = (total_out_needed - out_written).min(OUT_BLOCK);
+        let next_in_cursor = in_cursor + out_n as f64 * rate;
+        let in_start = in_cursor.floor() as usize;
+        let in_end = next_in_cursor.floor() as usize;
+        let in_n = in_end.saturating_sub(in_start);
+
+        in_chunk.clear();
+        in_chunk.resize(in_n * 2, 0.0);
+        if in_start < in_frames && in_n > 0 {
+            let avail = (in_frames - in_start).min(in_n);
+            in_chunk[..avail * 2].copy_from_slice(&input[in_start * 2..(in_start + avail) * 2]);
+        }
+
+        stretch.process(
+            &in_chunk,
+            &mut raw_out[out_written * 2..(out_written + out_n) * 2],
+        );
+
+        in_cursor = next_in_cursor;
+        out_written += out_n;
+    }
+
+    raw_out[out_lat * 2..(out_lat + target_frames) * 2].to_vec()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

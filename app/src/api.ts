@@ -2,6 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import type {
+  AddLoopsToSamplePackResult,
   AiSelectorSettingsDto,
   AiSelectorSettingsInput,
   AudioDeviceInfo,
@@ -10,6 +11,10 @@ import type {
   BeatFxKind,
   ColorFxKind,
   CreateSamplePackInput,
+  DawBakeResult,
+  DawClipSourceKind,
+  DawPreviewResult,
+  DawSourceWaveformResult,
   DjayImportSummaryDto,
   EngineTelemetry,
   F1BrowseEvent,
@@ -17,6 +22,8 @@ import type {
   HardwareStatusDto,
   HubPackDetailDto,
   HubPackSummary,
+  HubSetDetailDto,
+  HubSetSummary,
   IngestJobDto,
   LalalAiTestResultDto,
   LibraryRowDto,
@@ -25,6 +32,7 @@ import type {
   LoopWaveformDataDto,
   MashupSceneDto,
   MashupSetDto,
+  MashupSetSampleDto,
   MidiBinding,
   MusicAiTestResultDto,
   OpenRouterTestResultDto,
@@ -33,10 +41,13 @@ import type {
   PrepareProgressEvent,
   PrepareTrackResultDto,
   PublishPackResultDto,
+  PublishSampleSetOptions,
+  PublishSetResultDto,
   QuantizeMode,
   RecorderFormat,
   RecordingDto,
   ReselectTrackResultDto,
+  SampleArrangement,
   SamplePackDto,
   SamplePlayMode,
   SectionDto,
@@ -220,6 +231,11 @@ export const api = {
   renameScene: (index: number, name: string) =>
     invoke<MashupSceneDto[]>("rename_scene", { index, name }),
   listMashupSets: () => invoke<MashupSetDto[]>("list_mashup_sets"),
+  getMashupSetSamples: (setId: string, masterCamelot?: string | null) =>
+    invoke<MashupSetSampleDto[]>("get_mashup_set_samples", {
+      setId,
+      masterCamelot: masterCamelot ?? null,
+    }),
   saveMashupSet: (name: string, setId?: string | null) =>
     invoke<MashupSetDto>("save_mashup_set", { name, setId: setId ?? null }),
   renameMashupSet: (setId: string, name: string) =>
@@ -322,10 +338,16 @@ export const api = {
     }>("prune_stems_cache", { maxTracks: maxTracks ?? null }),
   getTrackWaveforms: (trackId: string, bins = 600) =>
     invoke<StemWaveformsDto>("get_track_waveforms", { trackId, bins }),
-  getTrackLoopWaveforms: (trackId: string, bins?: number) =>
+  getTrackLoopWaveforms: (
+    trackId: string,
+    bins?: number,
+    options?: { loopId?: string; includeAllStems?: boolean }
+  ) =>
     invoke<Record<string, LoopWaveformDataDto>>("get_track_loop_waveforms", {
       trackId,
       bins: bins ?? null,
+      loopId: options?.loopId ?? null,
+      includeAllStems: options?.includeAllStems ?? null,
     }),
   prefetchTrackStems: (trackId: string) =>
     invoke<void>("prefetch_track_stems", { trackId }),
@@ -359,6 +381,7 @@ export const api = {
     is_hidden?: boolean;
     lyrics_text?: string;
     active_stems?: StemType[];
+    available_stems?: StemType[];
     bpm_override?: number;
     clear_bpm_override?: boolean;
     camelot_override?: string;
@@ -388,6 +411,7 @@ export const api = {
     outro_beats?: number;
     lyrics_text?: string | null;
     active_stems?: StemType[];
+    available_stems?: StemType[];
     bpm_override?: number | null;
     camelot_override?: string | null;
     key_sync?: boolean;
@@ -409,6 +433,48 @@ export const api = {
     invoke<void>("reorder_loops", { trackId, stemType, orderedIds }),
   setPrepSlots: (trackId: string, assignments: { id: string; prep_slot: number }[]) =>
     invoke<void>("set_prep_slots", { trackId, assignments }),
+
+  // Sample Editor 4-Lane Mini DAW
+  previewSampleArrangement: (
+    loopId: string,
+    arrangement: SampleArrangement,
+    options?: { startBeat?: number | null; autoplay?: boolean }
+  ) =>
+    invoke<DawPreviewResult>("preview_sample_arrangement", {
+      loopId,
+      arrangement,
+      startBeat: options?.startBeat ?? null,
+      autoplay: options?.autoplay ?? true,
+    }),
+  seekDawPreview: (positionSec: number) =>
+    invoke<void>("seek_daw_preview", { positionSec }),
+  bakeSampleArrangement: (
+    loopId: string,
+    arrangement: SampleArrangement,
+    options?: { saveAsNew?: boolean; newLabel?: string | null }
+  ) =>
+    invoke<DawBakeResult>("bake_sample_arrangement", {
+      loopId,
+      arrangement,
+      saveAsNew: options?.saveAsNew ?? false,
+      newLabel: options?.newLabel ?? null,
+    }),
+  resetSampleArrangement: (loopId: string) =>
+    invoke<void>("reset_sample_arrangement", { loopId }),
+  getDawSourceWaveform: (params: {
+    sourceKind: DawClipSourceKind;
+    targetLoopId?: string | null;
+    sourceLoopId?: string | null;
+    sourceTrackId?: string | null;
+    bins?: number;
+  }) =>
+    invoke<DawSourceWaveformResult>("get_daw_source_waveform", {
+      sourceKind: params.sourceKind,
+      targetLoopId: params.targetLoopId ?? null,
+      sourceLoopId: params.sourceLoopId ?? null,
+      sourceTrackId: params.sourceTrackId ?? null,
+      bins: params.bins ?? 512,
+    }),
 
   // Hardware (2x Kontrol F1 HID + Pioneer DDJ-FLX10 MIDI-Learn)
   getHardwareStatus: () => invoke<HardwareStatusDto>("get_hardware_status"),
@@ -452,6 +518,10 @@ export const api = {
     invoke<SamplePackDto>("add_tracks_to_sample_pack", { packId, trackIds }),
   removeTrackFromSamplePack: (packId: string, trackId: string) =>
     invoke<SamplePackDto>("remove_track_from_sample_pack", { packId, trackId }),
+  addLoopsToSamplePack: (packId: string, loopIds: string[]) =>
+    invoke<AddLoopsToSamplePackResult>("add_loops_to_sample_pack", { packId, loopIds }),
+  removeLoopFromSamplePack: (packId: string, loopId: string) =>
+    invoke<SamplePackDto>("remove_loop_from_sample_pack", { packId, loopId }),
   deleteSamplePack: (packId: string, deleteExclusiveTracks = false) =>
     invoke<number>("delete_sample_pack", { packId, deleteExclusiveTracks }),
   exportSamplePack: (packId: string, destPath: string) =>
@@ -472,6 +542,21 @@ export const api = {
     invoke<HubPackDetailDto>("fetch_hub_sample_pack", { idOrUrl }),
   installHubSamplePack: (idOrUrl: string) =>
     invoke<SamplePackDto>("install_hub_sample_pack", { idOrUrl }),
+
+  // Sample Sets (Online Hub Sharing & URL Import)
+  publishSampleSet: (setId: string, options?: PublishSampleSetOptions | null) =>
+    invoke<PublishSetResultDto>("publish_sample_set", {
+      setId,
+      options: options ?? null,
+    }),
+  unpublishSampleSet: (setId: string) =>
+    invoke<MashupSetDto>("unpublish_sample_set", { setId }),
+  listHubSampleSets: (query?: string | null) =>
+    invoke<HubSetSummary[]>("list_hub_sample_sets", { query: query ?? null }),
+  fetchHubSampleSet: (idOrUrl: string) =>
+    invoke<HubSetDetailDto>("fetch_hub_sample_set", { idOrUrl }),
+  installHubSampleSet: (idOrUrl: string) =>
+    invoke<MashupSetDto>("install_hub_sample_set", { idOrUrl }),
 
   // Native File Pickers
   pickAudioFiles: async (directory = false): Promise<string[]> => {

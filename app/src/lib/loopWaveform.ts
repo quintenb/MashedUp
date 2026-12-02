@@ -10,10 +10,20 @@ import {
 
 export const DEFAULT_CARD_WAVEFORM_BINS = 384;
 
+function fingerprintArrangement(json: string | null | undefined): string {
+  if (!json) return "";
+  let h = 0x811c9dc5;
+  for (let i = 0; i < json.length; i++) {
+    h ^= json.charCodeAt(i);
+    h = Math.imul(h, 0x01000193);
+  }
+  return `${json.length}:${(h >>> 0).toString(36)}`;
+}
+
 /**
  * Compact cache key representing a track's beatgrid + loop bounds/stems + available stems.
- * Any beatgrid nudge, loop edit, wing change, stem toggle, or newly separated stem produces a
- * distinct signature so exact PCM loop waveforms never serve stale peaks.
+ * Any beatgrid nudge, loop edit, wing change, stem toggle, baked DAW arrangement, or newly
+ * separated stem produces a distinct signature so exact PCM loop waveforms never serve stale peaks.
  */
 export function buildLoopWaveformSignature(
   trackId: string,
@@ -28,7 +38,8 @@ export function buildLoopWaveformSignature(
   const loopSig = loops
     .map((lp) => {
       const stems = canonicalizeActiveStems(lp.stem_type, lp.active_stems).join(",");
-      return `${lp.id}:${lp.start_beat}-${lp.end_beat}:${lp.start_sec ?? ""}-${lp.end_sec ?? ""}:${lp.intro_beats ?? 0}-${lp.outro_beats ?? 0}:${lp.bpm_override ?? ""}:${stems}`;
+      const arrFp = fingerprintArrangement(lp.arrangement_json);
+      return `${lp.id}:${lp.start_beat}-${lp.end_beat}:${lp.bar_count}:${lp.start_sec ?? ""}-${lp.end_sec ?? ""}:${lp.intro_beats ?? 0}-${lp.outro_beats ?? 0}:${lp.bpm_override ?? ""}:${stems}:${arrFp}`;
     })
     .join("|");
   return `${trackId}|s=${readyStemsCount}|b=${nBeats}:${b0}:${bMid}:${bEnd}|${loopSig}`;

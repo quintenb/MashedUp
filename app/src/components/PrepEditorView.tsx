@@ -19,6 +19,7 @@ import {
   Scissors,
   Search,
   SkipBack,
+  SlidersHorizontal,
   Sparkles,
   Square,
   Trash2,
@@ -56,6 +57,7 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { Toggle } from "@/components/ui/toggle";
+import { hasOpenOverlay, isTextEntryTarget } from "@/lib/keyboardShortcuts";
 import { liveMeters } from "@/lib/liveMeters";
 import {
   SELECTION_SNAP_OPTIONS,
@@ -108,6 +110,7 @@ import {
   type LoopCardVisual,
 } from "@/lib/loopWaveform";
 import { cn } from "@/lib/utils";
+import { AddToSamplePackSubMenu } from "./AddToSamplePackMenu";
 import { DragDeleteMorphOverlay, isPointerOverDeleteDropzone } from "./DragDeleteMorphOverlay";
 import { SlotWaveform } from "./SlotWaveform";
 import { StemBadges } from "./StemBadges";
@@ -130,6 +133,7 @@ import {
   type LoopDto,
   type LoopWaveformDataDto,
   type PrepareProgressEvent,
+  type SamplePackDto,
   type SamplePlayMode,
   type SectionDto,
   type SlotPickerTarget,
@@ -144,6 +148,7 @@ import {
 interface PrepEditorViewProps {
   isActive?: boolean;
   tracks: TrackDto[];
+  samplePacks?: SamplePackDto[];
   ingestJobs: IngestJobDto[];
   selectedTrackId: string | null;
   masterBpm: number;
@@ -157,6 +162,7 @@ interface PrepEditorViewProps {
   onSelectTrack: (id: string) => void;
   onUpgradeStems?: (filePath: string, backendOverride: string) => void;
   onBackToLibrary?: () => void;
+  onEditSample?: (loopId: string, trackId: string) => void;
   onSampleLoadedToTargetSlot?: () => void;
   onRefreshLibrary: () => void;
   onNotify: (msg: string) => void;
@@ -870,6 +876,7 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
   ({
     isActive = true,
     tracks,
+    samplePacks = [],
     ingestJobs,
     selectedTrackId,
     masterBpm,
@@ -883,6 +890,7 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
     onSelectTrack,
     onUpgradeStems,
     onBackToLibrary,
+    onEditSample,
     onSampleLoadedToTargetSlot,
     onRefreshLibrary,
     onNotify,
@@ -1928,6 +1936,15 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
       };
     }, [isActive]);
 
+    // Refresh track detail when returning to Prep (e.g., after editing a sample on the Sample Edit Page)
+    const wasActiveRef = useRef(isActive);
+    useEffect(() => {
+      if (isActive && !wasActiveRef.current && activeTrackId) {
+        void refreshDetailOnly(activeTrackId);
+      }
+      wasActiveRef.current = isActive;
+    }, [isActive, activeTrackId, refreshDetailOnly]);
+
     // Keep canvas width crisp across window resizes
     useEffect(() => {
       const el = waveformWrapRef.current;
@@ -2381,7 +2398,66 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
       [cuePreviewLoopId, pendingAuditionId, startAudition, stopAudition]
     );
 
-    // Spacebar toggles whole-track play/pause or active loop audition (when not typing in a control);
+    // Spacebar toggles whole-track play/pause or active loop audition in Prep Editor
+    const prepSpaceToggleRef = useRef<(() => void) | null>(null);
+    prepSpaceToggleRef.current = detail
+      ? () => {
+          if (isTrackPlaying || pendingTrackPlay) {
+            void pauseTrack();
+          } else if (cuePreviewLoopId || pendingAuditionId) {
+            const playingLp = activeAuditionLoopRef.current;
+            const hasOutroLoop =
+              Boolean(playingLp) &&
+              (playingLp?.play_mode ?? "loop") === "loop" &&
+              (playingLp?.outro_beats ?? 0) > 1e-4;
+            void stopAudition(hasOutroLoop);
+          } else if (lastPlaybackModeRef.current === "loop" && selectedLoop) {
+            void startAudition(selectedLoop.id);
+          } else {
+            void playTrack();
+          }
+        }
+      : null;
+
+    useEffect(() => {
+      if (!isActive) return;
+      let spaceHandled = false;
+
+      const onSpaceKeyDown = (e: KeyboardEvent) => {
+        if (e.code !== "Space") return;
+        if (e.metaKey || e.ctrlKey || e.altKey) return;
+        if (!prepSpaceToggleRef.current) return;
+        if (isTextEntryTarget(e.target)) return;
+        if (sectionContextMenu || loopCardContextMenu || hasOpenOverlay()) return;
+        e.preventDefault();
+        e.stopPropagation();
+        spaceHandled = true;
+        if (!e.repeat) {
+          prepSpaceToggleRef.current();
+        }
+      };
+
+      const onSpaceKeyUp = (e: KeyboardEvent) => {
+        if (e.code !== "Space" || !spaceHandled) return;
+        spaceHandled = false;
+        e.preventDefault();
+        e.stopPropagation();
+      };
+
+      const onBlur = () => {
+        spaceHandled = false;
+      };
+
+      window.addEventListener("keydown", onSpaceKeyDown, true);
+      window.addEventListener("keyup", onSpaceKeyUp, true);
+      window.addEventListener("blur", onBlur);
+      return () => {
+        window.removeEventListener("keydown", onSpaceKeyDown, true);
+        window.removeEventListener("keyup", onSpaceKeyUp, true);
+        window.removeEventListener("blur", onBlur);
+      };
+    }, [isActive, sectionContextMenu, loopCardContextMenu]);
+
     // Backspace/Delete deletes the selected sample (when not typing in a control or menu/dialog);
     // Escape cancels an active loop-edge, draft-edge, or section drag (or clears an active draft selection);
     // Cmd/Ctrl + (=/-/0) zooms the timeline.
@@ -2418,14 +2494,7 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
           setDraftRange(null);
           return;
         }
-        const target = e.target as HTMLElement | null;
-        const isTypingTarget = Boolean(
-          target &&
-            (target.tagName === "INPUT" ||
-              target.tagName === "TEXTAREA" ||
-              target.tagName === "SELECT" ||
-              target.isContentEditable)
-        );
+        const isTypingTarget = isTextEntryTarget(e.target);
         if (
           (e.key === "Backspace" || e.key === "Delete") &&
           !e.repeat &&
@@ -2440,9 +2509,7 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
           !edgeDragRef.current &&
           !draftEdgeDragRef.current &&
           !sectionDragRef.current &&
-          !document.querySelector(
-            '[role="dialog"], [role="alertdialog"], [role="menu"], [role="listbox"]'
-          )
+          !hasOpenOverlay()
         ) {
           e.preventDefault();
           void handleDeleteLoopRef.current?.(selectedLoop);
@@ -2465,30 +2532,6 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
             return;
           }
         }
-        if (e.code !== "Space" || e.repeat || !detail) return;
-        if (
-          isTypingTarget ||
-          (target &&
-            (target.tagName === "BUTTON" ||
-              target.closest('[role="button"], [role="menu"], [role="menuitem"]')))
-        ) {
-          return;
-        }
-        e.preventDefault();
-        if (isTrackPlaying || pendingTrackPlay) {
-          void pauseTrack();
-        } else if (cuePreviewLoopId || pendingAuditionId) {
-          const playingLp = activeAuditionLoopRef.current;
-          const hasOutroLoop =
-            Boolean(playingLp) &&
-            (playingLp?.play_mode ?? "loop") === "loop" &&
-            (playingLp?.outro_beats ?? 0) > 1e-4;
-          void stopAudition(hasOutroLoop);
-        } else if (lastPlaybackModeRef.current === "loop" && selectedLoop) {
-          void startAudition(selectedLoop.id);
-        } else {
-          void playTrack();
-        }
       };
       window.addEventListener("keydown", onKeyDown);
       return () => window.removeEventListener("keydown", onKeyDown);
@@ -2497,14 +2540,6 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
       detail,
       waveforms,
       selectedLoop,
-      isTrackPlaying,
-      pendingTrackPlay,
-      cuePreviewLoopId,
-      pendingAuditionId,
-      playTrack,
-      pauseTrack,
-      startAudition,
-      stopAudition,
       zoomAroundFraction,
       setViewport,
       sectionContextMenu,
@@ -8743,6 +8778,18 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
             })()}
 
             <div className="ml-auto flex items-center gap-1.5">
+              {onEditSample && (
+                <Button
+                  size="xs"
+                  variant="outline"
+                  onClick={() => onEditSample(selectedLoop.id, detail.track.id)}
+                  className="h-7 gap-1.5 px-2.5 text-xs font-medium"
+                  title="Open full-page Sample Editor for all sample settings"
+                >
+                  <SlidersHorizontal className="size-3.5 text-primary" />
+                  Edit Sample
+                </Button>
+              )}
               {targetSlot && (
                 <Button
                   size="xs"
@@ -9194,6 +9241,18 @@ export const PrepEditorView: React.FC<PrepEditorViewProps> = React.memo(
                         <Copy />
                         Copy sample
                       </DropdownMenuItem>
+                      <AddToSamplePackSubMenu
+                        target={{
+                          kind: "loop",
+                          loopId: contextLoop.id,
+                          trackId: contextLoop.track_id,
+                          label: contextLoop.label,
+                        }}
+                        samplePacks={samplePacks}
+                        onRefreshLibrary={onRefreshLibrary}
+                        onNotify={onNotify}
+                        onAfterSelect={() => setLoopCardContextMenu(null)}
+                      />
                       <DropdownMenuSeparator />
                       <div className="px-2 py-1.5">
                         <div className="mb-1.5 flex items-center justify-between">

@@ -1,21 +1,50 @@
 import { headers } from "next/headers";
 import { PackHubBrowser } from "@/components/PackHubBrowser";
-import { listPublishedPacks } from "@/lib/storage";
+import { resolveRequestOrigin } from "@/lib/request";
+import { listPublishedPacks, listPublishedSets } from "@/lib/storage";
 
 export const dynamic = "force-dynamic";
 
 export default async function HomePage() {
   const hdrs = await headers();
-  const host = hdrs.get("host") ?? "";
-  const proto = hdrs.get("x-forwarded-proto") ?? "https";
-  const origin = host ? `${proto}://${host}` : "";
+  const origin = resolveRequestOrigin(hdrs);
 
-  let packs = [] as Awaited<ReturnType<typeof listPublishedPacks>>;
-  try {
-    packs = await listPublishedPacks();
-  } catch (err) {
-    console.error("HomePage listPublishedPacks failed:", err);
+  const [packsResult, setsResult] = await Promise.allSettled([
+    listPublishedPacks(),
+    listPublishedSets(),
+  ]);
+
+  const packsFailed = packsResult.status === "rejected";
+  const setsFailed = setsResult.status === "rejected";
+
+  if (packsFailed) {
+    console.error("HomePage listPublishedPacks failed:", packsResult.reason);
+  }
+  if (setsFailed) {
+    console.error("HomePage listPublishedSets failed:", setsResult.reason);
   }
 
-  return <PackHubBrowser initialPacks={packs} origin={origin} />;
+  const packs = packsResult.status === "fulfilled" ? packsResult.value : [];
+  const sets = setsResult.status === "fulfilled" ? setsResult.value : [];
+
+  let loadError: string | null = null;
+  if (packsFailed && setsFailed) {
+    loadError =
+      "Unable to load published Sample Packs and Sample Sets right now. Please refresh to try again.";
+  } else if (packsFailed) {
+    loadError =
+      "Unable to load Sample Packs right now. Showing Sample Sets while storage recovers.";
+  } else if (setsFailed) {
+    loadError =
+      "Unable to load Sample Sets right now. Showing Sample Packs while storage recovers.";
+  }
+
+  return (
+    <PackHubBrowser
+      initialPacks={packs}
+      initialSets={sets}
+      origin={origin}
+      loadError={loadError}
+    />
+  );
 }

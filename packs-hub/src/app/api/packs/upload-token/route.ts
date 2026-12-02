@@ -1,6 +1,12 @@
 import { generateClientTokenFromReadWriteToken } from "@vercel/blob/client";
 import { NextRequest, NextResponse } from "next/server";
-import { getRawCatalogEntry, isValidPackId, tokensMatch } from "@/lib/storage";
+import {
+  BlobStorageError,
+  getRawCatalogEntry,
+  isValidPackId,
+  tokensMatch,
+} from "@/lib/storage";
+import { validateUploadAssetRequest } from "@/lib/validation";
 
 export const dynamic = "force-dynamic";
 
@@ -10,37 +16,7 @@ const CORS_HEADERS = {
   "Access-Control-Allow-Headers": "Content-Type, X-Pack-Token",
 };
 
-const ALLOWED_EXTENSIONS = new Set([
-  "flac",
-  "wav",
-  "aiff",
-  "aif",
-  "mp3",
-  "m4a",
-  "ogg",
-  "jpg",
-  "jpeg",
-  "png",
-  "webp",
-  "json",
-]);
-
-const ALLOWED_CONTENT_TYPES = [
-  "audio/flac",
-  "audio/x-flac",
-  "audio/wav",
-  "audio/x-wav",
-  "audio/wave",
-  "audio/aiff",
-  "audio/mpeg",
-  "audio/mp4",
-  "audio/ogg",
-  "image/jpeg",
-  "image/png",
-  "image/webp",
-  "application/json",
-  "application/octet-stream",
-];
+const MAX_PACK_ASSET_BYTES = 250 * 1024 * 1024; // 250 MB per asset
 
 export function OPTIONS() {
   return new NextResponse(null, { status: 204, headers: CORS_HEADERS });
@@ -48,14 +24,21 @@ export function OPTIONS() {
 
 export async function POST(request: NextRequest) {
   try {
-    const body = (await request.json()) as {
+    let body: {
       pack_id?: string;
       pathname?: string;
       content_type?: string;
     };
+    try {
+      body = (await request.json()) as typeof body;
+    } catch {
+      return NextResponse.json(
+        { error: "Invalid JSON body" },
+        { status: 400, headers: CORS_HEADERS }
+      );
+    }
 
-    const packId = body.pack_id?.trim() ?? "";
-    const pathname = body.pathname?.trim().replace(/^\/+/, "") ?? "";
+    const packId = typeof body?.pack_id === "string" ? body.pack_id.trim() : "";
 
     if (!isValidPackId(packId)) {
       return NextResponse.json(
@@ -64,28 +47,21 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    const expectedPrefix = `packs/${packId}/`;
-    if (
-      !pathname.startsWith(expectedPrefix) ||
-      pathname.includes("..") ||
-      pathname.includes("//") ||
-      !/^[a-zA-Z0-9/_\-.]+$/.test(pathname)
-    ) {
+    const pathCheck = validateUploadAssetRequest({
+      kind: "packs",
+      id: packId,
+      rawPathname: typeof body?.pathname === "string" ? body.pathname : "",
+      rawContentType: body?.content_type,
+    });
+    if (!pathCheck.ok) {
       return NextResponse.json(
-        { error: "Invalid asset pathname" },
+        { error: pathCheck.error },
         { status: 400, headers: CORS_HEADERS }
       );
     }
 
-    const ext = pathname.split(".").pop()?.toLowerCase() ?? "";
-    if (!ALLOWED_EXTENSIONS.has(ext)) {
-      return NextResponse.json(
-        { error: `Unsupported file extension: .${ext}` },
-        { status: 400, headers: CORS_HEADERS }
-      );
-    }
-
-    // If this pack already exists, require its owner token before issuing overwrite upload tokens
+    // If this pack already exists, require its owner token before issuing upload tokens.
+    // Transient Blob fetch failures throw BlobStorageError and fail CLOSED (HTTP 503).
     const existing = await getRawCatalogEntry(packId);
     if (existing) {
       const providedToken = request.headers.get("x-pack-token")?.trim() ?? "";
@@ -98,18 +74,18 @@ export async function POST(request: NextRequest) {
     }
 
     const clientToken = await generateClientTokenFromReadWriteToken({
-      pathname,
-      allowedContentTypes: ALLOWED_CONTENT_TYPES,
-      maximumSizeInBytes: 500 * 1024 * 1024, // 500 MB per file
+      pathname: pathCheck.pathname,
+      allowedContentTypes: pathCheck.allowedContentTypes,
+      maximumSizeInBytes: MAX_PACK_ASSET_BYTES,
       validUntil: Date.now() + 30 * 60 * 1000, // 30 minutes
-      addRandomSuffix: false,
-      allowOverwrite: true,
+      addRandomSuffix: true,
+      allowOverwrite: false,
     });
 
     return NextResponse.json(
       {
         client_token: clientToken,
-        pathname,
+        pathname: pathCheck.pathname,
         api_version: "11",
         blob_api_url: "https://vercel.com/api/blob",
       },
@@ -117,6 +93,12 @@ export async function POST(request: NextRequest) {
     );
   } catch (err) {
     console.error("POST /api/packs/upload-token failed:", err);
+    if (err instanceof BlobStorageError) {
+      return NextResponse.json(
+        { error: "Storage temporarily unavailable, please retry" },
+        { status: 503, headers: CORS_HEADERS }
+      );
+    }
     return NextResponse.json(
       { error: "Failed to generate upload token" },
       { status: 500, headers: CORS_HEADERS }

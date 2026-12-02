@@ -6,7 +6,9 @@ pub mod hardware;
 pub mod ingest;
 pub mod library_files;
 pub mod sample_clips;
+pub mod sample_daw;
 pub mod sample_packs;
+pub mod sample_sets;
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -315,6 +317,7 @@ pub fn run() {
             commands::trigger_scene,
             commands::rename_scene,
             commands::list_mashup_sets,
+            commands::get_mashup_set_samples,
             commands::save_mashup_set,
             commands::rename_mashup_set,
             commands::load_mashup_set,
@@ -377,6 +380,8 @@ pub fn run() {
             commands::set_sample_pack_cover,
             commands::add_tracks_to_sample_pack,
             commands::remove_track_from_sample_pack,
+            commands::add_loops_to_sample_pack,
+            commands::remove_loop_from_sample_pack,
             commands::delete_sample_pack,
             commands::export_sample_pack,
             commands::inspect_sample_pack_file,
@@ -388,6 +393,16 @@ pub fn run() {
             commands::list_hub_sample_packs,
             commands::fetch_hub_sample_pack,
             commands::install_hub_sample_pack,
+            commands::publish_sample_set,
+            commands::unpublish_sample_set,
+            commands::list_hub_sample_sets,
+            commands::fetch_hub_sample_set,
+            commands::install_hub_sample_set,
+            commands::preview_sample_arrangement,
+            commands::seek_daw_preview,
+            commands::bake_sample_arrangement,
+            commands::reset_sample_arrangement,
+            commands::get_daw_source_waveform,
         ])
         .run(tauri::generate_context!())
         .expect("error while running MashedUp Tauri application");

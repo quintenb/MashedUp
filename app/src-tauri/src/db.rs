@@ -12,7 +12,7 @@ use chrono::Utc;
 use mashedup_audio_engine::camelot::{is_camelot_adjacent, semitone_distance};
 use mashedup_audio_engine::types::{
     canonicalize_active_stems, default_stop_fx_beats, default_stop_fx_decay, BeatGridData,
-    LoopSlotMeta, SamplePlayMode, StemType, StopFxKind, WarpMode,
+    LoopSlotMeta, SamplePlayMode, StemType, StopFxKind, WarpMode, NUM_LANES, SLOTS_PER_LANE,
 };
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
@@ -65,6 +65,7 @@ CREATE TABLE IF NOT EXISTS loops (
     is_pinned INTEGER DEFAULT 0,
     is_hidden INTEGER DEFAULT 0,
     active_stems_json TEXT,
+    available_stems_json TEXT,
     section_index INTEGER,
     bpm_override REAL,
     camelot_override TEXT,
@@ -84,7 +85,8 @@ CREATE TABLE IF NOT EXISTS loops (
     intro_beats REAL DEFAULT 0.0,
     outro_beats REAL DEFAULT 0.0,
     clip_dir TEXT,
-    clip_offset_sec REAL DEFAULT 0.0
+    clip_offset_sec REAL DEFAULT 0.0,
+    arrangement_json TEXT
 );
 
 CREATE INDEX IF NOT EXISTS idx_loops_track_stem_slot
@@ -124,7 +126,17 @@ CREATE TABLE IF NOT EXISTS mashup_sets (
     master_camelot TEXT,
     decks_state_json TEXT NOT NULL,
     scenes_json TEXT NOT NULL,
-    updated_at TEXT
+    updated_at TEXT,
+    author TEXT NOT NULL DEFAULT '',
+    description TEXT NOT NULL DEFAULT '',
+    tags_json TEXT NOT NULL DEFAULT '[]',
+    accent_color TEXT,
+    source_kind TEXT NOT NULL DEFAULT 'local',
+    source_url TEXT,
+    published_set_id TEXT,
+    published_url TEXT,
+    published_delete_token TEXT,
+    published_at TEXT
 );
 
 CREATE TABLE IF NOT EXISTS app_settings (
@@ -191,7 +203,8 @@ CREATE TABLE IF NOT EXISTS sample_packs (
     published_delete_token TEXT,
     published_at TEXT,
     created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL
+    updated_at TEXT NOT NULL,
+    last_added_at TEXT
 );
 
 CREATE TABLE IF NOT EXISTS sample_pack_tracks (
@@ -203,6 +216,17 @@ CREATE TABLE IF NOT EXISTS sample_pack_tracks (
 
 CREATE INDEX IF NOT EXISTS idx_sample_pack_tracks_pack
     ON sample_pack_tracks(pack_id, position);
+
+CREATE TABLE IF NOT EXISTS sample_pack_loops (
+    pack_id TEXT NOT NULL REFERENCES sample_packs(id) ON DELETE CASCADE,
+    loop_id TEXT NOT NULL REFERENCES loops(id) ON DELETE CASCADE,
+    position INTEGER NOT NULL DEFAULT 0,
+    added_at TEXT,
+    PRIMARY KEY (pack_id, loop_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_sample_pack_loops_pack
+    ON sample_pack_loops(pack_id, position);
 "#;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -320,6 +344,8 @@ pub struct LoopDto {
     pub stop_fx_decay: f32,
     pub stem_type: String,
     pub active_stems: Vec<String>,
+    #[serde(default)]
+    pub available_stems: Option<Vec<String>>,
     pub slot_order: usize,
     #[serde(default)]
     pub prep_slot: Option<usize>,
@@ -337,6 +363,8 @@ pub struct LoopDto {
     pub clip_dir: Option<String>,
     #[serde(default)]
     pub clip_offset_sec: f64,
+    #[serde(default)]
+    pub arrangement_json: Option<String>,
     pub energy_score: f32,
     pub seam_score: f32,
     pub warp_mode: String,
@@ -357,7 +385,7 @@ pub struct TrackDetailDto {
     pub loops: Vec<LoopDto>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct LoopFilterQuery {
     pub stem_type: Option<String>,
     pub master_camelot: Option<String>,
@@ -382,6 +410,8 @@ pub struct LoopUpdateInput {
     pub is_hidden: Option<bool>,
     pub lyrics_text: Option<String>,
     pub active_stems: Option<Vec<String>>,
+    #[serde(default)]
+    pub available_stems: Option<Vec<String>>,
     #[serde(default)]
     pub bpm_override: Option<f64>,
     #[serde(default)]
@@ -431,6 +461,8 @@ pub struct NewLoopInput {
     pub pickup_ms: f64,
     pub lyrics_text: Option<String>,
     pub active_stems: Option<Vec<String>>,
+    #[serde(default)]
+    pub available_stems: Option<Vec<String>>,
     #[serde(default)]
     pub bpm_override: Option<f64>,
     #[serde(default)]
@@ -513,6 +545,10 @@ pub struct MashupSceneDto {
     pub active_slots: [Option<usize>; 16],
 }
 
+fn default_source_kind_local() -> String {
+    "local".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MashupSetDto {
     pub id: String,
@@ -523,6 +559,35 @@ pub struct MashupSetDto {
     pub lanes_state: serde_json::Value,
     pub scenes: Vec<MashupSceneDto>,
     pub updated_at: String,
+    #[serde(default)]
+    pub author: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub accent_color: Option<String>,
+    #[serde(default = "default_source_kind_local")]
+    pub source_kind: String,
+    #[serde(default)]
+    pub source_url: Option<String>,
+    #[serde(default)]
+    pub published_set_id: Option<String>,
+    #[serde(default)]
+    pub published_url: Option<String>,
+    #[serde(default)]
+    pub published_at: Option<String>,
+    #[serde(default)]
+    pub has_publish_token: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MashupSetSampleDto {
+    pub lane: usize,
+    pub slot: usize,
+    pub loop_id: String,
+    pub sample: Option<LoopDto>,
+    pub artwork_key: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -544,14 +609,31 @@ pub struct SamplePackDto {
     pub has_publish_token: bool,
     pub created_at: String,
     pub updated_at: String,
+    #[serde(default)]
+    pub last_added_at: Option<String>,
+    /// Whole-track IDs explicitly linked to this pack via `sample_pack_tracks`.
     pub track_ids: Vec<String>,
+    /// All unique tracks represented in this pack (whole tracks + tracks owning individual pack samples).
     pub tracks: Vec<TrackDto>,
     pub track_count: usize,
+    /// All effective non-hidden sample (loop) IDs in this pack, deduplicated.
+    #[serde(default)]
+    pub loop_ids: Vec<String>,
+    /// All effective non-hidden samples (loops) in this pack, deduplicated and in pack order.
+    #[serde(default)]
+    pub loops: Vec<LoopDto>,
     pub loop_count: usize,
     pub bpm_min: Option<f64>,
     pub bpm_max: Option<f64>,
     pub camelot_keys: Vec<String>,
     pub total_size_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AddLoopsToSamplePackResult {
+    pub pack: SamplePackDto,
+    pub added_loop_ids: Vec<String>,
+    pub already_present_loop_ids: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -562,7 +644,10 @@ pub struct CreateSamplePackInput {
     pub tags: Option<Vec<String>>,
     pub accent_color: Option<String>,
     pub version: Option<String>,
+    #[serde(default)]
     pub track_ids: Vec<String>,
+    #[serde(default)]
+    pub loop_ids: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -576,6 +661,8 @@ pub struct UpdateSamplePackInput {
     pub version: Option<String>,
     pub cover_artwork_key: Option<Option<String>>,
     pub track_ids: Option<Vec<String>>,
+    #[serde(default)]
+    pub loop_ids: Option<Vec<String>>,
 }
 
 pub struct LibraryStore {
@@ -701,7 +788,8 @@ impl LibraryStore {
                     bpm_override, camelot_override, musical_key_override, key_sync,
                     play_mode, quantize_oneshot, warp_enabled, start_sec, end_sec, color,
                     prep_slot, stop_fx, stop_fx_beats, stop_fx_decay,
-                    intro_beats, outro_beats, clip_dir, clip_offset_sec
+                    intro_beats, outro_beats, clip_dir, clip_offset_sec, available_stems_json,
+                    arrangement_json
              FROM loops
              WHERE track_id = ?1
              ORDER BY stem_type ASC, slot_order ASC",
@@ -713,6 +801,8 @@ impl LibraryStore {
                     .map(|s| s.as_str().to_string())
                     .unwrap_or(raw_stem);
                 let active_json: Option<String> = r.get(15)?;
+                let available_json: Option<String> = r.get(35).ok().flatten();
+                let available_stems = parse_available_stems_strings(available_json.as_deref());
                 let active_stems = parse_active_stems_strings(&stem_type, active_json.as_deref());
                 let section_index = r
                     .get::<_, Option<i64>>(16)?
@@ -747,6 +837,7 @@ impl LibraryStore {
                 let outro_beats: f64 = r.get::<_, Option<f64>>(32)?.unwrap_or(0.0).max(0.0);
                 let clip_dir: Option<String> = r.get(33).ok().flatten();
                 let clip_offset_sec: f64 = r.get::<_, Option<f64>>(34).ok().flatten().unwrap_or(0.0).max(0.0);
+                let arrangement_json: Option<String> = r.get(36).ok().flatten();
                 Ok(LoopDto {
                     id: r.get(0)?,
                     track_id: r.get(1)?,
@@ -772,6 +863,7 @@ impl LibraryStore {
                     stop_fx_decay,
                     stem_type,
                     active_stems,
+                    available_stems,
                     slot_order: r.get::<_, i64>(3)?.max(0) as usize,
                     prep_slot,
                     label: r.get(4)?,
@@ -784,6 +876,7 @@ impl LibraryStore {
                     outro_beats,
                     clip_dir,
                     clip_offset_sec,
+                    arrangement_json,
                     energy_score: r.get::<_, f64>(10)? as f32,
                     seam_score: r.get::<_, f64>(11)? as f32,
                     warp_mode: r.get::<_, Option<String>>(12)?.unwrap_or_else(|| "beat_lock".into()),
@@ -830,6 +923,25 @@ impl LibraryStore {
             )
             .optional()?;
         path.ok_or_else(|| anyhow!("Track not found: {track_id}"))
+    }
+
+    /// Look up an existing track's `(id, stems_dir)` by raw or canonicalized `file_path`.
+    pub fn find_track_by_file_path(
+        &self,
+        file_path: &str,
+    ) -> Result<Option<(String, Option<String>)>> {
+        let canonical =
+            std::fs::canonicalize(file_path).unwrap_or_else(|_| PathBuf::from(file_path));
+        let path_str = canonical.to_string_lossy().to_string();
+        let conn = self.conn.lock().unwrap();
+        let row = conn
+            .query_row(
+                "SELECT id, stems_dir FROM tracks WHERE file_path = ?1 OR file_path = ?2 LIMIT 1",
+                params![path_str, file_path],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        Ok(row)
     }
 
     /// Ensure an audio file has a `tracks` row (using cached metadata + djay Pro BPM/Key/beatgrid
@@ -1006,21 +1118,54 @@ impl LibraryStore {
             if lp.is_hidden || lp.slot_order >= 8 {
                 continue;
             }
-            let Some(stem_type) = StemType::from_str_name(&lp.stem_type) else {
+            let Some(raw_stem_type) = StemType::from_str_name(&lp.stem_type) else {
                 continue;
             };
+            let parsed_available: Option<Vec<StemType>> = lp.available_stems.as_ref().and_then(|v| {
+                let items: Vec<StemType> = v
+                    .iter()
+                    .filter_map(|s| StemType::from_str_name(s))
+                    .collect();
+                if items.is_empty() {
+                    None
+                } else {
+                    Some(canonicalize_stem_list(&items))
+                }
+            });
             let parsed_active: Vec<StemType> = lp
                 .active_stems
                 .iter()
                 .filter_map(|s| StemType::from_str_name(s))
                 .collect();
-            let active_stems = canonicalize_active_stems(stem_type, &parsed_active);
+            let mut active_stems = canonicalize_active_stems(raw_stem_type, &parsed_active);
+            if let Some(ref allowed) = parsed_available {
+                let filtered: Vec<StemType> = active_stems
+                    .iter()
+                    .copied()
+                    .filter(|st| allowed.contains(st))
+                    .collect();
+                active_stems = if filtered.is_empty() {
+                    allowed.clone()
+                } else {
+                    filtered
+                };
+            }
+            let stem_type = if let Some(ref allowed) = parsed_available {
+                if allowed.contains(&raw_stem_type) {
+                    raw_stem_type
+                } else {
+                    active_stems[0]
+                }
+            } else {
+                raw_stem_type
+            };
 
-            let (stem_paths, clip_offset_sec) = resolve_loop_stem_paths(
+            let (mut stem_paths, clip_offset_sec) = resolve_loop_stem_paths(
                 lp.clip_dir.as_deref(),
                 lp.clip_offset_sec,
                 &track_stem_paths,
             );
+            filter_stem_paths_by_available(&mut stem_paths, parsed_available.as_deref());
 
             let stem_file_path = stem_paths[stem_type.index()]
                 .clone()
@@ -1032,6 +1177,53 @@ impl LibraryStore {
             let Some(stem_file_path) = stem_file_path else {
                 continue;
             };
+            let arr_override = lp
+                .arrangement_json
+                .as_deref()
+                .and_then(synthesized_arrangement_grid);
+            let (
+                eff_start_beat,
+                eff_end_beat,
+                eff_bar_count,
+                eff_start_sec,
+                eff_end_sec,
+                eff_pickup_ms,
+                eff_intro_beats,
+                eff_outro_beats,
+                eff_bpm,
+                eff_var_bpm,
+                eff_grid,
+            ) = if let Some((grid, len_beats, start_sec_opt, end_sec_opt, arr_bpm)) = arr_override {
+                let end_b = len_beats.round().max(1.0) as usize;
+                let bars = ((len_beats / 4.0).ceil() as usize).max(1);
+                (
+                    0,
+                    end_b,
+                    bars,
+                    start_sec_opt,
+                    end_sec_opt,
+                    lp.pickup_ms,
+                    lp.intro_beats,
+                    lp.outro_beats,
+                    lp.bpm_override.or(Some(arr_bpm)),
+                    false,
+                    grid,
+                )
+            } else {
+                (
+                    lp.start_beat,
+                    lp.end_beat,
+                    lp.bar_count,
+                    lp.start_sec,
+                    lp.end_sec,
+                    lp.pickup_ms,
+                    lp.intro_beats,
+                    lp.outro_beats,
+                    lp.bpm_override,
+                    detail.track.is_variable_bpm,
+                    beatgrid.clone(),
+                )
+            };
             out.push(LoopSlotMeta {
                 loop_id: lp.id,
                 track_id: lp.track_id,
@@ -1041,17 +1233,17 @@ impl LibraryStore {
                 slot_order: lp.slot_order,
                 label: lp.label,
                 lyrics_text: lp.lyrics_text,
-                start_beat: lp.start_beat,
-                end_beat: lp.end_beat,
-                bar_count: lp.bar_count,
-                pickup_ms: lp.pickup_ms,
-                intro_beats: lp.intro_beats,
-                outro_beats: lp.outro_beats,
+                start_beat: eff_start_beat,
+                end_beat: eff_end_beat,
+                bar_count: eff_bar_count,
+                pickup_ms: eff_pickup_ms,
+                intro_beats: eff_intro_beats,
+                outro_beats: eff_outro_beats,
                 energy_score: lp.energy_score,
                 seam_score: lp.seam_score,
                 warp_mode: WarpMode::from_str_name(&lp.warp_mode),
-                bpm: lp.bpm_override,
-                is_variable_bpm: detail.track.is_variable_bpm,
+                bpm: eff_bpm,
+                is_variable_bpm: eff_var_bpm,
                 camelot_key: lp.camelot_key.or(lp.track_camelot),
                 musical_key: lp.musical_key.or(lp.track_musical_key),
                 semitone_override: 0,
@@ -1059,8 +1251,8 @@ impl LibraryStore {
                 play_mode: SamplePlayMode::from_str_name(&lp.play_mode),
                 quantize_oneshot: lp.quantize_oneshot,
                 warp_enabled: lp.warp_enabled,
-                start_sec: lp.start_sec,
-                end_sec: lp.end_sec,
+                start_sec: eff_start_sec,
+                end_sec: eff_end_sec,
                 color: lp.color,
                 stop_fx: StopFxKind::from_str_name(&lp.stop_fx),
                 stop_fx_beats: lp.stop_fx_beats,
@@ -1069,7 +1261,7 @@ impl LibraryStore {
                 clip_offset_sec,
                 stem_file_path,
                 stem_file_paths: stem_paths,
-                beatgrid: beatgrid.clone(),
+                beatgrid: eff_grid,
             });
         }
         Ok(out)
@@ -1158,7 +1350,8 @@ impl LibraryStore {
                             l.key_sync, l.play_mode, l.quantize_oneshot, l.warp_enabled,
                             l.start_sec, l.end_sec, l.color, l.prep_slot,
                             l.stop_fx, l.stop_fx_beats, l.stop_fx_decay,
-                            l.intro_beats, l.outro_beats
+                            l.intro_beats, l.outro_beats, l.available_stems_json,
+                            l.clip_dir, l.clip_offset_sec, l.arrangement_json
                      FROM loops_fts
                      JOIN loops l ON l.rowid = loops_fts.rowid
                      JOIN tracks t ON t.id = l.track_id
@@ -1184,7 +1377,8 @@ impl LibraryStore {
                                 l.key_sync, l.play_mode, l.quantize_oneshot, l.warp_enabled,
                                 l.start_sec, l.end_sec, l.color, l.prep_slot,
                                 l.stop_fx, l.stop_fx_beats, l.stop_fx_decay,
-                                l.intro_beats, l.outro_beats
+                                l.intro_beats, l.outro_beats, l.available_stems_json,
+                                l.clip_dir, l.clip_offset_sec, l.arrangement_json
                          FROM loops l
                          JOIN tracks t ON t.id = l.track_id
                          WHERE l.is_hidden = 0
@@ -1209,7 +1403,8 @@ impl LibraryStore {
                         l.key_sync, l.play_mode, l.quantize_oneshot, l.warp_enabled,
                         l.start_sec, l.end_sec, l.color, l.prep_slot,
                         l.stop_fx, l.stop_fx_beats, l.stop_fx_decay,
-                        l.intro_beats, l.outro_beats
+                        l.intro_beats, l.outro_beats, l.available_stems_json,
+                        l.clip_dir, l.clip_offset_sec, l.arrangement_json
                  FROM loops l
                  JOIN tracks t ON t.id = l.track_id
                  WHERE l.is_hidden = 0
@@ -1319,6 +1514,8 @@ impl LibraryStore {
             outro_beats: f64,
             clip_dir: Option<String>,
             clip_offset_sec: f64,
+            available_json: Option<String>,
+            arrangement_json: Option<String>,
         }
         let row = conn.query_row(
             "SELECT l.id, l.track_id, COALESCE(t.title, t.file_path), l.stem_type, l.slot_order,
@@ -1329,7 +1526,8 @@ impl LibraryStore {
                     l.bpm_override, l.camelot_override, l.musical_key_override, l.key_sync,
                     l.play_mode, l.quantize_oneshot, l.warp_enabled, l.start_sec, l.end_sec,
                     l.color, l.audio_file_path, l.stop_fx, l.stop_fx_beats, l.stop_fx_decay,
-                    l.intro_beats, l.outro_beats, t.is_variable_bpm, l.clip_dir, l.clip_offset_sec
+                    l.intro_beats, l.outro_beats, t.is_variable_bpm, l.clip_dir, l.clip_offset_sec,
+                    l.available_stems_json, l.arrangement_json
              FROM loops l
              JOIN tracks t ON t.id = l.track_id
              LEFT JOIN beatgrids b ON b.track_id = t.id
@@ -1388,12 +1586,16 @@ impl LibraryStore {
                     outro_beats: r.get::<_, Option<f64>>(37)?.unwrap_or(0.0).max(0.0),
                     clip_dir: r.get(39).ok().flatten(),
                     clip_offset_sec: r.get::<_, Option<f64>>(40).ok().flatten().unwrap_or(0.0).max(0.0),
+                    available_json: r.get(41).ok().flatten(),
+                    arrangement_json: r.get(42).ok().flatten(),
                 })
             },
         )?;
 
-        let stem_type =
+        let raw_stem_type =
             StemType::from_str_name(&row.stem_str).ok_or_else(|| anyhow!("Unknown stem type: {}", row.stem_str))?;
+        let parsed_available: Option<Vec<StemType>> =
+            parse_available_stems_types(row.available_json.as_deref());
         let mut track_stem_paths: [Option<String>; 3] = [None, None, None];
         if let Some(stems_dir) = row.stems_dir.as_deref() {
             let dir_path = Path::new(stems_dir);
@@ -1408,12 +1610,34 @@ impl LibraryStore {
             row.clip_offset_sec,
             &track_stem_paths,
         );
+        filter_stem_paths_by_available(&mut stem_file_paths, parsed_available.as_deref());
         let parsed_active: Vec<StemType> =
             parse_active_stems_strings(&row.stem_str, row.active_json.as_deref())
                 .iter()
                 .filter_map(|s| StemType::from_str_name(s))
                 .collect();
-        let active_stems = canonicalize_active_stems(stem_type, &parsed_active);
+        let mut active_stems = canonicalize_active_stems(raw_stem_type, &parsed_active);
+        if let Some(ref allowed) = parsed_available {
+            let filtered: Vec<StemType> = active_stems
+                .iter()
+                .copied()
+                .filter(|st| allowed.contains(st))
+                .collect();
+            active_stems = if filtered.is_empty() {
+                allowed.clone()
+            } else {
+                filtered
+            };
+        }
+        let stem_type = if let Some(ref allowed) = parsed_available {
+            if allowed.contains(&raw_stem_type) {
+                raw_stem_type
+            } else {
+                active_stems[0]
+            }
+        } else {
+            raw_stem_type
+        };
 
         let (stem_file_path, effective_clip_offset_sec) = if let Some(explicit) = row.audio_file_path.clone() {
             (explicit, 0.0)
@@ -1446,6 +1670,58 @@ impl LibraryStore {
             .or_else(|| fallback_grid_bpm(&beat_times))
             .unwrap_or(120.0);
 
+        let arr_override = row
+            .arrangement_json
+            .as_deref()
+            .and_then(synthesized_arrangement_grid);
+        let (
+            eff_start_beat,
+            eff_end_beat,
+            eff_bar_count,
+            eff_start_sec,
+            eff_end_sec,
+            eff_pickup_ms,
+            eff_intro_beats,
+            eff_outro_beats,
+            eff_bpm,
+            eff_var_bpm,
+            eff_grid,
+        ) = if let Some((grid, len_beats, start_sec_opt, end_sec_opt, arr_bpm)) = arr_override {
+            let end_b = len_beats.round().max(1.0) as usize;
+            let bars = ((len_beats / 4.0).ceil() as usize).max(1);
+            (
+                0,
+                end_b,
+                bars,
+                start_sec_opt,
+                end_sec_opt,
+                row.pickup_ms,
+                row.intro_beats,
+                row.outro_beats,
+                row.bpm_override.or(Some(arr_bpm)),
+                false,
+                grid,
+            )
+        } else {
+            (
+                row.start_beat,
+                row.end_beat,
+                row.bar_count,
+                row.start_sec,
+                row.end_sec,
+                row.pickup_ms,
+                row.intro_beats,
+                row.outro_beats,
+                row.bpm_override,
+                row.is_variable_bpm,
+                BeatGridData {
+                    beat_times,
+                    downbeat_indices,
+                    avg_bpm: row.bpm_override.unwrap_or(track_avg_bpm),
+                },
+            )
+        };
+
         Ok(LoopSlotMeta {
             loop_id: row.id,
             track_id: row.track_id,
@@ -1455,17 +1731,17 @@ impl LibraryStore {
             slot_order: row.slot_order,
             label: row.label,
             lyrics_text: row.lyrics_text,
-            start_beat: row.start_beat,
-            end_beat: row.end_beat,
-            bar_count: row.bar_count,
-            pickup_ms: row.pickup_ms,
-            intro_beats: row.intro_beats,
-            outro_beats: row.outro_beats,
+            start_beat: eff_start_beat,
+            end_beat: eff_end_beat,
+            bar_count: eff_bar_count,
+            pickup_ms: eff_pickup_ms,
+            intro_beats: eff_intro_beats,
+            outro_beats: eff_outro_beats,
             energy_score: row.energy_score,
             seam_score: row.seam_score,
             warp_mode: WarpMode::from_str_name(&row.warp_mode),
-            bpm: row.bpm_override,
-            is_variable_bpm: row.is_variable_bpm,
+            bpm: eff_bpm,
+            is_variable_bpm: eff_var_bpm,
             camelot_key: row.camelot_override.or(row.camelot_key),
             musical_key: row.musical_key_override.or(row.musical_key),
             semitone_override: 0,
@@ -1473,8 +1749,8 @@ impl LibraryStore {
             play_mode: SamplePlayMode::from_str_name(&row.play_mode),
             quantize_oneshot: row.quantize_oneshot,
             warp_enabled: row.warp_enabled,
-            start_sec: row.start_sec,
-            end_sec: row.end_sec,
+            start_sec: eff_start_sec,
+            end_sec: eff_end_sec,
             color: row.color,
             stop_fx: StopFxKind::from_str_name(&row.stop_fx),
             stop_fx_beats: row.stop_fx_beats,
@@ -1483,11 +1759,7 @@ impl LibraryStore {
             clip_offset_sec: effective_clip_offset_sec,
             stem_file_path,
             stem_file_paths,
-            beatgrid: BeatGridData {
-                beat_times,
-                downbeat_indices,
-                avg_bpm: row.bpm_override.unwrap_or(track_avg_bpm),
-            },
+            beatgrid: eff_grid,
         })
     }
 
@@ -1729,19 +2001,109 @@ impl LibraryStore {
                 params![input.id, lyrics],
             )?;
         }
-        if let Some(active_stems) = &input.active_stems {
-            let primary: String = conn
+        if input.available_stems.is_some() || input.active_stems.is_some() {
+            let (cur_primary, cur_active_json, cur_avail_json): (
+                String,
+                Option<String>,
+                Option<String>,
+            ) = conn
                 .query_row(
-                    "SELECT stem_type FROM loops WHERE id = ?1",
+                    "SELECT stem_type, active_stems_json, available_stems_json FROM loops WHERE id = ?1",
                     params![input.id],
-                    |r| r.get(0),
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                 )
-                .unwrap_or_else(|_| "drums".into());
-            let json = serialize_active_stems(&primary, active_stems);
-            conn.execute(
-                "UPDATE loops SET active_stems_json = ?2 WHERE id = ?1",
-                params![input.id, json],
-            )?;
+                .unwrap_or_else(|_| ("drums".into(), None, None));
+
+            if let Some(raw_avail) = &input.available_stems {
+                let parsed_avail: Vec<StemType> = raw_avail
+                    .iter()
+                    .filter_map(|s| StemType::from_str_name(s))
+                    .collect();
+                let next_avail = canonicalize_stem_list(&parsed_avail);
+                if !next_avail.is_empty() {
+                    let cur_primary_stem =
+                        StemType::from_str_name(&cur_primary).unwrap_or(next_avail[0]);
+                    let source_active: Vec<StemType> = if let Some(raw_active) = &input.active_stems
+                    {
+                        raw_active
+                            .iter()
+                            .filter_map(|s| StemType::from_str_name(s))
+                            .collect()
+                    } else {
+                        parse_active_stems_strings(&cur_primary, cur_active_json.as_deref())
+                            .iter()
+                            .filter_map(|s| StemType::from_str_name(s))
+                            .collect()
+                    };
+                    let filtered_active: Vec<StemType> = canonicalize_stem_list(
+                        &source_active
+                            .into_iter()
+                            .filter(|st| next_avail.contains(st))
+                            .collect::<Vec<_>>(),
+                    );
+                    let next_active = if filtered_active.is_empty() {
+                        next_avail.clone()
+                    } else {
+                        filtered_active
+                    };
+                    let next_primary = if next_avail.contains(&cur_primary_stem) {
+                        cur_primary_stem
+                    } else {
+                        next_active[0]
+                    };
+                    let avail_strings: Vec<String> =
+                        next_avail.iter().map(|s| s.as_str().to_string()).collect();
+                    let active_strings: Vec<String> =
+                        next_active.iter().map(|s| s.as_str().to_string()).collect();
+                    let avail_json = serialize_available_stems(&avail_strings);
+                    let active_json = serialize_active_stems(next_primary.as_str(), &active_strings);
+                    conn.execute(
+                        "UPDATE loops
+                         SET stem_type = ?2, active_stems_json = ?3, available_stems_json = ?4
+                         WHERE id = ?1",
+                        params![input.id, next_primary.as_str(), active_json, avail_json],
+                    )?;
+                }
+            } else if let Some(active_stems) = &input.active_stems {
+                let json = serialize_active_stems(&cur_primary, active_stems);
+                if let Some(mut cur_avail) = parse_available_stems_types(cur_avail_json.as_deref())
+                {
+                    let parsed_active: Vec<StemType> = active_stems
+                        .iter()
+                        .filter_map(|s| StemType::from_str_name(s))
+                        .collect();
+                    let mut expanded = false;
+                    for st in parsed_active {
+                        if !cur_avail.contains(&st) {
+                            cur_avail.push(st);
+                            expanded = true;
+                        }
+                    }
+                    if expanded {
+                        let merged: Vec<String> = canonicalize_stem_list(&cur_avail)
+                            .into_iter()
+                            .map(|s| s.as_str().to_string())
+                            .collect();
+                        let avail_json = serialize_available_stems(&merged);
+                        conn.execute(
+                            "UPDATE loops
+                             SET active_stems_json = ?2, available_stems_json = ?3
+                             WHERE id = ?1",
+                            params![input.id, json, avail_json],
+                        )?;
+                    } else {
+                        conn.execute(
+                            "UPDATE loops SET active_stems_json = ?2 WHERE id = ?1",
+                            params![input.id, json],
+                        )?;
+                    }
+                } else {
+                    conn.execute(
+                        "UPDATE loops SET active_stems_json = ?2 WHERE id = ?1",
+                        params![input.id, json],
+                    )?;
+                }
+            }
         }
         if input.clear_bpm_override == Some(true) {
             conn.execute(
@@ -1891,6 +2253,10 @@ impl LibraryStore {
             .active_stems
             .as_deref()
             .map(|stems| serialize_active_stems(&input.stem_type, stems));
+        let available_stems_json = input
+            .available_stems
+            .as_deref()
+            .and_then(serialize_available_stems);
         let bpm_override = input.bpm_override.map(|b| b.clamp(40.0, 240.0));
         let camelot_override = input
             .camelot_override
@@ -1941,11 +2307,12 @@ impl LibraryStore {
                 id, track_id, stem_type, slot_order, label, lyrics_text,
                 start_beat, end_beat, bar_count, pickup_ms, energy_score,
                 seam_score, warp_mode, is_pinned, is_hidden, active_stems_json,
+                available_stems_json,
                 bpm_override, camelot_override, key_sync, play_mode,
                 quantize_oneshot, warp_enabled, start_sec, end_sec, color, prep_slot,
                 stop_fx, stop_fx_beats, stop_fx_decay, intro_beats, outro_beats
             ) VALUES (
-                ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 0.5, 0.9, 'beat_lock', 1, 0, ?11,
+                ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 0.5, 0.9, 'beat_lock', 1, 0, ?11, ?27,
                 ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26
             )",
             params![
@@ -1975,6 +2342,7 @@ impl LibraryStore {
                 stop_fx_decay,
                 intro_beats,
                 outro_beats,
+                available_stems_json,
             ],
         )?;
         let _ = touch_track_conn(&conn, &input.track_id);
@@ -1998,8 +2366,10 @@ impl LibraryStore {
             seam_score: f64,
             warp_mode: String,
             active_stems_json: Option<String>,
+            available_stems_json: Option<String>,
             intro_beats: f64,
             outro_beats: f64,
+            arrangement_json: Option<String>,
         }
 
         let source = tx
@@ -2007,7 +2377,8 @@ impl LibraryStore {
                 "SELECT track_id, stem_type, label, lyrics_text,
                         start_beat, end_beat, bar_count, pickup_ms,
                         energy_score, seam_score, warp_mode, active_stems_json,
-                        COALESCE(intro_beats, 0.0), COALESCE(outro_beats, 0.0)
+                        COALESCE(intro_beats, 0.0), COALESCE(outro_beats, 0.0),
+                        available_stems_json, arrangement_json
                  FROM loops WHERE id = ?1",
                 params![loop_id],
                 |r| {
@@ -2026,6 +2397,8 @@ impl LibraryStore {
                         active_stems_json: r.get(11)?,
                         intro_beats: r.get(12)?,
                         outro_beats: r.get(13)?,
+                        available_stems_json: r.get(14)?,
+                        arrangement_json: r.get(15)?,
                     })
                 },
             )
@@ -2069,8 +2442,8 @@ impl LibraryStore {
                 id, track_id, stem_type, slot_order, label, lyrics_text,
                 start_beat, end_beat, bar_count, pickup_ms, energy_score,
                 seam_score, warp_mode, is_pinned, is_hidden, section_index, active_stems_json,
-                intro_beats, outro_beats
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, 1, 0, NULL, ?14, ?15, ?16)",
+                intro_beats, outro_beats, available_stems_json, arrangement_json
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, 1, 0, NULL, ?14, ?15, ?16, ?17, ?18)",
             params![
                 new_id,
                 source.track_id,
@@ -2088,6 +2461,8 @@ impl LibraryStore {
                 source.active_stems_json,
                 source.intro_beats,
                 source.outro_beats,
+                source.available_stems_json,
+                source.arrangement_json,
             ],
         )?;
 
@@ -2185,6 +2560,7 @@ impl LibraryStore {
             seam_score: f64,
             warp_mode: String,
             active_stems_json: Option<String>,
+            available_stems_json: Option<String>,
             bpm_override: Option<f64>,
             camelot_override: Option<String>,
             musical_key_override: Option<String>,
@@ -2200,6 +2576,7 @@ impl LibraryStore {
             stop_fx_decay: f64,
             intro_beats: f64,
             outro_beats: f64,
+            arrangement_json: Option<String>,
         }
 
         let source = tx
@@ -2212,7 +2589,8 @@ impl LibraryStore {
                         COALESCE(quantize_oneshot, 0), COALESCE(warp_enabled, 1),
                         start_sec, end_sec, color,
                         COALESCE(stop_fx, 'none'), COALESCE(stop_fx_beats, 0.75), COALESCE(stop_fx_decay, 0.62),
-                        COALESCE(intro_beats, 0.0), COALESCE(outro_beats, 0.0)
+                        COALESCE(intro_beats, 0.0), COALESCE(outro_beats, 0.0),
+                        available_stems_json, arrangement_json
                  FROM loops WHERE id = ?1",
                 params![loop_id],
                 |r| {
@@ -2244,6 +2622,8 @@ impl LibraryStore {
                         stop_fx_decay: r.get(24)?,
                         intro_beats: r.get(25)?,
                         outro_beats: r.get(26)?,
+                        available_stems_json: r.get(27)?,
+                        arrangement_json: r.get(28)?,
                     })
                 },
             )
@@ -2279,10 +2659,11 @@ impl LibraryStore {
                 seam_score, warp_mode, is_pinned, is_hidden, section_index, active_stems_json,
                 bpm_override, camelot_override, musical_key_override, key_sync,
                 play_mode, quantize_oneshot, warp_enabled, start_sec, end_sec, color, prep_slot,
-                stop_fx, stop_fx_beats, stop_fx_decay, intro_beats, outro_beats
+                stop_fx, stop_fx_beats, stop_fx_decay, intro_beats, outro_beats, available_stems_json,
+                arrangement_json
             ) VALUES (
                 ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, 1, 0, NULL, ?14,
-                ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30
+                ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32
             )",
             params![
                 new_id,
@@ -2315,6 +2696,8 @@ impl LibraryStore {
                 source.stop_fx_decay,
                 source.intro_beats,
                 source.outro_beats,
+                source.available_stems_json,
+                source.arrangement_json,
             ],
         )?;
 
@@ -2358,6 +2741,129 @@ impl LibraryStore {
             )
             .optional()?;
         Ok(row)
+    }
+
+    pub fn get_loop_arrangement_json(&self, loop_id: &str) -> Result<Option<String>> {
+        let conn = self.conn.lock().unwrap();
+        let res = conn
+            .query_row(
+                "SELECT arrangement_json FROM loops WHERE id = ?1",
+                params![loop_id],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .optional()?
+            .flatten();
+        Ok(res)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_loop_arrangement(
+        &self,
+        loop_id: &str,
+        arrangement_json: Option<&str>,
+        clip_dir: Option<&str>,
+        clip_offset_sec: f64,
+        bar_count: usize,
+        bpm_override: Option<f64>,
+        active_stems: &[String],
+        available_stems: Option<&[String]>,
+        restore_bounds: Option<(usize, usize, Option<f64>, Option<f64>, f64, f64, f64)>,
+    ) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        let safe_offset = if clip_offset_sec.is_finite() && clip_offset_sec > 0.0 {
+            clip_offset_sec
+        } else {
+            0.0
+        };
+        let active_json = serde_json::to_string(active_stems)?;
+        let avail_json = available_stems
+            .map(serde_json::to_string)
+            .transpose()?;
+        if let Some((sb, eb, ss, es, intro, outro, pickup)) = restore_bounds {
+            conn.execute(
+                "UPDATE loops
+                 SET arrangement_json = ?1,
+                     clip_dir = ?2,
+                     clip_offset_sec = ?3,
+                     bar_count = ?4,
+                     bpm_override = ?5,
+                     active_stems_json = ?6,
+                     available_stems_json = ?7,
+                     start_beat = ?8,
+                     end_beat = ?9,
+                     start_sec = ?10,
+                     end_sec = ?11,
+                     intro_beats = ?12,
+                     outro_beats = ?13,
+                     pickup_ms = ?14
+                 WHERE id = ?15",
+                params![
+                    arrangement_json,
+                    clip_dir,
+                    safe_offset,
+                    bar_count.max(1) as i64,
+                    bpm_override,
+                    active_json,
+                    avail_json,
+                    sb as i64,
+                    eb.max(sb + 1) as i64,
+                    ss,
+                    es,
+                    intro.max(0.0),
+                    outro.max(0.0),
+                    pickup.max(0.0),
+                    loop_id,
+                ],
+            )?;
+        } else if arrangement_json.is_some() {
+            conn.execute(
+                "UPDATE loops
+                 SET arrangement_json = ?1,
+                     clip_dir = ?2,
+                     clip_offset_sec = ?3,
+                     bar_count = ?4,
+                     bpm_override = ?5,
+                     active_stems_json = ?6,
+                     available_stems_json = ?7,
+                     intro_beats = 0.0,
+                     outro_beats = 0.0,
+                     pickup_ms = 0.0
+                 WHERE id = ?8",
+                params![
+                    arrangement_json,
+                    clip_dir,
+                    safe_offset,
+                    bar_count.max(1) as i64,
+                    bpm_override,
+                    active_json,
+                    avail_json,
+                    loop_id,
+                ],
+            )?;
+        } else {
+            conn.execute(
+                "UPDATE loops
+                 SET arrangement_json = ?1,
+                     clip_dir = ?2,
+                     clip_offset_sec = ?3,
+                     bar_count = ?4,
+                     bpm_override = ?5,
+                     active_stems_json = ?6,
+                     available_stems_json = ?7
+                 WHERE id = ?8",
+                params![
+                    arrangement_json,
+                    clip_dir,
+                    safe_offset,
+                    bar_count.max(1) as i64,
+                    bpm_override,
+                    active_json,
+                    avail_json,
+                    loop_id,
+                ],
+            )?;
+        }
+        Ok(())
     }
 
     pub fn get_track_id_for_loop(&self, loop_id: &str) -> Result<Option<String>> {
@@ -2488,40 +2994,105 @@ impl LibraryStore {
         Ok(())
     }
 
+    fn row_to_mashup_set(r: &rusqlite::Row<'_>) -> rusqlite::Result<MashupSetDto> {
+        let decks_str: String = r.get(4)?;
+        let scenes_str: String = r.get(5)?;
+        let tags_str: String = r.get::<_, Option<String>>(9)?.unwrap_or_else(|| "[]".into());
+        let delete_tok: Option<String> = r.get(15)?;
+        Ok(MashupSetDto {
+            id: r.get(0)?,
+            name: r.get(1)?,
+            master_bpm: r.get::<_, Option<f64>>(2)?.unwrap_or(124.0),
+            master_camelot: r.get::<_, Option<String>>(3)?.unwrap_or_else(|| "8A".into()),
+            lanes_state: serde_json::from_str(&decks_str).unwrap_or(serde_json::Value::Null),
+            scenes: serde_json::from_str(&scenes_str).unwrap_or_default(),
+            updated_at: r.get::<_, Option<String>>(6)?.unwrap_or_default(),
+            author: r.get::<_, Option<String>>(7)?.unwrap_or_default(),
+            description: r.get::<_, Option<String>>(8)?.unwrap_or_default(),
+            tags: serde_json::from_str(&tags_str).unwrap_or_default(),
+            accent_color: r.get(10)?,
+            source_kind: r
+                .get::<_, Option<String>>(11)?
+                .unwrap_or_else(|| "local".into()),
+            source_url: r.get(12)?,
+            published_set_id: r.get(13)?,
+            published_url: r.get(14)?,
+            published_at: r.get(16)?,
+            has_publish_token: delete_tok
+                .as_deref()
+                .map(|s| !s.trim().is_empty())
+                .unwrap_or(false),
+        })
+    }
+
     pub fn list_mashup_sets(&self) -> Result<Vec<MashupSetDto>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT id, name, master_bpm, master_camelot, decks_state_json, scenes_json, updated_at
+            "SELECT id, name, master_bpm, master_camelot, decks_state_json, scenes_json, updated_at,
+                    author, description, tags_json, accent_color, source_kind, source_url,
+                    published_set_id, published_url, published_delete_token, published_at
              FROM mashup_sets ORDER BY updated_at DESC",
         )?;
-        let rows = stmt.query_map([], |r| {
-            let decks_str: String = r.get(4)?;
-            let scenes_str: String = r.get(5)?;
-            Ok(MashupSetDto {
-                id: r.get(0)?,
-                name: r.get(1)?,
-                master_bpm: r.get::<_, Option<f64>>(2)?.unwrap_or(124.0),
-                master_camelot: r.get::<_, Option<String>>(3)?.unwrap_or_else(|| "8A".into()),
-                lanes_state: serde_json::from_str(&decks_str).unwrap_or(serde_json::Value::Null),
-                scenes: serde_json::from_str(&scenes_str).unwrap_or_default(),
-                updated_at: r.get::<_, Option<String>>(6)?.unwrap_or_default(),
-            })
-        })?;
+        let rows = stmt.query_map([], Self::row_to_mashup_set)?;
         Ok(rows.filter_map(Result::ok).collect())
+    }
+
+    pub fn get_mashup_set(&self, set_id: &str) -> Result<Option<MashupSetDto>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, name, master_bpm, master_camelot, decks_state_json, scenes_json, updated_at,
+                    author, description, tags_json, accent_color, source_kind, source_url,
+                    published_set_id, published_url, published_delete_token, published_at
+             FROM mashup_sets WHERE id = ?1",
+        )?;
+        let set = stmt
+            .query_row(params![set_id], Self::row_to_mashup_set)
+            .optional()?;
+        Ok(set)
+    }
+
+    pub fn get_mashup_set_publish_token(&self, set_id: &str) -> Option<String> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT published_delete_token FROM mashup_sets WHERE id = ?1",
+            params![set_id],
+            |r| r.get::<_, Option<String>>(0),
+        )
+        .optional()
+        .ok()
+        .flatten()
+        .flatten()
+        .filter(|s| !s.trim().is_empty())
+    }
+
+    pub fn find_mashup_set_by_published_id(&self, published_set_id: &str) -> Option<String> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT id FROM mashup_sets WHERE published_set_id = ?1 LIMIT 1",
+            params![published_set_id],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()
+        .ok()
+        .flatten()
     }
 
     pub fn save_mashup_set(&self, set: &MashupSetDto) -> Result<()> {
         let conn = self.conn.lock().unwrap();
         let now = Utc::now().to_rfc3339();
         conn.execute(
-            "INSERT INTO mashup_sets (id, name, master_bpm, master_camelot, decks_state_json, scenes_json, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+            "INSERT INTO mashup_sets (
+                id, name, master_bpm, master_camelot, decks_state_json, scenes_json, updated_at,
+                author, description, tags_json, accent_color, source_kind, source_url
+             )
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
              ON CONFLICT(id) DO UPDATE SET
                name = excluded.name,
                master_bpm = excluded.master_bpm,
                master_camelot = excluded.master_camelot,
                decks_state_json = excluded.decks_state_json,
-               scenes_json = excluded.scenes_json",
+               scenes_json = excluded.scenes_json,
+               updated_at = excluded.updated_at",
             params![
                 set.id,
                 set.name,
@@ -2530,47 +3101,324 @@ impl LibraryStore {
                 serde_json::to_string(&set.lanes_state)?,
                 serde_json::to_string(&set.scenes)?,
                 now,
+                set.author,
+                set.description,
+                serde_json::to_string(&set.tags)?,
+                set.accent_color,
+                if set.source_kind.trim().is_empty() {
+                    "local"
+                } else {
+                    set.source_kind.as_str()
+                },
+                set.source_url,
             ],
         )?;
         Ok(())
     }
 
-    pub fn rename_mashup_set(&self, set_id: &str, name: &str) -> Result<Option<MashupSetDto>> {
-        let conn = self.conn.lock().unwrap();
-        let changed = conn.execute(
-            "UPDATE mashup_sets SET name = ?2 WHERE id = ?1",
-            params![set_id, name],
-        )?;
-        if changed == 0 {
-            return Ok(None);
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_mashup_set_publish_info(
+        &self,
+        set_id: &str,
+        published_set_id: &str,
+        published_url: &str,
+        delete_token: &str,
+        author: Option<&str>,
+        description: Option<&str>,
+        tags: Option<&[String]>,
+        accent_color: Option<Option<&str>>,
+    ) -> Result<MashupSetDto> {
+        let now = Utc::now().to_rfc3339();
+        {
+            let conn = self.conn.lock().unwrap();
+            conn.execute(
+                "UPDATE mashup_sets
+                 SET published_set_id = ?2,
+                     published_url = ?3,
+                     published_delete_token = ?4,
+                     published_at = ?5,
+                     updated_at = ?5
+                 WHERE id = ?1",
+                params![set_id, published_set_id, published_url, delete_token, now],
+            )?;
+            if let Some(a) = author {
+                conn.execute(
+                    "UPDATE mashup_sets SET author = ?2 WHERE id = ?1",
+                    params![set_id, a.trim()],
+                )?;
+            }
+            if let Some(d) = description {
+                conn.execute(
+                    "UPDATE mashup_sets SET description = ?2 WHERE id = ?1",
+                    params![set_id, d.trim()],
+                )?;
+            }
+            if let Some(t) = tags {
+                conn.execute(
+                    "UPDATE mashup_sets SET tags_json = ?2 WHERE id = ?1",
+                    params![set_id, serde_json::to_string(t)?],
+                )?;
+            }
+            if let Some(ac) = accent_color {
+                conn.execute(
+                    "UPDATE mashup_sets SET accent_color = ?2 WHERE id = ?1",
+                    params![set_id, ac],
+                )?;
+            }
         }
-        let mut stmt = conn.prepare(
-            "SELECT id, name, master_bpm, master_camelot, decks_state_json, scenes_json, updated_at
-             FROM mashup_sets WHERE id = ?1",
-        )?;
-        let set = stmt
-            .query_row(params![set_id], |r| {
-                let decks_str: String = r.get(4)?;
-                let scenes_str: String = r.get(5)?;
-                Ok(MashupSetDto {
-                    id: r.get(0)?,
-                    name: r.get(1)?,
-                    master_bpm: r.get::<_, Option<f64>>(2)?.unwrap_or(124.0),
-                    master_camelot: r.get::<_, Option<String>>(3)?.unwrap_or_else(|| "8A".into()),
-                    lanes_state: serde_json::from_str(&decks_str)
-                        .unwrap_or(serde_json::Value::Null),
-                    scenes: serde_json::from_str(&scenes_str).unwrap_or_default(),
-                    updated_at: r.get::<_, Option<String>>(6)?.unwrap_or_default(),
-                })
-            })
-            .optional()?;
-        Ok(set)
+        self.get_mashup_set(set_id)?
+            .ok_or_else(|| anyhow!("Sample Set not found: {set_id}"))
+    }
+
+    pub fn clear_mashup_set_publish_info(&self, set_id: &str) -> Result<MashupSetDto> {
+        let now = Utc::now().to_rfc3339();
+        {
+            let conn = self.conn.lock().unwrap();
+            conn.execute(
+                "UPDATE mashup_sets
+                 SET published_set_id = NULL,
+                     published_url = NULL,
+                     published_delete_token = NULL,
+                     published_at = NULL,
+                     updated_at = ?2
+                 WHERE id = ?1",
+                params![set_id, now],
+            )?;
+        }
+        self.get_mashup_set(set_id)?
+            .ok_or_else(|| anyhow!("Sample Set not found: {set_id}"))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn upsert_installed_mashup_set(
+        &self,
+        local_set_id: &str,
+        name: &str,
+        author: &str,
+        description: &str,
+        tags: &[String],
+        accent_color: Option<&str>,
+        master_bpm: f64,
+        master_camelot: &str,
+        lanes_state: &serde_json::Value,
+        scenes: &[MashupSceneDto],
+        source_kind: &str,
+        source_url: Option<&str>,
+        published_set_id: Option<&str>,
+        published_url: Option<&str>,
+    ) -> Result<MashupSetDto> {
+        let now = Utc::now().to_rfc3339();
+        {
+            let conn = self.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO mashup_sets (
+                    id, name, master_bpm, master_camelot, decks_state_json, scenes_json, updated_at,
+                    author, description, tags_json, accent_color, source_kind, source_url,
+                    published_set_id, published_url
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+                 ON CONFLICT(id) DO UPDATE SET
+                    name = excluded.name,
+                    master_bpm = excluded.master_bpm,
+                    master_camelot = excluded.master_camelot,
+                    decks_state_json = excluded.decks_state_json,
+                    scenes_json = excluded.scenes_json,
+                    updated_at = excluded.updated_at,
+                    author = excluded.author,
+                    description = excluded.description,
+                    tags_json = excluded.tags_json,
+                    accent_color = COALESCE(excluded.accent_color, mashup_sets.accent_color),
+                    source_kind = excluded.source_kind,
+                    source_url = COALESCE(excluded.source_url, mashup_sets.source_url),
+                    published_set_id = COALESCE(excluded.published_set_id, mashup_sets.published_set_id),
+                    published_url = COALESCE(excluded.published_url, mashup_sets.published_url)",
+                params![
+                    local_set_id,
+                    name,
+                    master_bpm,
+                    master_camelot,
+                    serde_json::to_string(lanes_state)?,
+                    serde_json::to_string(scenes)?,
+                    now,
+                    author,
+                    description,
+                    serde_json::to_string(tags)?,
+                    accent_color,
+                    source_kind,
+                    source_url,
+                    published_set_id,
+                    published_url,
+                ],
+            )?;
+        }
+        self.get_mashup_set(local_set_id)?
+            .ok_or_else(|| anyhow!("Failed to reload installed Sample Set: {local_set_id}"))
+    }
+
+    pub fn rename_mashup_set(&self, set_id: &str, name: &str) -> Result<Option<MashupSetDto>> {
+        {
+            let conn = self.conn.lock().unwrap();
+            let changed = conn.execute(
+                "UPDATE mashup_sets SET name = ?2 WHERE id = ?1",
+                params![set_id, name],
+            )?;
+            if changed == 0 {
+                return Ok(None);
+            }
+        }
+        self.get_mashup_set(set_id)
     }
 
     pub fn delete_mashup_set(&self, set_id: &str) -> Result<()> {
         let conn = self.conn.lock().unwrap();
         conn.execute("DELETE FROM mashup_sets WHERE id = ?1", params![set_id])?;
         Ok(())
+    }
+
+    pub fn get_loop_audio_file_path(&self, loop_id: &str) -> Option<String> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT audio_file_path FROM loops WHERE id = ?1",
+            params![loop_id],
+            |r| r.get::<_, Option<String>>(0),
+        )
+        .optional()
+        .ok()
+        .flatten()
+        .flatten()
+        .filter(|s| !s.trim().is_empty())
+    }
+
+    pub fn get_mashup_set_samples(
+        &self,
+        set_id: &str,
+        master_camelot: Option<&str>,
+    ) -> Result<Vec<MashupSetSampleDto>> {
+        let conn = self.conn.lock().unwrap();
+        let row: Option<(String, Option<String>)> = conn
+            .query_row(
+                "SELECT decks_state_json, master_camelot FROM mashup_sets WHERE id = ?1",
+                params![set_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+
+        let Some((decks_str, set_camelot)) = row else {
+            return Err(anyhow!("Sample Set not found: {set_id}"));
+        };
+
+        let lanes_val: serde_json::Value =
+            serde_json::from_str(&decks_str).unwrap_or(serde_json::Value::Null);
+
+        let flat_lanes: Vec<Vec<Option<String>>> =
+            if let Ok(flat) = serde_json::from_value::<Vec<Vec<Option<String>>>>(lanes_val.clone())
+            {
+                flat
+            } else if let Ok(legacy_decks) =
+                serde_json::from_value::<Vec<Vec<Vec<Option<String>>>>>(lanes_val)
+            {
+                let mut flattened = Vec::with_capacity(NUM_LANES);
+                for d in legacy_decks.into_iter().take(4) {
+                    for c in d.into_iter().take(4) {
+                        flattened.push(c);
+                    }
+                }
+                flattened
+            } else {
+                Vec::new()
+            };
+
+        let mut placements: Vec<(usize, usize, String)> = Vec::new();
+        let mut unique_ids: Vec<String> = Vec::new();
+        let mut seen_ids: HashSet<String> = HashSet::new();
+
+        for (lane, lane_slots) in flat_lanes.iter().take(NUM_LANES).enumerate() {
+            for (slot, lid_opt) in lane_slots.iter().take(SLOTS_PER_LANE).enumerate() {
+                if let Some(lid) = lid_opt.as_ref().filter(|s| !s.is_empty()) {
+                    placements.push((lane, slot, lid.clone()));
+                    if seen_ids.insert(lid.clone()) {
+                        unique_ids.push(lid.clone());
+                    }
+                }
+            }
+        }
+
+        if placements.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let target_cam = master_camelot
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| set_camelot.as_deref().map(str::trim).filter(|s| !s.is_empty()));
+
+        let placeholders = (1..=unique_ids.len())
+            .map(|i| format!("?{i}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+
+        let sql = format!(
+            "SELECT l.id, l.track_id, t.title, t.artist, t.avg_bpm, t.camelot_key,
+                    t.musical_key, l.stem_type, l.slot_order, l.label, l.lyrics_text,
+                    l.start_beat, l.end_beat, l.bar_count, l.pickup_ms, l.energy_score,
+                    l.seam_score, l.warp_mode, l.is_pinned, l.is_hidden, l.active_stems_json,
+                    l.section_index, l.bpm_override, l.camelot_override, l.musical_key_override,
+                    l.key_sync, l.play_mode, l.quantize_oneshot, l.warp_enabled,
+                    l.start_sec, l.end_sec, l.color, l.prep_slot,
+                    l.stop_fx, l.stop_fx_beats, l.stop_fx_decay,
+                    l.intro_beats, l.outro_beats,
+                    CASE WHEN f.has_artwork = 1 THEN f.artwork_key ELSE NULL END AS artwork_key,
+                    l.available_stems_json,
+                    l.clip_dir, l.clip_offset_sec, l.arrangement_json
+             FROM loops l
+             JOIN tracks t ON t.id = l.track_id
+             LEFT JOIN file_meta_cache f ON f.file_path = t.file_path
+             WHERE l.id IN ({placeholders})"
+        );
+
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(unique_ids.iter()), |r| {
+            let mut lp = map_loop_row(r)?;
+            let artwork_key: Option<String> = r.get("artwork_key").ok().flatten();
+            let has_pitched = lp.active_stems.iter().any(|s| s != "drums") && lp.key_sync;
+            let effective_cam = lp.camelot_key.as_deref().or(lp.track_camelot.as_deref());
+            if !has_pitched {
+                lp.semitone_distance = Some(0);
+                lp.key_compatible = true;
+            } else if let (Some(src), Some(dst)) = (effective_cam, target_cam) {
+                let adjacent = is_camelot_adjacent(src, dst);
+                lp.semitone_distance = if adjacent {
+                    Some(0)
+                } else {
+                    semitone_distance(src, dst)
+                };
+                lp.key_compatible = adjacent;
+            }
+            Ok((lp.id.clone(), lp, artwork_key))
+        })?;
+
+        let mut resolved: HashMap<String, (LoopDto, Option<String>)> = HashMap::new();
+        for item in rows.filter_map(Result::ok) {
+            resolved.insert(item.0, (item.1, item.2));
+        }
+
+        let out = placements
+            .into_iter()
+            .map(|(lane, slot, loop_id)| {
+                let (sample, artwork_key) = match resolved.get(&loop_id) {
+                    Some((lp, art)) => (Some(lp.clone()), art.clone()),
+                    None => (None, None),
+                };
+                MashupSetSampleDto {
+                    lane,
+                    slot,
+                    loop_id,
+                    sample,
+                    artwork_key,
+                }
+            })
+            .collect();
+
+        Ok(out)
     }
 
     pub fn get_setting(&self, key: &str) -> Option<String> {
@@ -2732,7 +3580,9 @@ impl LibraryStore {
         out
     }
 
-    /// Insert a synthesized/demo track + beatgrid + loops directly into SQLite (used by Demo Seeder).
+    /// Insert or update a synthesized/demo/pack track + beatgrid + loops directly in SQLite
+    /// inside a single transaction, keeping existing `tracks` and retained `loops` rows in-place
+    /// so `ON DELETE CASCADE` never wipes `sample_pack_tracks` or `sample_pack_loops`.
     #[allow(clippy::too_many_arguments)]
     pub fn insert_track_bundle(
         &self,
@@ -2751,13 +3601,26 @@ impl LibraryStore {
         sections: &[SectionDto],
         loops: &[LoopDto],
     ) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let now = Utc::now().to_rfc3339();
-        conn.execute(
-            "INSERT OR REPLACE INTO tracks (
+        tx.execute(
+            "INSERT INTO tracks (
                 id, file_path, title, artist, duration_sec, avg_bpm, musical_key,
-                camelot_key, is_variable_bpm, stems_dir, analysis_status, created_at
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'ready', ?11)",
+                camelot_key, is_variable_bpm, stems_dir, analysis_status, created_at, last_touched_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'ready', ?11, ?11)
+            ON CONFLICT(id) DO UPDATE SET
+                file_path = excluded.file_path,
+                title = excluded.title,
+                artist = excluded.artist,
+                duration_sec = excluded.duration_sec,
+                avg_bpm = excluded.avg_bpm,
+                musical_key = excluded.musical_key,
+                camelot_key = excluded.camelot_key,
+                is_variable_bpm = excluded.is_variable_bpm,
+                stems_dir = excluded.stems_dir,
+                analysis_status = 'ready',
+                last_touched_at = excluded.last_touched_at",
             params![
                 id,
                 file_path,
@@ -2772,9 +3635,13 @@ impl LibraryStore {
                 now,
             ],
         )?;
-        conn.execute(
-            "INSERT OR REPLACE INTO beatgrids (track_id, beat_times_json, downbeat_indices_json, sections_json)
-             VALUES (?1, ?2, ?3, ?4)",
+        tx.execute(
+            "INSERT INTO beatgrids (track_id, beat_times_json, downbeat_indices_json, sections_json)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(track_id) DO UPDATE SET
+                beat_times_json = excluded.beat_times_json,
+                downbeat_indices_json = excluded.downbeat_indices_json,
+                sections_json = excluded.sections_json",
             params![
                 id,
                 serde_json::to_string(beat_times)?,
@@ -2782,20 +3649,79 @@ impl LibraryStore {
                 serde_json::to_string(sections)?,
             ],
         )?;
-        conn.execute("DELETE FROM loops WHERE track_id = ?1", params![id])?;
+
+        let incoming_ids: HashSet<&str> = loops.iter().map(|lp| lp.id.as_str()).collect();
+        let existing_ids: Vec<String> = {
+            let mut stmt = tx.prepare("SELECT id FROM loops WHERE track_id = ?1")?;
+            let rows = stmt.query_map(params![id], |r| r.get::<_, String>(0))?;
+            rows.filter_map(Result::ok).collect()
+        };
+        for old_id in existing_ids {
+            if !incoming_ids.contains(old_id.as_str()) {
+                tx.execute("DELETE FROM loops WHERE id = ?1", params![old_id])?;
+            }
+        }
+
         for lp in loops {
             let active_json = if lp.active_stems.is_empty() {
                 None
             } else {
                 Some(serialize_active_stems(&lp.stem_type, &lp.active_stems))
             };
-            conn.execute(
+            let available_json = lp
+                .available_stems
+                .as_deref()
+                .and_then(serialize_available_stems);
+            tx.execute(
                 "INSERT INTO loops (
                     id, track_id, stem_type, slot_order, label, lyrics_text,
                     start_beat, end_beat, bar_count, pickup_ms, energy_score,
                     seam_score, warp_mode, is_pinned, is_hidden, active_stems_json,
-                    section_index, stop_fx, stop_fx_beats, stop_fx_decay, intro_beats, outro_beats
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)",
+                    section_index, stop_fx, stop_fx_beats, stop_fx_decay, intro_beats, outro_beats,
+                    bpm_override, camelot_override, key_sync, play_mode, quantize_oneshot,
+                    warp_enabled, start_sec, end_sec, color, prep_slot, clip_dir, clip_offset_sec,
+                    available_stems_json, arrangement_json
+                ) VALUES (
+                    ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11,
+                    ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22,
+                    ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32, ?33, ?34, ?35, ?36
+                )
+                ON CONFLICT(id) DO UPDATE SET
+                    track_id = excluded.track_id,
+                    stem_type = excluded.stem_type,
+                    slot_order = excluded.slot_order,
+                    label = excluded.label,
+                    lyrics_text = excluded.lyrics_text,
+                    start_beat = excluded.start_beat,
+                    end_beat = excluded.end_beat,
+                    bar_count = excluded.bar_count,
+                    pickup_ms = excluded.pickup_ms,
+                    energy_score = excluded.energy_score,
+                    seam_score = excluded.seam_score,
+                    warp_mode = excluded.warp_mode,
+                    is_pinned = excluded.is_pinned,
+                    is_hidden = excluded.is_hidden,
+                    active_stems_json = excluded.active_stems_json,
+                    section_index = excluded.section_index,
+                    stop_fx = excluded.stop_fx,
+                    stop_fx_beats = excluded.stop_fx_beats,
+                    stop_fx_decay = excluded.stop_fx_decay,
+                    intro_beats = excluded.intro_beats,
+                    outro_beats = excluded.outro_beats,
+                    bpm_override = excluded.bpm_override,
+                    camelot_override = excluded.camelot_override,
+                    key_sync = excluded.key_sync,
+                    play_mode = excluded.play_mode,
+                    quantize_oneshot = excluded.quantize_oneshot,
+                    warp_enabled = excluded.warp_enabled,
+                    start_sec = excluded.start_sec,
+                    end_sec = excluded.end_sec,
+                    color = excluded.color,
+                    prep_slot = excluded.prep_slot,
+                    clip_dir = excluded.clip_dir,
+                    clip_offset_sec = excluded.clip_offset_sec,
+                    available_stems_json = excluded.available_stems_json,
+                    arrangement_json = excluded.arrangement_json",
                 params![
                     lp.id,
                     id,
@@ -2819,14 +3745,219 @@ impl LibraryStore {
                     lp.stop_fx_decay.clamp(0.0, 1.0) as f64,
                     lp.intro_beats.clamp(0.0, 64.0),
                     lp.outro_beats.clamp(0.0, 64.0),
+                    lp.bpm_override,
+                    lp.camelot_override,
+                    if lp.key_sync { 1 } else { 0 },
+                    SamplePlayMode::from_str_name(&lp.play_mode).as_str(),
+                    if lp.quantize_oneshot { 1 } else { 0 },
+                    if lp.warp_enabled { 1 } else { 0 },
+                    lp.start_sec,
+                    lp.end_sec,
+                    lp.color,
+                    lp.prep_slot.map(|v| v as i64),
+                    lp.clip_dir,
+                    lp.clip_offset_sec.max(0.0),
+                    available_json,
+                    lp.arrangement_json,
                 ],
             )?;
         }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Insert or update an imported Sample Set track (with `stems_dir = NULL`) and its baked sample clips
+    /// transactionally, upserting retained loops in-place so `ON DELETE CASCADE` never wipes
+    /// `sample_pack_tracks` or `sample_pack_loops`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn upsert_set_imported_track(
+        &self,
+        id: &str,
+        file_path: &str,
+        title: &str,
+        artist: &str,
+        duration_sec: f64,
+        avg_bpm: f64,
+        musical_key: &str,
+        camelot_key: &str,
+        is_variable_bpm: bool,
+        integrated_lufs: Option<f64>,
+        beat_times: &[f64],
+        downbeat_indices: &[usize],
+        sections: &[SectionDto],
+        loops: &[(LoopDto, Option<String>)],
+    ) -> Result<()> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let now = Utc::now().to_rfc3339();
+        tx.execute(
+            "INSERT INTO tracks (
+                id, file_path, title, artist, duration_sec, avg_bpm, musical_key,
+                camelot_key, is_variable_bpm, integrated_lufs, stems_dir, analysis_status,
+                created_at, last_touched_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, NULL, 'ready', ?11, ?11)
+             ON CONFLICT(id) DO UPDATE SET
+                file_path = excluded.file_path,
+                title = excluded.title,
+                artist = excluded.artist,
+                duration_sec = excluded.duration_sec,
+                avg_bpm = excluded.avg_bpm,
+                musical_key = excluded.musical_key,
+                camelot_key = excluded.camelot_key,
+                is_variable_bpm = excluded.is_variable_bpm,
+                integrated_lufs = COALESCE(excluded.integrated_lufs, tracks.integrated_lufs),
+                analysis_status = 'ready',
+                last_touched_at = excluded.last_touched_at",
+            params![
+                id,
+                file_path,
+                title,
+                artist,
+                duration_sec,
+                avg_bpm,
+                musical_key,
+                camelot_key,
+                if is_variable_bpm { 1 } else { 0 },
+                integrated_lufs,
+                now,
+            ],
+        )?;
+        tx.execute(
+            "INSERT INTO beatgrids (track_id, beat_times_json, downbeat_indices_json, sections_json)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(track_id) DO UPDATE SET
+                beat_times_json = excluded.beat_times_json,
+                downbeat_indices_json = excluded.downbeat_indices_json,
+                sections_json = excluded.sections_json",
+            params![
+                id,
+                serde_json::to_string(beat_times)?,
+                serde_json::to_string(downbeat_indices)?,
+                serde_json::to_string(sections)?,
+            ],
+        )?;
+
+        let incoming_ids: HashSet<&str> = loops.iter().map(|(lp, _)| lp.id.as_str()).collect();
+        let existing_ids: Vec<String> = {
+            let mut stmt = tx.prepare("SELECT id FROM loops WHERE track_id = ?1")?;
+            let rows = stmt.query_map(params![id], |r| r.get::<_, String>(0))?;
+            rows.filter_map(Result::ok).collect()
+        };
+        for old_id in existing_ids {
+            if !incoming_ids.contains(old_id.as_str()) {
+                tx.execute("DELETE FROM loops WHERE id = ?1", params![old_id])?;
+            }
+        }
+
+        for (lp, audio_file_path) in loops {
+            let active_json = if lp.active_stems.is_empty() {
+                None
+            } else {
+                Some(serialize_active_stems(&lp.stem_type, &lp.active_stems))
+            };
+            let available_json = lp
+                .available_stems
+                .as_deref()
+                .and_then(serialize_available_stems);
+            tx.execute(
+                "INSERT INTO loops (
+                    id, track_id, stem_type, slot_order, label, lyrics_text,
+                    start_beat, end_beat, bar_count, pickup_ms, energy_score,
+                    seam_score, warp_mode, is_pinned, is_hidden, active_stems_json,
+                    section_index, stop_fx, stop_fx_beats, stop_fx_decay, intro_beats, outro_beats,
+                    bpm_override, camelot_override, key_sync, play_mode, quantize_oneshot,
+                    warp_enabled, start_sec, end_sec, color, audio_file_path, prep_slot,
+                    clip_dir, clip_offset_sec, available_stems_json, arrangement_json
+                ) VALUES (
+                    ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11,
+                    ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22,
+                    ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32, ?33,
+                    ?34, ?35, ?36, ?37
+                )
+                ON CONFLICT(id) DO UPDATE SET
+                    track_id = excluded.track_id,
+                    stem_type = excluded.stem_type,
+                    slot_order = excluded.slot_order,
+                    label = excluded.label,
+                    lyrics_text = excluded.lyrics_text,
+                    start_beat = excluded.start_beat,
+                    end_beat = excluded.end_beat,
+                    bar_count = excluded.bar_count,
+                    pickup_ms = excluded.pickup_ms,
+                    energy_score = excluded.energy_score,
+                    seam_score = excluded.seam_score,
+                    warp_mode = excluded.warp_mode,
+                    is_pinned = excluded.is_pinned,
+                    is_hidden = excluded.is_hidden,
+                    active_stems_json = excluded.active_stems_json,
+                    section_index = excluded.section_index,
+                    stop_fx = excluded.stop_fx,
+                    stop_fx_beats = excluded.stop_fx_beats,
+                    stop_fx_decay = excluded.stop_fx_decay,
+                    intro_beats = excluded.intro_beats,
+                    outro_beats = excluded.outro_beats,
+                    bpm_override = excluded.bpm_override,
+                    camelot_override = excluded.camelot_override,
+                    key_sync = excluded.key_sync,
+                    play_mode = excluded.play_mode,
+                    quantize_oneshot = excluded.quantize_oneshot,
+                    warp_enabled = excluded.warp_enabled,
+                    start_sec = excluded.start_sec,
+                    end_sec = excluded.end_sec,
+                    color = excluded.color,
+                    audio_file_path = excluded.audio_file_path,
+                    prep_slot = excluded.prep_slot,
+                    clip_dir = excluded.clip_dir,
+                    clip_offset_sec = excluded.clip_offset_sec,
+                    available_stems_json = excluded.available_stems_json,
+                    arrangement_json = excluded.arrangement_json",
+                params![
+                    lp.id,
+                    id,
+                    lp.stem_type,
+                    lp.slot_order as i64,
+                    lp.label,
+                    lp.lyrics_text,
+                    lp.start_beat as i64,
+                    lp.end_beat as i64,
+                    lp.bar_count as i64,
+                    lp.pickup_ms,
+                    lp.energy_score as f64,
+                    lp.seam_score as f64,
+                    lp.warp_mode,
+                    if lp.is_pinned { 1 } else { 0 },
+                    if lp.is_hidden { 1 } else { 0 },
+                    active_json,
+                    lp.section_index.map(|v| v as i64),
+                    StopFxKind::from_str_name(&lp.stop_fx).as_str(),
+                    lp.stop_fx_beats.clamp(0.25, 8.0) as f64,
+                    lp.stop_fx_decay.clamp(0.0, 1.0) as f64,
+                    lp.intro_beats.clamp(0.0, 64.0),
+                    lp.outro_beats.clamp(0.0, 64.0),
+                    lp.bpm_override,
+                    lp.camelot_override,
+                    if lp.key_sync { 1 } else { 0 },
+                    SamplePlayMode::from_str_name(&lp.play_mode).as_str(),
+                    if lp.quantize_oneshot { 1 } else { 0 },
+                    if lp.warp_enabled { 1 } else { 0 },
+                    lp.start_sec,
+                    lp.end_sec,
+                    lp.color,
+                    audio_file_path,
+                    lp.prep_slot.map(|v| v as i64),
+                    lp.clip_dir,
+                    lp.clip_offset_sec.max(0.0),
+                    available_json,
+                    lp.arrangement_json,
+                ],
+            )?;
+        }
+        tx.commit()?;
         Ok(())
     }
 
     // ========================================================================
-    // Sample Packs (Multi-track shareable & installable collections)
+    // Sample Packs (Multi-track & individual-sample shareable collections)
     // ========================================================================
 
     pub fn list_sample_packs(&self) -> Result<Vec<SamplePackDto>> {
@@ -2840,9 +3971,9 @@ impl LibraryStore {
         let mut stmt = conn.prepare(
             "SELECT id, name, author, description, tags_json, cover_artwork_key, accent_color,
                     version, source_kind, source_url, published_pack_id, published_url,
-                    published_delete_token, published_at, created_at, updated_at
+                    published_delete_token, published_at, created_at, updated_at, last_added_at
              FROM sample_packs
-             ORDER BY updated_at DESC, name ASC",
+             ORDER BY COALESCE(last_added_at, updated_at) DESC, name ASC",
         )?;
 
         let raw_packs: Vec<_> = stmt
@@ -2864,13 +3995,155 @@ impl LibraryStore {
                     r.get::<_, Option<String>>(13)?,
                     r.get::<_, String>(14)?,
                     r.get::<_, String>(15)?,
+                    r.get::<_, Option<String>>(16)?,
                 ))
             })?
             .filter_map(Result::ok)
             .collect();
 
+        // Preload all loops referenced by any sample pack (either via whole tracks or individual samples)
+        // in a single pass so listing packs has zero N+1 queries.
+        let mut loops_by_id: HashMap<String, LoopDto> = HashMap::new();
+        let mut loops_by_track_id: HashMap<String, Vec<LoopDto>> = HashMap::new();
+        {
+            let mut loop_stmt = conn.prepare(
+                "SELECT l.id, l.track_id, l.stem_type, l.slot_order, l.label, l.lyrics_text,
+                        l.start_beat, l.end_beat, l.bar_count, l.pickup_ms, l.energy_score,
+                        l.seam_score, l.warp_mode, l.is_pinned, l.is_hidden, l.active_stems_json,
+                        l.section_index, l.bpm_override, l.camelot_override, l.musical_key_override,
+                        l.key_sync, l.play_mode, l.quantize_oneshot, l.warp_enabled, l.start_sec,
+                        l.end_sec, l.color, l.prep_slot, l.stop_fx, l.stop_fx_beats, l.stop_fx_decay,
+                        l.intro_beats, l.outro_beats, l.clip_dir, l.clip_offset_sec,
+                        l.available_stems_json, l.arrangement_json
+                 FROM loops l
+                 WHERE l.is_hidden = 0
+                   AND (
+                       l.id IN (SELECT loop_id FROM sample_pack_loops)
+                       OR l.track_id IN (SELECT track_id FROM sample_pack_tracks)
+                   )
+                 ORDER BY CASE WHEN l.prep_slot IS NULL THEN 1 ELSE 0 END ASC,
+                          l.prep_slot ASC,
+                          l.slot_order ASC",
+            )?;
+            let loop_rows = loop_stmt.query_map([], |r| {
+                let track_id: String = r.get(1)?;
+                let Some(track) = tracks_by_id.get(&track_id) else {
+                    return Ok(None);
+                };
+                let raw_stem: String = r.get(2)?;
+                let stem_type = StemType::from_str_name(&raw_stem)
+                    .map(|s| s.as_str().to_string())
+                    .unwrap_or(raw_stem);
+                let active_json: Option<String> = r.get(15)?;
+                let available_json: Option<String> = r.get(35).ok().flatten();
+                let available_stems = parse_available_stems_strings(available_json.as_deref());
+                let active_stems = parse_active_stems_strings(&stem_type, active_json.as_deref());
+                let section_index = r
+                    .get::<_, Option<i64>>(16)?
+                    .and_then(|v| usize::try_from(v).ok());
+                let bpm_override: Option<f64> = r.get(17)?;
+                let camelot_override: Option<String> = r.get(18)?;
+                let musical_key_override: Option<String> = r.get(19)?;
+                let key_sync: bool = r.get::<_, Option<i32>>(20)?.unwrap_or(1) != 0;
+                let play_mode: String = r
+                    .get::<_, Option<String>>(21)?
+                    .unwrap_or_else(|| "loop".into());
+                let quantize_oneshot: bool = r.get::<_, Option<i32>>(22)?.unwrap_or(0) != 0;
+                let warp_enabled: bool = r.get::<_, Option<i32>>(23)?.unwrap_or(1) != 0;
+                let start_sec: Option<f64> = r.get(24)?;
+                let end_sec: Option<f64> = r.get(25)?;
+                let color: Option<String> = r.get(26)?;
+                let prep_slot = r
+                    .get::<_, Option<i64>>(27)?
+                    .and_then(|v| usize::try_from(v).ok());
+                let stop_fx: String = r
+                    .get::<_, Option<String>>(28)?
+                    .unwrap_or_else(|| "none".into());
+                let stop_fx_beats: f32 = r
+                    .get::<_, Option<f64>>(29)?
+                    .map(|v| v as f32)
+                    .unwrap_or_else(default_stop_fx_beats);
+                let stop_fx_decay: f32 = r
+                    .get::<_, Option<f64>>(30)?
+                    .map(|v| v as f32)
+                    .unwrap_or_else(default_stop_fx_decay);
+                let intro_beats: f64 = r.get::<_, Option<f64>>(31)?.unwrap_or(0.0).max(0.0);
+                let outro_beats: f64 = r.get::<_, Option<f64>>(32)?.unwrap_or(0.0).max(0.0);
+                let clip_dir: Option<String> = r.get(33).ok().flatten();
+                let clip_offset_sec: f64 = r
+                    .get::<_, Option<f64>>(34)
+                    .ok()
+                    .flatten()
+                    .unwrap_or(0.0)
+                    .max(0.0);
+                let arrangement_json: Option<String> = r.get(36).ok().flatten();
+                Ok(Some(LoopDto {
+                    id: r.get(0)?,
+                    track_id,
+                    track_title: track.title.clone(),
+                    track_artist: track.artist.clone(),
+                    track_bpm: track.avg_bpm,
+                    track_camelot: track.camelot_key.clone(),
+                    track_musical_key: track.musical_key.clone(),
+                    bpm: bpm_override.or(track.avg_bpm),
+                    camelot_key: camelot_override
+                        .clone()
+                        .or_else(|| track.camelot_key.clone()),
+                    musical_key: musical_key_override.or_else(|| track.musical_key.clone()),
+                    bpm_override,
+                    camelot_override,
+                    key_sync,
+                    play_mode,
+                    quantize_oneshot,
+                    warp_enabled,
+                    start_sec,
+                    end_sec,
+                    color,
+                    stop_fx,
+                    stop_fx_beats,
+                    stop_fx_decay,
+                    stem_type,
+                    active_stems,
+                    available_stems,
+                    slot_order: r.get::<_, i64>(3)?.max(0) as usize,
+                    prep_slot,
+                    label: r.get(4)?,
+                    lyrics_text: r.get(5)?,
+                    start_beat: r.get::<_, i64>(6)?.max(0) as usize,
+                    end_beat: r.get::<_, i64>(7)?.max(0) as usize,
+                    bar_count: r.get::<_, i64>(8)?.max(1) as usize,
+                    pickup_ms: r.get::<_, Option<f64>>(9)?.unwrap_or(0.0),
+                    intro_beats,
+                    outro_beats,
+                    clip_dir,
+                    clip_offset_sec,
+                    arrangement_json,
+                    energy_score: r.get::<_, f64>(10)? as f32,
+                    seam_score: r.get::<_, f64>(11)? as f32,
+                    warp_mode: r
+                        .get::<_, Option<String>>(12)?
+                        .unwrap_or_else(|| "beat_lock".into()),
+                    is_pinned: r.get::<_, Option<i32>>(13)?.unwrap_or(0) != 0,
+                    is_hidden: r.get::<_, Option<i32>>(14)?.unwrap_or(0) != 0,
+                    section_index,
+                    semitone_distance: None,
+                    key_compatible: true,
+                }))
+            })?;
+            for lp in loop_rows.flatten().flatten() {
+                loops_by_track_id
+                    .entry(lp.track_id.clone())
+                    .or_default()
+                    .push(lp.clone());
+                loops_by_id.insert(lp.id.clone(), lp);
+            }
+        }
+
         let mut track_link_stmt = conn.prepare(
             "SELECT track_id FROM sample_pack_tracks WHERE pack_id = ?1 ORDER BY position ASC",
+        )?;
+        let mut loop_link_stmt = conn.prepare(
+            "SELECT loop_id FROM sample_pack_loops WHERE pack_id = ?1 ORDER BY position ASC",
         )?;
 
         let mut out = Vec::with_capacity(raw_packs.len());
@@ -2891,36 +4164,122 @@ impl LibraryStore {
             published_at,
             created_at,
             updated_at,
+            last_added_at,
         ) in raw_packs
         {
-            let track_ids: Vec<String> = track_link_stmt
+            let linked_track_ids: Vec<String> = track_link_stmt
+                .query_map(params![&id], |r| r.get::<_, String>(0))?
+                .filter_map(Result::ok)
+                .collect();
+            let linked_loop_ids: Vec<String> = loop_link_stmt
                 .query_map(params![&id], |r| r.get::<_, String>(0))?
                 .filter_map(Result::ok)
                 .collect();
 
-            let mut tracks = Vec::with_capacity(track_ids.len());
+            // Effective whole-track IDs (only tracks that still exist)
+            let mut whole_track_ids = Vec::with_capacity(linked_track_ids.len());
+            let mut whole_track_set: HashSet<String> = HashSet::new();
+            let mut ordered_track_ids: Vec<String> = Vec::new();
+            let mut seen_tracks: HashSet<String> = HashSet::new();
+
+            let mut effective_loops: Vec<LoopDto> = Vec::new();
+            let mut seen_loops: HashSet<String> = HashSet::new();
+            let mut pack_loop_count_by_track: HashMap<String, usize> = HashMap::new();
+
+            for tid in &linked_track_ids {
+                if tracks_by_id.contains_key(tid) {
+                    if whole_track_set.insert(tid.clone()) {
+                        whole_track_ids.push(tid.clone());
+                    }
+                    if seen_tracks.insert(tid.clone()) {
+                        ordered_track_ids.push(tid.clone());
+                    }
+                    if let Some(track_loops) = loops_by_track_id.get(tid) {
+                        for lp in track_loops {
+                            if seen_loops.insert(lp.id.clone()) {
+                                *pack_loop_count_by_track
+                                    .entry(lp.track_id.clone())
+                                    .or_insert(0) += 1;
+                                effective_loops.push(lp.clone());
+                            }
+                        }
+                    }
+                }
+            }
+
+            for lid in &linked_loop_ids {
+                if let Some(lp) = loops_by_id.get(lid) {
+                    if seen_loops.insert(lp.id.clone()) {
+                        if seen_tracks.insert(lp.track_id.clone()) {
+                            ordered_track_ids.push(lp.track_id.clone());
+                        }
+                        *pack_loop_count_by_track
+                            .entry(lp.track_id.clone())
+                            .or_insert(0) += 1;
+                        effective_loops.push(lp.clone());
+                    }
+                }
+            }
+
+            let mut tracks = Vec::with_capacity(ordered_track_ids.len());
             let mut bpm_min: Option<f64> = None;
             let mut bpm_max: Option<f64> = None;
             let mut keys_set: Vec<String> = Vec::new();
-            let mut loop_count = 0usize;
             let mut total_size_bytes = 0u64;
 
-            for tid in &track_ids {
+            for tid in &ordered_track_ids {
                 if let Some(t) = tracks_by_id.get(tid) {
-                    if let Some(bpm) = t.avg_bpm.filter(|b| b.is_finite() && *b > 0.0) {
-                        bpm_min = Some(bpm_min.map_or(bpm, |m| m.min(bpm)));
-                        bpm_max = Some(bpm_max.map_or(bpm, |m| m.max(bpm)));
+                    let is_whole = whole_track_set.contains(tid);
+                    let mut pack_track = t.clone();
+                    if let Some(&cnt) = pack_loop_count_by_track.get(tid) {
+                        pack_track.loop_count = cnt;
+                    } else if !is_whole {
+                        pack_track.loop_count = 0;
                     }
-                    if let Some(cam) = t.camelot_key.as_deref().map(|s| s.trim().to_uppercase()) {
-                        if !cam.is_empty() && !keys_set.contains(&cam) {
-                            keys_set.push(cam);
+                    if is_whole {
+                        if let Some(sd) = t.stems_dir.as_deref() {
+                            total_size_bytes =
+                                total_size_bytes.saturating_add(dir_stems_size_bytes(Path::new(sd)));
+                        }
+                        if effective_loops.is_empty() {
+                            if let Some(bpm) = t.avg_bpm.filter(|b| b.is_finite() && *b > 0.0) {
+                                bpm_min = Some(bpm_min.map_or(bpm, |m| m.min(bpm)));
+                                bpm_max = Some(bpm_max.map_or(bpm, |m| m.max(bpm)));
+                            }
+                            if let Some(cam) =
+                                t.camelot_key.as_deref().map(|s| s.trim().to_uppercase())
+                            {
+                                if !cam.is_empty() && !keys_set.contains(&cam) {
+                                    keys_set.push(cam);
+                                }
+                            }
                         }
                     }
-                    loop_count += t.loop_count;
-                    if let Some(sd) = t.stems_dir.as_deref() {
-                        total_size_bytes += dir_stems_size_bytes(Path::new(sd));
+                    tracks.push(pack_track);
+                }
+            }
+
+            for lp in &effective_loops {
+                if let Some(bpm) = lp.bpm.or(lp.track_bpm).filter(|b| b.is_finite() && *b > 0.0) {
+                    bpm_min = Some(bpm_min.map_or(bpm, |m| m.min(bpm)));
+                    bpm_max = Some(bpm_max.map_or(bpm, |m| m.max(bpm)));
+                }
+                if let Some(cam) = lp
+                    .camelot_key
+                    .as_deref()
+                    .or(lp.track_camelot.as_deref())
+                    .map(|s| s.trim().to_uppercase())
+                {
+                    if !cam.is_empty() && !keys_set.contains(&cam) {
+                        keys_set.push(cam);
                     }
-                    tracks.push(t.clone());
+                }
+                // Count baked clip size for tracks not already counted as full-stem whole tracks
+                if !whole_track_set.contains(&lp.track_id) {
+                    if let Some(cd) = lp.clip_dir.as_deref() {
+                        total_size_bytes =
+                            total_size_bytes.saturating_add(dir_stems_size_bytes(Path::new(cd)));
+                    }
                 }
             }
             keys_set.sort();
@@ -2930,6 +4289,9 @@ impl LibraryStore {
                 .as_deref()
                 .map(|s| !s.trim().is_empty())
                 .unwrap_or(false);
+
+            let loop_ids: Vec<String> = effective_loops.iter().map(|l| l.id.clone()).collect();
+            let loop_count = effective_loops.len();
 
             out.push(SamplePackDto {
                 id,
@@ -2948,9 +4310,12 @@ impl LibraryStore {
                 has_publish_token,
                 created_at,
                 updated_at,
+                last_added_at,
                 track_count: tracks.len(),
-                track_ids: tracks.iter().map(|t| t.id.clone()).collect(),
+                track_ids: whole_track_ids,
                 tracks,
+                loop_ids,
+                loops: effective_loops,
                 loop_count,
                 bpm_min,
                 bpm_max,
@@ -3037,6 +4402,12 @@ impl LibraryStore {
             .filter(|s| !s.is_empty())
             .map(str::to_string)
             .or_else(|| Some("blue".to_string()));
+        let has_initial_items = !input.track_ids.is_empty() || !input.loop_ids.is_empty();
+        let initial_last_added: Option<&str> = if has_initial_items {
+            Some(now.as_str())
+        } else {
+            None
+        };
 
         {
             let mut conn = self.conn.lock().unwrap();
@@ -3044,8 +4415,8 @@ impl LibraryStore {
             tx.execute(
                 "INSERT INTO sample_packs (
                     id, name, author, description, tags_json, cover_artwork_key, accent_color,
-                    version, source_kind, created_at, updated_at
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, NULL, ?6, ?7, 'local', ?8, ?8)",
+                    version, source_kind, created_at, updated_at, last_added_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, NULL, ?6, ?7, 'local', ?8, ?8, ?9)",
                 params![
                     id,
                     name,
@@ -3055,18 +4426,47 @@ impl LibraryStore {
                     accent_color,
                     version,
                     now,
+                    initial_last_added,
                 ],
             )?;
-            let mut seen = std::collections::HashSet::new();
+            let mut seen_tracks = HashSet::new();
             let mut pos = 0i64;
             for tid in &input.track_ids {
-                if seen.insert(tid.clone()) {
+                if seen_tracks.insert(tid.clone()) {
                     tx.execute(
                         "INSERT OR IGNORE INTO sample_pack_tracks (pack_id, track_id, position)
                          VALUES (?1, ?2, ?3)",
                         params![id, tid, pos],
                     )?;
                     pos += 1;
+                }
+            }
+            let mut seen_loops = HashSet::new();
+            let mut lpos = 0i64;
+            for lid in &input.loop_ids {
+                if !seen_loops.insert(lid.clone()) {
+                    continue;
+                }
+                let track_id: Option<String> = tx
+                    .query_row(
+                        "SELECT track_id FROM loops WHERE id = ?1",
+                        params![lid],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .optional()?;
+                let Some(tid) = track_id else {
+                    continue;
+                };
+                if seen_tracks.contains(&tid) {
+                    continue;
+                }
+                let inserted = tx.execute(
+                    "INSERT OR IGNORE INTO sample_pack_loops (pack_id, loop_id, position, added_at)
+                     VALUES (?1, ?2, ?3, ?4)",
+                    params![id, lid, lpos, now],
+                )?;
+                if inserted > 0 {
+                    lpos += 1;
                 }
             }
             tx.commit()?;
@@ -3137,7 +4537,7 @@ impl LibraryStore {
                     "DELETE FROM sample_pack_tracks WHERE pack_id = ?1",
                     params![input.id],
                 )?;
-                let mut seen = std::collections::HashSet::new();
+                let mut seen = HashSet::new();
                 let mut pos = 0i64;
                 for tid in track_ids {
                     if seen.insert(tid.clone()) {
@@ -3146,7 +4546,38 @@ impl LibraryStore {
                              VALUES (?1, ?2, ?3)",
                             params![input.id, tid, pos],
                         )?;
+                        // Clean up redundant individual loop links now covered by whole track
+                        tx.execute(
+                            "DELETE FROM sample_pack_loops
+                             WHERE pack_id = ?1
+                               AND loop_id IN (SELECT id FROM loops WHERE track_id = ?2)",
+                            params![input.id, tid],
+                        )?;
                         pos += 1;
+                    }
+                }
+                tx.execute(
+                    "UPDATE sample_packs SET updated_at = ?2 WHERE id = ?1",
+                    params![input.id, now],
+                )?;
+            }
+            if let Some(loop_ids) = &input.loop_ids {
+                tx.execute(
+                    "DELETE FROM sample_pack_loops WHERE pack_id = ?1",
+                    params![input.id],
+                )?;
+                let mut seen = HashSet::new();
+                let mut pos = 0i64;
+                for lid in loop_ids {
+                    if seen.insert(lid.clone()) {
+                        let inserted = tx.execute(
+                            "INSERT OR IGNORE INTO sample_pack_loops (pack_id, loop_id, position, added_at)
+                             VALUES (?1, ?2, ?3, ?4)",
+                            params![input.id, lid, pos, now],
+                        )?;
+                        if inserted > 0 {
+                            pos += 1;
+                        }
                     }
                 }
                 tx.execute(
@@ -3175,6 +4606,7 @@ impl LibraryStore {
                     |r| r.get(0),
                 )
                 .unwrap_or(0);
+            let mut any_inserted = false;
             for tid in track_ids {
                 let inserted = tx.execute(
                     "INSERT OR IGNORE INTO sample_pack_tracks (pack_id, track_id, position)
@@ -3182,13 +4614,23 @@ impl LibraryStore {
                     params![pack_id, tid, next_pos],
                 )?;
                 if inserted > 0 {
+                    any_inserted = true;
                     next_pos += 1;
+                    // Remove redundant per-loop rows now covered by the whole track
+                    tx.execute(
+                        "DELETE FROM sample_pack_loops
+                         WHERE pack_id = ?1
+                           AND loop_id IN (SELECT id FROM loops WHERE track_id = ?2)",
+                        params![pack_id, tid],
+                    )?;
                 }
             }
-            tx.execute(
-                "UPDATE sample_packs SET updated_at = ?2 WHERE id = ?1",
-                params![pack_id, now],
-            )?;
+            if any_inserted {
+                tx.execute(
+                    "UPDATE sample_packs SET updated_at = ?2, last_added_at = ?2 WHERE id = ?1",
+                    params![pack_id, now],
+                )?;
+            }
             tx.commit()?;
         }
         self.get_sample_pack(pack_id)
@@ -3207,6 +4649,196 @@ impl LibraryStore {
                 "DELETE FROM sample_pack_tracks WHERE pack_id = ?1 AND track_id = ?2",
                 params![pack_id, track_id],
             )?;
+            tx.execute(
+                "DELETE FROM sample_pack_loops
+                 WHERE pack_id = ?1
+                   AND loop_id IN (SELECT id FROM loops WHERE track_id = ?2)",
+                params![pack_id, track_id],
+            )?;
+            tx.execute(
+                "UPDATE sample_packs SET updated_at = ?2 WHERE id = ?1",
+                params![pack_id, now],
+            )?;
+            tx.commit()?;
+        }
+        self.get_sample_pack(pack_id)
+    }
+
+    /// Add one or more individual samples (`loop_ids`) to a Sample Pack.
+    /// Deduplicates strictly against both `sample_pack_loops` and whole tracks already in
+    /// `sample_pack_tracks` (plus duplicates within `loop_ids` itself).
+    pub fn add_loops_to_sample_pack(
+        &self,
+        pack_id: &str,
+        loop_ids: &[String],
+    ) -> Result<AddLoopsToSamplePackResult> {
+        let now = Utc::now().to_rfc3339();
+        let mut added_loop_ids: Vec<String> = Vec::new();
+        let mut already_present_loop_ids: Vec<String> = Vec::new();
+        {
+            let mut conn = self.conn.lock().unwrap();
+            let tx = conn.transaction()?;
+
+            let pack_exists: bool = tx
+                .query_row(
+                    "SELECT 1 FROM sample_packs WHERE id = ?1 LIMIT 1",
+                    params![pack_id],
+                    |_| Ok(true),
+                )
+                .optional()?
+                .unwrap_or(false);
+            if !pack_exists {
+                anyhow::bail!("Sample pack not found: {pack_id}");
+            }
+
+            let whole_tracks: HashSet<String> = {
+                let mut stmt =
+                    tx.prepare("SELECT track_id FROM sample_pack_tracks WHERE pack_id = ?1")?;
+                let rows = stmt.query_map(params![pack_id], |r| r.get::<_, String>(0))?;
+                rows.filter_map(Result::ok).collect()
+            };
+
+            let mut existing_loops: HashSet<String> = {
+                let mut stmt =
+                    tx.prepare("SELECT loop_id FROM sample_pack_loops WHERE pack_id = ?1")?;
+                let rows = stmt.query_map(params![pack_id], |r| r.get::<_, String>(0))?;
+                rows.filter_map(Result::ok).collect()
+            };
+
+            let mut next_pos: i64 = tx
+                .query_row(
+                    "SELECT COALESCE(MAX(position) + 1, 0) FROM sample_pack_loops WHERE pack_id = ?1",
+                    params![pack_id],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0);
+
+            let mut seen_input: HashSet<String> = HashSet::new();
+            for lid in loop_ids {
+                if !seen_input.insert(lid.clone()) {
+                    continue;
+                }
+                let track_id_opt: Option<String> = tx
+                    .query_row(
+                        "SELECT track_id FROM loops WHERE id = ?1",
+                        params![lid],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .optional()?;
+                let Some(track_id) = track_id_opt else {
+                    continue;
+                };
+
+                if existing_loops.contains(lid) || whole_tracks.contains(&track_id) {
+                    already_present_loop_ids.push(lid.clone());
+                    continue;
+                }
+
+                let inserted = tx.execute(
+                    "INSERT OR IGNORE INTO sample_pack_loops (pack_id, loop_id, position, added_at)
+                     VALUES (?1, ?2, ?3, ?4)",
+                    params![pack_id, lid, next_pos, now],
+                )?;
+                if inserted > 0 {
+                    existing_loops.insert(lid.clone());
+                    added_loop_ids.push(lid.clone());
+                    next_pos += 1;
+                } else {
+                    already_present_loop_ids.push(lid.clone());
+                }
+            }
+
+            if !added_loop_ids.is_empty() {
+                tx.execute(
+                    "UPDATE sample_packs SET updated_at = ?2, last_added_at = ?2 WHERE id = ?1",
+                    params![pack_id, now],
+                )?;
+            }
+            tx.commit()?;
+        }
+
+        let pack = self.get_sample_pack(pack_id)?;
+        Ok(AddLoopsToSamplePackResult {
+            pack,
+            added_loop_ids,
+            already_present_loop_ids,
+        })
+    }
+
+    /// Remove a single sample (`loop_id`) from a Sample Pack.
+    /// If the sample belonged to the pack via a whole-track link in `sample_pack_tracks`,
+    /// expands that track's remaining non-hidden loops into `sample_pack_loops` and unlinks
+    /// the whole track so only the requested sample is removed.
+    pub fn remove_loop_from_sample_pack(
+        &self,
+        pack_id: &str,
+        loop_id: &str,
+    ) -> Result<SamplePackDto> {
+        let now = Utc::now().to_rfc3339();
+        {
+            let mut conn = self.conn.lock().unwrap();
+            let tx = conn.transaction()?;
+
+            tx.execute(
+                "DELETE FROM sample_pack_loops WHERE pack_id = ?1 AND loop_id = ?2",
+                params![pack_id, loop_id],
+            )?;
+
+            let track_id_opt: Option<String> = tx
+                .query_row(
+                    "SELECT track_id FROM loops WHERE id = ?1",
+                    params![loop_id],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()?;
+
+            if let Some(track_id) = track_id_opt {
+                let was_whole_track: bool = tx
+                    .query_row(
+                        "SELECT 1 FROM sample_pack_tracks WHERE pack_id = ?1 AND track_id = ?2 LIMIT 1",
+                        params![pack_id, track_id],
+                        |_| Ok(true),
+                    )
+                    .optional()?
+                    .unwrap_or(false);
+
+                if was_whole_track {
+                    tx.execute(
+                        "DELETE FROM sample_pack_tracks WHERE pack_id = ?1 AND track_id = ?2",
+                        params![pack_id, track_id],
+                    )?;
+                    let remaining_loops: Vec<String> = {
+                        let mut stmt = tx.prepare(
+                            "SELECT id FROM loops
+                             WHERE track_id = ?1 AND is_hidden = 0 AND id != ?2
+                             ORDER BY CASE WHEN prep_slot IS NULL THEN 1 ELSE 0 END ASC,
+                                      prep_slot ASC,
+                                      slot_order ASC",
+                        )?;
+                        let rows = stmt
+                            .query_map(params![track_id, loop_id], |r| r.get::<_, String>(0))?;
+                        rows.filter_map(Result::ok).collect()
+                    };
+                    let mut next_pos: i64 = tx
+                        .query_row(
+                            "SELECT COALESCE(MAX(position) + 1, 0) FROM sample_pack_loops WHERE pack_id = ?1",
+                            params![pack_id],
+                            |r| r.get(0),
+                        )
+                        .unwrap_or(0);
+                    for rem_lid in remaining_loops {
+                        let inserted = tx.execute(
+                            "INSERT OR IGNORE INTO sample_pack_loops (pack_id, loop_id, position, added_at)
+                             VALUES (?1, ?2, ?3, ?4)",
+                            params![pack_id, rem_lid, next_pos, now],
+                        )?;
+                        if inserted > 0 {
+                            next_pos += 1;
+                        }
+                    }
+                }
+            }
+
             tx.execute(
                 "UPDATE sample_packs SET updated_at = ?2 WHERE id = ?1",
                 params![pack_id, now],
@@ -3278,7 +4910,7 @@ impl LibraryStore {
         let now = Utc::now().to_rfc3339();
         {
             let mut conn = self.conn.lock().unwrap();
-            let tx = conn.transaction()?;
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             tx.execute(
                 "INSERT INTO sample_packs (
                     id, name, author, description, tags_json, cover_artwork_key, accent_color,
@@ -3325,6 +4957,19 @@ impl LibraryStore {
                     params![pack_id, tid, pos as i64],
                 )?;
             }
+            // Remove redundant per-loop links in this pack that are now covered by whole-track links,
+            // while preserving any extra individual sample links from other tracks.
+            tx.execute(
+                "DELETE FROM sample_pack_loops
+                 WHERE pack_id = ?1
+                   AND loop_id IN (
+                       SELECT l.id
+                       FROM loops l
+                       JOIN sample_pack_tracks spt ON spt.track_id = l.track_id
+                       WHERE spt.pack_id = ?1
+                   )",
+                params![pack_id],
+            )?;
             tx.commit()?;
         }
         self.get_sample_pack(pack_id)
@@ -3345,14 +4990,28 @@ impl LibraryStore {
         if delete_exclusive_tracks {
             let candidates: Vec<(String, Option<String>)> = {
                 let mut stmt = tx.prepare(
-                    "SELECT t.id, t.stems_dir
-                     FROM sample_pack_tracks spt
-                     JOIN tracks t ON t.id = spt.track_id
-                     WHERE spt.pack_id = ?1
-                       AND t.id LIKE 'pack_%'
+                    "SELECT DISTINCT t.id, t.stems_dir
+                     FROM tracks t
+                     WHERE t.id LIKE 'pack_%'
+                       AND (
+                           EXISTS (
+                               SELECT 1 FROM sample_pack_tracks spt
+                               WHERE spt.pack_id = ?1 AND spt.track_id = t.id
+                           )
+                           OR EXISTS (
+                               SELECT 1 FROM sample_pack_loops spl
+                               JOIN loops l ON l.id = spl.loop_id
+                               WHERE spl.pack_id = ?1 AND l.track_id = t.id
+                           )
+                       )
                        AND NOT EXISTS (
                            SELECT 1 FROM sample_pack_tracks other
                            WHERE other.track_id = t.id AND other.pack_id != ?1
+                       )
+                       AND NOT EXISTS (
+                           SELECT 1 FROM sample_pack_loops other_l
+                           JOIN loops ol ON ol.id = other_l.loop_id
+                           WHERE ol.track_id = t.id AND other_l.pack_id != ?1
                        )",
                 )?;
                 let rows = stmt.query_map(params![pack_id], |r| {
@@ -3374,7 +5033,11 @@ impl LibraryStore {
     pub fn get_pack_track_ids(&self, pack_id: &str) -> Result<Vec<String>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT track_id FROM sample_pack_tracks WHERE pack_id = ?1 ORDER BY position ASC",
+            "SELECT track_id FROM sample_pack_tracks WHERE pack_id = ?1
+             UNION
+             SELECT l.track_id FROM sample_pack_loops spl
+             JOIN loops l ON l.id = spl.loop_id
+             WHERE spl.pack_id = ?1",
         )?;
         let rows = stmt.query_map(params![pack_id], |r| r.get::<_, String>(0))?;
         Ok(rows.filter_map(Result::ok).collect())
@@ -3437,6 +5100,45 @@ pub struct TrackPruneCandidate {
     pub stems_dir: Option<String>,
     pub loop_count: usize,
     pub unbaked_loop_count: usize,
+}
+
+/// Synthesize an exact uniform `BeatGridData` for a Mini DAW baked arrangement (`arrangement_json`),
+/// aligned to the `1.0s` wrapped pre-roll padding inside `data/sample_clips/<loop_id>/`.
+/// Returns `(beatgrid, length_beats, free_start_sec, free_end_sec, bpm)`.
+pub fn synthesized_arrangement_grid(
+    arrangement_json: &str,
+) -> Option<(BeatGridData, f64, Option<f64>, Option<f64>, f64)> {
+    #[derive(Deserialize)]
+    struct ArrHint {
+        bpm: f64,
+        length_beats: f64,
+    }
+    let hint: ArrHint = serde_json::from_str(arrangement_json).ok()?;
+    if !hint.bpm.is_finite() || hint.bpm < 40.0 || hint.bpm > 240.0 {
+        return None;
+    }
+    if !hint.length_beats.is_finite() || hint.length_beats < 0.25 {
+        return None;
+    }
+    let pad = 1.0_f64;
+    let beat_dur = 60.0 / hint.bpm;
+    let max_beat = (hint.length_beats.ceil() as usize).max(1) + 8;
+    let beat_times: Vec<f64> = (0..=max_beat)
+        .map(|i| pad + i as f64 * beat_dur)
+        .collect();
+    let downbeat_indices: Vec<usize> = (0..=max_beat).step_by(4).collect();
+    let grid = BeatGridData {
+        beat_times,
+        downbeat_indices,
+        avg_bpm: hint.bpm,
+    };
+    let is_int = (hint.length_beats - hint.length_beats.round()).abs() < 1e-4;
+    let (start_sec, end_sec) = if is_int {
+        (None, None)
+    } else {
+        (Some(pad), Some(pad + hint.length_beats * beat_dur))
+    };
+    Some((grid, hint.length_beats, start_sec, end_sec, hint.bpm))
 }
 
 /// Prefer a loop's baked sample-slice stem directory when present on disk;
@@ -3517,8 +5219,9 @@ fn ensure_loops_active_stems_column(conn: &Connection) -> Result<()> {
         .query_map([], |r| r.get::<_, String>(1))?
         .filter_map(Result::ok)
         .collect();
-    let migrations: [(&str, &str); 21] = [
+    let migrations: [(&str, &str); 23] = [
         ("active_stems_json", "ALTER TABLE loops ADD COLUMN active_stems_json TEXT"),
+        ("available_stems_json", "ALTER TABLE loops ADD COLUMN available_stems_json TEXT"),
         ("section_index", "ALTER TABLE loops ADD COLUMN section_index INTEGER"),
         ("bpm_override", "ALTER TABLE loops ADD COLUMN bpm_override REAL"),
         ("camelot_override", "ALTER TABLE loops ADD COLUMN camelot_override TEXT"),
@@ -3539,6 +5242,7 @@ fn ensure_loops_active_stems_column(conn: &Connection) -> Result<()> {
         ("outro_beats", "ALTER TABLE loops ADD COLUMN outro_beats REAL DEFAULT 0.0"),
         ("clip_dir", "ALTER TABLE loops ADD COLUMN clip_dir TEXT"),
         ("clip_offset_sec", "ALTER TABLE loops ADD COLUMN clip_offset_sec REAL DEFAULT 0.0"),
+        ("arrangement_json", "ALTER TABLE loops ADD COLUMN arrangement_json TEXT"),
     ];
     for (col_name, sql) in migrations {
         if !cols.iter().any(|c| c == col_name) {
@@ -3555,6 +5259,38 @@ fn ensure_loops_active_stems_column(conn: &Connection) -> Result<()> {
     }
     if !tcols.iter().any(|c| c == "last_touched_at") {
         conn.execute("ALTER TABLE tracks ADD COLUMN last_touched_at TEXT", [])?;
+    }
+    let mut ms_stmt = conn.prepare("PRAGMA table_info(mashup_sets)")?;
+    let ms_cols: Vec<String> = ms_stmt
+        .query_map([], |r| r.get::<_, String>(1))?
+        .filter_map(Result::ok)
+        .collect();
+    drop(ms_stmt);
+    let set_migrations: [(&str, &str); 10] = [
+        ("author", "ALTER TABLE mashup_sets ADD COLUMN author TEXT NOT NULL DEFAULT ''"),
+        ("description", "ALTER TABLE mashup_sets ADD COLUMN description TEXT NOT NULL DEFAULT ''"),
+        ("tags_json", "ALTER TABLE mashup_sets ADD COLUMN tags_json TEXT NOT NULL DEFAULT '[]'"),
+        ("accent_color", "ALTER TABLE mashup_sets ADD COLUMN accent_color TEXT"),
+        ("source_kind", "ALTER TABLE mashup_sets ADD COLUMN source_kind TEXT NOT NULL DEFAULT 'local'"),
+        ("source_url", "ALTER TABLE mashup_sets ADD COLUMN source_url TEXT"),
+        ("published_set_id", "ALTER TABLE mashup_sets ADD COLUMN published_set_id TEXT"),
+        ("published_url", "ALTER TABLE mashup_sets ADD COLUMN published_url TEXT"),
+        ("published_delete_token", "ALTER TABLE mashup_sets ADD COLUMN published_delete_token TEXT"),
+        ("published_at", "ALTER TABLE mashup_sets ADD COLUMN published_at TEXT"),
+    ];
+    for (col_name, sql) in set_migrations {
+        if !ms_cols.iter().any(|c| c == col_name) {
+            conn.execute(sql, [])?;
+        }
+    }
+    let mut sp_stmt = conn.prepare("PRAGMA table_info(sample_packs)")?;
+    let sp_cols: Vec<String> = sp_stmt
+        .query_map([], |r| r.get::<_, String>(1))?
+        .filter_map(Result::ok)
+        .collect();
+    drop(sp_stmt);
+    if !sp_cols.iter().any(|c| c == "last_added_at") {
+        conn.execute("ALTER TABLE sample_packs ADD COLUMN last_added_at TEXT", [])?;
     }
     let mut wf_stmt = conn.prepare("PRAGMA table_info(waveform_cache)")?;
     let wf_cols: Vec<String> = wf_stmt
@@ -3623,6 +5359,73 @@ fn touch_track_by_loop_conn(conn: &Connection, loop_id: &str) -> Result<()> {
         params![loop_id, now],
     )?;
     Ok(())
+}
+
+fn canonicalize_stem_list(stems: &[StemType]) -> Vec<StemType> {
+    let mut out = Vec::with_capacity(StemType::ALL.len());
+    for st in StemType::ALL {
+        if stems.contains(&st) {
+            out.push(st);
+        }
+    }
+    out
+}
+
+fn parse_available_stems_types(raw_json: Option<&str>) -> Option<Vec<StemType>> {
+    let items: Vec<StemType> = raw_json
+        .and_then(|j| serde_json::from_str::<Vec<String>>(j).ok())
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|s| StemType::from_str_name(s))
+                .collect()
+        })
+        .unwrap_or_default();
+    let canonical = canonicalize_stem_list(&items);
+    if canonical.is_empty() {
+        None
+    } else {
+        Some(canonical)
+    }
+}
+
+fn parse_available_stems_strings(raw_json: Option<&str>) -> Option<Vec<String>> {
+    parse_available_stems_types(raw_json)
+        .map(|stems| stems.into_iter().map(|s| s.as_str().to_string()).collect())
+}
+
+fn serialize_available_stems(stems: &[String]) -> Option<String> {
+    let parsed: Vec<StemType> = stems
+        .iter()
+        .filter_map(|s| StemType::from_str_name(s))
+        .collect();
+    let canonical: Vec<&'static str> = canonicalize_stem_list(&parsed)
+        .into_iter()
+        .map(|s| s.as_str())
+        .collect();
+    if canonical.is_empty() {
+        None
+    } else {
+        serde_json::to_string(&canonical).ok()
+    }
+}
+
+fn filter_stem_paths_by_available(
+    paths: &mut [Option<String>; 3],
+    available: Option<&[StemType]>,
+) {
+    let Some(allowed) = available.filter(|a| !a.is_empty()) else {
+        return;
+    };
+    let has_any_allowed = allowed.iter().any(|st| paths[st.index()].is_some());
+    if !has_any_allowed {
+        return;
+    }
+    for st in StemType::ALL {
+        if !allowed.contains(&st) {
+            paths[st.index()] = None;
+        }
+    }
 }
 
 fn parse_active_stems_strings(primary: &str, raw_json: Option<&str>) -> Vec<String> {
@@ -3697,6 +5500,8 @@ fn map_loop_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<LoopDto> {
         .map(|s| s.as_str().to_string())
         .unwrap_or(raw_stem);
     let active_json: Option<String> = r.get(20)?;
+    let available_json: Option<String> = r.get("available_stems_json").ok().flatten();
+    let available_stems = parse_available_stems_strings(available_json.as_deref());
     let active_stems = parse_active_stems_strings(&stem_type, active_json.as_deref());
     let section_index = r
         .get::<_, Option<i64>>(21)?
@@ -3764,6 +5569,7 @@ fn map_loop_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<LoopDto> {
         stop_fx_decay,
         stem_type,
         active_stems,
+        available_stems,
         slot_order: r.get::<_, i64>(8)?.max(0) as usize,
         prep_slot,
         label: r.get(9)?,
@@ -3774,8 +5580,14 @@ fn map_loop_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<LoopDto> {
         pickup_ms: r.get::<_, Option<f64>>(14)?.unwrap_or(0.0),
         intro_beats,
         outro_beats,
-        clip_dir: r.get(38).ok().flatten(),
-        clip_offset_sec: r.get::<_, Option<f64>>(39).ok().flatten().unwrap_or(0.0).max(0.0),
+        clip_dir: r.get("clip_dir").ok().flatten(),
+        clip_offset_sec: r
+            .get::<_, Option<f64>>("clip_offset_sec")
+            .ok()
+            .flatten()
+            .unwrap_or(0.0)
+            .max(0.0),
+        arrangement_json: r.get("arrangement_json").ok().flatten(),
         energy_score: r.get::<_, f64>(15)? as f32,
         seam_score: r.get::<_, f64>(16)? as f32,
         warp_mode: r.get::<_, Option<String>>(17)?.unwrap_or_else(|| "beat_lock".into()),
@@ -4641,6 +6453,546 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(5));
         store.touch_track_by_loop_id(&loop_id).unwrap();
         assert_eq!(store.list_recent_tracks(30).unwrap()[0].id, "t_01");
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn get_mashup_set_samples_resolves_flat_legacy_and_missing_samples() {
+        let tmp_dir =
+            std::env::temp_dir().join(format!("mashedup_sets_test_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let db_path = tmp_dir.join("sets.db");
+        let store = LibraryStore::open(db_path).unwrap();
+
+        {
+            let conn = store.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO tracks (id, file_path, title, artist, avg_bpm, camelot_key, analysis_status)
+                 VALUES ('ts_1', '/tmp/ts_1.wav', 'Song A', 'Artist A', 124.0, '8A', 'ready')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO tracks (id, file_path, title, artist, avg_bpm, camelot_key, analysis_status)
+                 VALUES ('ts_2', '/tmp/ts_2.wav', 'Song B', 'Artist B', 126.0, '10A', 'ready')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO loops (id, track_id, stem_type, slot_order, label, start_beat, end_beat, bar_count, energy_score, seam_score, active_stems_json)
+                 VALUES
+                 ('lp_drum', 'ts_1', 'drums', 0, 'Groove 1', 0, 16, 4, 0.8, 0.9, '[\"drums\"]'),
+                 ('lp_vox', 'ts_2', 'vocals', 0, 'Vocal Hook', 16, 32, 4, 0.7, 0.9, '[\"vocals\"]')",
+                [],
+            )
+            .unwrap();
+        }
+
+        // Flat 16x8 set with 2 real samples + 1 missing sample
+        let mut flat = vec![vec![None::<String>; SLOTS_PER_LANE]; NUM_LANES];
+        flat[0][0] = Some("lp_drum".into());
+        flat[2][5] = Some("lp_vox".into());
+        flat[3][1] = Some("lp_deleted".into());
+
+        let flat_set: MashupSetDto = serde_json::from_value(serde_json::json!({
+            "id": "set_flat",
+            "name": "Flat Set",
+            "master_bpm": 125.0,
+            "master_camelot": "8A",
+            "lanes_state": flat,
+            "scenes": [],
+            "updated_at": Utc::now().to_rfc3339(),
+        }))
+        .unwrap();
+        store.save_mashup_set(&flat_set).unwrap();
+
+        let resolved = store.get_mashup_set_samples("set_flat", None).unwrap();
+        assert_eq!(resolved.len(), 3);
+
+        assert_eq!(resolved[0].lane, 0);
+        assert_eq!(resolved[0].slot, 0);
+        let drum = resolved[0].sample.as_ref().unwrap();
+        assert_eq!(drum.label, "Groove 1");
+        assert_eq!(drum.semitone_distance, Some(0));
+
+        assert_eq!(resolved[1].lane, 2);
+        assert_eq!(resolved[1].slot, 5);
+        let vox = resolved[1].sample.as_ref().unwrap();
+        assert_eq!(vox.label, "Vocal Hook");
+        assert_eq!(vox.track_title, "Song B");
+        // 10A -> 8A is -2 semitones
+        assert_eq!(vox.semitone_distance, Some(-2));
+
+        assert_eq!(resolved[2].lane, 3);
+        assert_eq!(resolved[2].slot, 1);
+        assert_eq!(resolved[2].loop_id, "lp_deleted");
+        assert!(resolved[2].sample.is_none());
+
+        // Legacy 4x4x8 deck format: deck 1 col 2 slot 3 -> lane 6 slot 3
+        let mut legacy = vec![vec![vec![None::<String>; SLOTS_PER_LANE]; 4]; 4];
+        legacy[1][2][3] = Some("lp_vox".into());
+        let legacy_set: MashupSetDto = serde_json::from_value(serde_json::json!({
+            "id": "set_legacy",
+            "name": "Legacy Set",
+            "master_bpm": 126.0,
+            "master_camelot": "10A",
+            "lanes_state": legacy,
+            "scenes": [],
+            "updated_at": Utc::now().to_rfc3339(),
+        }))
+        .unwrap();
+        store.save_mashup_set(&legacy_set).unwrap();
+
+        let resolved_legacy = store.get_mashup_set_samples("set_legacy", None).unwrap();
+        assert_eq!(resolved_legacy.len(), 1);
+        assert_eq!(resolved_legacy[0].lane, 6);
+        assert_eq!(resolved_legacy[0].slot, 3);
+        assert_eq!(resolved_legacy[0].sample.as_ref().unwrap().id, "lp_vox");
+        assert_eq!(resolved_legacy[0].sample.as_ref().unwrap().semitone_distance, Some(0));
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn remove_and_restore_sample_stem_lanes_persists_and_filters_slot_meta() {
+        let tmp_dir =
+            std::env::temp_dir().join(format!("mashedup_avail_stems_test_{}", uuid::Uuid::new_v4()));
+        let stems_dir = tmp_dir.join("stems_t1");
+        std::fs::create_dir_all(&stems_dir).unwrap();
+        std::fs::write(stems_dir.join("drums.flac"), b"dummy").unwrap();
+        std::fs::write(stems_dir.join("instrumental.flac"), b"dummy").unwrap();
+        std::fs::write(stems_dir.join("vocals.flac"), b"dummy").unwrap();
+
+        let store = LibraryStore::open(tmp_dir.join("library.db")).unwrap();
+        {
+            let conn = store.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO tracks (id, file_path, title, avg_bpm, camelot_key, stems_dir, analysis_status)
+                 VALUES ('t1', '/tmp/t1.wav', 'Test Song', 124.0, '8A', ?1, 'ready')",
+                params![stems_dir.to_string_lossy().to_string()],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO beatgrids (track_id, beat_times_json, downbeat_indices_json)
+                 VALUES ('t1', '[0.0,0.5,1.0,1.5,2.0]', '[0,4]')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO loops (id, track_id, stem_type, slot_order, label, start_beat, end_beat, bar_count, energy_score, seam_score, active_stems_json)
+                 VALUES ('lp1', 't1', 'vocals', 0, 'Intro Groove', 0, 4, 1, 0.8, 0.9, '[\"vocals\"]')",
+                [],
+            )
+            .unwrap();
+        }
+
+        // Initially unrestricted: all 3 stem files resolve on slot metadata
+        let meta_initial = store.get_loop_slot_meta("lp1").unwrap();
+        assert!(meta_initial.stem_file_paths[StemType::Drums.index()].is_some());
+        assert!(meta_initial.stem_file_paths[StemType::Instrumental.index()].is_some());
+        assert!(meta_initial.stem_file_paths[StemType::Vocals.index()].is_some());
+
+        // Remove the primary + currently soloed `vocals` stem lane -> leaves drums + instrumental
+        store
+            .update_loop(&LoopUpdateInput {
+                id: "lp1".into(),
+                available_stems: Some(vec!["drums".into(), "instrumental".into()]),
+                ..Default::default()
+            })
+            .unwrap();
+
+        let detail = store.get_track_detail("t1").unwrap();
+        let lp = detail.loops.iter().find(|l| l.id == "lp1").unwrap();
+        assert_eq!(
+            lp.available_stems.as_deref(),
+            Some(&["drums".to_string(), "instrumental".to_string()][..])
+        );
+        // Since vocals was previously the only active stem & primary stem, fallback activates remaining lanes and promotes primary
+        assert_eq!(lp.active_stems, vec!["drums".to_string(), "instrumental".to_string()]);
+        assert_eq!(lp.stem_type, "drums");
+
+        // Slot metadata now omits the removed vocals stem path so engine/pads/F1 only expose drums + instrumental
+        let meta_after = store.get_loop_slot_meta("lp1").unwrap();
+        assert!(meta_after.stem_file_paths[StemType::Drums.index()].is_some());
+        assert!(meta_after.stem_file_paths[StemType::Instrumental.index()].is_some());
+        assert!(meta_after.stem_file_paths[StemType::Vocals.index()].is_none());
+        assert_eq!(meta_after.active_stems, vec![StemType::Drums, StemType::Instrumental]);
+
+        // Duplicating preserves available_stems
+        let dup_id = store.duplicate_loop("lp1").unwrap();
+        let dup_detail = store.get_track_detail("t1").unwrap();
+        let dup_lp = dup_detail.loops.iter().find(|l| l.id == dup_id).unwrap();
+        assert_eq!(
+            dup_lp.available_stems.as_deref(),
+            Some(&["drums".to_string(), "instrumental".to_string()][..])
+        );
+
+        // Restoring vocals brings the stem file path back
+        store
+            .update_loop(&LoopUpdateInput {
+                id: "lp1".into(),
+                available_stems: Some(vec![
+                    "drums".into(),
+                    "instrumental".into(),
+                    "vocals".into(),
+                ]),
+                active_stems: Some(vec![
+                    "drums".into(),
+                    "instrumental".into(),
+                    "vocals".into(),
+                ]),
+                ..Default::default()
+            })
+            .unwrap();
+        let meta_restored = store.get_loop_slot_meta("lp1").unwrap();
+        assert!(meta_restored.stem_file_paths[StemType::Vocals.index()].is_some());
+        assert_eq!(
+            meta_restored.active_stems,
+            vec![StemType::Drums, StemType::Instrumental, StemType::Vocals]
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn duplicate_loop_and_queries_preserve_arrangement_json_and_daw_slot_meta_overrides() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "mashedup_arr_preserve_test_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let clip_dir = tmp_dir.join("clip_lp_arr");
+        std::fs::create_dir_all(&clip_dir).unwrap();
+        std::fs::write(clip_dir.join("drums.flac"), b"dummy").unwrap();
+
+        let store = LibraryStore::open(tmp_dir.join("library.db")).unwrap();
+        let arr_json = r#"{"version":1,"bpm":120.0,"length_beats":8.0,"snap_beats":0.25,"lanes":[],"clips":[]}"#;
+
+        {
+            let conn = store.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO tracks (id, file_path, title, artist, avg_bpm, camelot_key, analysis_status)
+                 VALUES ('t_arr', '/tmp/t_arr.wav', 'DAW Track', 'DJ Test', 120.0, '8A', 'ready')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO beatgrids (track_id, beat_times_json, downbeat_indices_json)
+                 VALUES ('t_arr', '[0.0,0.5,1.0,1.5,2.0,2.5,3.0,3.5,4.0]', '[0,4,8]')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO loops (
+                    id, track_id, stem_type, slot_order, label, start_beat, end_beat, bar_count,
+                    pickup_ms, intro_beats, outro_beats, energy_score, seam_score, active_stems_json,
+                    clip_dir, clip_offset_sec, arrangement_json
+                 ) VALUES (
+                    'lp_arr', 't_arr', 'drums', 0, 'Chopped Groove', 0, 8, 2,
+                    30.0, 2.0, 1.5, 0.85, 0.92, '[\"drums\"]',
+                    ?1, 0.25, ?2
+                 )",
+                params![clip_dir.to_string_lossy().to_string(), arr_json],
+            )
+            .unwrap();
+        }
+
+        // Fresh DAW bake via set_loop_arrangement resets intro/outro/pickup to 0.0
+        store
+            .set_loop_arrangement(
+                "lp_arr",
+                Some(arr_json),
+                Some(&clip_dir.to_string_lossy()),
+                0.0,
+                2,
+                Some(120.0),
+                &["drums".to_string()],
+                None,
+                None,
+            )
+            .unwrap();
+        let meta_baked = store.get_loop_slot_meta("lp_arr").unwrap();
+        assert_eq!(meta_baked.bpm, Some(120.0));
+        assert!((meta_baked.intro_beats - 0.0).abs() < 1e-6);
+        assert!((meta_baked.outro_beats - 0.0).abs() < 1e-6);
+        assert!((meta_baked.pickup_ms - 0.0).abs() < 1e-6);
+        assert!((meta_baked.beatgrid.avg_bpm - 120.0).abs() < 1e-6);
+
+        // User edits bpm_override / intro / outro / pickup in Sample Editor -> honored by get_loop_slot_meta & get_track_loop_metas
+        store
+            .update_loop(&LoopUpdateInput {
+                id: "lp_arr".into(),
+                bpm_override: Some(60.0),
+                intro_beats: Some(1.0),
+                outro_beats: Some(2.0),
+                pickup_ms: Some(12.5),
+                ..Default::default()
+            })
+            .unwrap();
+        let meta_edited = store.get_loop_slot_meta("lp_arr").unwrap();
+        assert_eq!(meta_edited.bpm, Some(60.0));
+        assert!((meta_edited.beatgrid.avg_bpm - 120.0).abs() < 1e-6);
+        assert!((meta_edited.beatgrid.beat_time(0) - 1.0).abs() < 1e-6);
+        assert!((meta_edited.beatgrid.beat_time(8) - 5.0).abs() < 1e-6);
+        assert!((meta_edited.intro_beats - 1.0).abs() < 1e-6);
+        assert!((meta_edited.outro_beats - 2.0).abs() < 1e-6);
+        assert!((meta_edited.pickup_ms - 12.5).abs() < 1e-6);
+
+        let track_metas = store.get_track_loop_metas("t_arr").unwrap();
+        assert_eq!(track_metas.len(), 1);
+        assert_eq!(track_metas[0].bpm, Some(60.0));
+        assert!((track_metas[0].intro_beats - 1.0).abs() < 1e-6);
+        assert!((track_metas[0].outro_beats - 2.0).abs() < 1e-6);
+        assert!((track_metas[0].pickup_ms - 12.5).abs() < 1e-6);
+
+        // duplicate_loop and duplicate_loop_to_slot preserve arrangement_json
+        let dup1 = store.duplicate_loop("lp_arr").unwrap();
+        let dup2 = store.duplicate_loop_to_slot("lp_arr", 5).unwrap();
+        assert_eq!(
+            store.get_loop_arrangement_json(&dup1).unwrap().as_deref(),
+            Some(arr_json)
+        );
+        assert_eq!(
+            store.get_loop_arrangement_json(&dup2).unwrap().as_deref(),
+            Some(arr_json)
+        );
+
+        // query_loops (unfiltered, FTS search, LIKE fallback) populates clip_dir, clip_offset_sec, arrangement_json
+        let all_loops = store.query_loops(&LoopFilterQuery::default()).unwrap();
+        let q_orig = all_loops.iter().find(|l| l.id == "lp_arr").unwrap();
+        assert_eq!(q_orig.arrangement_json.as_deref(), Some(arr_json));
+        assert_eq!(
+            q_orig.clip_dir.as_deref(),
+            Some(clip_dir.to_string_lossy().as_ref())
+        );
+
+        let fts_loops = store
+            .query_loops(&LoopFilterQuery {
+                search_text: Some("Chopped".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        let fts_orig = fts_loops.iter().find(|l| l.id == "lp_arr").unwrap();
+        assert_eq!(fts_orig.arrangement_json.as_deref(), Some(arr_json));
+        assert!(fts_orig.clip_dir.is_some());
+
+        // get_mashup_set_samples populates clip_dir, clip_offset_sec, arrangement_json
+        let mut lanes = vec![vec![None::<String>; SLOTS_PER_LANE]; NUM_LANES];
+        lanes[0][0] = Some("lp_arr".into());
+        let set_dto: MashupSetDto = serde_json::from_value(serde_json::json!({
+            "id": "set_arr_q",
+            "name": "Arr Query Set",
+            "master_bpm": 120.0,
+            "master_camelot": "8A",
+            "lanes_state": lanes,
+            "scenes": [],
+            "updated_at": Utc::now().to_rfc3339(),
+        }))
+        .unwrap();
+        store.save_mashup_set(&set_dto).unwrap();
+        let set_samples = store.get_mashup_set_samples("set_arr_q", None).unwrap();
+        assert_eq!(set_samples.len(), 1);
+        let smp = set_samples[0].sample.as_ref().unwrap();
+        assert_eq!(smp.arrangement_json.as_deref(), Some(arr_json));
+        assert!(smp.clip_dir.is_some());
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn transactional_upserts_preserve_cross_pack_memberships_and_arrangement_json() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "mashedup_non_cascade_upsert_test_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let store = LibraryStore::open(tmp_dir.join("library.db")).unwrap();
+
+        let make_loop = |id: &str, track_id: &str, label: &str, arr: Option<&str>| LoopDto {
+            id: id.into(),
+            track_id: track_id.into(),
+            track_title: "T".into(),
+            track_artist: Some("A".into()),
+            track_bpm: Some(124.0),
+            track_camelot: Some("8A".into()),
+            track_musical_key: Some("A minor".into()),
+            bpm: Some(124.0),
+            camelot_key: Some("8A".into()),
+            musical_key: Some("A minor".into()),
+            bpm_override: None,
+            camelot_override: None,
+            key_sync: true,
+            play_mode: "loop".into(),
+            quantize_oneshot: false,
+            warp_enabled: true,
+            start_sec: None,
+            end_sec: None,
+            color: None,
+            stop_fx: "none".into(),
+            stop_fx_beats: 0.75,
+            stop_fx_decay: 0.62,
+            stem_type: "drums".into(),
+            active_stems: vec!["drums".into()],
+            available_stems: None,
+            slot_order: 0,
+            prep_slot: None,
+            label: label.into(),
+            lyrics_text: None,
+            start_beat: 0,
+            end_beat: 16,
+            bar_count: 4,
+            pickup_ms: 0.0,
+            intro_beats: 0.0,
+            outro_beats: 0.0,
+            clip_dir: None,
+            clip_offset_sec: 0.0,
+            arrangement_json: arr.map(str::to_string),
+            energy_score: 0.8,
+            seam_score: 0.9,
+            warp_mode: "beat_lock".into(),
+            is_pinned: false,
+            is_hidden: false,
+            section_index: None,
+            semitone_distance: None,
+            key_compatible: true,
+        };
+
+        let arr = r#"{"version":1,"bpm":124.0,"length_beats":16.0}"#;
+        let lp_keep = make_loop("pack_t1_drums_0_0", "pack_t1", "Keep Groove", Some(arr));
+        let lp_old = make_loop("pack_t1_drums_1_1", "pack_t1", "Old Groove", None);
+        store
+            .insert_track_bundle(
+                "pack_t1",
+                "/tmp/pack_t1.flac",
+                "Pack Track 1",
+                "Artist",
+                60.0,
+                124.0,
+                "A minor",
+                "8A",
+                false,
+                "/tmp/stems_pack_t1",
+                &[0.0, 0.5, 1.0],
+                &[0],
+                &[],
+                &[lp_keep.clone(), lp_old],
+            )
+            .unwrap();
+
+        let set_lp_keep = make_loop("setloop_keep", "set_t1", "Set Keep", Some(arr));
+        let set_lp_old = make_loop("setloop_old", "set_t1", "Set Old", None);
+        store
+            .upsert_set_imported_track(
+                "set_t1",
+                "/tmp/set_t1.flac",
+                "Set Track 1",
+                "Artist",
+                60.0,
+                124.0,
+                "A minor",
+                "8A",
+                false,
+                None,
+                &[0.0, 0.5, 1.0],
+                &[0],
+                &[],
+                &[(set_lp_keep.clone(), None), (set_lp_old, None)],
+            )
+            .unwrap();
+
+        // Add track & individual loops into a separate user Sample Pack
+        let user_pack = store
+            .create_sample_pack(&CreateSamplePackInput {
+                name: "User Favorites".into(),
+                author: Some("DJ".into()),
+                description: None,
+                tags: None,
+                accent_color: None,
+                version: None,
+                track_ids: vec!["pack_t1".into()],
+                loop_ids: vec!["setloop_keep".into()],
+            })
+            .unwrap();
+        let loop_only_pack = store
+            .create_sample_pack(&CreateSamplePackInput {
+                name: "Selected Loops".into(),
+                author: Some("DJ".into()),
+                description: None,
+                tags: None,
+                accent_color: None,
+                version: None,
+                track_ids: vec![],
+                loop_ids: vec!["pack_t1_drums_0_0".into(), "setloop_keep".into()],
+            })
+            .unwrap();
+
+        // Re-upsert pack_t1 (updating label of kept loop, dropping obsolete loop)
+        let mut lp_keep_v2 = lp_keep.clone();
+        lp_keep_v2.label = "Keep Groove v2".into();
+        store
+            .insert_track_bundle(
+                "pack_t1",
+                "/tmp/pack_t1.flac",
+                "Pack Track 1 v2",
+                "Artist",
+                60.0,
+                124.0,
+                "A minor",
+                "8A",
+                false,
+                "/tmp/stems_pack_t1",
+                &[0.0, 0.5, 1.0],
+                &[0],
+                &[],
+                &[lp_keep_v2],
+            )
+            .unwrap();
+
+        // Re-upsert set_t1 (updating label of kept loop, dropping obsolete loop)
+        let mut set_lp_keep_v2 = set_lp_keep.clone();
+        set_lp_keep_v2.label = "Set Keep v2".into();
+        store
+            .upsert_set_imported_track(
+                "set_t1",
+                "/tmp/set_t1.flac",
+                "Set Track 1 v2",
+                "Artist",
+                60.0,
+                124.0,
+                "A minor",
+                "8A",
+                false,
+                None,
+                &[0.0, 0.5, 1.0],
+                &[0],
+                &[],
+                &[(set_lp_keep_v2, None)],
+            )
+            .unwrap();
+
+        // Cross-pack memberships MUST survive re-import without cascade deletion!
+        let reloaded_user_pack = store.get_sample_pack(&user_pack.id).unwrap();
+        assert!(reloaded_user_pack.track_ids.contains(&"pack_t1".to_string()));
+        assert!(reloaded_user_pack.loop_ids.contains(&"setloop_keep".to_string()));
+
+        let reloaded_loop_pack = store.get_sample_pack(&loop_only_pack.id).unwrap();
+        assert!(reloaded_loop_pack
+            .loop_ids
+            .contains(&"pack_t1_drums_0_0".to_string()));
+        assert!(reloaded_loop_pack
+            .loop_ids
+            .contains(&"setloop_keep".to_string()));
+
+        // Obsolete loops were deleted and arrangement_json persisted on both upserts
+        let pack_detail = store.get_track_detail("pack_t1").unwrap();
+        assert_eq!(pack_detail.loops.len(), 1);
+        assert_eq!(pack_detail.loops[0].label, "Keep Groove v2");
+        assert_eq!(pack_detail.loops[0].arrangement_json.as_deref(), Some(arr));
+
+        let set_detail = store.get_track_detail("set_t1").unwrap();
+        assert_eq!(set_detail.loops.len(), 1);
+        assert_eq!(set_detail.loops[0].label, "Set Keep v2");
+        assert_eq!(set_detail.loops[0].arrangement_json.as_deref(), Some(arr));
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }

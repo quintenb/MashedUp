@@ -10,6 +10,7 @@ export interface PackLoopEntry {
   id: string;
   stem_type: "drums" | "instrumental" | "vocals" | string;
   active_stems: string[];
+  available_stems?: string[];
   slot_order: number;
   label: string;
   lyrics_text: string | null;
@@ -17,11 +18,31 @@ export interface PackLoopEntry {
   end_beat: number;
   bar_count: number;
   pickup_ms: number;
+  intro_beats?: number;
+  outro_beats?: number;
   energy_score: number;
   seam_score: number;
   warp_mode: string;
   is_pinned: boolean;
   is_hidden: boolean;
+  section_index?: number | null;
+  bpm_override?: number | null;
+  camelot_override?: string | null;
+  musical_key_override?: string | null;
+  key_sync?: boolean;
+  play_mode?: "loop" | "one_shot" | string;
+  quantize_oneshot?: boolean;
+  warp_enabled?: boolean;
+  start_sec?: number | null;
+  end_sec?: number | null;
+  color?: string | null;
+  prep_slot?: number | null;
+  stop_fx?: string;
+  stop_fx_beats?: number;
+  stop_fx_decay?: number;
+  arrangement_json?: string | null;
+  clip_offset_sec?: number;
+  clip_stems?: PackStemAsset[];
 }
 
 export interface PackStemAsset {
@@ -100,6 +121,146 @@ export interface PackSummary {
 }
 
 export interface StoredPackCatalogEntry extends PackSummary {
+  delete_token_hash: string;
+  manifest_url: string;
+}
+
+// ============================================================================
+// Sample Sets (Shareable 16-Lane Sample Bank Arrangements + Baked Stem Clips)
+// ============================================================================
+
+export interface SetTrackEntry {
+  track_key: string;
+  title: string;
+  artist: string | null;
+  duration_sec: number;
+  avg_bpm: number | null;
+  musical_key: string | null;
+  camelot_key: string | null;
+  is_variable_bpm: boolean;
+  integrated_lufs?: number | null;
+  color?: string | null;
+  artwork_filename?: string | null;
+  artwork_url?: string | null;
+  beat_times: number[];
+  downbeat_indices: number[];
+  sections: PackSectionEntry[];
+}
+
+export interface SetSampleAsset {
+  stem_type: "drums" | "instrumental" | "vocals" | "audio" | string;
+  filename: string;
+  ext: string;
+  size_bytes: number;
+  url?: string | null;
+}
+
+export interface SetSampleEntry {
+  sample_key: string;
+  track_key: string;
+  stem_type: "drums" | "instrumental" | "vocals" | string;
+  active_stems: string[];
+  available_stems?: string[];
+  slot_order: number;
+  label: string;
+  lyrics_text: string | null;
+  start_beat: number;
+  end_beat: number;
+  bar_count: number;
+  pickup_ms: number;
+  intro_beats?: number;
+  outro_beats?: number;
+  energy_score: number;
+  seam_score: number;
+  warp_mode: string;
+  is_pinned?: boolean;
+  is_hidden?: boolean;
+  section_index?: number | null;
+  bpm_override?: number | null;
+  camelot_override?: string | null;
+  musical_key_override?: string | null;
+  key_sync?: boolean;
+  play_mode?: "loop" | "one_shot" | string;
+  quantize_oneshot?: boolean;
+  warp_enabled?: boolean;
+  start_sec?: number | null;
+  end_sec?: number | null;
+  color?: string | null;
+  prep_slot?: number | null;
+  stop_fx?: string;
+  stop_fx_beats?: number;
+  stop_fx_decay?: number;
+  clip_offset_sec: number;
+  is_standalone_audio?: boolean;
+  arrangement_json?: string | null;
+  stems: SetSampleAsset[];
+}
+
+export interface SetSceneEntry {
+  index: number;
+  name: string;
+  active_slots: (number | null)[];
+}
+
+export interface SetManifest {
+  format_version: number;
+  id: string;
+  name: string;
+  author: string;
+  description: string;
+  tags: string[];
+  version: string;
+  accent_color: string | null;
+  cover_filename?: string | null;
+  cover_url?: string | null;
+  master_bpm: number;
+  master_camelot: string;
+  lanes_state: (string | null)[][];
+  scenes: SetSceneEntry[];
+  created_at: string;
+  updated_at: string;
+  tracks: SetTrackEntry[];
+  samples: SetSampleEntry[];
+}
+
+export interface SetSamplePreview {
+  sample_key: string;
+  label: string;
+  track_title: string;
+  track_artist: string | null;
+  stem_type: string;
+  active_stems: string[];
+  bpm: number | null;
+  camelot_key: string | null;
+  bar_count: number;
+  play_mode: string;
+  lane: number | null;
+  slot: number | null;
+  artwork_url: string | null;
+}
+
+export interface SetSummary {
+  id: string;
+  name: string;
+  author: string;
+  description: string;
+  tags: string[];
+  version: string;
+  accent_color: string | null;
+  cover_url: string | null;
+  master_bpm: number;
+  master_camelot: string;
+  sample_count: number;
+  track_count: number;
+  scene_count: number;
+  total_size_bytes: number;
+  installs: number;
+  created_at: string;
+  updated_at: string;
+  samples_preview: SetSamplePreview[];
+}
+
+export interface StoredSetCatalogEntry extends SetSummary {
   delete_token_hash: string;
   manifest_url: string;
 }

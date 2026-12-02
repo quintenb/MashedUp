@@ -11,6 +11,7 @@ import {
   type KeyboardMappingConfig,
   type KeyboardMappingMode,
 } from "@/lib/keyboardMapping";
+import { hasOpenOverlay, isTextEntryTarget } from "@/lib/keyboardShortcuts";
 import type { SongColorLoadPlan } from "@/lib/samplePlacement";
 import { cn } from "@/lib/utils";
 import {
@@ -222,6 +223,7 @@ function readInitialSixteenStrip(): boolean {
 }
 
 interface PerformanceViewProps {
+  isActive?: boolean;
   lanes: LaneSnapshot[];
   fxUnits: FxUnitSnapshot[];
   f1Units: KontrolF1UnitState[];
@@ -237,7 +239,10 @@ interface PerformanceViewProps {
   onActiveSetChange: (id: string | null) => void;
   samplePacks?: SamplePackDto[];
   dismissPickerSeq?: number;
+  requestedPickerSlot?: { target: SlotPickerTarget; seq: number } | null;
   onSetsChanged: () => void;
+  onRefreshLibrary?: () => void;
+  onEditSample?: (laneIdx: number, slot: SlotSnapshot) => void;
   onOpenPrep: (trackId: string) => void;
   onPrepareSongForSlot: (filePath: string, target: SlotPickerTarget) => void;
   onEnsurePerformanceView?: () => void;
@@ -253,6 +258,7 @@ const INITIAL_BLOCK_PAGES: [BlockPageState, BlockPageState, BlockPageState, Bloc
 
 export const PerformanceView: React.FC<PerformanceViewProps> = React.memo(
   ({
+    isActive = true,
     lanes,
     fxUnits,
     f1Units,
@@ -268,7 +274,10 @@ export const PerformanceView: React.FC<PerformanceViewProps> = React.memo(
     onActiveSetChange,
     samplePacks,
     dismissPickerSeq = 0,
+    requestedPickerSlot = null,
     onSetsChanged,
+    onRefreshLibrary,
+    onEditSample,
     onOpenPrep,
     onPrepareSongForSlot,
     onEnsurePerformanceView,
@@ -371,6 +380,22 @@ export const PerformanceView: React.FC<PerformanceViewProps> = React.memo(
       pickerTargetRef.current = null;
       setPickerTarget(null);
     }, [dismissPickerSeq]);
+
+    useEffect(() => {
+      if (!isActive) {
+        if (pickerTargetRef.current !== null) {
+          pickerTargetRef.current = null;
+          setPickerTarget(null);
+        }
+        setLearningPad(null);
+      }
+    }, [isActive]);
+
+    useEffect(() => {
+      if (!requestedPickerSlot) return;
+      pickerTargetRef.current = requestedPickerSlot.target;
+      setPickerTarget(requestedPickerSlot.target);
+    }, [requestedPickerSlot]);
     const [activeDrag, setActiveDrag] = useState<ActiveSlotDrag | null>(null);
     const [blockPages, setBlockPages] =
       useState<[BlockPageState, BlockPageState, BlockPageState, BlockPageState]>(
@@ -809,30 +834,23 @@ export const PerformanceView: React.FC<PerformanceViewProps> = React.memo(
       }
     }, []);
 
+    const isActiveRef = useRef(isActive);
+    isActiveRef.current = isActive;
+
     // Quick keyboard page navigation (PageUp -> Page 1, PageDown -> Page 2)
     useEffect(() => {
+      if (!isActive) return;
       const onKeyDown = (e: KeyboardEvent) => {
         if (e.key !== "PageUp" && e.key !== "PageDown") return;
         if (e.metaKey || e.ctrlKey || e.altKey) return;
-        const target = e.target as HTMLElement | null;
-        if (
-          target instanceof HTMLInputElement ||
-          target instanceof HTMLTextAreaElement ||
-          target instanceof HTMLSelectElement ||
-          target?.isContentEditable
-        ) {
-          return;
-        }
-        if (pickerTarget || document.querySelector('[role="dialog"]')) return;
-        // Skip if PerformanceView is hidden (another top-level tab is active)
-        const bankEl = document.querySelector<HTMLElement>('[aria-label="Sample Bank"]');
-        if (!bankEl || bankEl.offsetParent === null) return;
+        if (isTextEntryTarget(e.target)) return;
+        if (pickerTarget || learningPadRef.current !== null || hasOpenOverlay()) return;
         e.preventDefault();
         handleSetAllPages(e.key === "PageDown" ? 1 : 0);
       };
       window.addEventListener("keydown", onKeyDown);
       return () => window.removeEventListener("keydown", onKeyDown);
-    }, [handleSetAllPages, pickerTarget]);
+    }, [isActive, handleSetAllPages, pickerTarget]);
 
     const sampleKeyMapRef = useRef(sampleKeyMap);
     sampleKeyMapRef.current = sampleKeyMap;
@@ -843,14 +861,17 @@ export const PerformanceView: React.FC<PerformanceViewProps> = React.memo(
 
     // Key-learn capture mode (intercepts next bindable key for the targeted pad)
     useEffect(() => {
-      if (!learningPad) return;
+      if (!isActive || !learningPad) return;
       const onLearnKeyDown = (e: KeyboardEvent) => {
+        if (!isActiveRef.current) return;
         if (e.key === "Escape") {
+          if (hasOpenOverlay()) return;
           e.preventDefault();
           e.stopPropagation();
           setLearningPad(null);
           return;
         }
+        if (isTextEntryTarget(e.target) || hasOpenOverlay()) return;
         if (e.metaKey || e.ctrlKey || e.altKey) return;
         if (e.key === "Backspace" || e.key === "Delete") {
           e.preventDefault();
@@ -896,40 +917,27 @@ export const PerformanceView: React.FC<PerformanceViewProps> = React.memo(
       };
       window.addEventListener("keydown", onLearnKeyDown, true);
       return () => window.removeEventListener("keydown", onLearnKeyDown, true);
-    }, [learningPad, updateKeyboardConfig]);
+    }, [isActive, learningPad, updateKeyboardConfig]);
 
-    // Spacebar -> Stop All Samples (mirrors the Stop All button in MasterHeader)
+    // Spacebar -> Stop All Samples in Live mode (mirrors the Stop All button in MasterHeader)
     useEffect(() => {
+      if (!isActive) return;
       let spaceHandled = false;
 
-      const shouldHandleSpace = (target: HTMLElement | null): boolean => {
-        if (
-          target instanceof HTMLInputElement ||
-          target instanceof HTMLTextAreaElement ||
-          target instanceof HTMLSelectElement ||
-          target?.isContentEditable
-        ) {
-          return false;
-        }
+      const shouldHandleSpace = (target: EventTarget | null): boolean => {
+        if (!isActiveRef.current) return false;
+        if (isTextEntryTarget(target)) return false;
         if (pickerTargetRef.current !== null || learningPadRef.current !== null) {
           return false;
         }
-        if (
-          document.querySelector(
-            '[role="dialog"], [role="alertdialog"], [role="menu"], [role="listbox"]'
-          )
-        ) {
-          return false;
-        }
-        const bankEl = document.querySelector<HTMLElement>('[aria-label="Sample Bank"]');
-        if (!bankEl || bankEl.offsetParent === null) return false;
+        if (hasOpenOverlay()) return false;
         return true;
       };
 
       const onSpaceKeyDown = (e: KeyboardEvent) => {
         if (e.code !== "Space") return;
         if (e.metaKey || e.ctrlKey || e.altKey) return;
-        if (!shouldHandleSpace(e.target as HTMLElement | null)) return;
+        if (!shouldHandleSpace(e.target)) return;
         e.preventDefault();
         e.stopPropagation();
         spaceHandled = true;
@@ -957,42 +965,28 @@ export const PerformanceView: React.FC<PerformanceViewProps> = React.memo(
         window.removeEventListener("keyup", onSpaceKeyUp, true);
         window.removeEventListener("blur", onBlur);
       };
-    }, []);
+    }, [isActive]);
 
     // Global keyboard sample triggers (QWERTYUIOP... mapped to visible pads on active page)
     useEffect(() => {
-      if (!keyboardConfig.enabled) return;
+      if (!isActive || !keyboardConfig.enabled) return;
 
       const pressedCodeToPad = new Map<string, string>();
 
-      const isTypingOrModalActive = (target: HTMLElement | null): boolean => {
-        if (
-          target instanceof HTMLInputElement ||
-          target instanceof HTMLTextAreaElement ||
-          target instanceof HTMLSelectElement ||
-          target?.isContentEditable
-        ) {
-          return true;
-        }
+      const isTypingOrModalActive = (target: EventTarget | null): boolean => {
+        if (!isActiveRef.current) return true;
+        if (isTextEntryTarget(target)) return true;
         if (pickerTargetRef.current !== null || learningPadRef.current !== null) {
           return true;
         }
-        if (
-          document.querySelector(
-            '[role="dialog"], [role="alertdialog"], [role="menu"], [role="listbox"]'
-          )
-        ) {
-          return true;
-        }
-        const bankEl = document.querySelector<HTMLElement>('[aria-label="Sample Bank"]');
-        if (!bankEl || bankEl.offsetParent === null) return true;
+        if (hasOpenOverlay()) return true;
         return false;
       };
 
       const onKeyDown = (e: KeyboardEvent) => {
         if (!keyboardEnabledRef.current) return;
         if (e.repeat || e.metaKey || e.ctrlKey || e.altKey) return;
-        if (isTypingOrModalActive(e.target as HTMLElement | null)) return;
+        if (isTypingOrModalActive(e.target)) return;
 
         const binding = sampleKeyMapRef.current.byCode.get(e.code);
         if (!binding) return;
@@ -1048,7 +1042,7 @@ export const PerformanceView: React.FC<PerformanceViewProps> = React.memo(
         pressedCodeToPad.clear();
         setPressedPads(new Set());
       };
-    }, [keyboardConfig.enabled]);
+    }, [isActive, keyboardConfig.enabled]);
 
     const pendingDragRef = useRef<{
       source: SlotDragSource;
@@ -1638,10 +1632,13 @@ export const PerformanceView: React.FC<PerformanceViewProps> = React.memo(
           masterBpm={masterBpm}
           masterCamelot={masterCamelot}
           trackArtworkById={trackArtworkById}
+          samplePacks={samplePacks}
+          onRefreshLibrary={onRefreshLibrary}
           f1Units={f1Units}
           blockPages={blockPages}
           onSetBlockPage={handleSetBlockPage}
           onOpenSamplePicker={setPickerTarget}
+          onEditSample={onEditSample}
           onOpenPrep={onOpenPrep}
           onNotify={onNotify}
           dragSourceSlot={dragSourceSlot}
@@ -1729,12 +1726,14 @@ export const PerformanceView: React.FC<PerformanceViewProps> = React.memo(
         </div>
 
         <SamplePickerModal
+          isActive={isActive}
           target={pickerTarget}
           lane={pickerLane}
           lanes={lanes}
           visibleLaneCount={visibleLaneCount}
           blockPages={blockPages}
           samplePacks={samplePacks}
+          onRefreshLibrary={onRefreshLibrary}
           masterBpm={masterBpm}
           masterCamelot={masterCamelot}
           cuePreviewLoopId={cuePreviewLoopId}

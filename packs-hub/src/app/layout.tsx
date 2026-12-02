@@ -3,9 +3,9 @@ import Link from "next/link";
 import "./globals.css";
 
 export const metadata: Metadata = {
-  title: "MashedUp Sample Packs Hub",
+  title: "MashedUp Packs & Sets Hub",
   description:
-    "Shareable, installable multi-track 3-stem Sample Packs for MashedUp Live Stem Mashup Studio.",
+    "Shareable, installable multi-track 3-stem Sample Packs and live Sample Sets for MashedUp Studio.",
 };
 
 export default function RootLayout({
@@ -27,7 +27,7 @@ export default function RootLayout({
                   MASHEDUP
                 </span>
                 <span className="text-[10px] font-medium tracking-widest text-zinc-400 uppercase">
-                  Sample Packs Hub
+                  Packs &amp; Sets Hub
                 </span>
               </div>
             </Link>

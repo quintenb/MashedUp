@@ -1,5 +1,9 @@
 import { NextRequest, NextResponse } from "next/server";
-import { incrementPackInstalls, isValidPackId } from "@/lib/storage";
+import {
+  BlobStorageError,
+  incrementPackInstalls,
+  isValidPackId,
+} from "@/lib/storage";
 
 export const dynamic = "force-dynamic";
 
@@ -35,6 +39,12 @@ export async function POST(
     return NextResponse.json({ ok: true, installs }, { headers: CORS_HEADERS });
   } catch (err) {
     console.error("POST /api/packs/[id]/install-hit failed:", err);
+    if (err instanceof BlobStorageError) {
+      return NextResponse.json(
+        { error: "Storage temporarily unavailable, please retry" },
+        { status: 503, headers: CORS_HEADERS }
+      );
+    }
     return NextResponse.json(
       { error: "Failed to record install" },
       { status: 500, headers: CORS_HEADERS }

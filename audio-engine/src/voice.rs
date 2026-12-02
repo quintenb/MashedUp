@@ -288,6 +288,161 @@ impl StemVoice {
         replaced
     }
 
+    /// Atomically replace a loaded slot's audio/metadata and, if `slot_idx` is currently playing,
+    /// cleanly transition ALL running stems onto the updated buffers & beatgrid at the preserved
+    /// loop beat phase (preventing hybrid old+new audio across stems).
+    ///
+    /// Returns both the replaced slot resources and any replaced warper buffer/grid handles for
+    /// off-thread drop so the audio callback never deallocates.
+    #[allow(clippy::too_many_arguments)]
+    pub fn refresh_slot(
+        &mut self,
+        slot_idx: usize,
+        audio: LoadedSlotAudio,
+        master_camelot: &str,
+        auto_key_sync: bool,
+        allow_adjacent_bypass: bool,
+        master_bpm: f64,
+    ) -> (DroppedVoiceResources, DroppedVoiceResources) {
+        let mut warper_dropped_bufs: [Option<Arc<StereoBuffer>>; 3] = [None, None, None];
+        let mut warper_dropped_grid: Option<Arc<BeatGridData>> = None;
+
+        if slot_idx >= 8 {
+            return (
+                (audio.stem_buffers, Some(audio.beatgrid)),
+                (warper_dropped_bufs, warper_dropped_grid),
+            );
+        }
+
+        let old_slot_res = match self.slots[slot_idx].replace(audio) {
+            Some(old) => (old.stem_buffers, Some(old.beatgrid)),
+            None => ([None, None, None], None),
+        };
+
+        if self.active_slot != Some(slot_idx) || self.stopping {
+            return (old_slot_res, (warper_dropped_bufs, warper_dropped_grid));
+        }
+
+        let Some(slot) = self.slots[slot_idx].clone() else {
+            return (old_slot_res, (warper_dropped_bufs, warper_dropped_grid));
+        };
+
+        self.stop_tail.update_armed(
+            slot_idx,
+            slot.stop_fx,
+            slot.stop_fx_beats,
+            slot.stop_fx_decay,
+            self.last_bpm,
+        );
+        self.active_auto_gain = if slot.auto_gain_linear.is_finite() && slot.auto_gain_linear > 0.0
+        {
+            slot.auto_gain_linear.clamp(0.25, 4.0)
+        } else {
+            1.0
+        };
+        self.vol_smoother.set_target(self.effective_target_gain());
+
+        // Capture current beat phase from an active running warper before swapping buffers/beatgrid
+        let prev_beat_pos = StemType::ALL
+            .into_iter()
+            .map(|s| s.index())
+            .find(|&si| {
+                (self.audible_stem_mask & (1 << si)) != 0
+                    && (self.running_stem_mask & (1 << si)) != 0
+            })
+            .or_else(|| {
+                StemType::ALL
+                    .into_iter()
+                    .map(|s| s.index())
+                    .find(|&si| (self.running_stem_mask & (1 << si)) != 0)
+            })
+            .map(|si| self.warpers[si].loop_beat_pos());
+
+        let is_drums_only_slot = (slot.active_stem_mask & !StemType::Drums.bit()) == 0;
+        let one_shot = matches!(slot.play_mode, SamplePlayMode::OneShot);
+        let mut running_mask = 0u8;
+        let mut audible_mask = 0u8;
+
+        for stem in StemType::ALL {
+            let si = stem.index();
+            let bit = stem.bit();
+            let is_active = (slot.active_stem_mask & bit) != 0;
+            let should_run =
+                slot.stem_buffers[si].is_some() && (is_active || self.keep_inactive_synced);
+
+            if should_run {
+                if let Some(buf) = slot.stem_buffers[si].clone() {
+                    let decision = compute_key_sync_for_slot_stem(
+                        stem,
+                        is_drums_only_slot,
+                        slot.camelot_str(),
+                        master_camelot,
+                        auto_key_sync && slot.key_sync,
+                        slot.semitone_override,
+                        allow_adjacent_bypass,
+                    );
+                    let (old_b, old_g) = self.warpers[si].trigger_sample_with_wings(
+                        buf,
+                        Arc::clone(&slot.beatgrid),
+                        slot.start_beat,
+                        slot.end_beat,
+                        slot.warp_mode,
+                        slot.pickup_ms,
+                        slot.intro_beats,
+                        slot.outro_beats,
+                        decision.total_semitones,
+                        decision.preserve_formants,
+                        one_shot,
+                        slot.warp_enabled,
+                        slot.start_sec,
+                        slot.end_sec,
+                    );
+                    warper_dropped_bufs[si] = old_b;
+                    if warper_dropped_grid.is_none() {
+                        warper_dropped_grid = old_g;
+                    }
+                    if let Some(beat_pos) = prev_beat_pos {
+                        if beat_pos >= 0.0 && slot.warp_enabled {
+                            self.warpers[si].set_initial_loop_beat(beat_pos, master_bpm);
+                        }
+                    }
+                    running_mask |= bit;
+                    if is_active {
+                        audible_mask |= bit;
+                    }
+                    let target = if is_active { 1.0 } else { 0.0 };
+                    self.stem_gains[si].set_immediate(target);
+                }
+            } else {
+                self.warpers[si].stop();
+                self.stem_gains[si].set_immediate(0.0);
+            }
+        }
+
+        if running_mask == 0 {
+            self.hard_stop();
+            return (old_slot_res, (warper_dropped_bufs, warper_dropped_grid));
+        }
+
+        // Safety fallback: if audible_mask is 0 (e.g. a stem file was missing), enable the first running stem
+        if audible_mask == 0 {
+            for stem in StemType::ALL {
+                if (running_mask & stem.bit()) != 0 {
+                    audible_mask = stem.bit();
+                    self.stem_gains[stem.index()].set_immediate(1.0);
+                    break;
+                }
+            }
+        }
+
+        self.running_stem_mask = running_mask;
+        self.audible_stem_mask = audible_mask;
+        // 6ms click-free fade-in across the live buffer swap
+        self.env_gain = 0.0;
+
+        (old_slot_res, (warper_dropped_bufs, warper_dropped_grid))
+    }
+
     pub fn clear_slot(&mut self, slot_idx: usize) -> DroppedVoiceResources {
         if slot_idx >= 8 {
             return ([None, None, None], None);

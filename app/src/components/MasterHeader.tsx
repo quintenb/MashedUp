@@ -40,6 +40,7 @@ export type AppView = "performance" | "library" | "hardware";
 
 interface MasterHeaderProps {
   view: AppView;
+  isLiveView?: boolean;
   onChangeView: (v: AppView) => void;
   onOpenHardwareSettings?: () => void;
   onOpenRecordings?: () => void;
@@ -182,6 +183,7 @@ const MasterLimiterBadge: React.FC<{ onClick?: () => void }> = React.memo(({ onC
 export const MasterHeader: React.FC<MasterHeaderProps> = React.memo(
   ({
     view,
+    isLiveView = view === "performance",
     onChangeView,
     onOpenHardwareSettings,
     onOpenRecordings,
@@ -315,7 +317,9 @@ export const MasterHeader: React.FC<MasterHeaderProps> = React.memo(
             >
               <Square className="size-2.5 fill-current" />
             </TooltipTrigger>
-            <TooltipContent>Stop All Lanes (Space)</TooltipContent>
+            <TooltipContent>
+              {isLiveView ? "Stop All Samples (Space)" : "Stop All Samples (Space in Live)"}
+            </TooltipContent>
           </Tooltip>
 
           <ParameterField

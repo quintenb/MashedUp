@@ -22,7 +22,14 @@ import {
 import { api, artworkUrl } from "@/api";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuSeparator,
+} from "@/components/ui/dropdown-menu";
 import { Input } from "@/components/ui/input";
+import { hasOpenOverlay, isTextEntryTarget } from "@/lib/keyboardShortcuts";
 import {
   buildLoopWaveformSignature,
   extractLoopCardVisual,
@@ -33,6 +40,7 @@ import {
   type SongColorLoadPlan,
 } from "@/lib/samplePlacement";
 import { cn } from "@/lib/utils";
+import { AddToSamplePackSubMenu } from "./AddToSamplePackMenu";
 import { SlotWaveform } from "./SlotWaveform";
 import { StemBadges } from "./StemBadges";
 import {
@@ -65,12 +73,14 @@ export interface F1BrowseModalHandle {
 }
 
 interface SamplePickerModalProps {
+  isActive?: boolean;
   target: SlotPickerTarget | null;
   lane: LaneSnapshot | null;
   lanes: LaneSnapshot[];
   visibleLaneCount: VisibleLaneCount;
   blockPages?: readonly BlockPageState[];
   samplePacks?: SamplePackDto[];
+  onRefreshLibrary?: () => void;
   masterBpm: number;
   masterCamelot: string;
   cuePreviewLoopId: string | null;
@@ -304,12 +314,14 @@ const PickerFolderNode: React.FC<{
 );
 
 export const SamplePickerModal: React.FC<SamplePickerModalProps> = ({
+  isActive = true,
   target,
   lane,
   lanes,
   visibleLaneCount,
   blockPages,
   samplePacks: samplePacksProp,
+  onRefreshLibrary,
   masterBpm,
   masterCamelot,
   cuePreviewLoopId,
@@ -321,7 +333,10 @@ export const SamplePickerModal: React.FC<SamplePickerModalProps> = ({
   onPickAllSamples,
   onPrepareSongForSlot,
 }) => {
-  const open = target !== null;
+  const open = target !== null && isActive;
+  const isActiveRef = useRef(isActive);
+  isActiveRef.current = isActive;
+  const containerRef = useRef<HTMLDivElement | null>(null);
   const [folders, setFolders] = useState<FolderNodeDto[]>([]);
   const [expandedFolders, setExpandedFolders] = useState<Set<string>>(() => new Set());
   const [folderChildren, setFolderChildren] = useState<Record<string, FolderNodeDto[]>>({});
@@ -346,6 +361,16 @@ export const SamplePickerModal: React.FC<SamplePickerModalProps> = ({
   const [loadingAll, setLoadingAll] = useState(false);
   const [browseStep, setBrowseStep] = useState<"songs" | "samples">("songs");
   const [selectedSampleIdx, setSelectedSampleIdx] = useState(0);
+  const [sampleContextMenu, setSampleContextMenu] = useState<{
+    sample: LoopDto;
+    clientX: number;
+    clientY: number;
+  } | null>(null);
+  const [songContextMenu, setSongContextMenu] = useState<{
+    row: LibraryRowDto;
+    clientX: number;
+    clientY: number;
+  } | null>(null);
   const wasOpenRef = useRef(open);
   const didAuditionRef = useRef(false);
   const autoAuditioningRef = useRef(false);
@@ -357,6 +382,67 @@ export const SamplePickerModal: React.FC<SamplePickerModalProps> = ({
   const searchInputRef = useRef<HTMLInputElement | null>(null);
 
   const samplePacks = samplePacksProp ?? localPacks;
+
+  const activePack = useMemo(
+    () =>
+      source.kind === "pack"
+        ? samplePacks.find((p) => p.id === source.packId) ?? null
+        : null,
+    [source, samplePacks]
+  );
+
+  const activePackLoopKey = useMemo(
+    () => (activePack ? `${activePack.id}:${activePack.loop_ids.join(",")}` : ""),
+    [activePack]
+  );
+
+  const sampleContextMenuAnchor = useMemo(() => {
+    if (!sampleContextMenu) return null;
+    const x = Math.round(sampleContextMenu.clientX);
+    const y = Math.round(sampleContextMenu.clientY);
+    return {
+      getBoundingClientRect: () => ({
+        x,
+        y,
+        top: y,
+        left: x,
+        right: x,
+        bottom: y,
+        width: 0,
+        height: 0,
+        toJSON: () => ({}),
+      }),
+    };
+  }, [sampleContextMenu]);
+
+  const songContextMenuAnchor = useMemo(() => {
+    if (!songContextMenu) return null;
+    const x = Math.round(songContextMenu.clientX);
+    const y = Math.round(songContextMenu.clientY);
+    return {
+      getBoundingClientRect: () => ({
+        x,
+        y,
+        top: y,
+        left: x,
+        right: x,
+        bottom: y,
+        width: 0,
+        height: 0,
+        toJSON: () => ({}),
+      }),
+    };
+  }, [songContextMenu]);
+
+  const handleRefreshPacks = useCallback(() => {
+    onRefreshLibrary?.();
+    if (!samplePacksProp) {
+      api
+        .listSamplePacks()
+        .then(setLocalPacks)
+        .catch(() => {});
+    }
+  }, [onRefreshLibrary, samplePacksProp]);
 
   // Load library folders & packs when picker opens
   useEffect(() => {
@@ -390,19 +476,63 @@ export const SamplePickerModal: React.FC<SamplePickerModalProps> = ({
     return () => window.cancelAnimationFrame(id);
   }, [open, f1BrowseActive]);
 
-  // Escape key closes the full-workspace picker and returns to Sample Deck
+  // Escape key closes the full-workspace picker and returns to Sample Deck;
+  // Spacebar stops active Headphone Cue audition (when not typing in search or inside an overlay).
+  const cuePreviewLoopIdRef = useRef(cuePreviewLoopId);
+  cuePreviewLoopIdRef.current = cuePreviewLoopId;
+
   useEffect(() => {
-    if (!open) return;
+    if (!open || !isActive) return;
+    let spaceHandled = false;
+
+    const isPickerVisible = () => {
+      if (!isActiveRef.current) return false;
+      const el = containerRef.current;
+      return Boolean(el && el.getClientRects().length > 0);
+    };
+
     const onKeyDown = (e: KeyboardEvent) => {
+      if (!isPickerVisible()) return;
       if (e.key === "Escape") {
+        if (hasOpenOverlay()) return;
         e.preventDefault();
         e.stopPropagation();
         onClose();
+        return;
+      }
+      if (e.code === "Space" && !e.metaKey && !e.ctrlKey && !e.altKey) {
+        if (!cuePreviewLoopIdRef.current) return;
+        if (isTextEntryTarget(e.target)) return;
+        if (hasOpenOverlay()) return;
+        e.preventDefault();
+        e.stopPropagation();
+        spaceHandled = true;
+        if (!e.repeat) {
+          void api.stopCuePreview().catch(() => {});
+        }
       }
     };
+
+    const onKeyUp = (e: KeyboardEvent) => {
+      if (e.code !== "Space" || !spaceHandled) return;
+      spaceHandled = false;
+      e.preventDefault();
+      e.stopPropagation();
+    };
+
+    const onBlur = () => {
+      spaceHandled = false;
+    };
+
     window.addEventListener("keydown", onKeyDown, true);
-    return () => window.removeEventListener("keydown", onKeyDown, true);
-  }, [open, onClose]);
+    window.addEventListener("keyup", onKeyUp, true);
+    window.addEventListener("blur", onBlur);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown, true);
+      window.removeEventListener("keyup", onKeyUp, true);
+      window.removeEventListener("blur", onBlur);
+    };
+  }, [open, isActive, onClose]);
 
   const handleToggleFolderExpand = useCallback(async (node: FolderNodeDto) => {
     setExpandedFolders((prev) => {
@@ -547,7 +677,11 @@ export const SamplePickerModal: React.FC<SamplePickerModalProps> = ({
       .getTrackDetail(targetTrackId)
       .then((detail) => {
         if (!cancelled) {
-          const visible = detail.loops.filter((l) => !l.is_hidden);
+          let visible = detail.loops.filter((l) => !l.is_hidden);
+          if (activePack && !activePack.track_ids.includes(targetTrackId)) {
+            const packLoopSet = new Set(activePack.loop_ids);
+            visible = visible.filter((l) => packLoopSet.has(l.id));
+          }
           visible.sort((a, b) => {
             const aSlot = typeof a.prep_slot === "number" ? a.prep_slot : Number.MAX_SAFE_INTEGER;
             const bSlot = typeof b.prep_slot === "number" ? b.prep_slot : Number.MAX_SAFE_INTEGER;
@@ -589,7 +723,7 @@ export const SamplePickerModal: React.FC<SamplePickerModalProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [open, selectedRow]);
+  }, [open, selectedRow, activePack, activePackLoopKey]);
 
   // Fetch exact beat-aligned PCM loop waveforms from Rust so picker cards match Sample Bank 1:1
   const pickerLoopWaveformSig = useMemo(() => {
@@ -679,6 +813,8 @@ export const SamplePickerModal: React.FC<SamplePickerModalProps> = ({
       setKeyMatchOnly(false);
       setBpmMatchOnly(false);
       setSelectedRow(null);
+      setSampleContextMenu(null);
+      setSongContextMenu(null);
     }
   }, [open]);
 
@@ -1056,6 +1192,7 @@ export const SamplePickerModal: React.FC<SamplePickerModalProps> = ({
 
   return (
     <div
+      ref={containerRef}
       role="region"
       aria-label="Pick Sample from Library"
       className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-lg border border-white/[0.09] bg-[#0b0b0d]"
@@ -1183,7 +1320,7 @@ export const SamplePickerModal: React.FC<SamplePickerModalProps> = ({
                       onClick={() =>
                         setSource({ kind: "pack", packId: pack.id, name: pack.name })
                       }
-                      title={`${pack.name} (${pack.track_count} tracks)`}
+                      title={`${pack.name} (${pack.loop_count} samples · ${pack.track_count} tracks)`}
                       className={cn(
                         "flex h-[27px] items-center gap-2 rounded-[6px] px-2 text-[12px] transition-colors",
                         active
@@ -1194,7 +1331,7 @@ export const SamplePickerModal: React.FC<SamplePickerModalProps> = ({
                       <Package className="size-3.5 shrink-0 text-amber-400/85" />
                       <span className="min-w-0 flex-1 truncate text-left">{pack.name}</span>
                       <span className="shrink-0 font-mono text-[10.5px] text-zinc-500">
-                        {pack.track_count}
+                        {pack.loop_count}
                       </span>
                     </button>
                   );
@@ -1398,6 +1535,16 @@ export const SamplePickerModal: React.FC<SamplePickerModalProps> = ({
                         setSelectedRow(row);
                         setBrowseStep("songs");
                       }}
+                      onContextMenu={(e) => {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        setSampleContextMenu(null);
+                        setSongContextMenu({
+                          row,
+                          clientX: e.clientX,
+                          clientY: e.clientY,
+                        });
+                      }}
                       className={cn(
                         "flex w-full items-center gap-2.5 rounded-md border px-2 py-1.5 text-left transition-colors",
                         isSelected
@@ -1556,9 +1703,20 @@ export const SamplePickerModal: React.FC<SamplePickerModalProps> = ({
                     type="button"
                     size="xs"
                     variant="outline"
-                    disabled={loadingAll}
+                    disabled={loadingAll || Boolean(selectedRow.track_id?.startsWith("set_"))}
+                    title={
+                      selectedRow.track_id?.startsWith("set_")
+                        ? "Imported Sample Set clips don't include full-song stems for Prepare Mode — open them in Sample Editor instead."
+                        : undefined
+                    }
                     className="h-7 shrink-0 gap-1.5 border-primary/40 bg-primary/10 px-2.5 text-xs font-semibold text-primary hover:bg-primary/20"
                     onClick={() => {
+                      if (selectedRow.track_id?.startsWith("set_")) {
+                        onNotify?.(
+                          "Imported Sample Set clips don't include full-song stems for Prepare Mode — open them in Sample Editor instead."
+                        );
+                        return;
+                      }
                       onPrepareSongForSlot(selectedRow.file_path, target);
                       onClose();
                     }}
@@ -1595,8 +1753,20 @@ export const SamplePickerModal: React.FC<SamplePickerModalProps> = ({
                     </div>
                     <Button
                       size="sm"
+                      disabled={Boolean(selectedRow.track_id?.startsWith("set_"))}
+                      title={
+                        selectedRow.track_id?.startsWith("set_")
+                          ? "Imported Sample Set clips don't include full-song stems for Prepare Mode — open them in Sample Editor instead."
+                          : undefined
+                      }
                       className="gap-1.5 text-xs font-semibold"
                       onClick={() => {
+                        if (selectedRow.track_id?.startsWith("set_")) {
+                          onNotify?.(
+                            "Imported Sample Set clips don't include full-song stems for Prepare Mode — open them in Sample Editor instead."
+                          );
+                          return;
+                        }
                         onPrepareSongForSlot(selectedRow.file_path, target);
                         onClose();
                       }}
@@ -1679,6 +1849,16 @@ export const SamplePickerModal: React.FC<SamplePickerModalProps> = ({
                           role="button"
                           tabIndex={0}
                           onClick={() => void handleSelectSample(sample)}
+                          onContextMenu={(e) => {
+                            e.preventDefault();
+                            e.stopPropagation();
+                            setSongContextMenu(null);
+                            setSampleContextMenu({
+                              sample,
+                              clientX: e.clientX,
+                              clientY: e.clientY,
+                            });
+                          }}
                           onKeyDown={(e) => {
                             if (e.key === "Enter" || e.key === " ") {
                               e.preventDefault();
@@ -1929,6 +2109,135 @@ export const SamplePickerModal: React.FC<SamplePickerModalProps> = ({
           </span>
         </div>
       )}
+
+      {/* Right-click Sample Card Context Menu */}
+      <DropdownMenu
+        open={Boolean(sampleContextMenu && sampleContextMenuAnchor)}
+        onOpenChange={(nextOpen) => {
+          if (!nextOpen) setSampleContextMenu(null);
+        }}
+      >
+        {sampleContextMenu && sampleContextMenuAnchor && (
+          <DropdownMenuContent
+            anchor={sampleContextMenuAnchor}
+            side="bottom"
+            align="start"
+            sideOffset={4}
+            className="min-w-[216px]"
+            onContextMenu={(e) => e.preventDefault()}
+          >
+            <div className="max-w-[220px] truncate px-2 py-1 font-mono text-[10px] font-semibold text-muted-foreground">
+              {stripTrailingBarTag(sampleContextMenu.sample.label)}
+            </div>
+            <DropdownMenuItem
+              onClick={() => {
+                const s = sampleContextMenu.sample;
+                setSampleContextMenu(null);
+                void handleSelectSample(s);
+              }}
+            >
+              <Plus className="size-3.5 text-sky-400" />
+              <span>
+                Load → {laneLabel} · {slotLabel}
+              </span>
+            </DropdownMenuItem>
+            <DropdownMenuItem
+              onClick={(e) => {
+                const s = sampleContextMenu.sample;
+                setSampleContextMenu(null);
+                void toggleAudition(e, s);
+              }}
+            >
+              {cuePreviewLoopId === sampleContextMenu.sample.id ? (
+                <>
+                  <Square className="size-3 fill-current text-sky-400" />
+                  <span>Stop Cue Audition</span>
+                </>
+              ) : (
+                <>
+                  <Headphones className="size-3.5 text-zinc-300" />
+                  <span>Audition in Headphones</span>
+                </>
+              )}
+            </DropdownMenuItem>
+            <DropdownMenuSeparator />
+            <AddToSamplePackSubMenu
+              target={{
+                kind: "loop",
+                loopId: sampleContextMenu.sample.id,
+                trackId: sampleContextMenu.sample.track_id,
+                label: stripTrailingBarTag(sampleContextMenu.sample.label),
+              }}
+              samplePacks={samplePacks}
+              onRefreshLibrary={handleRefreshPacks}
+              onNotify={onNotify}
+              onAfterSelect={() => setSampleContextMenu(null)}
+            />
+          </DropdownMenuContent>
+        )}
+      </DropdownMenu>
+
+      {/* Right-click Song Row Context Menu */}
+      <DropdownMenu
+        open={Boolean(songContextMenu && songContextMenuAnchor)}
+        onOpenChange={(nextOpen) => {
+          if (!nextOpen) setSongContextMenu(null);
+        }}
+      >
+        {songContextMenu && songContextMenuAnchor && (
+          <DropdownMenuContent
+            anchor={songContextMenuAnchor}
+            side="bottom"
+            align="start"
+            sideOffset={4}
+            className="min-w-[216px]"
+            onContextMenu={(e) => e.preventDefault()}
+          >
+            <div className="max-w-[220px] truncate px-2 py-1 font-mono text-[10px] font-semibold text-muted-foreground">
+              {songContextMenu.row.title}
+            </div>
+            <DropdownMenuItem
+              disabled={Boolean(songContextMenu.row.track_id?.startsWith("set_"))}
+              title={
+                songContextMenu.row.track_id?.startsWith("set_")
+                  ? "Imported Sample Set clips don't include full-song stems for Prepare Mode — open them in Sample Editor instead."
+                  : undefined
+              }
+              onClick={() => {
+                const row = songContextMenu.row;
+                setSongContextMenu(null);
+                if (row.track_id?.startsWith("set_")) {
+                  onNotify?.(
+                    "Imported Sample Set clips don't include full-song stems for Prepare Mode — open them in Sample Editor instead."
+                  );
+                  return;
+                }
+                onPrepareSongForSlot(row.file_path, target);
+                onClose();
+              }}
+            >
+              <Wand2 className="size-3.5 text-primary" />
+              <span>Open in Prepare Mode</span>
+            </DropdownMenuItem>
+            {songContextMenu.row.track_id && songContextMenu.row.analysis_status === "ready" && (
+              <>
+                <DropdownMenuSeparator />
+                <AddToSamplePackSubMenu
+                  target={{
+                    kind: "track",
+                    trackId: songContextMenu.row.track_id,
+                    label: songContextMenu.row.title,
+                  }}
+                  samplePacks={samplePacks}
+                  onRefreshLibrary={handleRefreshPacks}
+                  onNotify={onNotify}
+                  onAfterSelect={() => setSongContextMenu(null)}
+                />
+              </>
+            )}
+          </DropdownMenuContent>
+        )}
+      </DropdownMenu>
     </div>
   );
 };

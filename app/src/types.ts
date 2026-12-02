@@ -745,6 +745,7 @@ export interface SlotSnapshot {
   pickup_ms: number;
   intro_beats?: number;
   outro_beats?: number;
+  arrangement_json?: string | null;
   energy_score: number;
   seam_score: number;
   warp_mode: WarpMode;
@@ -887,6 +888,7 @@ export interface LoopDto {
   stop_fx_decay?: number;
   stem_type: StemType;
   active_stems: StemType[];
+  available_stems?: StemType[] | null;
   slot_order: number;
   prep_slot?: number | null;
   label: string;
@@ -897,6 +899,9 @@ export interface LoopDto {
   pickup_ms: number;
   intro_beats?: number;
   outro_beats?: number;
+  clip_dir?: string | null;
+  clip_offset_sec?: number;
+  arrangement_json?: string | null;
   energy_score: number;
   seam_score: number;
   warp_mode: WarpMode;
@@ -924,6 +929,88 @@ export interface StemWaveformsDto {
   mix: number[];
 }
 
+// ============================================================================
+// Sample Editor 4-Lane Mini DAW Types
+// ============================================================================
+
+export type DawClipSourceKind = "self" | "loop" | "track_region";
+
+export interface DawLane {
+  index: number;
+  name: string;
+  volume: number;
+  muted: boolean;
+  solo: boolean;
+  color?: string | null;
+}
+
+export interface DawClip {
+  id: string;
+  lane: number;
+  label: string;
+  source_kind: DawClipSourceKind;
+  source_loop_id?: string | null;
+  source_track_id?: string | null;
+  source_start_beat: number;
+  source_total_beats: number;
+  source_bpm: number;
+  timeline_start_beat: number;
+  duration_beats: number;
+  active_stems: StemType[];
+  gain: number;
+  fade_in_beats: number;
+  fade_out_beats: number;
+  pitch_semitones: number;
+  reverse: boolean;
+  muted: boolean;
+  color?: string | null;
+}
+
+export interface DawOriginSnapshot {
+  start_beat: number;
+  end_beat: number;
+  bar_count: number;
+  start_sec?: number | null;
+  end_sec?: number | null;
+  intro_beats: number;
+  outro_beats: number;
+  pickup_ms: number;
+  clip_offset_sec: number;
+  bpm: number;
+}
+
+export interface SampleArrangement {
+  version: number;
+  bpm: number;
+  length_beats: number;
+  snap_beats: number;
+  lanes: DawLane[];
+  clips: DawClip[];
+  origin?: DawOriginSnapshot | null;
+}
+
+export interface DawPreviewResult {
+  preview_id: string;
+  duration_sec: number;
+  peaks: number[];
+}
+
+export interface DawBakeResult {
+  loop_id: string;
+  is_new: boolean;
+  bar_count: number;
+  length_beats: number;
+  bpm: number;
+  active_stems: StemType[];
+}
+
+export interface DawSourceWaveformResult {
+  peaks: number[];
+  stems: SlotStemWaveforms;
+  total_beats: number;
+  bpm: number;
+}
+
 export interface MashupSceneDto {
   index: number;
   name: string;
@@ -938,6 +1025,24 @@ export interface MashupSetDto {
   lanes_state: unknown;
   scenes: MashupSceneDto[];
   updated_at: string;
+  author?: string;
+  description?: string;
+  tags?: string[];
+  accent_color?: string | null;
+  source_kind?: "local" | "installed_hub" | string;
+  source_url?: string | null;
+  published_set_id?: string | null;
+  published_url?: string | null;
+  published_at?: string | null;
+  has_publish_token?: boolean;
+}
+
+export interface MashupSetSampleDto {
+  lane: number;
+  slot: number;
+  loop_id: string;
+  sample: LoopDto | null;
+  artwork_key: string | null;
 }
 
 export interface AudioDeviceInfo {
@@ -1166,14 +1271,23 @@ export interface SamplePackDto {
   has_publish_token: boolean;
   created_at: string;
   updated_at: string;
+  last_added_at?: string | null;
   track_ids: string[];
   tracks: TrackDto[];
   track_count: number;
+  loop_ids: string[];
+  loops: LoopDto[];
   loop_count: number;
   bpm_min: number | null;
   bpm_max: number | null;
   camelot_keys: string[];
   total_size_bytes: number;
+}
+
+export interface AddLoopsToSamplePackResult {
+  pack: SamplePackDto;
+  added_loop_ids: string[];
+  already_present_loop_ids: string[];
 }
 
 export interface CreateSamplePackInput {
@@ -1183,7 +1297,8 @@ export interface CreateSamplePackInput {
   tags?: string[] | null;
   accent_color?: string | null;
   version?: string | null;
-  track_ids: string[];
+  track_ids?: string[];
+  loop_ids?: string[];
 }
 
 export interface UpdateSamplePackInput {
@@ -1196,12 +1311,14 @@ export interface UpdateSamplePackInput {
   version?: string | null;
   cover_artwork_key?: string | null;
   track_ids?: string[] | null;
+  loop_ids?: string[] | null;
 }
 
 export interface PackLoopEntry {
   id: string;
   stem_type: StemType | string;
   active_stems: string[];
+  available_stems?: string[] | null;
   slot_order: number;
   label: string;
   lyrics_text: string | null;
@@ -1211,11 +1328,26 @@ export interface PackLoopEntry {
   pickup_ms: number;
   intro_beats?: number;
   outro_beats?: number;
+  arrangement_json?: string | null;
   energy_score: number;
   seam_score: number;
   warp_mode: string;
   is_pinned: boolean;
   is_hidden: boolean;
+  section_index?: number | null;
+  bpm_override?: number | null;
+  camelot_override?: string | null;
+  key_sync?: boolean;
+  play_mode?: SamplePlayMode | string;
+  quantize_oneshot?: boolean;
+  warp_enabled?: boolean;
+  start_sec?: number | null;
+  end_sec?: number | null;
+  color?: string | null;
+  prep_slot?: number | null;
+  stop_fx?: StopFxKind | string;
+  stop_fx_beats?: number;
+  stop_fx_decay?: number;
 }
 
 export interface PackStemAsset {
@@ -1307,10 +1439,165 @@ export interface PublishPackResultDto {
 }
 
 export interface PackProgressEvent {
-  operation: "export" | "install_file" | "publish" | "install_hub" | string;
+  operation:
+    | "export"
+    | "install_file"
+    | "publish"
+    | "install_hub"
+    | "publish_set"
+    | "install_set_hub"
+    | string;
   pack_name: string;
   stage: string;
   progress: number;
   bytes_done: number;
   bytes_total: number;
+}
+
+// ============================================================================
+// Sample Sets (Online Hub Sharing & URL Import)
+// ============================================================================
+
+export interface SetTrackEntry {
+  track_key: string;
+  title: string;
+  artist: string | null;
+  duration_sec: number;
+  avg_bpm: number | null;
+  musical_key: string | null;
+  camelot_key: string | null;
+  is_variable_bpm: boolean;
+  integrated_lufs?: number | null;
+  color?: string | null;
+  artwork_filename?: string | null;
+  artwork_url?: string | null;
+  beat_times: number[];
+  downbeat_indices: number[];
+  sections: SectionDto[];
+}
+
+export interface SetSampleAsset {
+  stem_type: string;
+  filename: string;
+  ext: string;
+  size_bytes: number;
+  url?: string | null;
+}
+
+export interface SetSampleEntry {
+  sample_key: string;
+  track_key: string;
+  stem_type: StemType | string;
+  active_stems: string[];
+  available_stems?: string[] | null;
+  slot_order: number;
+  label: string;
+  lyrics_text: string | null;
+  start_beat: number;
+  end_beat: number;
+  bar_count: number;
+  pickup_ms: number;
+  intro_beats?: number;
+  outro_beats?: number;
+  arrangement_json?: string | null;
+  energy_score: number;
+  seam_score: number;
+  warp_mode: string;
+  is_pinned?: boolean;
+  is_hidden?: boolean;
+  section_index?: number | null;
+  bpm_override?: number | null;
+  camelot_override?: string | null;
+  key_sync?: boolean;
+  play_mode?: SamplePlayMode | string;
+  quantize_oneshot?: boolean;
+  warp_enabled?: boolean;
+  start_sec?: number | null;
+  end_sec?: number | null;
+  color?: string | null;
+  prep_slot?: number | null;
+  stop_fx?: StopFxKind | string;
+  stop_fx_beats?: number;
+  stop_fx_decay?: number;
+  clip_offset_sec: number;
+  is_standalone_audio?: boolean;
+  stems: SetSampleAsset[];
+}
+
+export interface SetManifest {
+  format_version: number;
+  id: string;
+  name: string;
+  author: string;
+  description: string;
+  tags: string[];
+  version: string;
+  accent_color: string | null;
+  cover_filename?: string | null;
+  cover_url?: string | null;
+  master_bpm: number;
+  master_camelot: string;
+  lanes_state: (string | null)[][];
+  scenes: MashupSceneDto[];
+  created_at: string;
+  updated_at: string;
+  tracks: SetTrackEntry[];
+  samples: SetSampleEntry[];
+}
+
+export interface HubSetSamplePreview {
+  sample_key: string;
+  label: string;
+  track_title: string;
+  track_artist: string | null;
+  stem_type: string;
+  active_stems: string[];
+  bpm: number | null;
+  camelot_key: string | null;
+  bar_count: number;
+  play_mode: string;
+  lane: number | null;
+  slot: number | null;
+  artwork_url: string | null;
+}
+
+export interface HubSetSummary {
+  id: string;
+  name: string;
+  author: string;
+  description: string;
+  tags: string[];
+  version: string;
+  accent_color: string | null;
+  cover_url: string | null;
+  master_bpm: number;
+  master_camelot: string;
+  sample_count: number;
+  track_count: number;
+  scene_count: number;
+  total_size_bytes: number;
+  installs: number;
+  created_at: string;
+  updated_at: string;
+  samples_preview: HubSetSamplePreview[];
+}
+
+export interface HubSetDetailDto {
+  manifest: SetManifest;
+  summary: HubSetSummary | null;
+  share_url: string;
+  installed_set_id: string | null;
+}
+
+export interface PublishSampleSetOptions {
+  author?: string | null;
+  description?: string | null;
+  tags?: string[] | null;
+  accent_color?: string | null;
+}
+
+export interface PublishSetResultDto {
+  set: MashupSetDto;
+  published_set_id: string;
+  share_url: string;
 }

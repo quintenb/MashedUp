@@ -30,6 +30,7 @@ import {
   Plus,
   RefreshCw,
   Search,
+  Sliders,
   Sparkles,
   Square,
   Trash2,
@@ -61,10 +62,13 @@ import {
 } from "@/components/ui/table";
 import { Toggle } from "@/components/ui/toggle";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
+import { hasOpenOverlay, isTextEntryTarget } from "@/lib/keyboardShortcuts";
 import { cn } from "@/lib/utils";
 import type { LibraryDragPayload } from "@/lib/libraryDrag";
+import { AddToSamplePackSubMenu } from "./AddToSamplePackMenu";
 import { RecordingsView } from "./RecordingsView";
 import { SamplePacksView } from "./SamplePacksView";
+import { SampleSetsView } from "./SampleSetsView";
 import {
   CAMELOT_COLORS,
   STEM_META,
@@ -81,6 +85,7 @@ import {
   type IngestJobDto,
   type LibraryRowDto,
   type LoopDto,
+  type MashupSetDto,
   type RecordingDto,
   type SamplePackDto,
   type StemType,
@@ -91,7 +96,10 @@ import {
 export type LibraryDockMode = "collapsed" | "small" | "large";
 
 interface LibraryViewProps {
+  isActive?: boolean;
   tracks: TrackDto[];
+  sets?: MashupSetDto[];
+  activeSetId?: string | null;
   samplePacks?: SamplePackDto[];
   recordings?: RecordingDto[];
   recording?: boolean;
@@ -106,6 +114,10 @@ interface LibraryViewProps {
   requestedSource?: { kind: "recordings"; seq: number } | null;
   onRefreshLibrary: () => void;
   onRefreshRecordings?: () => Promise<void> | void;
+  onActiveSetChange?: (id: string | null) => void;
+  onSetsChanged?: () => void;
+  onSwitchToLive?: () => void;
+  onEditSample?: (loopId: string, trackId: string) => void;
   onOpenPrep: (trackId: string) => void;
   onOpenSongForPrepare?: (filePath: string) => void;
   onNotify: (msg: string) => void;
@@ -124,6 +136,7 @@ type LibrarySource =
   | { kind: "folder"; path: string; name: string }
   | { kind: "pack"; packId: string; name: string }
   | { kind: "packs" }
+  | { kind: "sets" }
   | { kind: "recordings" }
   | { kind: "analyzed" }
   | { kind: "all" }
@@ -155,6 +168,8 @@ function sourceCacheKey(source: LibrarySource): string {
       return `pack:${source.packId}`;
     case "packs":
       return "packs";
+    case "sets":
+      return "sets";
     case "recordings":
       return "recordings";
     case "analyzed":
@@ -341,6 +356,7 @@ function readStoredSource(): LibrarySource | null {
         parsed.kind === "all" ||
         parsed.kind === "loops" ||
         parsed.kind === "packs" ||
+        parsed.kind === "sets" ||
         parsed.kind === "recordings" ||
         (parsed.kind === "folder" && typeof parsed.path === "string") ||
         (parsed.kind === "pack" && typeof parsed.packId === "string"))
@@ -624,6 +640,7 @@ interface TrackTableRowProps {
   onSelectColor: (filePath: string, color: string | null) => void;
   onAnalyze: (row: LibraryRowDto) => void;
   onOpenMenu: (filePath: string, anchorEl: HTMLButtonElement) => void;
+  onContextMenuRow: (filePath: string, clientX: number, clientY: number) => void;
   onStartDrag?: (payload: LibraryDragPayload, e: React.PointerEvent) => void;
 }
 
@@ -648,6 +665,7 @@ const TrackTableRow: React.FC<TrackTableRowProps> = React.memo(
     onSelectColor,
     onAnalyze,
     onOpenMenu,
+    onContextMenuRow,
     onStartDrag,
   }) => {
     const keyColor = row.camelot_key
@@ -675,6 +693,11 @@ const TrackTableRow: React.FC<TrackTableRowProps> = React.memo(
       <tr
         onClick={() => onSelect(row.file_path)}
         onDoubleClick={() => onPreview(row)}
+        onContextMenu={(e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          onContextMenuRow(row.file_path, e.clientX, e.clientY);
+        }}
         title="Click to open in Prepare Mode"
         className={cn(
           "group cursor-pointer transition-colors",
@@ -868,7 +891,10 @@ const TrackTableRow: React.FC<TrackTableRowProps> = React.memo(
 
 export const LibraryView: React.FC<LibraryViewProps> = React.memo(
   ({
+    isActive = true,
     tracks,
+    sets = [],
+    activeSetId = null,
     samplePacks = [],
     recordings = [],
     recording = false,
@@ -883,6 +909,10 @@ export const LibraryView: React.FC<LibraryViewProps> = React.memo(
     requestedSource,
     onRefreshLibrary,
     onRefreshRecordings,
+    onActiveSetChange,
+    onSetsChanged,
+    onSwitchToLive,
+    onEditSample,
     onOpenPrep,
     onOpenSongForPrepare,
     onNotify,
@@ -915,7 +945,13 @@ export const LibraryView: React.FC<LibraryViewProps> = React.memo(
     const [openColorPickerPath, setOpenColorPickerPath] = useState<string | null>(null);
     const [rowMenu, setRowMenu] = useState<{
       filePath: string;
-      anchorEl: HTMLButtonElement;
+      anchorEl?: HTMLButtonElement;
+      point?: { x: number; y: number };
+    } | null>(null);
+    const [loopContextMenu, setLoopContextMenu] = useState<{
+      loop: LoopDto;
+      clientX: number;
+      clientY: number;
     } | null>(null);
     const [trackSearch, setTrackSearch] = useState("");
     const deferredTrackSearch = useDeferredValue(trackSearch);
@@ -942,6 +978,26 @@ export const LibraryView: React.FC<LibraryViewProps> = React.memo(
     const [showIngestDrawer, setShowIngestDrawer] = useState(false);
 
     const scanReqIdRef = useRef(0);
+    const initialSamplePacksRef = useRef(samplePacks);
+    const packsLoadedRef = useRef(samplePacks.length > 0);
+    if (
+      !packsLoadedRef.current &&
+      (samplePacks.length > 0 || samplePacks !== initialSamplePacksRef.current)
+    ) {
+      packsLoadedRef.current = true;
+    }
+    const trackById = useMemo(
+      () => new Map<string, TrackDto>(tracks.map((t) => [t.id, t])),
+      [tracks]
+    );
+    const isSetClipOnlyTrack = useCallback(
+      (trackId: string | null | undefined): boolean => {
+        if (!trackId || !trackId.startsWith("set_")) return false;
+        const trk = trackById.get(trackId);
+        return !trk?.stems_dir;
+      },
+      [trackById]
+    );
     const searchInputRef = useRef<HTMLInputElement | null>(null);
     const loopSearchInputRef = useRef<HTMLInputElement | null>(null);
     const tableScrollRef = useRef<HTMLDivElement | null>(null);
@@ -1071,14 +1127,28 @@ export const LibraryView: React.FC<LibraryViewProps> = React.memo(
     useEffect(() => {
       if (source.kind === "recordings" && isTauri()) {
         void handleRefreshRecordings();
+      } else if (source.kind === "sets" && isTauri()) {
+        onSetsChanged?.();
       }
-    }, [source.kind, handleRefreshRecordings]);
+    }, [source.kind, handleRefreshRecordings, onSetsChanged]);
+
+    // Fall back to default library view if the currently selected Sample Pack was deleted
+    useEffect(() => {
+      if (source.kind !== "pack") return;
+      if (!packsLoadedRef.current) return;
+      if (!samplePacks.some((p) => p.id === source.packId)) {
+        cachedRowsBySourceKey.delete(sourceCacheKey(source));
+        setRows([]);
+        setSource({ kind: "all" });
+      }
+    }, [source, samplePacks]);
 
     const refreshActiveRows = useCallback(async () => {
       if (
         !isTauri() ||
         source.kind === "loops" ||
         source.kind === "packs" ||
+        source.kind === "sets" ||
         source.kind === "recordings"
       ) {
         return;
@@ -1099,6 +1169,15 @@ export const LibraryView: React.FC<LibraryViewProps> = React.memo(
         }
       } catch (e) {
         console.error("Failed to load library rows:", e);
+        if (
+          scanReqIdRef.current === reqId &&
+          source.kind === "pack" &&
+          /not found|no such/i.test(String(e))
+        ) {
+          cachedRowsBySourceKey.delete(key);
+          setRows([]);
+          setSource({ kind: "all" });
+        }
       } finally {
         if (scanReqIdRef.current === reqId) {
           setLoadingRows(false);
@@ -1386,16 +1465,20 @@ export const LibraryView: React.FC<LibraryViewProps> = React.memo(
     const handleSelectRow = useCallback(
       (filePath: string) => {
         setSelectedFilePath(filePath);
+        const match = rows.find((r) => r.file_path === filePath);
+        if (isSetClipOnlyTrack(match?.track_id)) {
+          onNotify(
+            "Imported Sample Set clips don't include full-song stems for Prepare Mode — open them in Sample Editor instead."
+          );
+          return;
+        }
         if (onOpenSongForPrepare) {
           onOpenSongForPrepare(filePath);
-        } else {
-          const match = rows.find((r) => r.file_path === filePath);
-          if (match?.track_id) {
-            onOpenPrep(match.track_id);
-          }
+        } else if (match?.track_id) {
+          onOpenPrep(match.track_id);
         }
       },
-      [onOpenSongForPrepare, onOpenPrep, rows]
+      [onOpenSongForPrepare, onOpenPrep, onNotify, isSetClipOnlyTrack, rows]
     );
 
     const handleToggleColorPicker = useCallback((filePath: string) => {
@@ -1412,11 +1495,60 @@ export const LibraryView: React.FC<LibraryViewProps> = React.memo(
     const handleOpenRowMenu = useCallback(
       (filePath: string, anchorEl: HTMLButtonElement) => {
         setRowMenu((prev) =>
-          prev && prev.filePath === filePath ? null : { filePath, anchorEl }
+          prev && prev.filePath === filePath && prev.anchorEl ? null : { filePath, anchorEl }
         );
       },
       []
     );
+
+    const handleContextMenuRow = useCallback(
+      (filePath: string, clientX: number, clientY: number) => {
+        setRowMenu({ filePath, point: { x: clientX, y: clientY } });
+      },
+      []
+    );
+
+    const rowMenuAnchor = useMemo(() => {
+      if (!rowMenu) return null;
+      if (rowMenu.anchorEl) return rowMenu.anchorEl;
+      if (rowMenu.point) {
+        const x = Math.round(rowMenu.point.x);
+        const y = Math.round(rowMenu.point.y);
+        return {
+          getBoundingClientRect: () => ({
+            x,
+            y,
+            top: y,
+            left: x,
+            right: x,
+            bottom: y,
+            width: 0,
+            height: 0,
+            toJSON: () => ({}),
+          }),
+        };
+      }
+      return null;
+    }, [rowMenu]);
+
+    const loopContextMenuAnchor = useMemo(() => {
+      if (!loopContextMenu) return null;
+      const x = Math.round(loopContextMenu.clientX);
+      const y = Math.round(loopContextMenu.clientY);
+      return {
+        getBoundingClientRect: () => ({
+          x,
+          y,
+          top: y,
+          left: x,
+          right: x,
+          bottom: y,
+          width: 0,
+          height: 0,
+          toJSON: () => ({}),
+        }),
+      };
+    }, [loopContextMenu]);
 
     const handleCloseFloatingMenusOnScroll = useCallback(() => {
       setRowMenu((prev) => (prev ? null : prev));
@@ -1457,6 +1589,75 @@ export const LibraryView: React.FC<LibraryViewProps> = React.memo(
         }
       }
     };
+
+    // Spacebar in Library -> Stop/pause active track, recording, or loop audition (or resume paused recording)
+    const librarySpaceActionRef = useRef<(() => void) | null>(null);
+    if (cuePreviewLoopId) {
+      librarySpaceActionRef.current = () => {
+        void api.stopCuePreview().catch(() => {});
+      };
+    } else if (trackPreviewPlaying) {
+      librarySpaceActionRef.current = () => {
+        if (source.kind === "recordings") {
+          void api.pauseTrackPreview().catch(() => {});
+        } else {
+          void api.stopTrackPreview().catch(() => {});
+        }
+      };
+    } else if (source.kind === "recordings" && trackPreviewTrackId) {
+      const pausedRec = recordings.find(
+        (r) =>
+          !r.is_recording &&
+          (r.file_path === trackPreviewTrackId ||
+            (r.track_id !== null && r.track_id === trackPreviewTrackId))
+      );
+      librarySpaceActionRef.current = pausedRec
+        ? () => {
+            void api.playFilePreview(pausedRec.file_path).catch(() => {});
+          }
+        : null;
+    } else {
+      librarySpaceActionRef.current = null;
+    }
+
+    useEffect(() => {
+      if (!isActive || isDocked) return;
+      let spaceHandled = false;
+
+      const onSpaceKeyDown = (e: KeyboardEvent) => {
+        if (e.code !== "Space") return;
+        if (e.metaKey || e.ctrlKey || e.altKey) return;
+        if (!librarySpaceActionRef.current) return;
+        if (isTextEntryTarget(e.target)) return;
+        if (hasOpenOverlay()) return;
+        e.preventDefault();
+        e.stopPropagation();
+        spaceHandled = true;
+        if (!e.repeat) {
+          librarySpaceActionRef.current();
+        }
+      };
+
+      const onSpaceKeyUp = (e: KeyboardEvent) => {
+        if (e.code !== "Space" || !spaceHandled) return;
+        spaceHandled = false;
+        e.preventDefault();
+        e.stopPropagation();
+      };
+
+      const onBlur = () => {
+        spaceHandled = false;
+      };
+
+      window.addEventListener("keydown", onSpaceKeyDown, true);
+      window.addEventListener("keyup", onSpaceKeyUp, true);
+      window.addEventListener("blur", onBlur);
+      return () => {
+        window.removeEventListener("keydown", onSpaceKeyDown, true);
+        window.removeEventListener("keyup", onSpaceKeyUp, true);
+        window.removeEventListener("blur", onBlur);
+      };
+    }, [isActive, isDocked]);
 
     const toggleSort = (field: SortField) => {
       if (sortField === field) {
@@ -1566,6 +1767,7 @@ export const LibraryView: React.FC<LibraryViewProps> = React.memo(
       !isCollapsedDock &&
         source.kind !== "loops" &&
         source.kind !== "packs" &&
+        source.kind !== "sets" &&
         source.kind !== "recordings",
       handleCloseFloatingMenusOnScroll
     );
@@ -1641,13 +1843,15 @@ export const LibraryView: React.FC<LibraryViewProps> = React.memo(
           ? samplePacks.find((p) => p.id === source.packId)?.name ?? source.name
           : source.kind === "packs"
             ? "Sample Packs"
-            : source.kind === "recordings"
-              ? "Recordings"
-              : source.kind === "analyzed"
-                ? "Analyzed Stems"
-                : source.kind === "all"
-                  ? "All Library"
-                  : "Smart Loops & Lyrics";
+            : source.kind === "sets"
+              ? "Sets"
+              : source.kind === "recordings"
+                ? "Recordings"
+                : source.kind === "analyzed"
+                  ? "Analyzed Stems"
+                  : source.kind === "all"
+                    ? "All Library"
+                    : "Smart Loops & Lyrics";
 
     const activeSearchValue = source.kind === "loops" ? loopSearchText : trackSearch;
     const activeKeyMatch = source.kind === "loops" ? compatibleOnly : keyMatchTracksOnly;
@@ -1657,9 +1861,11 @@ export const LibraryView: React.FC<LibraryViewProps> = React.memo(
         ? displayedLoops.length
         : source.kind === "packs"
           ? samplePacks.length
-          : source.kind === "recordings"
-            ? recordings.length
-            : displayedRows.length;
+          : source.kind === "sets"
+            ? sets.length
+            : source.kind === "recordings"
+              ? recordings.length
+              : displayedRows.length;
 
     const handleOpenAndFocusSearch = () => {
       pendingFocusSearchRef.current = true;
@@ -1697,6 +1903,8 @@ export const LibraryView: React.FC<LibraryViewProps> = React.memo(
             </span>
             {source.kind === "analyzed" ? (
               <Layers className="size-3.5 shrink-0 text-emerald-400" />
+            ) : source.kind === "sets" ? (
+              <Disc3 className="size-3.5 shrink-0 text-violet-400" />
             ) : source.kind === "pack" || source.kind === "packs" ? (
               <Package className="size-3.5 shrink-0 text-amber-400" />
             ) : source.kind === "recordings" ? (
@@ -1987,23 +2195,23 @@ export const LibraryView: React.FC<LibraryViewProps> = React.memo(
               <button
                 type="button"
                 onClick={() => {
-                  setSource({ kind: "packs" });
+                  setSource({ kind: "sets" });
                   if (isSmallDock) onChangeDockMode?.("large");
                 }}
-                title="Browse, Create & Install Sample Packs"
+                title="Saved Sample Sets"
                 className={cn(
                   "flex items-center gap-1.5 rounded-[6px] transition-colors",
                   isSmallDock ? "h-6 flex-1 justify-center px-1.5 text-[11px]" : "h-[28px] px-2 text-[12.5px]",
-                  source.kind === "packs"
+                  source.kind === "sets"
                     ? "bg-[#3c3c41] text-white"
                     : "text-zinc-300 hover:bg-white/[0.06]"
                 )}
               >
-                <Package className="size-3 shrink-0 text-amber-400" />
-                <span className="truncate text-left">{isSmallDock ? "Packs" : "Sample Packs"}</span>
+                <Disc3 className="size-3 shrink-0 text-violet-400" />
+                <span className="truncate text-left">Sets</span>
                 {!isSmallDock && (
                   <span className="ml-auto font-mono text-[11px] text-zinc-400">
-                    {samplePacks.length > 0 ? samplePacks.length : "Hub"}
+                    {sets.length}
                   </span>
                 )}
               </button>
@@ -2014,9 +2222,7 @@ export const LibraryView: React.FC<LibraryViewProps> = React.memo(
                 title="Recorded Live Sets (WAV / FLAC)"
                 className={cn(
                   "flex items-center gap-1.5 rounded-[6px] transition-colors",
-                  isSmallDock
-                    ? "col-span-2 h-6 flex-1 justify-center px-1.5 text-[11px]"
-                    : "h-[28px] px-2 text-[12.5px]",
+                  isSmallDock ? "h-6 flex-1 justify-center px-1.5 text-[11px]" : "h-[28px] px-2 text-[12.5px]",
                   source.kind === "recordings"
                     ? "bg-[#3c3c41] text-white"
                     : "text-zinc-300 hover:bg-white/[0.06]"
@@ -2025,45 +2231,69 @@ export const LibraryView: React.FC<LibraryViewProps> = React.memo(
                 <CircleDot
                   className={cn("size-3 shrink-0 text-rose-400", recording && "animate-pulse")}
                 />
-                <span className="truncate text-left">{isSmallDock ? "Recordings" : "Recordings"}</span>
+                <span className="truncate text-left">Recordings</span>
                 {!isSmallDock && (
                   <span className="ml-auto font-mono text-[11px] text-zinc-400">
                     {recordings.length}
                   </span>
                 )}
               </button>
-            </div>
 
-            {samplePacks.length > 0 && (
-              <div className="mt-1 flex max-h-28 flex-col gap-0.5 overflow-y-auto pl-2.5">
-                {samplePacks.map((pack) => {
-                  const active = source.kind === "pack" && source.packId === pack.id;
-                  return (
-                    <button
-                      key={pack.id}
-                      type="button"
-                      onClick={() =>
-                        setSource({ kind: "pack", packId: pack.id, name: pack.name })
-                      }
-                      title={`${pack.name} (${pack.track_count} tracks)`}
-                      className={cn(
-                        "flex items-center gap-1.5 rounded-[6px] transition-colors",
-                        isSmallDock ? "h-6 px-1.5 text-[11px]" : "h-[25px] px-2 text-[12px]",
-                        active
-                          ? "bg-[#3c3c41] text-white"
-                          : "text-zinc-400 hover:bg-white/[0.06] hover:text-zinc-200"
-                      )}
-                    >
-                      <Package className="size-3 shrink-0 text-amber-400/80" />
-                      <span className="min-w-0 flex-1 truncate text-left">{pack.name}</span>
-                      <span className="shrink-0 font-mono text-[10.5px] text-zinc-500">
-                        {pack.track_count}
-                      </span>
-                    </button>
-                  );
-                })}
+              <div className={cn("flex flex-col", isSmallDock && "col-span-2")}>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSource({ kind: "packs" });
+                    if (isSmallDock) onChangeDockMode?.("large");
+                  }}
+                  title="Browse, Create & Install Sample Packs"
+                  className={cn(
+                    "flex w-full items-center gap-1.5 rounded-[6px] transition-colors",
+                    isSmallDock ? "h-6 px-1.5 text-[11px]" : "h-[28px] px-2 text-[12.5px]",
+                    source.kind === "packs"
+                      ? "bg-[#3c3c41] text-white"
+                      : "text-zinc-300 hover:bg-white/[0.06]"
+                  )}
+                >
+                  <Package className="size-3 shrink-0 text-amber-400" />
+                  <span className="truncate text-left">Sample Packs</span>
+                  <span className="ml-auto font-mono text-[11px] text-zinc-400">
+                    {samplePacks.length > 0 ? samplePacks.length : "Hub"}
+                  </span>
+                </button>
+
+                {samplePacks.length > 0 && (
+                  <div className="mt-0.5 flex max-h-28 flex-col gap-0.5 overflow-y-auto pl-2.5">
+                    {samplePacks.map((pack) => {
+                      const active = source.kind === "pack" && source.packId === pack.id;
+                      return (
+                        <button
+                          key={pack.id}
+                          type="button"
+                          onClick={() =>
+                            setSource({ kind: "pack", packId: pack.id, name: pack.name })
+                          }
+                          title={`${pack.name} (${pack.loop_count} samples · ${pack.track_count} tracks)`}
+                          className={cn(
+                            "flex items-center gap-1.5 rounded-[6px] transition-colors",
+                            isSmallDock ? "h-6 px-1.5 text-[11px]" : "h-[25px] px-2 text-[12px]",
+                            active
+                              ? "bg-[#3c3c41] text-white"
+                              : "text-zinc-400 hover:bg-white/[0.06] hover:text-zinc-200"
+                          )}
+                        >
+                          <Package className="size-3 shrink-0 text-amber-400/80" />
+                          <span className="min-w-0 flex-1 truncate text-left">{pack.name}</span>
+                          <span className="shrink-0 font-mono text-[10.5px] text-zinc-500">
+                            {pack.loop_count}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
               </div>
-            )}
+            </div>
           </div>
 
           {/* Compact Utility Footer (shown in large/full mode or when ingest is active) */}
@@ -2115,7 +2345,23 @@ export const LibraryView: React.FC<LibraryViewProps> = React.memo(
 
         {/* Right Main Pane */}
         <section className="flex min-w-0 flex-1 flex-col bg-[#0b0b0d]">
-          {source.kind === "recordings" ? (
+          {source.kind === "sets" ? (
+            <SampleSetsView
+              sets={sets}
+              tracks={tracks}
+              samplePacks={samplePacks}
+              activeSetId={activeSetId}
+              cuePreviewLoopId={cuePreviewLoopId}
+              onActiveSetChange={onActiveSetChange}
+              onSetsChanged={onSetsChanged}
+              onRefreshLibrary={onRefreshLibrary}
+              onEditSample={onEditSample}
+              onOpenPrep={onOpenPrep}
+              onSwitchToLive={onSwitchToLive}
+              onNotify={onNotify}
+              dockControls={renderDockSizeControls()}
+            />
+          ) : source.kind === "recordings" ? (
             <RecordingsView
               recordings={recordings}
               loading={loadingRecordings}
@@ -2134,9 +2380,12 @@ export const LibraryView: React.FC<LibraryViewProps> = React.memo(
                 tracks={tracks}
                 samplePacks={samplePacks}
                 visibleLaneCount={visibleLaneCount}
+                cuePreviewLoopId={cuePreviewLoopId}
                 trackPreviewTrackId={trackPreviewTrackId}
                 trackPreviewPlaying={trackPreviewPlaying}
                 onRefreshLibrary={onRefreshLibrary}
+                onActiveSetChange={onActiveSetChange}
+                onEditSample={onEditSample}
                 onOpenPrep={onOpenPrep}
                 onNotify={onNotify}
                 dockControls={renderDockSizeControls()}
@@ -2436,6 +2685,7 @@ export const LibraryView: React.FC<LibraryViewProps> = React.memo(
                                 onSelectColor={handleSetColor}
                                 onAnalyze={handleAnalyzeRowDefault}
                                 onOpenMenu={handleOpenRowMenu}
+                                onContextMenuRow={handleContextMenuRow}
                                 onStartDrag={onStartDrag}
                               />
                             );
@@ -2455,14 +2705,14 @@ export const LibraryView: React.FC<LibraryViewProps> = React.memo(
                 </table>
               </div>
 
-              {/* Single shared row-actions DropdownMenu anchored to whichever row's "..." button was clicked */}
+              {/* Single shared row-actions DropdownMenu anchored to whichever row's "..." button or right-click occurred */}
               <DropdownMenu
-                open={activeMenuRow !== null}
+                open={Boolean(activeMenuRow && rowMenuAnchor)}
                 onOpenChange={(open) => {
                   if (!open) setRowMenu(null);
                 }}
               >
-                {activeMenuRow && rowMenu && (() => {
+                {activeMenuRow && rowMenu && rowMenuAnchor && (() => {
                   const row = activeMenuRow;
                   const isReady = row.analysis_status === "ready";
                   const isError = row.analysis_status === "error";
@@ -2475,15 +2725,24 @@ export const LibraryView: React.FC<LibraryViewProps> = React.memo(
                     (trackPreviewTrackId === row.file_path ||
                       (row.track_id !== null && trackPreviewTrackId === row.track_id));
 
+                  const isSetClipOnly = isSetClipOnlyTrack(row.track_id);
+
                   return (
                     <DropdownMenuContent
-                      align="end"
+                      align={rowMenu.point ? "start" : "end"}
                       sideOffset={4}
-                      anchor={rowMenu.anchorEl}
+                      anchor={rowMenuAnchor}
+                      onContextMenu={(e) => e.preventDefault()}
                     >
                       {isReady && row.track_id ? (
                         <>
                           <DropdownMenuItem
+                            disabled={isSetClipOnly}
+                            title={
+                              isSetClipOnly
+                                ? "Imported Sample Set clips don't include full-song stems for Prepare Mode — open them in Sample Editor instead."
+                                : undefined
+                            }
                             onClick={() =>
                               onOpenSongForPrepare
                                 ? onOpenSongForPrepare(row.file_path)
@@ -2503,40 +2762,19 @@ export const LibraryView: React.FC<LibraryViewProps> = React.memo(
                             )}
                             {isPreviewing ? "Stop Preview" : "Preview Track"}
                           </DropdownMenuItem>
-                          {samplePacks.length > 0 && (
-                            <>
-                              <DropdownMenuSeparator />
-                              <DropdownMenuGroup>
-                                <DropdownMenuLabel>Add to Sample Pack</DropdownMenuLabel>
-                                {samplePacks.slice(0, 6).map((pack) => {
-                                  const alreadyIn = pack.track_ids.includes(
-                                    row.track_id!
-                                  );
-                                  return (
-                                    <DropdownMenuItem
-                                      key={pack.id}
-                                      disabled={alreadyIn}
-                                      onClick={async () => {
-                                        await api.addTracksToSamplePack(pack.id, [
-                                          row.track_id!,
-                                        ]);
-                                        onRefreshLibrary();
-                                        onNotify(
-                                          `Added "${row.title}" to pack "${pack.name}"`
-                                        );
-                                      }}
-                                    >
-                                      <Package className="text-amber-400" />
-                                      {alreadyIn
-                                        ? `${pack.name} (Added)`
-                                        : pack.name}
-                                    </DropdownMenuItem>
-                                  );
-                                })}
-                              </DropdownMenuGroup>
-                            </>
-                          )}
-                          {!row.track_id.startsWith("demo_") && (
+                          <DropdownMenuSeparator />
+                          <AddToSamplePackSubMenu
+                            target={{
+                              kind: "track",
+                              trackId: row.track_id,
+                              label: row.title,
+                            }}
+                            samplePacks={samplePacks}
+                            onRefreshLibrary={onRefreshLibrary}
+                            onNotify={onNotify}
+                            onAfterSelect={() => setRowMenu(null)}
+                          />
+                          {!row.track_id.startsWith("demo_") && !isSetClipOnly && (
                             <>
                               <DropdownMenuSeparator />
                               <DropdownMenuItem
@@ -2810,6 +3048,15 @@ export const LibraryView: React.FC<LibraryViewProps> = React.memo(
                                 }
                               : undefined
                           }
+                          onContextMenu={(e) => {
+                            e.preventDefault();
+                            e.stopPropagation();
+                            setLoopContextMenu({
+                              loop: lp,
+                              clientX: e.clientX,
+                              clientY: e.clientY,
+                            });
+                          }}
                           className={cn(
                             "h-[52px] cursor-grab active:cursor-grabbing",
                             idx % 2 === 0 ? "bg-[#0a0a0c]" : "bg-[#141417]"
@@ -2943,6 +3190,104 @@ export const LibraryView: React.FC<LibraryViewProps> = React.memo(
                   </TableBody>
                 </Table>
               </div>
+
+              {/* Right-click Loop Context Menu */}
+              <DropdownMenu
+                open={Boolean(loopContextMenu && loopContextMenuAnchor)}
+                onOpenChange={(open) => {
+                  if (!open) setLoopContextMenu(null);
+                }}
+              >
+                {loopContextMenu && loopContextMenuAnchor && (
+                  <DropdownMenuContent
+                    anchor={loopContextMenuAnchor}
+                    side="bottom"
+                    align="start"
+                    sideOffset={4}
+                    className="min-w-[216px]"
+                    onContextMenu={(e) => e.preventDefault()}
+                  >
+                    <div className="max-w-[220px] truncate px-2 py-1 font-mono text-[10px] font-semibold text-muted-foreground">
+                      {loopContextMenu.loop.label}
+                    </div>
+                    <DropdownMenuItem
+                      onClick={() => {
+                        const lp = loopContextMenu.loop;
+                        setLoopContextMenu(null);
+                        void handleLoadLoop(lp, effectiveTargetLane);
+                      }}
+                    >
+                      <Plus className="size-3.5 text-sky-400" />
+                      <span>Load → Lane {effectiveTargetLane + 1}</span>
+                    </DropdownMenuItem>
+                    <DropdownMenuItem
+                      onClick={() => {
+                        const lp = loopContextMenu.loop;
+                        setLoopContextMenu(null);
+                        void toggleCuePreview(lp.id);
+                      }}
+                    >
+                      {cuePreviewLoopId === loopContextMenu.loop.id ? (
+                        <>
+                          <Square className="size-3 fill-current text-sky-400" />
+                          <span>Stop Cue Preview</span>
+                        </>
+                      ) : (
+                        <>
+                          <Headphones className="size-3.5 text-zinc-300" />
+                          <span>Audition in Headphones</span>
+                        </>
+                      )}
+                    </DropdownMenuItem>
+                    {isSetClipOnlyTrack(loopContextMenu.loop.track_id) ? (
+                      onEditSample ? (
+                        <DropdownMenuItem
+                          onClick={() => {
+                            const lp = loopContextMenu.loop;
+                            setLoopContextMenu(null);
+                            onEditSample(lp.id, lp.track_id);
+                          }}
+                        >
+                          <Sliders className="size-3.5 text-zinc-300" />
+                          <span>Open in Sample Editor</span>
+                        </DropdownMenuItem>
+                      ) : (
+                        <DropdownMenuItem
+                          disabled
+                          title="Imported Sample Set clips don't include full-song stems for Prepare Mode — open them in Sample Editor instead."
+                        >
+                          <Wand2 className="size-3.5 text-zinc-500" />
+                          <span>Prepare Mode Unavailable (Clip Only)</span>
+                        </DropdownMenuItem>
+                      )
+                    ) : (
+                      <DropdownMenuItem
+                        onClick={() => {
+                          const tid = loopContextMenu.loop.track_id;
+                          setLoopContextMenu(null);
+                          onOpenPrep(tid);
+                        }}
+                      >
+                        <Wand2 className="size-3.5 text-zinc-300" />
+                        <span>Open Song in Prepare</span>
+                      </DropdownMenuItem>
+                    )}
+                    <DropdownMenuSeparator />
+                    <AddToSamplePackSubMenu
+                      target={{
+                        kind: "loop",
+                        loopId: loopContextMenu.loop.id,
+                        trackId: loopContextMenu.loop.track_id,
+                        label: loopContextMenu.loop.label,
+                      }}
+                      samplePacks={samplePacks}
+                      onRefreshLibrary={onRefreshLibrary}
+                      onNotify={onNotify}
+                      onAfterSelect={() => setLoopContextMenu(null)}
+                    />
+                  </DropdownMenuContent>
+                )}
+              </DropdownMenu>
             </div>
           )}
         </section>

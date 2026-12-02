@@ -2,10 +2,13 @@ import React, { useMemo, useRef, useState } from "react";
 import {
   Check,
   Disc3,
+  Download,
+  Link2,
   Loader2,
   Pencil,
   RotateCcw,
   Save,
+  Share2,
   Trash2,
 } from "lucide-react";
 import { api } from "@/api";
@@ -43,8 +46,10 @@ import {
   type KeyboardMappingMode,
   type SampleKeyMap,
 } from "@/lib/keyboardMapping";
+import { countSetSamples, extractSetSlotIds } from "@/lib/sets";
 import { cn } from "@/lib/utils";
 import { DragDeleteMorphOverlay } from "./DragDeleteMorphOverlay";
+import { ImportSampleSetDialog, ShareSampleSetDialog } from "./SampleSetShareDialogs";
 import {
   NUM_LANES,
   SLOTS_PER_LANE,
@@ -138,54 +143,6 @@ const BarGridIcon: React.FC<{ className?: string }> = ({ className }) => (
     <rect x="7" y="7" width="4" height="4" rx="1" fill="currentColor" />
   </svg>
 );
-
-function extractSetSlotIds(lanesState: unknown): (string | null)[][] {
-  const normalized: (string | null)[][] = Array.from({ length: NUM_LANES }, () =>
-    Array.from({ length: SLOTS_PER_LANE }, () => null)
-  );
-  if (!Array.isArray(lanesState) || lanesState.length === 0) {
-    return normalized;
-  }
-
-  // Legacy 4x4x8 deck format: Array[deck][col][slot]
-  const first = lanesState[0];
-  if (Array.isArray(first) && first.length > 0 && Array.isArray(first[0])) {
-    for (let d = 0; d < Math.min(4, lanesState.length); d++) {
-      const deck = lanesState[d];
-      if (!Array.isArray(deck)) continue;
-      for (let c = 0; c < Math.min(4, deck.length); c++) {
-        const col = deck[c];
-        if (!Array.isArray(col)) continue;
-        const laneIdx = d * 4 + c;
-        for (let s = 0; s < Math.min(SLOTS_PER_LANE, col.length); s++) {
-          normalized[laneIdx][s] = typeof col[s] === "string" ? col[s] : null;
-        }
-      }
-    }
-    return normalized;
-  }
-
-  // Flat 16x8 format: Array[lane][slot]
-  for (let lane = 0; lane < Math.min(NUM_LANES, lanesState.length); lane++) {
-    const row = lanesState[lane];
-    if (!Array.isArray(row)) continue;
-    for (let s = 0; s < Math.min(SLOTS_PER_LANE, row.length); s++) {
-      normalized[lane][s] = typeof row[s] === "string" ? row[s] : null;
-    }
-  }
-  return normalized;
-}
-
-function countSetSamples(set: MashupSetDto): number {
-  const grid = extractSetSlotIds(set.lanes_state);
-  let total = 0;
-  for (let l = 0; l < grid.length; l++) {
-    for (let s = 0; s < grid[l].length; s++) {
-      if (grid[l][s] !== null) total++;
-    }
-  }
-  return total;
-}
 
 function buildBankSignature(
   slotIds: (string | null)[][],
@@ -287,6 +244,14 @@ export const SampleSetsBar: React.FC<SampleSetsBarProps> = React.memo(({
   const [renameTarget, setRenameTarget] = useState<MashupSetDto | null>(null);
   const [renameValue, setRenameValue] = useState("");
   const renameInputRef = useRef<HTMLInputElement | null>(null);
+
+  const [shareTargetId, setShareTargetId] = useState<string | null>(null);
+  const [importSetOpen, setImportSetOpen] = useState(false);
+
+  const shareTarget = useMemo(
+    () => (shareTargetId ? sets.find((s) => s.id === shareTargetId) ?? null : null),
+    [sets, shareTargetId]
+  );
 
   const [setContextMenu, setSetContextMenu] = useState<{
     setId: string;
@@ -1310,6 +1275,34 @@ export const SampleSetsBar: React.FC<SampleSetsBarProps> = React.memo(({
               Rename…
             </DropdownMenuItem>
             <DropdownMenuSeparator />
+            {setContextMenuTarget.published_url && (
+              <DropdownMenuItem
+                onClick={async () => {
+                  const url = setContextMenuTarget.published_url!;
+                  setSetContextMenu(null);
+                  try {
+                    await navigator.clipboard.writeText(url);
+                    onNotify("Copied Sample Set share link!");
+                  } catch {
+                    onNotify(url);
+                  }
+                }}
+              >
+                <Link2 className="size-3.5 text-emerald-400" />
+                Copy Share Link
+              </DropdownMenuItem>
+            )}
+            <DropdownMenuItem
+              onClick={() => {
+                const target = setContextMenuTarget;
+                setSetContextMenu(null);
+                setShareTargetId(target.id);
+              }}
+            >
+              <Share2 className="size-3.5 text-emerald-400" />
+              {setContextMenuTarget.published_url ? "Manage Online Share…" : "Share Online…"}
+            </DropdownMenuItem>
+            <DropdownMenuSeparator />
             <DropdownMenuItem
               variant="destructive"
               onClick={() => {
@@ -1361,6 +1354,24 @@ export const SampleSetsBar: React.FC<SampleSetsBarProps> = React.memo(({
             </Button>
           </div>
 
+          <div className="flex items-center justify-between gap-2 rounded-lg border border-emerald-500/25 bg-emerald-500/[0.06] px-2.5 py-2">
+            <span className="text-[11px] text-emerald-200/90">
+              Have a Sample Set share URL from another DJ?
+            </span>
+            <Button
+              size="xs"
+              variant="outline"
+              onClick={() => {
+                setManageOpen(false);
+                setImportSetOpen(true);
+              }}
+              className="shrink-0 gap-1.5 border-emerald-500/40 bg-emerald-500/10 text-emerald-200 hover:bg-emerald-500/20 hover:text-emerald-100"
+            >
+              <Download className="size-3" />
+              Import from URL
+            </Button>
+          </div>
+
           <ScrollArea className="max-h-72 pr-2">
             <div className="flex flex-col gap-2">
               {sets.length === 0 ? (
@@ -1392,6 +1403,14 @@ export const SampleSetsBar: React.FC<SampleSetsBarProps> = React.memo(({
                               Active
                             </Badge>
                           )}
+                          {s.published_url && (
+                            <Badge
+                              variant="outline"
+                              className="h-4 border-emerald-500/40 bg-emerald-500/15 px-1.5 text-[9.5px] text-emerald-300"
+                            >
+                              Shared
+                            </Badge>
+                          )}
                         </div>
                         <div className="font-mono text-[11px] text-muted-foreground">
                           {s.master_bpm.toFixed(1)} BPM · {s.master_camelot} · {sampleCount}{" "}
@@ -1405,6 +1424,16 @@ export const SampleSetsBar: React.FC<SampleSetsBarProps> = React.memo(({
                         onClick={() => void handleLoadSet(s, true)}
                       >
                         {isActive ? "Reload" : "Load"}
+                      </Button>
+                      <Button
+                        size="icon-xs"
+                        variant="ghost"
+                        aria-label={`Share ${s.name} online`}
+                        title={s.published_url ? "Manage online share / copy link" : "Share online with URL"}
+                        onClick={() => setShareTargetId(s.id)}
+                        className={cn(s.published_url && "text-emerald-400 hover:text-emerald-300")}
+                      >
+                        <Share2 className="size-3" />
                       </Button>
                       <Button
                         size="icon-xs"
@@ -1479,6 +1508,34 @@ export const SampleSetsBar: React.FC<SampleSetsBarProps> = React.memo(({
           </div>
         </DialogContent>
       </Dialog>
+      {/* Share Sample Set Online Dialog */}
+      <ShareSampleSetDialog
+        set={shareTarget}
+        open={shareTarget !== null}
+        onOpenChange={(open) => {
+          if (!open) setShareTargetId(null);
+        }}
+        onSetsChanged={onSetsChanged}
+        onNotify={onNotify}
+      />
+
+      {/* Import Sample Set from URL Dialog */}
+      <ImportSampleSetDialog
+        open={importSetOpen}
+        onOpenChange={setImportSetOpen}
+        onImported={(installed, loadedIntoBank) => {
+          onSetsChanged();
+          if (loadedIntoBank) {
+            onActiveSetChange(installed.id);
+            onNotify(
+              `Imported & loaded "${installed.name}" (${installed.master_bpm.toFixed(1)} BPM · ${installed.master_camelot})`
+            );
+          } else {
+            onNotify(`Imported Sample Set "${installed.name}"!`);
+          }
+        }}
+        onNotify={onNotify}
+      />
     </>
   );
 });
