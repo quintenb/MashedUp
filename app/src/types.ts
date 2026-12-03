@@ -54,6 +54,261 @@ export type QuantizeMode = "off" | "beat1" | "bar1" | "bar4" | "phrase";
 export type RecorderFormat = "wav" | "flac";
 export type SlotState = "empty" | "loaded" | "queued" | "playing";
 export type ColorFxKind = "filter" | "space" | "dub_echo" | "crush" | "jet";
+
+export type SuperknobCategory =
+  | "transition"
+  | "space"
+  | "drive"
+  | "rhythm"
+  | "lo_fi"
+  | "polish"
+  | "creative"
+  | "custom";
+
+export type SuperknobModuleKind =
+  | "filter"
+  | "drive"
+  | "crush"
+  | "chorus"
+  | "phaser"
+  | "tremolo"
+  | "ring_mod"
+  | "delay"
+  | "reverb"
+  | "width_punch";
+
+export type MacroCurve = "linear" | "exp" | "log" | "s_curve";
+export type MacroPolarity = "both" | "right" | "left" | "bipolar";
+
+export interface SuperknobStage {
+  kind: SuperknobModuleKind;
+  enabled: boolean;
+  base_params: [number, number, number, number, number];
+}
+
+export interface SuperknobMapping {
+  stage_idx: number;
+  param_idx: number;
+  min: number;
+  max: number;
+  curve: MacroCurve;
+  polarity: MacroPolarity;
+}
+
+export interface SuperknobPreset {
+  id: string;
+  name: string;
+  short: string;
+  category: SuperknobCategory;
+  accent: string;
+  left_label: string;
+  right_label: string;
+  description: string;
+  builtin: boolean;
+  post_fader: boolean;
+  stages: SuperknobStage[];
+  mappings: SuperknobMapping[];
+}
+
+export const SUPERKNOB_CATEGORY_META: Record<
+  SuperknobCategory,
+  { label: string; accent: string }
+> = {
+  transition: { label: "Transitions", accent: "#38bdf8" },
+  space: { label: "Space & Dub", accent: "#8b5cf6" },
+  drive: { label: "Drive & Bass", accent: "#ef4444" },
+  rhythm: { label: "Rhythm & Gate", accent: "#10b981" },
+  lo_fi: { label: "Lo-Fi & Texture", accent: "#f59e0b" },
+  polish: { label: "Polish & Air", accent: "#ec4899" },
+  creative: { label: "Creative", accent: "#a855f7" },
+  custom: { label: "Custom", accent: "#94a3b8" },
+};
+
+export const SUPERKNOB_CATEGORY_ORDER: SuperknobCategory[] = [
+  "transition",
+  "space",
+  "drive",
+  "rhythm",
+  "lo_fi",
+  "polish",
+  "creative",
+  "custom",
+];
+
+export interface SuperknobParamMeta {
+  name: string;
+  format: (v: number) => string;
+}
+
+const fmtPct = (v: number) => `${Math.round(v * 100)}%`;
+const fmtHzLog = (minHz: number, maxHz: number) => (v: number) => {
+  const hz = minHz * Math.pow(maxHz / minHz, Math.max(0, Math.min(1, v)));
+  return hz >= 1000 ? `${(hz / 1000).toFixed(1)} kHz` : `${Math.round(hz)} Hz`;
+};
+const DELAY_DIV_LABELS = ["1/16", "1/8", "3/16", "1/4", "3/8", "1/2", "3/4", "1 beat"];
+const TREM_DIV_LABELS = ["2 bt", "1 bt", "1/2", "3/8", "1/4", "1/8", "1/16"];
+
+export const SUPERKNOB_MODULE_META: Record<
+  SuperknobModuleKind,
+  {
+    label: string;
+    short: string;
+    accent: string;
+    defaultParams: [number, number, number, number, number];
+    params: SuperknobParamMeta[];
+  }
+> = {
+  filter: {
+    label: "SVF Filter",
+    short: "FLT",
+    accent: "#a855f7",
+    defaultParams: [0.0, 0.5, 0.22, 0.0, 0.0],
+    params: [
+      {
+        name: "Mode",
+        format: (v) => (v < 0.25 ? "LP" : v < 0.58 ? "BP" : v < 0.85 ? "HP" : "Notch"),
+      },
+      { name: "Cutoff", format: fmtHzLog(25, 18000) },
+      { name: "Resonance", format: fmtPct },
+      { name: "Mix", format: fmtPct },
+    ],
+  },
+  drive: {
+    label: "Drive & Fold",
+    short: "DRV",
+    accent: "#ef4444",
+    defaultParams: [0.35, 0.2, 0.78, 0.0, 0.0],
+    params: [
+      { name: "Drive", format: fmtPct },
+      {
+        name: "Character",
+        format: (v) => (v < 0.3 ? "Tape" : v < 0.7 ? "Tube" : "Fold"),
+      },
+      { name: "Tone", format: fmtHzLog(700, 16000) },
+      { name: "Mix", format: fmtPct },
+    ],
+  },
+  crush: {
+    label: "Bitcrusher",
+    short: "CRU",
+    accent: "#f97316",
+    defaultParams: [0.35, 0.35, 0.0, 0.0, 0.0],
+    params: [
+      { name: "Downsample", format: fmtPct },
+      { name: "Bit Crush", format: (v) => `${(16 - v * 13.5).toFixed(1)}b` },
+      { name: "Mix", format: fmtPct },
+    ],
+  },
+  chorus: {
+    label: "Chorus / Jet",
+    short: "CHR",
+    accent: "#ec4899",
+    defaultParams: [0.28, 0.45, 0.35, 0.5, 0.0],
+    params: [
+      { name: "Rate", format: (v) => `${(0.08 * Math.pow(7 / 0.08, v)).toFixed(2)} Hz` },
+      { name: "Depth", format: fmtPct },
+      { name: "Delay", format: (v) => `${(0.4 + v * 18).toFixed(1)} ms` },
+      { name: "Feedback", format: (v) => `${Math.round((v - 0.5) * 200)}%` },
+      { name: "Mix", format: fmtPct },
+    ],
+  },
+  phaser: {
+    label: "4-Stage Phaser",
+    short: "PHS",
+    accent: "#8b5cf6",
+    defaultParams: [0.25, 0.65, 0.45, 0.0, 0.0],
+    params: [
+      { name: "Rate", format: (v) => `${(0.05 * Math.pow(5.5 / 0.05, v)).toFixed(2)} Hz` },
+      { name: "Depth", format: fmtPct },
+      { name: "Feedback", format: fmtPct },
+      { name: "Mix", format: fmtPct },
+    ],
+  },
+  tremolo: {
+    label: "Flutter / Gate",
+    short: "GAT",
+    accent: "#10b981",
+    defaultParams: [0.55, 0.0, 0.35, 0.3, 0.0],
+    params: [
+      {
+        name: "Sync Rate",
+        format: (v) =>
+          TREM_DIV_LABELS[Math.min(TREM_DIV_LABELS.length - 1, Math.round(v * (TREM_DIV_LABELS.length - 1)))],
+      },
+      { name: "Depth", format: fmtPct },
+      { name: "Shape", format: (v) => (v < 0.35 ? "Sine" : v < 0.75 ? "Pulse" : "Gate") },
+      { name: "Auto-Pan", format: fmtPct },
+    ],
+  },
+  ring_mod: {
+    label: "Ring Mod",
+    short: "RNG",
+    accent: "#c084fc",
+    defaultParams: [0.4, 0.25, 0.0, 0.0, 0.0],
+    params: [
+      { name: "Freq", format: fmtHzLog(22, 2400) },
+      { name: "Spread", format: fmtPct },
+      { name: "Mix", format: fmtPct },
+    ],
+  },
+  delay: {
+    label: "Ping-Pong Delay",
+    short: "DLY",
+    accent: "#14b8a6",
+    defaultParams: [0.75, 0.48, 0.55, 0.6, 0.0],
+    params: [
+      {
+        name: "Division",
+        format: (v) =>
+          DELAY_DIV_LABELS[Math.min(DELAY_DIV_LABELS.length - 1, Math.round(v * (DELAY_DIV_LABELS.length - 1)))],
+      },
+      { name: "Feedback", format: fmtPct },
+      { name: "Tone", format: (v) => (v < 0.35 ? "Dark" : v < 0.7 ? "Balanced" : "Airy HP") },
+      { name: "Ping-Pong", format: fmtPct },
+      { name: "Mix", format: fmtPct },
+    ],
+  },
+  reverb: {
+    label: "Wash Reverb",
+    short: "REV",
+    accent: "#38bdf8",
+    defaultParams: [0.72, 0.35, 0.35, 0.0, 0.0],
+    params: [
+      { name: "Size", format: fmtPct },
+      { name: "Damping", format: fmtPct },
+      { name: "HP Cut", format: fmtHzLog(60, 2200) },
+      { name: "Mix", format: fmtPct },
+    ],
+  },
+  width_punch: {
+    label: "Width & Punch",
+    short: "WID",
+    accent: "#f43f5e",
+    defaultParams: [0.5, 0.0, 0.0, 0.0, 0.0],
+    params: [
+      {
+        name: "Width",
+        format: (v) =>
+          v < 0.48 ? `${Math.round(v * 200)}%` : v <= 0.52 ? "100%" : `${Math.round(100 + (v - 0.5) * 240)}%`,
+      },
+      { name: "OTT Punch", format: fmtPct },
+      { name: "Dry Duck", format: fmtPct },
+    ],
+  },
+};
+
+export const SUPERKNOB_MODULE_LIST: SuperknobModuleKind[] = [
+  "filter",
+  "drive",
+  "crush",
+  "chorus",
+  "phaser",
+  "tremolo",
+  "ring_mod",
+  "delay",
+  "reverb",
+  "width_punch",
+];
 export type BeatFxKind = "dub_delay" | "reverb" | "beat_repeat" | "gater" | "tape_stop";
 export type BeatDivision =
   | "beat1_16"
@@ -301,6 +556,186 @@ export const STOP_FX_DECAY_PRESETS: { value: number; label: string }[] = [
   { value: 0.85, label: "Long" },
 ];
 
+export type PluginFormat = "au" | "vst3";
+export type PluginCategory = "effect" | "instrument";
+export type LaneMode = "sample" | "instrument";
+export type SlotKind = "audio" | "midi";
+
+export interface MidiNoteEvent {
+  pitch: number;
+  start_beat: number;
+  duration_beats: number;
+  velocity: number;
+}
+
+export interface BuiltInInstrumentInfo {
+  id: string;
+  name: string;
+  category: string;
+  description: string;
+  is_drum_kit: boolean;
+}
+
+export type SamplerPitchMode = "repitch" | "warp";
+
+const MIDI_NOTE_NAMES_SHARP = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"] as const;
+const CAMELOT_MAJOR_PC: Record<number, number> = {
+  1: 11,
+  2: 6,
+  3: 1,
+  4: 8,
+  5: 3,
+  6: 10,
+  7: 5,
+  8: 0,
+  9: 7,
+  10: 2,
+  11: 9,
+  12: 4,
+};
+
+/** Format a MIDI pitch (0..127) like `60 -> "C4"`, `57 -> "A3"`. */
+export function formatMidiPitchName(pitch: number): string {
+  const clamped = Math.max(0, Math.min(127, Math.round(pitch)));
+  const pc = clamped % 12;
+  const oct = Math.floor(clamped / 12) - 1;
+  return `${MIDI_NOTE_NAMES_SHARP[pc]}${oct}`;
+}
+
+/**
+ * Default MIDI root note nearest to middle C (`G3 = 55 .. F#4 = 66`) derived from a sample's
+ * Camelot key (e.g. `"8A"` A minor -> `57` A3, `"8B"` C major -> `60` C4, `"9A"` E minor -> `64` E4).
+ */
+export function defaultRootNoteForCamelot(camelot: string | null | undefined): number {
+  if (!camelot) return 60;
+  const m = /^(\d{1,2})([AB])$/i.exec(camelot.trim());
+  if (!m) return 60;
+  const majorPc = CAMELOT_MAJOR_PC[Number(m[1])];
+  if (majorPc === undefined) return 60;
+  const pc = m[2].toUpperCase() === "A" ? (majorPc + 9) % 12 : majorPc;
+  return pc <= 6 ? 60 + pc : 60 + pc - 12;
+}
+
+export interface MidiClipDto {
+  id: string;
+  label: string;
+  instrument_id: string;
+  instrument_name: string;
+  instrument_format: "builtin" | "sampler" | "au" | "vst3" | string;
+  plugin_state_b64?: string | null;
+  is_drum_kit: boolean;
+  sampler_root_note: number;
+  sampler_pitch_mode: SamplerPitchMode | string;
+  sampler_preserve_formants: boolean;
+  sampler_one_shot: boolean;
+  length_beats: number;
+  notes: MidiNoteEvent[];
+  camelot_key?: string | null;
+  key_sync: boolean;
+  semitone_override: number;
+  play_mode: SamplePlayMode | string;
+  quantize_oneshot: boolean;
+  color?: string | null;
+  stop_fx: StopFxKind | string;
+  stop_fx_beats: number;
+  stop_fx_decay: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface CreateMidiClipInput {
+  label?: string;
+  instrument_id?: string;
+  instrument_name?: string;
+  instrument_format?: string;
+  plugin_state_b64?: string | null;
+  is_drum_kit?: boolean;
+  sampler_root_note?: number;
+  sampler_pitch_mode?: SamplerPitchMode | string;
+  sampler_preserve_formants?: boolean;
+  sampler_one_shot?: boolean;
+  length_beats?: number;
+  notes?: MidiNoteEvent[];
+  camelot_key?: string | null;
+  key_sync?: boolean;
+  semitone_override?: number;
+  play_mode?: SamplePlayMode | string;
+  quantize_oneshot?: boolean;
+  color?: string | null;
+  stop_fx?: StopFxKind | string;
+  stop_fx_beats?: number;
+  stop_fx_decay?: number;
+}
+
+export interface UpdateMidiClipInput {
+  id: string;
+  label?: string;
+  instrument_id?: string;
+  instrument_name?: string;
+  instrument_format?: string;
+  plugin_state_b64?: string | null;
+  clear_plugin_state?: boolean;
+  is_drum_kit?: boolean;
+  sampler_root_note?: number;
+  sampler_pitch_mode?: SamplerPitchMode | string;
+  sampler_preserve_formants?: boolean;
+  sampler_one_shot?: boolean;
+  length_beats?: number;
+  notes?: MidiNoteEvent[];
+  camelot_key?: string | null;
+  clear_camelot_key?: boolean;
+  key_sync?: boolean;
+  semitone_override?: number;
+  play_mode?: SamplePlayMode | string;
+  quantize_oneshot?: boolean;
+  color?: string | null;
+  clear_color?: boolean;
+  stop_fx?: StopFxKind | string;
+  stop_fx_beats?: number;
+  stop_fx_decay?: number;
+}
+
+export interface PluginDescriptor {
+  id: string;
+  format: PluginFormat;
+  category: PluginCategory;
+  name: string;
+  manufacturer: string;
+  version: string;
+  path?: string | null;
+  au_type?: number;
+  au_subtype?: number;
+  au_manufacturer?: number;
+  vst3_cid?: string | null;
+  has_custom_ui?: boolean;
+}
+
+export interface PluginParamInfo {
+  id: number;
+  name: string;
+  unit: string;
+  min: number;
+  max: number;
+  value: number;
+}
+
+export interface PluginSlotSnapshot {
+  plugin_id: string;
+  name: string;
+  manufacturer: string;
+  format: PluginFormat;
+  category: PluginCategory;
+  editor_open: boolean;
+  latency_samples: number;
+}
+
+export interface ExportedPluginSampleDto {
+  path: string;
+  filename: string;
+  bpm: number;
+  duration_sec: number;
+}
+
 export interface FxUnitSnapshot {
   unit: number;
   enabled: boolean;
@@ -310,6 +745,7 @@ export interface FxUnitSnapshot {
   beat_div: BeatDivision;
   lane_mask: number;
   master: boolean;
+  plugin?: PluginSlotSnapshot | null;
 }
 
 export const LANE_INDICES = Array.from({ length: NUM_LANES }, (_, i) => i);
@@ -732,7 +1168,17 @@ export interface LoopWaveformDataDto {
 export interface SlotSnapshot {
   slot_order: number;
   state: SlotState;
+  slot_kind?: SlotKind;
   loop_id: string | null;
+  midi_clip_id?: string | null;
+  midi_instrument_id?: string | null;
+  midi_instrument_name?: string | null;
+  midi_instrument_format?: "builtin" | "sampler" | "au" | "vst3" | string | null;
+  midi_sampler_root_note?: number | null;
+  midi_sampler_pitch_mode?: SamplerPitchMode | null;
+  midi_plugin_editor_open?: boolean;
+  midi_is_drum_kit?: boolean;
+  midi_notes?: MidiNoteEvent[];
   track_id: string | null;
   track_title: string | null;
   label: string | null;
@@ -772,9 +1218,13 @@ export interface SlotSnapshot {
 export interface LaneSnapshot {
   lane: number;
   label?: string | null;
+  mode?: LaneMode;
+  instrument_enabled?: boolean;
+  instrument?: PluginSlotSnapshot | null;
   volume: number;
   filter: number;
   color_fx: ColorFxKind;
+  superknob_id?: string | null;
   muted: boolean;
   cue: boolean;
   active_slot: number | null;

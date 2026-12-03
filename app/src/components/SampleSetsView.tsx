@@ -1263,6 +1263,7 @@ export const SampleSetsView: React.FC<SampleSetsViewProps> = React.memo(
                           const pageNum = entry.slot >= SLOTS_PER_PAGE ? 2 : 1;
 
                           if (!lp) {
+                            const isMidiEntry = entry.loop_id.startsWith("midi:");
                             return (
                               <tr
                                 key={`${entry.lane}:${entry.slot}:${entry.loop_id}`}
@@ -1271,19 +1272,35 @@ export const SampleSetsView: React.FC<SampleSetsViewProps> = React.memo(
                                   idx % 2 === 0 ? "bg-[#0a0a0c]" : "bg-[#121216]"
                                 )}
                               >
-                                <td className="px-2 text-center text-zinc-600">—</td>
+                                <td className="px-2 text-center text-zinc-600">
+                                  {isMidiEntry ? (
+                                    <span className="inline-flex items-center rounded bg-violet-500/20 px-1.5 py-0.5 font-mono text-[9.5px] font-bold text-violet-300">
+                                      MIDI
+                                    </span>
+                                  ) : (
+                                    "—"
+                                  )}
+                                </td>
                                 <td className="px-2">
                                   <span className="inline-flex items-center gap-1 rounded border border-white/[0.08] bg-white/[0.04] px-1.5 py-0.5 font-mono text-[10.5px] text-zinc-400">
                                     L{entry.lane + 1} · #{slotNumber}
                                   </span>
                                 </td>
                                 <td colSpan={5} className="px-2.5">
-                                  <div className="flex items-center gap-2 text-xs text-amber-300/80">
-                                    <AlertTriangle className="size-3.5 shrink-0" />
-                                    <span className="truncate">
-                                      Sample missing from library ({entry.loop_id})
-                                    </span>
-                                  </div>
+                                  {isMidiEntry ? (
+                                    <div className="flex items-center gap-2 text-xs text-violet-200/90">
+                                      <span className="truncate font-medium">
+                                        MIDI Card ({entry.loop_id.slice(5, 13)})
+                                      </span>
+                                    </div>
+                                  ) : (
+                                    <div className="flex items-center gap-2 text-xs text-amber-300/80">
+                                      <AlertTriangle className="size-3.5 shrink-0" />
+                                      <span className="truncate">
+                                        Sample missing from library ({entry.loop_id})
+                                      </span>
+                                    </div>
+                                  )}
                                 </td>
                               </tr>
                             );

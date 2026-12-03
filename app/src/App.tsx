@@ -5,6 +5,7 @@ import { QuickCreateSamplePackDialog } from "./components/AddToSamplePackMenu";
 import { HardwareSettingsView, type SettingsSection } from "./components/HardwareSettingsView";
 import { LibraryView } from "./components/LibraryView";
 import { MasterHeader, type AppView } from "./components/MasterHeader";
+import { MidiEditorView, type MidiEditTarget } from "./components/MidiEditorView";
 import { PerformanceView } from "./components/PerformanceView";
 import { PrepEditorView } from "./components/PrepEditorView";
 import { SampleEditorView, type SampleEditTarget } from "./components/SampleEditorView";
@@ -21,6 +22,8 @@ import {
   type IngestJobDto,
   type LaneSnapshot,
   type MashupSetDto,
+  type MidiNoteEvent,
+  type PluginSlotSnapshot,
   type PrepareProgressEvent,
   type RecorderFormat,
   type RecordingDto,
@@ -90,9 +93,13 @@ function createInitialTelemetry(): EngineTelemetry {
     lanes: Array.from({ length: NUM_LANES }, (_, lane) => ({
       lane,
       label: null,
+      mode: "sample",
+      instrument_enabled: false,
+      instrument: null,
       volume: 0.9,
       filter: 0,
       color_fx: "filter",
+      superknob_id: null,
       muted: false,
       cue: false,
       active_slot: null,
@@ -171,6 +178,23 @@ function createInitialTelemetry(): EngineTelemetry {
   };
 }
 
+function pluginSlotEqual(
+  a: PluginSlotSnapshot | null | undefined,
+  b: PluginSlotSnapshot | null | undefined
+): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return (
+    a.plugin_id === b.plugin_id &&
+    a.name === b.name &&
+    a.manufacturer === b.manufacturer &&
+    a.format === b.format &&
+    a.category === b.category &&
+    a.editor_open === b.editor_open &&
+    a.latency_samples === b.latency_samples
+  );
+}
+
 function fxUnitEqual(x: FxUnitSnapshot, y: FxUnitSnapshot): boolean {
   return (
     x.enabled === y.enabled &&
@@ -179,7 +203,8 @@ function fxUnitEqual(x: FxUnitSnapshot, y: FxUnitSnapshot): boolean {
     x.param === y.param &&
     x.beat_div === y.beat_div &&
     x.lane_mask === y.lane_mask &&
-    x.master === y.master
+    x.master === y.master &&
+    pluginSlotEqual(x.plugin, y.plugin)
   );
 }
 
@@ -221,6 +246,15 @@ function carryForwardLaneWaveforms(
         }
       }
     }
+    if (
+      nextSlot.midi_notes === undefined &&
+      nextSlot.state !== "empty" &&
+      nextSlot.slot_kind === "midi" &&
+      nextSlot.midi_clip_id &&
+      nextSlot.midi_clip_id === prevSlot.midi_clip_id
+    ) {
+      nextSlot.midi_notes = prevSlot.midi_notes;
+    }
   }
   return nextLane;
 }
@@ -235,13 +269,36 @@ function numberArraysEqual(a: number[] | undefined, b: number[] | undefined): bo
   return true;
 }
 
+function midiNotesEqual(a: MidiNoteEvent[] | undefined, b: MidiNoteEvent[] | undefined): boolean {
+  if (a === b) return true;
+  if ((a?.length ?? 0) !== (b?.length ?? 0)) return false;
+  if (!a || !b) return true;
+  for (let i = 0; i < a.length; i++) {
+    const na = a[i];
+    const nb = b[i];
+    if (
+      na.pitch !== nb.pitch ||
+      na.start_beat !== nb.start_beat ||
+      na.duration_beats !== nb.duration_beats ||
+      na.velocity !== nb.velocity
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
 /** Structural comparison of one LaneSnapshot (ignoring high-frequency peak/progress fields driven by liveMeters). */
 function laneStructurallyEqual(a: LaneSnapshot, b: LaneSnapshot): boolean {
   if (
     a.label !== b.label ||
+    (a.mode ?? "sample") !== (b.mode ?? "sample") ||
+    Boolean(a.instrument_enabled) !== Boolean(b.instrument_enabled) ||
+    !pluginSlotEqual(a.instrument, b.instrument) ||
     a.volume !== b.volume ||
     a.filter !== b.filter ||
     a.color_fx !== b.color_fx ||
+    (a.superknob_id ?? null) !== (b.superknob_id ?? null) ||
     a.muted !== b.muted ||
     a.cue !== b.cue ||
     a.active_slot !== b.active_slot ||
@@ -256,7 +313,16 @@ function laneStructurallyEqual(a: LaneSnapshot, b: LaneSnapshot): boolean {
     const sb = b.slots[si];
     if (
       sa.state !== sb.state ||
+      (sa.slot_kind ?? "audio") !== (sb.slot_kind ?? "audio") ||
       sa.loop_id !== sb.loop_id ||
+      (sa.midi_clip_id ?? null) !== (sb.midi_clip_id ?? null) ||
+      (sa.midi_instrument_id ?? null) !== (sb.midi_instrument_id ?? null) ||
+      (sa.midi_instrument_name ?? null) !== (sb.midi_instrument_name ?? null) ||
+      (sa.midi_instrument_format ?? null) !== (sb.midi_instrument_format ?? null) ||
+      (sa.midi_sampler_root_note ?? null) !== (sb.midi_sampler_root_note ?? null) ||
+      (sa.midi_sampler_pitch_mode ?? null) !== (sb.midi_sampler_pitch_mode ?? null) ||
+      Boolean(sa.midi_plugin_editor_open) !== Boolean(sb.midi_plugin_editor_open) ||
+      Boolean(sa.midi_is_drum_kit) !== Boolean(sb.midi_is_drum_kit) ||
       sa.track_id !== sb.track_id ||
       sa.track_title !== sb.track_title ||
       sa.label !== sb.label ||
@@ -287,6 +353,9 @@ function laneStructurallyEqual(a: LaneSnapshot, b: LaneSnapshot): boolean {
       return false;
     }
     if (!numberArraysEqual(sa.waveform_peaks, sb.waveform_peaks)) {
+      return false;
+    }
+    if (!midiNotesEqual(sa.midi_notes, sb.midi_notes)) {
       return false;
     }
     if (sa.stem_waveform_peaks !== sb.stem_waveform_peaks) {
@@ -372,6 +441,7 @@ export default function App() {
   } | null>(null);
   const [dismissPickerSeq, setDismissPickerSeq] = useState(0);
   const [sampleEditTarget, setSampleEditTarget] = useState<SampleEditTarget | null>(null);
+  const [midiEditTarget, setMidiEditTarget] = useState<MidiEditTarget | null>(null);
   const [sets, setSets] = useState<MashupSetDto[]>([]);
   const [activeSetId, setActiveSetId] = useState<string | null>(null);
   const [ingestJobs, setIngestJobs] = useState<IngestJobDto[]>([]);
@@ -467,6 +537,7 @@ export default function App() {
 
   const handleChangeView = useCallback((next: AppView) => {
     setSampleEditTarget(null);
+    setMidiEditTarget(null);
     if (next === "library") {
       setLibraryMounted(true);
     }
@@ -477,6 +548,7 @@ export default function App() {
   const handleOpenSampleFromSlot = useCallback((laneIdx: number, slot: SlotSnapshot) => {
     if (!slot.loop_id) return;
     setDismissPickerSeq((s) => s + 1);
+    setMidiEditTarget(null);
     setSampleEditTarget({
       loopId: slot.loop_id,
       trackId: slot.track_id,
@@ -488,6 +560,7 @@ export default function App() {
 
   const handleOpenSampleFromPrep = useCallback((loopId: string, trackId: string) => {
     setDismissPickerSeq((s) => s + 1);
+    setMidiEditTarget(null);
     setSampleEditTarget({
       loopId,
       trackId,
@@ -498,6 +571,105 @@ export default function App() {
   const handleCloseSampleEditor = useCallback(() => {
     setSampleEditTarget((prev) => {
       if (prev?.returnTo === "prep") {
+        setLibraryMounted(true);
+        setView("library");
+      } else {
+        setView("performance");
+      }
+      return null;
+    });
+  }, []);
+
+  const handleCreateMidiCard = useCallback(
+    async (target: SlotPickerTarget) => {
+      try {
+        const created = await api.createMidiClip({
+          label: `MIDI Loop`,
+          instrument_id: "builtin:poly_synth",
+          instrument_name: "Poly Synth",
+          instrument_format: "builtin",
+          length_beats: 16,
+          camelot_key: telemetry.master_camelot || "8A",
+          play_mode: "loop",
+          notes: [],
+        });
+        await api.loadMidiClipToSlot(target.lane, target.slot, created.id);
+        setDismissPickerSeq((s) => s + 1);
+        setSampleEditTarget(null);
+        setMidiEditTarget({
+          clipId: created.id,
+          laneIdx: target.lane,
+          slotOrder: target.slot,
+          returnTo: "performance",
+        });
+      } catch (e) {
+        toast.error(`Failed to create MIDI card: ${String(e)}`);
+      }
+    },
+    [telemetry.master_camelot]
+  );
+
+  const handleEditMidiCard = useCallback((laneIdx: number, slot: SlotSnapshot) => {
+    if (!slot.midi_clip_id) return;
+    setDismissPickerSeq((s) => s + 1);
+    setSampleEditTarget(null);
+    setMidiEditTarget({
+      clipId: slot.midi_clip_id,
+      laneIdx,
+      slotOrder: slot.slot_order,
+      returnTo: "performance",
+    });
+  }, []);
+
+  const handleOpenMidiClipEditor = useCallback(
+    (clipId: string, target?: SlotPickerTarget | null) => {
+      setDismissPickerSeq((s) => s + 1);
+      setSampleEditTarget(null);
+      setMidiEditTarget({
+        clipId,
+        laneIdx: target?.lane,
+        slotOrder: target?.slot,
+        returnTo: "performance",
+      });
+    },
+    []
+  );
+
+  const handleCreateMidiTrackFromLibrary = useCallback(async () => {
+    try {
+      const created = await api.createMidiClip({
+        label: `MIDI Loop`,
+        instrument_id: "builtin:poly_synth",
+        instrument_name: "Poly Synth",
+        instrument_format: "builtin",
+        length_beats: 16,
+        camelot_key: telemetry.master_camelot || "8A",
+        play_mode: "loop",
+        notes: [],
+      });
+      setDismissPickerSeq((s) => s + 1);
+      setSampleEditTarget(null);
+      setMidiEditTarget({
+        clipId: created.id,
+        returnTo: "library",
+      });
+    } catch (e) {
+      toast.error(`Failed to create MIDI track: ${String(e)}`);
+    }
+  }, [telemetry.master_camelot]);
+
+  const handleOpenMidiClipFromLibrary = useCallback((clipId: string) => {
+    setDismissPickerSeq((s) => s + 1);
+    setSampleEditTarget(null);
+    setMidiEditTarget({
+      clipId,
+      returnTo: "library",
+    });
+  }, []);
+
+  const handleCloseMidiEditor = useCallback(() => {
+    setMidiEditTarget((prev) => {
+      if (prev?.returnTo === "library") {
         setLibraryMounted(true);
         setView("library");
       } else {
@@ -520,6 +692,7 @@ export default function App() {
       }
       setDismissPickerSeq((s) => s + 1);
       setSampleEditTarget(null);
+      setMidiEditTarget(null);
       setLibraryMounted(true);
       setPrepareTargetSlot(targetSlot ?? null);
       setView("library");
@@ -556,6 +729,7 @@ export default function App() {
       }
       setDismissPickerSeq((s) => s + 1);
       setSampleEditTarget(null);
+      setMidiEditTarget(null);
       setLibraryMounted(true);
       setPrepareTargetSlot(null);
       setPrepTrackId(id);
@@ -589,12 +763,14 @@ export default function App() {
 
   const handleEnsurePerformanceView = useCallback(() => {
     setSampleEditTarget(null);
+    setMidiEditTarget(null);
     setView("performance");
   }, []);
 
   const handleOpenHardwareSettings = useCallback(() => {
     setDismissPickerSeq((s) => s + 1);
     setSampleEditTarget(null);
+    setMidiEditTarget(null);
     setSettingsSection("controllers");
     setView("hardware");
   }, []);
@@ -602,6 +778,7 @@ export default function App() {
   const handleOpenRecordings = useCallback(() => {
     setDismissPickerSeq((s) => s + 1);
     setSampleEditTarget(null);
+    setMidiEditTarget(null);
     setLibraryMounted(true);
     setPrepTrackId(null);
     setPrepareTargetSlot(null);
@@ -679,12 +856,14 @@ export default function App() {
     ingestJobs.filter((j) => j.status === "queued" || j.status === "processing").length +
     (prepareProgress && !prepareProgress.done ? 1 : 0);
 
+  const hasOverlayEditor = Boolean(sampleEditTarget || midiEditTarget);
+
   return (
     <TooltipProvider delay={250}>
       <div className="skin-hardware flex h-screen flex-col overflow-hidden bg-background text-foreground">
         <MasterHeader
           view={view}
-          isLiveView={view === "performance" && !sampleEditTarget}
+          isLiveView={view === "performance" && !hasOverlayEditor}
           onChangeView={handleChangeView}
           onOpenHardwareSettings={handleOpenHardwareSettings}
           onOpenRecordings={handleOpenRecordings}
@@ -703,13 +882,13 @@ export default function App() {
           {/* Keep PerformanceView mounted when switching tabs so Sample Bank switches back in < 1 frame! */}
           <div
             className={
-              view === "performance" && !sampleEditTarget
+              view === "performance" && !hasOverlayEditor
                 ? "flex min-h-0 flex-1 flex-col"
                 : "hidden"
             }
           >
             <PerformanceView
-              isActive={view === "performance" && !sampleEditTarget}
+              isActive={view === "performance" && !hasOverlayEditor}
               lanes={telemetry.lanes}
               fxUnits={telemetry.fx_units}
               f1Units={hardware?.f1_units ?? []}
@@ -728,6 +907,9 @@ export default function App() {
               onSetsChanged={refreshSets}
               onRefreshLibrary={refreshLibrary}
               onEditSample={handleOpenSampleFromSlot}
+              onCreateMidiCard={handleCreateMidiCard}
+              onEditMidiCard={handleEditMidiCard}
+              onOpenMidiClipEditor={handleOpenMidiClipEditor}
               onOpenPrep={handleOpenPrep}
               onPrepareSongForSlot={(filePath, target) =>
                 handleOpenSongForPrepare(filePath, target)
@@ -741,14 +923,15 @@ export default function App() {
           {(libraryMounted || view === "library") && (
             <div
               className={
-                view === "library" && !sampleEditTarget
+                view === "library" && !hasOverlayEditor
                   ? "flex min-h-0 flex-1 flex-col"
                   : "hidden"
               }
             >
               <div className={prepTrackId ? "hidden" : "flex min-h-0 flex-1 flex-col"}>
                 <LibraryView
-                  isActive={view === "library" && !prepTrackId && !sampleEditTarget}
+                  isActive={view === "library" && !prepTrackId && !hasOverlayEditor}
+                  lanes={telemetry.lanes}
                   tracks={tracks}
                   sets={sets}
                   activeSetId={activeSetId}
@@ -770,6 +953,8 @@ export default function App() {
                   onSetsChanged={refreshSets}
                   onSwitchToLive={handleEnsurePerformanceView}
                   onEditSample={handleOpenSampleFromPrep}
+                  onCreateMidiTrack={handleCreateMidiTrackFromLibrary}
+                  onEditMidiClip={handleOpenMidiClipFromLibrary}
                   onOpenPrep={handleOpenPrep}
                   onOpenSongForPrepare={(filePath) => handleOpenSongForPrepare(filePath, null)}
                   onNotify={notify}
@@ -777,7 +962,7 @@ export default function App() {
               </div>
               {prepTrackId && (
                 <PrepEditorView
-                  isActive={view === "library" && !sampleEditTarget}
+                  isActive={view === "library" && !hasOverlayEditor}
                   tracks={tracks}
                   samplePacks={samplePacks}
                   ingestJobs={ingestJobs}
@@ -818,7 +1003,7 @@ export default function App() {
             </div>
           )}
 
-          {view === "hardware" && !sampleEditTarget && (
+          {view === "hardware" && !hasOverlayEditor && (
             <HardwareSettingsView
               audioRunning={telemetry.audio_running}
               activeDevice={telemetry.active_device}
@@ -846,6 +1031,18 @@ export default function App() {
               onSelectTarget={setSampleEditTarget}
               onOpenPrep={handleOpenPrep}
               onRefreshLibrary={refreshLibrary}
+              onNotify={notify}
+            />
+          )}
+
+          {midiEditTarget && (
+            <MidiEditorView
+              target={midiEditTarget}
+              lanes={telemetry.lanes}
+              masterBpm={telemetry.master_bpm}
+              masterCamelot={telemetry.master_camelot}
+              cuePreviewLoopId={telemetry.cue_preview_loop_id}
+              onClose={handleCloseMidiEditor}
               onNotify={notify}
             />
           )}

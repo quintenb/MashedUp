@@ -15,6 +15,7 @@ import {
   CircleDot,
   Cpu,
   Disc3,
+  Drum,
   FileAudio,
   Headphones,
   Layers,
@@ -26,6 +27,8 @@ import {
   Music2,
   Package,
   Pause,
+  Pencil,
+  Piano,
   Play,
   Plus,
   RefreshCw,
@@ -66,6 +69,7 @@ import {
   flattenFolderTree,
   parseArrowDirection,
   scrollVirtualIndexIntoView,
+  stepGridIndex,
   stepListIndex,
 } from "@/lib/keyboardSelection";
 import { hasOpenOverlay, isTextEntryTarget } from "@/lib/keyboardShortcuts";
@@ -75,6 +79,7 @@ import { AddToSamplePackSubMenu } from "./AddToSamplePackMenu";
 import { RecordingsView } from "./RecordingsView";
 import { SamplePacksView } from "./SamplePacksView";
 import { SampleSetsView } from "./SampleSetsView";
+import { SlotMidiRoll } from "./SlotMidiRoll";
 import {
   CAMELOT_COLORS,
   STEM_META,
@@ -87,11 +92,14 @@ import {
   isCamelotAdjacent,
   isMultiStemSelection,
   normalizeStemType,
+  resolveSampleAccentColor,
   type FolderNodeDto,
   type IngestJobDto,
+  type LaneSnapshot,
   type LibraryRowDto,
   type LoopDto,
   type MashupSetDto,
+  type MidiClipDto,
   type RecordingDto,
   type SamplePackDto,
   type StemType,
@@ -103,6 +111,7 @@ export type LibraryDockMode = "collapsed" | "small" | "large";
 
 interface LibraryViewProps {
   isActive?: boolean;
+  lanes?: LaneSnapshot[];
   tracks: TrackDto[];
   sets?: MashupSetDto[];
   activeSetId?: string | null;
@@ -124,6 +133,8 @@ interface LibraryViewProps {
   onSetsChanged?: () => void;
   onSwitchToLive?: () => void;
   onEditSample?: (loopId: string, trackId: string) => void;
+  onCreateMidiTrack?: () => void;
+  onEditMidiClip?: (clipId: string) => void;
   onOpenPrep: (trackId: string) => void;
   onOpenSongForPrepare?: (filePath: string) => void;
   onNotify: (msg: string) => void;
@@ -146,7 +157,8 @@ type LibrarySource =
   | { kind: "recordings" }
   | { kind: "analyzed" }
   | { kind: "all" }
-  | { kind: "loops" };
+  | { kind: "loops" }
+  | { kind: "midi" };
 
 type LibraryKeyboardPane = "sidebar" | "content";
 
@@ -192,6 +204,8 @@ function sourceCacheKey(source: LibrarySource): string {
       return "all";
     case "loops":
       return "loops";
+    case "midi":
+      return "midi";
   }
 }
 
@@ -349,6 +363,12 @@ function formatBpmCompact(bpm: number): string {
   return Number.isInteger(rounded) ? String(rounded) : rounded.toFixed(1);
 }
 
+function formatBarsShort(beatCount: number, fallbackBarCount: number): string {
+  const beats = beatCount > 0 ? beatCount : Math.max(1, fallbackBarCount) * 4;
+  const bars = Number((beats / 4).toFixed(2));
+  return `${bars}b`;
+}
+
 function formatAddedDate(iso: string | null): string {
   if (!iso) return "";
   const d = new Date(iso);
@@ -369,6 +389,7 @@ function readStoredSource(): LibrarySource | null {
       (parsed.kind === "analyzed" ||
         parsed.kind === "all" ||
         parsed.kind === "loops" ||
+        parsed.kind === "midi" ||
         parsed.kind === "packs" ||
         parsed.kind === "sets" ||
         parsed.kind === "recordings" ||
@@ -907,6 +928,7 @@ const TrackTableRow: React.FC<TrackTableRowProps> = React.memo(
 export const LibraryView: React.FC<LibraryViewProps> = React.memo(
   ({
     isActive = true,
+    lanes = [],
     tracks,
     sets = [],
     activeSetId = null,
@@ -928,6 +950,8 @@ export const LibraryView: React.FC<LibraryViewProps> = React.memo(
     onSetsChanged,
     onSwitchToLive,
     onEditSample,
+    onCreateMidiTrack,
+    onEditMidiClip,
     onOpenPrep,
     onOpenSongForPrepare,
     onNotify,
@@ -987,6 +1011,12 @@ export const LibraryView: React.FC<LibraryViewProps> = React.memo(
     const [minEnergy, setMinEnergy] = useState(0);
     const [loops, setLoops] = useState<LoopDto[]>([]);
 
+    // MIDI Tracks browser state (when source.kind === "midi")
+    const [midiClips, setMidiClips] = useState<MidiClipDto[]>([]);
+    const [loadingMidiClips, setLoadingMidiClips] = useState(false);
+    const [midiSearch, setMidiSearch] = useState("");
+    const [selectedMidiId, setSelectedMidiId] = useState<string | null>(null);
+
     // Shared quick-load & actions state
     const [targetLane, setTargetLane] = useState<number>(0);
     const [seeding, setSeeding] = useState(false);
@@ -1017,6 +1047,9 @@ export const LibraryView: React.FC<LibraryViewProps> = React.memo(
     );
     const searchInputRef = useRef<HTMLInputElement | null>(null);
     const loopSearchInputRef = useRef<HTMLInputElement | null>(null);
+    const midiSearchInputRef = useRef<HTMLInputElement | null>(null);
+    const midiGridRef = useRef<HTMLDivElement | null>(null);
+    const midiItemRefs = useRef<Map<string, HTMLDivElement | null>>(new Map());
     const sidebarRef = useRef<HTMLElement | null>(null);
     const tableScrollRef = useRef<HTMLDivElement | null>(null);
     const loopsScrollRef = useRef<HTMLDivElement | null>(null);
@@ -1036,6 +1069,7 @@ export const LibraryView: React.FC<LibraryViewProps> = React.memo(
         { key: "analyzed", source: { kind: "analyzed" } },
         { key: "all", source: { kind: "all" } },
         { key: "loops", source: { kind: "loops" } },
+        { key: "midi", source: { kind: "midi" } },
         { key: "sets", source: { kind: "sets" } },
         { key: "recordings", source: { kind: "recordings" } },
         { key: "packs", source: { kind: "packs" } }
@@ -1059,7 +1093,11 @@ export const LibraryView: React.FC<LibraryViewProps> = React.memo(
       pendingFocusSearchRef.current = false;
       const frame = window.requestAnimationFrame(() => {
         const input =
-          source.kind === "loops" ? loopSearchInputRef.current : searchInputRef.current;
+          source.kind === "loops"
+            ? loopSearchInputRef.current
+            : source.kind === "midi"
+              ? midiSearchInputRef.current
+              : searchInputRef.current;
         input?.focus();
       });
       return () => window.cancelAnimationFrame(frame);
@@ -1192,6 +1230,7 @@ export const LibraryView: React.FC<LibraryViewProps> = React.memo(
       if (
         !isTauri() ||
         source.kind === "loops" ||
+        source.kind === "midi" ||
         source.kind === "packs" ||
         source.kind === "sets" ||
         source.kind === "recordings"
@@ -1269,6 +1308,38 @@ export const LibraryView: React.FC<LibraryViewProps> = React.memo(
       const t = setTimeout(runLoopQuery, 120);
       return () => clearTimeout(t);
     }, [runLoopQuery, source.kind, tracks]);
+
+    // Load saved MIDI tracks and keep them synced on updates
+    useEffect(() => {
+      if (!isTauri()) return;
+      let cancelled = false;
+      setLoadingMidiClips(true);
+      api
+        .listMidiClips()
+        .then((list) => {
+          if (!cancelled) setMidiClips(list);
+        })
+        .catch(() => {
+          if (!cancelled) setMidiClips([]);
+        })
+        .finally(() => {
+          if (!cancelled) setLoadingMidiClips(false);
+        });
+      const unlisten = api
+        .onMidiClipsUpdated(() => {
+          api
+            .listMidiClips()
+            .then((list) => {
+              if (!cancelled) setMidiClips(list);
+            })
+            .catch(() => {});
+        })
+        .catch(() => () => {});
+      return () => {
+        cancelled = true;
+        unlisten.then((u) => u()).catch(() => {});
+      };
+    }, []);
 
     // Sidebar folder actions
     const handleAddRootFolder = async () => {
@@ -1623,11 +1694,54 @@ export const LibraryView: React.FC<LibraryViewProps> = React.memo(
       }
     };
 
+    const handleLoadMidiClip = async (clip: MidiClipDto, lane: number) => {
+      try {
+        const laneSnap = lanes[lane];
+        const emptySlot = laneSnap?.slots.find((s) => s.state === "empty");
+        const slotOrder = emptySlot ? emptySlot.slot_order : 0;
+        await api.loadMidiClipToSlot(lane, slotOrder, clip.id);
+        onNotify(
+          `Loaded MIDI "${clip.label}" → Lane ${lane + 1} · Slot #${getBlockSlotNumber(lane, slotOrder)}`
+        );
+        onTrackLoaded?.();
+      } catch (e) {
+        onNotify(`Failed to load MIDI track: ${String(e)}`);
+      }
+    };
+
+    const toggleMidiPreview = async (clip: MidiClipDto) => {
+      if (cuePreviewLoopId === clip.id) {
+        await api.stopMidiPreview().catch(() => {});
+      } else {
+        try {
+          await api.stopCuePreview().catch(() => {});
+          await api.startMidiPreview(clip.id);
+        } catch (e) {
+          onNotify(`MIDI audition failed: ${String(e)}`);
+        }
+      }
+    };
+
+    const handleDeleteMidiClip = async (e: React.MouseEvent, clip: MidiClipDto) => {
+      e.stopPropagation();
+      try {
+        if (cuePreviewLoopId === clip.id) {
+          await api.stopMidiPreview().catch(() => {});
+        }
+        await api.deleteMidiClip(clip.id);
+        setMidiClips((prev) => prev.filter((c) => c.id !== clip.id));
+        onNotify(`Deleted MIDI track "${clip.label}"`);
+      } catch (err) {
+        onNotify(`Failed to delete MIDI track: ${String(err)}`);
+      }
+    };
+
     const toggleCuePreview = async (loopId: string) => {
       if (cuePreviewLoopId === loopId) {
         await api.stopCuePreview();
       } else {
         try {
+          await api.stopMidiPreview().catch(() => {});
           await api.startCuePreview(loopId);
         } catch (e) {
           onNotify(`Cue audition failed: ${String(e)}`);
@@ -1640,6 +1754,7 @@ export const LibraryView: React.FC<LibraryViewProps> = React.memo(
     if (cuePreviewLoopId) {
       librarySpaceActionRef.current = () => {
         void api.stopCuePreview().catch(() => {});
+        void api.stopMidiPreview().catch(() => {});
       };
     } else if (trackPreviewPlaying) {
       librarySpaceActionRef.current = () => {
@@ -1758,6 +1873,18 @@ export const LibraryView: React.FC<LibraryViewProps> = React.memo(
       );
     }, [loops, bpmMatchLoopsOnly, masterBpm]);
 
+    const displayedMidiClips = useMemo(() => {
+      const q = midiSearch.trim().toLowerCase();
+      if (!q) return midiClips;
+      return midiClips.filter((clip) => {
+        if (clip.label.toLowerCase().includes(q)) return true;
+        if (clip.instrument_name.toLowerCase().includes(q)) return true;
+        if (clip.camelot_key && clip.camelot_key.toLowerCase().includes(q)) return true;
+        if (clip.instrument_format.toLowerCase().includes(q)) return true;
+        return false;
+      });
+    }, [midiClips, midiSearch]);
+
     const masterBpmLabel = formatBpmCompact(masterBpm);
     const bpmMinLabel = formatBpmCompact(masterBpm * 0.9);
     const bpmMaxLabel = formatBpmCompact(masterBpm * 1.1);
@@ -1772,6 +1899,7 @@ export const LibraryView: React.FC<LibraryViewProps> = React.memo(
       10,
       !isCollapsedDock &&
         source.kind !== "loops" &&
+        source.kind !== "midi" &&
         source.kind !== "packs" &&
         source.kind !== "sets" &&
         source.kind !== "recordings",
@@ -1828,10 +1956,14 @@ export const LibraryView: React.FC<LibraryViewProps> = React.memo(
     displayedRowsRef.current = displayedRows;
     const displayedLoopsRef = useRef(displayedLoops);
     displayedLoopsRef.current = displayedLoops;
+    const displayedMidiClipsRef = useRef(displayedMidiClips);
+    displayedMidiClipsRef.current = displayedMidiClips;
     const selectedFilePathRef = useRef(selectedFilePath);
     selectedFilePathRef.current = selectedFilePath;
     const selectedLoopIdRef = useRef(selectedLoopId);
     selectedLoopIdRef.current = selectedLoopId;
+    const selectedMidiIdRef = useRef(selectedMidiId);
+    selectedMidiIdRef.current = selectedMidiId;
     const keyboardPaneRef = useRef(keyboardPane);
     keyboardPaneRef.current = keyboardPane;
     const openColorPickerPathRef = useRef(openColorPickerPath);
@@ -1848,14 +1980,20 @@ export const LibraryView: React.FC<LibraryViewProps> = React.memo(
     trackSearchRef.current = trackSearch;
     const loopSearchTextRef = useRef(loopSearchText);
     loopSearchTextRef.current = loopSearchText;
+    const midiSearchRef = useRef(midiSearch);
+    midiSearchRef.current = midiSearch;
     const handleSelectRowRef = useRef(handleSelectRow);
     handleSelectRowRef.current = handleSelectRow;
     const handleToggleRowPreviewRef = useRef(handleToggleRowPreview);
     handleToggleRowPreviewRef.current = handleToggleRowPreview;
     const handleLoadLoopRef = useRef(handleLoadLoop);
     handleLoadLoopRef.current = handleLoadLoop;
+    const handleLoadMidiClipRef = useRef(handleLoadMidiClip);
+    handleLoadMidiClipRef.current = handleLoadMidiClip;
     const toggleCuePreviewRef = useRef(toggleCuePreview);
     toggleCuePreviewRef.current = toggleCuePreview;
+    const toggleMidiPreviewRef = useRef(toggleMidiPreview);
+    toggleMidiPreviewRef.current = toggleMidiPreview;
     const handleToggleExpandRef = useRef(handleToggleExpand);
     handleToggleExpandRef.current = handleToggleExpand;
 
@@ -1913,12 +2051,49 @@ export const LibraryView: React.FC<LibraryViewProps> = React.memo(
         scrollVirtualIndexIntoView(loopsScrollRef.current, nextIdx, 52, 36);
       };
 
+      const stepMidiSelection = (dir: "up" | "down" | "left" | "right"): boolean => {
+        const list = displayedMidiClipsRef.current;
+        if (list.length === 0) return false;
+        const curIdx = selectedMidiIdRef.current
+          ? list.findIndex((c) => c.id === selectedMidiIdRef.current)
+          : -1;
+        if (curIdx < 0) {
+          const first = list[0];
+          selectedMidiIdRef.current = first.id;
+          setSelectedMidiId(first.id);
+          keyboardPaneRef.current = "content";
+          setKeyboardPane("content");
+          midiItemRefs.current.get(first.id)?.scrollIntoView({ block: "nearest" });
+          return false;
+        }
+        const gridEl = midiGridRef.current;
+        const template = gridEl ? window.getComputedStyle(gridEl).gridTemplateColumns : "";
+        const cols =
+          template && template !== "none"
+            ? Math.max(1, template.trim().split(/\s+/).filter(Boolean).length)
+            : 1;
+        const { index, exitedLeft } = stepGridIndex(curIdx, dir, list.length, cols);
+        if (exitedLeft) {
+          return true;
+        }
+        const nextClip = list[index];
+        if (nextClip) {
+          selectedMidiIdRef.current = nextClip.id;
+          setSelectedMidiId(nextClip.id);
+          keyboardPaneRef.current = "content";
+          setKeyboardPane("content");
+          midiItemRefs.current.get(nextClip.id)?.scrollIntoView({ block: "nearest" });
+        }
+        return false;
+      };
+
       const onKeyDown = (e: KeyboardEvent) => {
         if (hasOpenOverlay()) return;
 
         const inTrackSearch = e.target === searchInputRef.current;
         const inLoopSearch = e.target === loopSearchInputRef.current;
-        const inSearch = inTrackSearch || inLoopSearch;
+        const inMidiSearch = e.target === midiSearchInputRef.current;
+        const inSearch = inTrackSearch || inLoopSearch || inMidiSearch;
         const inOtherText = !inSearch && isTextEntryTarget(e.target);
         if (inOtherText) return;
 
@@ -1942,21 +2117,24 @@ export const LibraryView: React.FC<LibraryViewProps> = React.memo(
           if (
             pane !== null ||
             selectedFilePathRef.current !== null ||
-            selectedLoopIdRef.current !== null
+            selectedLoopIdRef.current !== null ||
+            selectedMidiIdRef.current !== null
           ) {
             e.preventDefault();
             e.stopPropagation();
             keyboardPaneRef.current = null;
             selectedFilePathRef.current = null;
             selectedLoopIdRef.current = null;
+            selectedMidiIdRef.current = null;
             setKeyboardPane(null);
             setSelectedFilePath(null);
             setSelectedLoopId(null);
+            setSelectedMidiId(null);
           }
           return;
         }
 
-        // Spacebar -> preview/stop selected track or loop, or fall back to stopping active preview
+        // Spacebar -> preview/stop selected track, loop or MIDI track, or fall back to stopping active preview
         if (e.code === "Space" && !e.metaKey && !e.ctrlKey && !e.altKey) {
           if (inSearch) return;
 
@@ -1988,6 +2166,21 @@ export const LibraryView: React.FC<LibraryViewProps> = React.memo(
             }
           }
 
+          if (pane !== "sidebar" && src.kind === "midi" && selectedMidiIdRef.current) {
+            const clip = displayedMidiClipsRef.current.find(
+              (c) => c.id === selectedMidiIdRef.current
+            );
+            if (clip) {
+              e.preventDefault();
+              e.stopPropagation();
+              spaceHandled = true;
+              if (!e.repeat) {
+                void toggleMidiPreviewRef.current(clip);
+              }
+              return;
+            }
+          }
+
           if (src.kind === "recordings" && pane !== "sidebar") {
             return;
           }
@@ -2008,7 +2201,11 @@ export const LibraryView: React.FC<LibraryViewProps> = React.memo(
         if (dir && !e.metaKey && !e.ctrlKey && !e.altKey) {
           if (inSearch) {
             if (dir === "left" || dir === "right") {
-              const val = inTrackSearch ? trackSearchRef.current : loopSearchTextRef.current;
+              const val = inTrackSearch
+                ? trackSearchRef.current
+                : inMidiSearch
+                  ? midiSearchRef.current
+                  : loopSearchTextRef.current;
               if (val.length > 0) return;
               if (dir === "left") {
                 e.preventDefault();
@@ -2023,6 +2220,8 @@ export const LibraryView: React.FC<LibraryViewProps> = React.memo(
             e.stopPropagation();
             if (inTrackSearch) {
               stepTrackSelection(dir === "down" ? 1 : -1);
+            } else if (inMidiSearch) {
+              stepMidiSelection(dir);
             } else {
               stepLoopSelection(dir === "down" ? 1 : -1);
             }
@@ -2065,6 +2264,8 @@ export const LibraryView: React.FC<LibraryViewProps> = React.memo(
                 stepTrackSelection(1);
               } else if (src.kind === "loops" && !selectedLoopIdRef.current && displayedLoopsRef.current.length > 0) {
                 stepLoopSelection(1);
+              } else if (src.kind === "midi" && !selectedMidiIdRef.current && displayedMidiClipsRef.current.length > 0) {
+                stepMidiSelection("down");
               }
               return;
             }
@@ -2115,6 +2316,18 @@ export const LibraryView: React.FC<LibraryViewProps> = React.memo(
             return;
           }
 
+          if (src.kind === "midi") {
+            e.preventDefault();
+            e.stopPropagation();
+            blurNonTextFocus();
+            const exitedLeft = stepMidiSelection(dir);
+            if (exitedLeft || (dir === "left" && displayedMidiClipsRef.current.length === 0)) {
+              keyboardPaneRef.current = "sidebar";
+              setKeyboardPane("sidebar");
+            }
+            return;
+          }
+
           // In Recordings / Sets / Packs sub-views, Left arrow jumps back to sidebar
           if (dir === "left") {
             const targetEl = e.target instanceof HTMLElement ? e.target : null;
@@ -2147,6 +2360,8 @@ export const LibraryView: React.FC<LibraryViewProps> = React.memo(
                 stepTrackSelection(1);
               } else if (src.kind === "loops" && !selectedLoopIdRef.current && displayedLoopsRef.current.length > 0) {
                 stepLoopSelection(1);
+              } else if (src.kind === "midi" && !selectedMidiIdRef.current && displayedMidiClipsRef.current.length > 0) {
+                stepMidiSelection("down");
               }
             }
             return;
@@ -2172,6 +2387,19 @@ export const LibraryView: React.FC<LibraryViewProps> = React.memo(
               e.stopPropagation();
               if (inSearch && e.target instanceof HTMLElement) e.target.blur();
               void handleLoadLoopRef.current(lp, effectiveTargetLaneRef.current);
+            }
+            return;
+          }
+
+          if (src.kind === "midi" && selectedMidiIdRef.current) {
+            const clip = displayedMidiClipsRef.current.find(
+              (c) => c.id === selectedMidiIdRef.current
+            );
+            if (clip) {
+              e.preventDefault();
+              e.stopPropagation();
+              if (inSearch && e.target instanceof HTMLElement) e.target.blur();
+              void handleLoadMidiClipRef.current(clip, effectiveTargetLaneRef.current);
             }
           }
         }
@@ -2250,25 +2478,34 @@ export const LibraryView: React.FC<LibraryViewProps> = React.memo(
               ? "Sets"
               : source.kind === "recordings"
                 ? "Recordings"
-                : source.kind === "analyzed"
-                  ? "Analyzed Stems"
-                  : source.kind === "all"
-                    ? "All Library"
-                    : "Smart Loops & Lyrics";
+                : source.kind === "midi"
+                  ? "MIDI Tracks"
+                  : source.kind === "analyzed"
+                    ? "Analyzed Stems"
+                    : source.kind === "all"
+                      ? "All Library"
+                      : "Smart Loops & Lyrics";
 
-    const activeSearchValue = source.kind === "loops" ? loopSearchText : trackSearch;
+    const activeSearchValue =
+      source.kind === "loops"
+        ? loopSearchText
+        : source.kind === "midi"
+          ? midiSearch
+          : trackSearch;
     const activeKeyMatch = source.kind === "loops" ? compatibleOnly : keyMatchTracksOnly;
     const activeBpmMatch = source.kind === "loops" ? bpmMatchLoopsOnly : bpmMatchTracksOnly;
     const activeItemCount =
       source.kind === "loops"
         ? displayedLoops.length
-        : source.kind === "packs"
-          ? samplePacks.length
-          : source.kind === "sets"
-            ? sets.length
-            : source.kind === "recordings"
-              ? recordings.length
-              : displayedRows.length;
+        : source.kind === "midi"
+          ? displayedMidiClips.length
+          : source.kind === "packs"
+            ? samplePacks.length
+            : source.kind === "sets"
+              ? sets.length
+              : source.kind === "recordings"
+                ? recordings.length
+                : displayedRows.length;
 
     const handleOpenAndFocusSearch = () => {
       pendingFocusSearchRef.current = true;
@@ -2318,6 +2555,8 @@ export const LibraryView: React.FC<LibraryViewProps> = React.memo(
               <Library className="size-3.5 shrink-0 text-zinc-300" />
             ) : source.kind === "loops" ? (
               <Headphones className="size-3.5 shrink-0 text-sky-400" />
+            ) : source.kind === "midi" ? (
+              <Piano className="size-3.5 shrink-0 text-violet-400" />
             ) : (
               <SolidFolderIcon className="text-zinc-300" />
             )}
@@ -2363,6 +2602,7 @@ export const LibraryView: React.FC<LibraryViewProps> = React.memo(
                   aria-label="Clear search filter"
                   onClick={() => {
                     if (source.kind === "loops") setLoopSearchText("");
+                    else if (source.kind === "midi") setMidiSearch("");
                     else setTrackSearch("");
                   }}
                   className="absolute top-1/2 right-2 -translate-y-1/2 text-zinc-500 hover:text-zinc-200"
@@ -2602,6 +2842,28 @@ export const LibraryView: React.FC<LibraryViewProps> = React.memo(
 
               <button
                 type="button"
+                data-library-sidebar-key="midi"
+                onClick={() => setSource({ kind: "midi" })}
+                title="Saved Loopable MIDI Tracks"
+                className={cn(
+                  "flex items-center gap-1.5 rounded-[6px] transition-colors",
+                  isSmallDock ? "h-6 flex-1 justify-center px-1.5 text-[11px]" : "h-[28px] px-2 text-[12.5px]",
+                  source.kind === "midi"
+                    ? "bg-violet-500/22 text-violet-200 ring-1 ring-violet-400/50"
+                    : "text-zinc-300 hover:bg-white/[0.06]"
+                )}
+              >
+                <Piano className="size-3 shrink-0 text-violet-400" />
+                <span className="truncate text-left">MIDI</span>
+                {!isSmallDock && (
+                  <span className="ml-auto font-mono text-[11px] text-zinc-400">
+                    {midiClips.length}
+                  </span>
+                )}
+              </button>
+
+              <button
+                type="button"
                 data-library-sidebar-key="sets"
                 onClick={() => {
                   setSource({ kind: "sets" });
@@ -2803,6 +3065,336 @@ export const LibraryView: React.FC<LibraryViewProps> = React.memo(
                 onNotify={onNotify}
                 dockControls={renderDockSizeControls()}
               />
+            </div>
+          ) : source.kind === "midi" ? (
+            <div className="flex min-h-0 min-w-0 flex-1 flex-col bg-[#090a0f]">
+              <div className="flex shrink-0 flex-wrap items-center justify-between gap-2.5 border-b border-white/[0.08] bg-[#101117] px-4 py-2">
+                <div className="flex min-w-0 items-center gap-2.5">
+                  <div className="flex size-7 shrink-0 items-center justify-center rounded-lg bg-violet-500/20 text-violet-300 ring-1 ring-violet-400/40">
+                    <Piano className="size-3.5" />
+                  </div>
+                  <div className="min-w-0">
+                    <div className="text-[13px] font-semibold text-white">
+                      MIDI Tracks
+                      <span className="ml-2 font-mono text-[11px] font-normal text-zinc-400">
+                        {loadingMidiClips ? "Loading…" : `${displayedMidiClips.length} saved`}
+                      </span>
+                    </div>
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  <div className="relative w-56">
+                    <Search className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-zinc-500" />
+                    <input
+                      ref={midiSearchInputRef}
+                      type="text"
+                      value={midiSearch}
+                      onChange={(e) => setMidiSearch(e.target.value)}
+                      placeholder="Search MIDI tracks, instruments…"
+                      className="h-7 w-full rounded-md border border-white/[0.09] bg-[#18181c] pr-7 pl-8 text-xs text-zinc-100 placeholder:text-zinc-500 focus:border-violet-400/60 focus:outline-none"
+                    />
+                    {midiSearch && (
+                      <button
+                        type="button"
+                        onClick={() => setMidiSearch("")}
+                        aria-label="Clear MIDI search"
+                        className="absolute top-1/2 right-2 -translate-y-1/2 text-zinc-500 hover:text-zinc-200"
+                      >
+                        <X className="size-3" />
+                      </button>
+                    )}
+                  </div>
+
+                  {/* Target Lane selector matching Loops & Lyrics */}
+                  <div className="flex items-center gap-1 rounded-md border border-white/[0.08] bg-[#15151a] p-0.5">
+                    <span className="px-1.5 font-mono text-[10px] text-zinc-400 uppercase">
+                      Lane
+                    </span>
+                    {visibleLaneIndices.map((idx) => (
+                      <button
+                        key={idx}
+                        type="button"
+                        onClick={() => setTargetLane(idx)}
+                        className={cn(
+                          "h-5.5 rounded px-1.5 font-mono text-[10.5px] font-semibold transition-colors",
+                          effectiveTargetLane === idx
+                            ? "bg-primary text-primary-foreground"
+                            : "text-zinc-400 hover:bg-white/[0.07] hover:text-zinc-200"
+                        )}
+                      >
+                        L{idx + 1}
+                      </button>
+                    ))}
+                  </div>
+
+                  {onCreateMidiTrack && (
+                    <Button
+                      type="button"
+                      size="xs"
+                      onClick={onCreateMidiTrack}
+                      className="h-7 gap-1.5 bg-violet-600 px-3 text-xs font-semibold text-white hover:bg-violet-500"
+                    >
+                      <Plus className="size-3.5" />
+                      New MIDI Track
+                    </Button>
+                  )}
+
+                  {renderDockSizeControls()}
+                </div>
+              </div>
+
+              <div className="@container min-h-0 flex-1 overflow-y-auto p-4">
+                {loadingMidiClips ? (
+                  <div className="flex h-48 items-center justify-center gap-2 text-xs text-muted-foreground">
+                    <Loader2 className="size-4 animate-spin" />
+                    <span>Loading MIDI tracks…</span>
+                  </div>
+                ) : displayedMidiClips.length === 0 ? (
+                  <div className="flex h-full min-h-[260px] flex-col items-center justify-center gap-3 rounded-xl border border-dashed border-violet-400/20 bg-violet-500/[0.02] p-6 text-center">
+                    <div className="flex size-11 items-center justify-center rounded-full bg-violet-500/20 text-violet-300">
+                      <Piano className="size-5" />
+                    </div>
+                    <div className="space-y-1">
+                      <p className="text-sm font-semibold text-foreground">
+                        {midiSearch.trim()
+                          ? "No matching MIDI tracks"
+                          : "No MIDI tracks created yet"}
+                      </p>
+                      <p className="max-w-sm text-xs text-muted-foreground">
+                        Create a loopable MIDI track with built-in synths, an 808 drum kit, or any installed AU / VST3 instrument — synced to Master BPM.
+                      </p>
+                    </div>
+                    {onCreateMidiTrack && (
+                      <Button
+                        size="sm"
+                        className="gap-1.5 bg-violet-600 text-xs font-semibold text-white hover:bg-violet-500"
+                        onClick={onCreateMidiTrack}
+                      >
+                        <Plus className="size-3.5" />
+                        Create MIDI Track
+                      </Button>
+                    )}
+                  </div>
+                ) : (
+                  <div
+                    ref={midiGridRef}
+                    className="grid grid-cols-1 gap-3 @[560px]:grid-cols-2 @[920px]:grid-cols-3 @[1260px]:grid-cols-4"
+                  >
+                    {displayedMidiClips.map((clip) => {
+                      const accent = resolveSampleAccentColor(
+                        "instrumental",
+                        clip.color ?? "#8b5cf6"
+                      );
+                      const isAuditioning = cuePreviewLoopId === clip.id;
+                      const isSelected = selectedMidiId === clip.id;
+                      const isOneShot = clip.play_mode === "one_shot";
+                      const isDrumKit = clip.instrument_id === "builtin:drums_808";
+                      const barsLabel = formatBarsShort(
+                        clip.length_beats,
+                        Math.max(1, Math.round(clip.length_beats / 4))
+                      );
+                      const formatTag =
+                        clip.instrument_format === "au"
+                          ? "AU"
+                          : clip.instrument_format === "vst3"
+                            ? "VST3"
+                            : clip.instrument_format === "sampler"
+                              ? "SAMPLER"
+                              : "SYNTH";
+
+                      return (
+                        <div
+                          key={clip.id}
+                          ref={(el) => {
+                            if (el) midiItemRefs.current.set(clip.id, el);
+                            else midiItemRefs.current.delete(clip.id);
+                          }}
+                          role="button"
+                          tabIndex={0}
+                          onClick={() => {
+                            setSelectedMidiId(clip.id);
+                            setKeyboardPane("content");
+                          }}
+                          onDoubleClick={() => {
+                            if (onEditMidiClip) {
+                              onEditMidiClip(clip.id);
+                            } else {
+                              void handleLoadMidiClip(clip, effectiveTargetLane);
+                            }
+                          }}
+                          onKeyDown={(e) => {
+                            if (e.key === "Enter" || e.key === " ") {
+                              e.preventDefault();
+                              void handleLoadMidiClip(clip, effectiveTargetLane);
+                            }
+                          }}
+                          style={{
+                            backgroundImage: isAuditioning
+                              ? `linear-gradient(180deg, color-mix(in srgb, ${accent.color} 26%, #1c2435) 0%, color-mix(in srgb, ${accent.color} 16%, #131926) 100%)`
+                              : `linear-gradient(180deg, color-mix(in srgb, ${accent.color} 14%, #212838) 0%, color-mix(in srgb, ${accent.color} 7%, #171c28) 100%)`,
+                            borderColor: isSelected
+                              ? "#34d399"
+                              : isAuditioning
+                                ? `color-mix(in srgb, ${accent.color} 60%, rgba(255, 255, 255, 0.2))`
+                                : `color-mix(in srgb, ${accent.color} 40%, rgba(255, 255, 255, 0.14))`,
+                            boxShadow: isSelected
+                              ? "0 0 0 2px rgba(52, 211, 153, 0.85), 0 0 22px -4px rgba(52, 211, 153, 0.55)"
+                              : isAuditioning
+                                ? `inset 0 1px 0 color-mix(in srgb, ${accent.color} 35%, rgba(255, 255, 255, 0.14)), 0 0 18px -5px color-mix(in srgb, ${accent.color} 55%, transparent), 0 4px 12px -3px rgba(0, 0, 0, 0.65)`
+                                : "inset 0 1px 0 rgba(255, 255, 255, 0.12), 0 4px 12px -3px rgba(0, 0, 0, 0.6)",
+                          }}
+                          className="group/card relative flex cursor-pointer flex-col gap-2 overflow-hidden rounded-[12px] border px-2.5 py-2.5 select-none outline-none transition-all hover:brightness-110 focus-visible:ring-1 focus-visible:ring-ring"
+                        >
+                          {/* Row 1: Glyph, Title + Instrument, Length/1-Shot Pill, Cue Audition */}
+                          <div className="flex shrink-0 items-center gap-2">
+                            <div
+                              className="flex size-[34px] shrink-0 items-center justify-center rounded-[7px] border text-white"
+                              style={{
+                                background: `radial-gradient(circle at 38% 30%, color-mix(in srgb, ${accent.color} 62%, #ffffff) 0%, ${accent.color} 48%, color-mix(in srgb, ${accent.color} 35%, #0c1220) 100%)`,
+                                borderColor: `color-mix(in srgb, ${accent.color} 50%, rgba(255, 255, 255, 0.24))`,
+                                boxShadow: `0 2px 8px color-mix(in srgb, ${accent.color} 35%, rgba(0, 0, 0, 0.6)), inset 0 1px 0 rgba(255, 255, 255, 0.35)`,
+                              }}
+                            >
+                              {isDrumKit ? (
+                                <Drum className="size-4" />
+                              ) : (
+                                <Piano className="size-4" />
+                              )}
+                            </div>
+                            <div className="flex min-w-0 flex-1 flex-col gap-0.5">
+                              <div className="truncate text-[13px] font-bold leading-[1.15] tracking-[-0.01em] text-[#f8fafc]">
+                                {clip.label}
+                              </div>
+                              <div className="truncate text-[10.5px] leading-[1.2] text-[#a7b4c9]">
+                                {clip.instrument_name}
+                              </div>
+                            </div>
+
+                            <div className="flex shrink-0 items-center gap-1">
+                              {isOneShot ? (
+                                <span className="inline-flex h-6 shrink-0 items-center gap-1 rounded-full bg-[rgba(8,12,20,0.84)] px-2 font-mono text-[9.5px] font-extrabold tracking-[0.05em] text-amber-300 uppercase shadow-[inset_0_1px_3px_rgba(0,0,0,0.75),0_0_0_1px_rgba(251,191,36,0.36)]">
+                                  <Zap className="size-2.5 shrink-0" />
+                                  1-SHOT
+                                </span>
+                              ) : (
+                                <span className="inline-flex h-6 shrink-0 items-center rounded-full bg-[rgba(8,12,20,0.84)] px-2 font-mono text-[10.5px] font-bold leading-none text-[#e2e8f0] shadow-[inset_0_1px_3px_rgba(0,0,0,0.75),0_0_0_1px_rgba(255,255,255,0.12)]">
+                                  {barsLabel}
+                                </span>
+                              )}
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  void toggleMidiPreview(clip);
+                                }}
+                                title={
+                                  isAuditioning
+                                    ? "Stop Cue Audition"
+                                    : "Audition in Headphone Cue"
+                                }
+                                className={cn(
+                                  "inline-flex size-6 shrink-0 items-center justify-center rounded-[7px] border transition-colors",
+                                  isAuditioning
+                                    ? "border-sky-400 bg-sky-500 text-slate-950 hover:bg-sky-400"
+                                    : "border-white/[0.14] bg-white/[0.06] text-[#cbd5e1] hover:border-white/30 hover:bg-white/[0.14] hover:text-white"
+                                )}
+                              >
+                                {isAuditioning ? (
+                                  <Square className="size-2.5 fill-current" />
+                                ) : (
+                                  <Headphones className="size-3.5" />
+                                )}
+                              </button>
+                            </div>
+                          </div>
+
+                          <div className="h-px w-full shrink-0 bg-white/[0.09]" />
+
+                          {/* Row 2: MIDI + Format Badges, Key, Notes count, Edit/Delete */}
+                          <div className="flex shrink-0 items-center justify-between gap-1.5 font-mono leading-none">
+                            <div className="flex min-w-0 items-center gap-1">
+                              <span
+                                className="inline-flex shrink-0 items-center rounded-[5px] border px-1.5 py-[3px] text-[9.5px] font-extrabold tracking-[0.06em] uppercase"
+                                style={{
+                                  color: `color-mix(in srgb, ${accent.color} 78%, #ffffff)`,
+                                  backgroundColor: `color-mix(in srgb, ${accent.color} 22%, rgba(10, 14, 24, 0.55))`,
+                                  borderColor: `color-mix(in srgb, ${accent.color} 32%, transparent)`,
+                                }}
+                              >
+                                MIDI
+                              </span>
+                              <span className="inline-flex shrink-0 items-center rounded-[5px] border border-white/[0.12] bg-black/35 px-1.5 py-[3px] text-[9.5px] font-semibold text-zinc-300">
+                                {formatTag}
+                              </span>
+                              <span className="text-[10px] text-zinc-400">
+                                {clip.notes.length} {clip.notes.length === 1 ? "note" : "notes"}
+                              </span>
+                            </div>
+
+                            <div className="flex shrink-0 items-center gap-1">
+                              {clip.camelot_key && !isDrumKit && (
+                                <span
+                                  className="inline-flex items-center rounded-[5px] border border-white/[0.1] bg-black/30 px-1.5 py-[3px] text-[10px] font-bold"
+                                  style={{
+                                    color: CAMELOT_COLORS[clip.camelot_key] ?? undefined,
+                                  }}
+                                >
+                                  {clip.camelot_key}
+                                </span>
+                              )}
+                              {onEditMidiClip && (
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    onEditMidiClip(clip.id);
+                                  }}
+                                  title="Edit MIDI Track in Piano Roll"
+                                  className="inline-flex size-5 items-center justify-center rounded border border-white/[0.1] bg-white/[0.04] text-zinc-300 hover:border-violet-400/50 hover:bg-violet-500/20 hover:text-white"
+                                >
+                                  <Pencil className="size-2.5" />
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                onClick={(e) => void handleDeleteMidiClip(e, clip)}
+                                title="Delete MIDI Track"
+                                className="inline-flex size-5 items-center justify-center rounded border border-white/[0.1] bg-white/[0.04] text-zinc-400 hover:border-rose-500/50 hover:bg-rose-500/20 hover:text-rose-200"
+                              >
+                                <Trash2 className="size-2.5" />
+                              </button>
+                            </div>
+                          </div>
+
+                          {/* Row 3: Recessed Mini Piano Roll + Load into Lane button */}
+                          <div className="relative">
+                            <SlotMidiRoll
+                              notes={clip.notes}
+                              totalBeats={clip.length_beats}
+                              color={accent.color}
+                              playing={isAuditioning}
+                              previewMode={isAuditioning}
+                              className="h-[42px] shrink-0 rounded-[7px] border border-white/[0.08] bg-[rgba(7,10,17,0.88)] shadow-[inset_0_2px_5px_rgba(0,0,0,0.75)]"
+                            />
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                void handleLoadMidiClip(clip, effectiveTargetLane);
+                              }}
+                              title={`Load into Lane ${effectiveTargetLane + 1}`}
+                              className="absolute right-1.5 bottom-1.5 inline-flex items-center gap-1 rounded-md bg-violet-600 px-2 py-0.5 font-mono text-[10px] font-bold text-white shadow-md transition-colors hover:bg-violet-500"
+                            >
+                              → L{effectiveTargetLane + 1}
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
             </div>
           ) : source.kind !== "loops" ? (
             <>

@@ -3,9 +3,13 @@ import {
   Check,
   ChevronDown,
   Crown,
+  Drum,
+  ExternalLink,
   Keyboard,
+  LayoutGrid,
   Link2,
   Pencil,
+  Piano,
   Plus,
   RefreshCw,
   RotateCcw,
@@ -35,6 +39,8 @@ import { liveMeters } from "@/lib/liveMeters";
 import { cn } from "@/lib/utils";
 import { AddToSamplePackSubMenu } from "./AddToSamplePackMenu";
 import { FX_UNIT_STYLES } from "./FxRackBar";
+import { InstrumentLaneBody } from "./InstrumentLaneBody";
+import { SlotMidiRoll } from "./SlotMidiRoll";
 import { SlotWaveform } from "./SlotWaveform";
 import { StemBadges } from "./StemBadges";
 import {
@@ -48,6 +54,8 @@ import {
   STEM_TYPES,
   STOP_FX_LIST,
   STOP_FX_META,
+  SUPERKNOB_CATEGORY_META,
+  SUPERKNOB_CATEGORY_ORDER,
   TRACK_COLOR_PALETTE,
   camelotSemitoneDistance,
   canonicalizeActiveStems,
@@ -63,7 +71,6 @@ import {
   type BlockPageState,
   type ColorFxKind,
   type FxUnitSnapshot,
-  type KontrolF1UnitState,
   type LaneLayoutVariant,
   type LaneSnapshot,
   type SamplePackDto,
@@ -73,6 +80,7 @@ import {
   type SlotTempoWarpInfo,
   type StemType,
   type StopFxKind,
+  type SuperknobPreset,
   type VisibleLaneCount,
 } from "@/types";
 
@@ -87,10 +95,15 @@ interface SampleBankProps {
   trackArtworkById?: ReadonlyMap<string, string | null>;
   samplePacks?: SamplePackDto[];
   onRefreshLibrary?: () => void;
-  f1Units: KontrolF1UnitState[];
   blockPages: readonly BlockPageState[];
   onSetBlockPage: (blockIdx: number, page: SlotPage) => void;
   onOpenSamplePicker: (target: SlotPickerTarget) => void;
+  onOpenInstrumentPicker: (laneIdx: number) => void;
+  superknobs?: readonly SuperknobPreset[];
+  onOpenSuperknobStudio?: (laneIdx: number, presetId?: string) => void;
+  onCreateMidiCard?: (target: SlotPickerTarget) => void;
+  onEditMidiCard?: (laneIdx: number, slot: SlotSnapshot) => void;
+  onSelectMidiCardInstrument?: (laneIdx: number, slot: SlotSnapshot) => void;
   onEditSample?: (laneIdx: number, slot: SlotSnapshot) => void;
   onOpenPrep?: (trackId: string) => void;
   onNotify: (msg: string) => void;
@@ -201,8 +214,17 @@ const LaneTrashIcon: React.FC<{ className?: string }> = ({ className }) => (
     />
   </svg>
 );
-const formatColorFxValue = (kind: ColorFxKind, v: number) => {
+const formatLaneKnobValue = (
+  kind: ColorFxKind,
+  superknob: SuperknobPreset | null,
+  v: number
+) => {
   if (Math.abs(v) < 0.03) return "OFF";
+  if (superknob) {
+    return v < 0
+      ? `${superknob.left_label} ${Math.round(Math.abs(v) * 100)}%`
+      : `${superknob.right_label} ${Math.round(v * 100)}%`;
+  }
   const m = COLOR_FX_META[kind] ?? COLOR_FX_META.filter;
   return v < 0
     ? `${m.leftLabel} ${Math.round(Math.abs(v) * 100)}%`
@@ -211,69 +233,191 @@ const formatColorFxValue = (kind: ColorFxKind, v: number) => {
 
 const ColorFxPicker: React.FC<{
   kind: ColorFxKind;
+  activeSuperknob: SuperknobPreset | null;
+  superknobs: readonly SuperknobPreset[];
   ariaLabel: string;
-  onChange: (next: ColorFxKind) => void;
-}> = React.memo(({ kind, ariaLabel, onChange }) => {
-  const meta = COLOR_FX_META[kind] ?? COLOR_FX_META.filter;
-  const isCustom = kind !== "filter";
-  return (
-    <DropdownMenu>
-      <DropdownMenuTrigger
-        aria-label={ariaLabel}
-        title={`${meta.label}: ${meta.description} (click to switch Color FX)`}
-        className={cn(
-          "audio-print inline-flex cursor-pointer items-center justify-center gap-0.5 rounded px-1 py-[1px] transition-colors outline-none hover:bg-white/10 focus-visible:ring-1 focus-visible:ring-ring",
-          isCustom && "bg-white/[0.06] font-bold"
-        )}
-        style={isCustom ? { color: meta.accent } : undefined}
-      >
-        <span className="inline-grid place-items-center">
-          {COLOR_FX_LIST.map((fxId) => (
-            <span
-              key={fxId}
-              aria-hidden="true"
-              className="invisible col-start-1 row-start-1 font-bold"
-            >
-              {COLOR_FX_META[fxId].short}
-            </span>
-          ))}
-          <span className="col-start-1 row-start-1">{meta.short}</span>
-        </span>
-        <ChevronDown className="size-2 shrink-0 opacity-65" />
-      </DropdownMenuTrigger>
-      <DropdownMenuContent align="center" sideOffset={4} className="w-48">
-        <DropdownMenuGroup>
-          <DropdownMenuLabel className="font-mono text-[10px] tracking-wider text-muted-foreground uppercase">
-            Color FX (Bipolar)
-          </DropdownMenuLabel>
-          {COLOR_FX_LIST.map((fxId) => {
-            const item = COLOR_FX_META[fxId];
-            const selected = fxId === kind;
-            return (
-              <DropdownMenuItem
+  onChangeColorFx: (next: ColorFxKind) => void;
+  onChangeSuperknob: (id: string) => void;
+  onOpenStudio?: (presetId?: string) => void;
+}> = React.memo(
+  ({
+    kind,
+    activeSuperknob,
+    superknobs,
+    ariaLabel,
+    onChangeColorFx,
+    onChangeSuperknob,
+    onOpenStudio,
+  }) => {
+    const meta = COLOR_FX_META[kind] ?? COLOR_FX_META.filter;
+    const isCustom = activeSuperknob !== null || kind !== "filter";
+    const activeAccent = activeSuperknob ? activeSuperknob.accent : meta.accent;
+    const triggerShort = activeSuperknob ? activeSuperknob.short : meta.short;
+    const triggerTitle = activeSuperknob
+      ? `${activeSuperknob.name} (Superknob): ${activeSuperknob.description || `${activeSuperknob.left_label} ← 0 → ${activeSuperknob.right_label}`}`
+      : `${meta.label}: ${meta.description} (click to switch Color FX or Superknob)`;
+
+    const groupedSuperknobs = useMemo(() => {
+      const buckets = new Map<string, SuperknobPreset[]>();
+      for (const sk of superknobs) {
+        const key = sk.builtin ? sk.category : "custom";
+        const arr = buckets.get(key);
+        if (arr) arr.push(sk);
+        else buckets.set(key, [sk]);
+      }
+      return SUPERKNOB_CATEGORY_ORDER.filter((cat) => (buckets.get(cat)?.length ?? 0) > 0).map(
+        (cat) => ({
+          cat,
+          label: SUPERKNOB_CATEGORY_META[cat].label,
+          items: buckets.get(cat)!,
+        })
+      );
+    }, [superknobs]);
+
+    return (
+      <DropdownMenu>
+        <DropdownMenuTrigger
+          aria-label={ariaLabel}
+          title={triggerTitle}
+          className={cn(
+            "audio-print inline-flex cursor-pointer items-center justify-center gap-0.5 rounded px-1 py-[1px] transition-colors outline-none hover:bg-white/10 focus-visible:ring-1 focus-visible:ring-ring",
+            isCustom && "bg-white/[0.06] font-bold"
+          )}
+          style={isCustom ? { color: activeAccent } : undefined}
+        >
+          <span className="inline-grid place-items-center">
+            {COLOR_FX_LIST.map((fxId) => (
+              <span
                 key={fxId}
-                onClick={() => onChange(fxId)}
-                className={cn("flex items-center gap-2 py-1.5 text-xs", selected && "bg-accent/70")}
+                aria-hidden="true"
+                className="invisible col-start-1 row-start-1 font-bold"
               >
-                <span
-                  className="size-2 shrink-0 rounded-full"
-                  style={{ backgroundColor: item.accent }}
-                />
-                <div className="min-w-0 flex-1">
-                  <div className="font-semibold text-foreground">{item.label}</div>
-                  <div className="font-mono text-[10px] text-muted-foreground">
-                    {item.leftLabel} ← 0 → {item.rightLabel}
-                  </div>
+                {COLOR_FX_META[fxId].short}
+              </span>
+            ))}
+            <span className="col-start-1 row-start-1">{triggerShort}</span>
+          </span>
+          <ChevronDown className="size-2 shrink-0 opacity-65" />
+        </DropdownMenuTrigger>
+        <DropdownMenuContent
+          align="center"
+          sideOffset={4}
+          className="w-64 p-1"
+        >
+          <div className="max-h-[380px] overflow-y-auto pr-0.5">
+            <DropdownMenuGroup>
+              <DropdownMenuLabel className="font-mono text-[10px] tracking-wider text-muted-foreground uppercase">
+                Color FX (Bipolar)
+              </DropdownMenuLabel>
+              {COLOR_FX_LIST.map((fxId) => {
+                const item = COLOR_FX_META[fxId];
+                const selected = !activeSuperknob && fxId === kind;
+                return (
+                  <DropdownMenuItem
+                    key={fxId}
+                    onClick={() => onChangeColorFx(fxId)}
+                    className={cn(
+                      "flex items-center gap-2 py-1.5 text-xs",
+                      selected && "bg-accent/70"
+                    )}
+                  >
+                    <span
+                      className="size-2 shrink-0 rounded-full"
+                      style={{ backgroundColor: item.accent }}
+                    />
+                    <div className="min-w-0 flex-1">
+                      <div className="font-semibold text-foreground">{item.label}</div>
+                      <div className="font-mono text-[10px] text-muted-foreground">
+                        {item.leftLabel} ← 0 → {item.rightLabel}
+                      </div>
+                    </div>
+                    {selected && <Check className="size-3 shrink-0 text-emerald-400" />}
+                  </DropdownMenuItem>
+                );
+              })}
+            </DropdownMenuGroup>
+
+            {groupedSuperknobs.length > 0 && (
+              <>
+                <DropdownMenuSeparator className="my-1" />
+                <div className="flex items-center justify-between px-2 py-1 font-mono text-[10px] font-medium tracking-wider text-sky-300/90 uppercase select-none">
+                  <span className="inline-flex items-center gap-1">
+                    <Zap className="size-2.5" />
+                    Superknobs
+                  </span>
+                  <span className="text-[9px] text-muted-foreground">{superknobs.length}</span>
                 </div>
-                {selected && <Check className="size-3 shrink-0 text-emerald-400" />}
+                {groupedSuperknobs.map(({ cat, label, items }) => (
+                  <DropdownMenuGroup key={cat}>
+                    <DropdownMenuLabel className="px-2 pt-1.5 pb-0.5 font-mono text-[9px] font-semibold tracking-wider text-muted-foreground/70 uppercase">
+                      {label}
+                    </DropdownMenuLabel>
+                    {items.map((sk) => {
+                      const selected = activeSuperknob?.id === sk.id;
+                      return (
+                        <DropdownMenuItem
+                          key={sk.id}
+                          onClick={() => onChangeSuperknob(sk.id)}
+                          className={cn(
+                            "flex items-center gap-2 py-1.5 text-xs",
+                            selected && "bg-accent/70"
+                          )}
+                        >
+                          <span
+                            className="size-2 shrink-0 rounded-full"
+                            style={{ backgroundColor: sk.accent }}
+                          />
+                          <div className="min-w-0 flex-1">
+                            <div className="flex items-center gap-1.5">
+                              <span className="truncate font-semibold text-foreground">
+                                {sk.name}
+                              </span>
+                              {!sk.builtin && (
+                                <span className="shrink-0 rounded bg-white/10 px-1 py-px font-mono text-[8px] font-semibold text-sky-300 uppercase">
+                                  USER
+                                </span>
+                              )}
+                            </div>
+                            <div className="font-mono text-[10px] text-muted-foreground">
+                              {sk.left_label} ← 0 → {sk.right_label}
+                            </div>
+                          </div>
+                          {selected && <Check className="size-3 shrink-0 text-emerald-400" />}
+                        </DropdownMenuItem>
+                      );
+                    })}
+                  </DropdownMenuGroup>
+                ))}
+              </>
+            )}
+          </div>
+
+          {onOpenStudio && (
+            <>
+              <DropdownMenuSeparator className="my-1" />
+              {activeSuperknob && (
+                <DropdownMenuItem
+                  onClick={() => onOpenStudio(activeSuperknob.id)}
+                  className="flex items-center gap-2 py-1.5 text-xs font-medium text-amber-300"
+                >
+                  <Pencil className="size-3 shrink-0" />
+                  <span className="truncate">Tweak "{activeSuperknob.name}"…</span>
+                </DropdownMenuItem>
+              )}
+              <DropdownMenuItem
+                onClick={() => onOpenStudio(activeSuperknob?.id)}
+                className="flex items-center gap-2 py-1.5 text-xs font-semibold text-sky-300"
+              >
+                <SlidersHorizontal className="size-3 shrink-0" />
+                <span>Superknobs Studio & Builder…</span>
               </DropdownMenuItem>
-            );
-          })}
-        </DropdownMenuGroup>
-      </DropdownMenuContent>
-    </DropdownMenu>
-  );
-});
+            </>
+          )}
+        </DropdownMenuContent>
+      </DropdownMenu>
+    );
+  }
+);
 
 const formatSignedSemitones = (st: number) => (st > 0 ? `+${st}` : `${st}`);
 
@@ -1020,14 +1164,6 @@ const SlotCoverArt: React.FC<{
   );
 });
 
-interface F1LaneFocus {
-  unitLabel: string;
-  page: number; // 0 = Page 1, 1 = Page 2
-  isBlockStart: boolean;
-  badgeClass: string;
-  browseMode: boolean;
-}
-
 export const SampleBank: React.FC<SampleBankProps> = React.memo(
   ({
     lanes,
@@ -1040,10 +1176,15 @@ export const SampleBank: React.FC<SampleBankProps> = React.memo(
     trackArtworkById,
     samplePacks = [],
     onRefreshLibrary,
-    f1Units,
     blockPages,
     onSetBlockPage,
     onOpenSamplePicker,
+    onOpenInstrumentPicker,
+    superknobs = [],
+    onOpenSuperknobStudio,
+    onCreateMidiCard,
+    onEditMidiCard,
+    onSelectMidiCardInstrument,
     onEditSample,
     onOpenPrep,
     onNotify,
@@ -1121,33 +1262,18 @@ export const SampleBank: React.FC<SampleBankProps> = React.memo(
       };
     }, [slotMenuState]);
 
-    // Map each lane (0..15) to any connected Kontrol F1 unit currently focused on it
-    const f1FocusByLane = useMemo(() => {
-      const map = new Map<number, F1LaneFocus>();
-      f1Units.forEach((u, idx) => {
-        const isFirstPair = u.pair === "L1_4";
-        const startLane = (isFirstPair ? 0 : 4) + (u.secondary_active ? 8 : 0);
-        const unitLabel = f1Units.length > 1 ? `F1·${idx + 1}` : "F1";
-        const badgeClass = isFirstPair
-          ? "border-sky-400/50 bg-sky-500/20 text-sky-200"
-          : "border-teal-400/50 bg-teal-500/20 text-teal-200";
-        for (let offset = 0; offset < 4; offset++) {
-          map.set(startLane + offset, {
-            unitLabel,
-            page: u.bank,
-            isBlockStart: offset === 0,
-            badgeClass,
-            browseMode: Boolean(u.browse_mode),
-          });
-        }
-      });
-      return map;
-    }, [f1Units]);
-
     const visibleLanes = useMemo(
       () => lanes.slice(0, visibleLaneCount),
       [lanes, visibleLaneCount]
     );
+
+    const superknobById = useMemo(() => {
+      const map = new Map<string, SuperknobPreset>();
+      for (const sk of superknobs) {
+        map.set(sk.id, sk);
+      }
+      return map;
+    }, [superknobs]);
 
     const totalBankLoadedCount = useMemo(
       () =>
@@ -1183,8 +1309,20 @@ export const SampleBank: React.FC<SampleBankProps> = React.memo(
     };
 
     const handleSetSlotColor = async (slot: SlotSnapshot, color: string | null) => {
-      if (!slot.loop_id) return;
       setSlotMenuState(null);
+      if (slot.slot_kind === "midi" && slot.midi_clip_id) {
+        try {
+          await api.updateMidiClip(
+            color
+              ? { id: slot.midi_clip_id, color }
+              : { id: slot.midi_clip_id, clear_color: true }
+          );
+        } catch (err) {
+          onNotify(`Failed to update MIDI card color: ${String(err)}`);
+        }
+        return;
+      }
+      if (!slot.loop_id) return;
       try {
         await api.updateLoop(
           color ? { id: slot.loop_id, color } : { id: slot.loop_id, clear_color: true }
@@ -1199,7 +1337,6 @@ export const SampleBank: React.FC<SampleBankProps> = React.memo(
       const laneNum = laneIdx + 1;
       const blockIdx = Math.floor(laneIdx / 4);
       const isBlockStart = laneIdx % 4 === 0;
-      const focus = f1FocusByLane.get(laneIdx) ?? null;
       const blockPage = blockPages[blockIdx] ?? {
         page: 0 as SlotPage,
         direction: "down" as const,
@@ -1218,11 +1355,22 @@ export const SampleBank: React.FC<SampleBankProps> = React.memo(
         lane.queued_slot !== null
           ? lane.slots.find((s) => s.slot_order === lane.queued_slot) ?? null
           : null;
-      const activeLedAccent = playingSlot
-        ? resolveSampleAccentColor(playingSlot.stem_type ?? "drums", playingSlot.color).color
-        : queuedSlot
-          ? resolveSampleAccentColor(queuedSlot.stem_type ?? "drums", queuedSlot.color).color
-          : null;
+      const isInstrumentActive =
+        lane.mode === "instrument" && Boolean(lane.instrument) && (lane.instrument_enabled ?? true);
+      const slotAccentHex = (s: SlotSnapshot) =>
+        s.slot_kind === "midi"
+          ? resolveSampleAccentColor(
+              s.midi_is_drum_kit ? "drums" : "vocals",
+              s.color ?? (s.midi_is_drum_kit ? "#06b6d4" : "#a855f7")
+            ).color
+          : resolveSampleAccentColor(s.stem_type ?? "drums", s.color).color;
+      const activeLedAccent = isInstrumentActive
+        ? "#a78bfa"
+        : playingSlot
+          ? slotAccentHex(playingSlot)
+          : queuedSlot
+            ? slotAccentHex(queuedSlot)
+            : null;
       const offPageActive =
         playingSlot && Math.floor(playingSlot.slot_order / SLOTS_PER_PAGE) !== activePage
           ? {
@@ -1246,6 +1394,15 @@ export const SampleBank: React.FC<SampleBankProps> = React.memo(
 
       const colFxKind: ColorFxKind = lane.color_fx ?? "filter";
       const colFxMeta = COLOR_FX_META[colFxKind] ?? COLOR_FX_META.filter;
+      const activeSuperknob = lane.superknob_id
+        ? (superknobById.get(lane.superknob_id) ?? null)
+        : null;
+      const knobAccent = activeSuperknob
+        ? activeSuperknob.accent
+        : colFxKind !== "filter"
+          ? colFxMeta.accent
+          : undefined;
+      const knobLabel = activeSuperknob ? activeSuperknob.name : colFxMeta.label;
 
       const p1LoadedCount = lane.slots
         .slice(0, SLOTS_PER_PAGE)
@@ -1267,7 +1424,9 @@ export const SampleBank: React.FC<SampleBankProps> = React.memo(
               ? "border-destructive/25 bg-destructive/[0.08]"
               : lane.cue
                 ? "border-primary/30 bg-primary/[0.10]"
-                : "border-white/[0.06] bg-white/[0.02]",
+                : lane.mode === "instrument"
+                  ? "border-violet-400/25 bg-violet-500/[0.04]"
+                  : "border-white/[0.06] bg-white/[0.02]",
             isStrip && "w-[164px] shrink-0",
             // Subtle visual gap marker between F1 4-lane blocks in 8-col grids
             isEightColGrid && laneIdx % 4 === 0 && laneIdx % 8 !== 0 && "xl:ml-0.5"
@@ -1275,7 +1434,7 @@ export const SampleBank: React.FC<SampleBankProps> = React.memo(
         >
           {/* Flat Lane Header & Channel Strip */}
           <div className="@container relative z-20 -mx-1.5 -mt-1.5 flex shrink-0 flex-col">
-            {/* Top Bar: Identity, Status LED, Editable Label, F1/Page/Off-Page Badges & Stop */}
+            {/* Top Bar: Identity, Status LED, Editable Label, Page/Off-Page Badges & Stop */}
             <div
               className={cn(
                 "flex items-center justify-between gap-1 border-b border-white/[0.05] px-1.5 @[156px]:px-2",
@@ -1341,19 +1500,6 @@ export const SampleBank: React.FC<SampleBankProps> = React.memo(
                   </button>
                 )}
 
-                {focus?.isBlockStart && (
-                  <span
-                    className={cn(
-                      "shrink-0 rounded border px-1 py-[1px] font-mono text-[8.5px] font-bold leading-none",
-                      focus.badgeClass,
-                      focus.browseMode && "ring-1 ring-sky-300/80"
-                    )}
-                    title={`${focus.unitLabel} focused on Lanes ${laneNum}–${laneNum + 3} (Page ${activePage + 1})${focus.browseMode ? " · Browse Mode" : ""}`}
-                  >
-                    {focus.browseMode ? `${focus.unitLabel}·B` : focus.unitLabel}
-                  </span>
-                )}
-
                 {isBlockStart && (
                   <button
                     key={`page-pill-${blockIdx}-${blockPage.revision}`}
@@ -1401,23 +1547,61 @@ export const SampleBank: React.FC<SampleBankProps> = React.memo(
                 )}
               </div>
 
-              <Button
-                size="icon-xs"
-                variant="ghost"
-                className={cn(
-                  "size-5 shrink-0 transition-colors",
-                  lane.exiting_slot != null
-                    ? "text-orange-400 hover:bg-destructive/20 hover:text-destructive"
-                    : playingSlot || queuedSlot
-                      ? "text-foreground/85 hover:bg-destructive/20 hover:text-destructive"
-                      : "text-muted-foreground/55 hover:text-foreground"
-                )}
-                onClick={(e) => api.stopLane(laneIdx, e.shiftKey)}
-                aria-label={`Stop Lane ${laneNum}`}
-                title={`Stop Lane ${laneNum} (Click: play to end · Shift+Click: stop now)`}
-              >
-                <Square className="size-2 fill-current" />
-              </Button>
+              <div className="flex shrink-0 items-center gap-0.5">
+                <button
+                  type="button"
+                  onClick={() => {
+                    const nextMode = lane.mode === "instrument" ? "sample" : "instrument";
+                    void api
+                      .setLaneMode(laneIdx, nextMode)
+                      .catch((err) => onNotify(`Failed to switch lane mode: ${String(err)}`));
+                  }}
+                  aria-pressed={lane.mode === "instrument"}
+                  title={
+                    lane.mode === "instrument"
+                      ? `Lane ${laneNum} is in Live Instrument Mode (AU/VST3) — click to switch back to Sample Pads`
+                      : `Switch Lane ${laneNum} to Live Instrument Mode (host AU/VST3 instruments like Superslicer)`
+                  }
+                  className={cn(
+                    "inline-flex h-4 shrink-0 cursor-pointer items-center gap-0.5 rounded border px-1 font-mono text-[8.5px] font-bold leading-none transition-colors",
+                    lane.mode === "instrument"
+                      ? "border-violet-400/75 bg-violet-500/25 text-violet-200 hover:bg-violet-500/35"
+                      : "border-white/[0.10] bg-white/[0.03] text-muted-foreground/75 hover:border-violet-400/45 hover:bg-violet-500/15 hover:text-violet-200"
+                  )}
+                >
+                  <Piano className="size-2.5" />
+                  <span className="hidden @[170px]:inline">INST</span>
+                </button>
+
+                <Button
+                  size="icon-xs"
+                  variant="ghost"
+                  className={cn(
+                    "size-5 shrink-0 transition-colors",
+                    lane.exiting_slot != null
+                      ? "text-orange-400 hover:bg-destructive/20 hover:text-destructive"
+                      : playingSlot || queuedSlot
+                        ? "text-foreground/85 hover:bg-destructive/20 hover:text-destructive"
+                        : "text-muted-foreground/55 hover:text-foreground"
+                  )}
+                  onClick={(e) => {
+                    if (lane.mode === "instrument") {
+                      api.sendLaneMidiCc(laneIdx, 123, 0);
+                      api.setLaneInstrumentEnabled(laneIdx, false);
+                    } else {
+                      api.stopLane(laneIdx, e.shiftKey);
+                    }
+                  }}
+                  aria-label={`Stop Lane ${laneNum}`}
+                  title={
+                    lane.mode === "instrument"
+                      ? `Stop / Mute Instrument on Lane ${laneNum} (All Notes Off)`
+                      : `Stop Lane ${laneNum} (Click: play to end · Shift+Click: stop now)`
+                  }
+                >
+                  <Square className="size-2 fill-current" />
+                </Button>
+              </div>
             </div>
 
             {/* Channel Strip Bay: Single-Row Control Matrix (Color FX + Volume | Compact Mute/Cue/Clear & Beat FX A/B/C) */}
@@ -1432,13 +1616,13 @@ export const SampleBank: React.FC<SampleBankProps> = React.memo(
                 <div
                   className={cn("flex flex-col items-center", isShortRow ? "gap-0.5" : "gap-[2px]")}
                   style={
-                    colFxKind !== "filter"
-                      ? ({ "--audio-accent": colFxMeta.accent } as React.CSSProperties)
+                    knobAccent
+                      ? ({ "--audio-accent": knobAccent } as React.CSSProperties)
                       : undefined
                   }
                 >
                   <Knob
-                    aria-label={`Lane ${laneNum} ${colFxMeta.label}`}
+                    aria-label={`Lane ${laneNum} ${knobLabel}`}
                     size="xs"
                     className={isShortRow ? "size-7" : "size-7 @[190px]:size-8"}
                     dragMode="vertical"
@@ -1449,13 +1633,23 @@ export const SampleBank: React.FC<SampleBankProps> = React.memo(
                     anchor={0}
                     value={lane.filter}
                     valueLabel="auto"
-                    formatValue={(v) => formatColorFxValue(colFxKind, v)}
+                    formatValue={(v) => formatLaneKnobValue(colFxKind, activeSuperknob, v)}
                     onValueChange={(v) => api.setLaneFilter(laneIdx, v)}
                   />
                   <ColorFxPicker
                     kind={colFxKind}
-                    ariaLabel={`Select Lane ${laneNum} Color FX`}
-                    onChange={(next) => api.setLaneColorFx(laneIdx, next)}
+                    activeSuperknob={activeSuperknob}
+                    superknobs={superknobs}
+                    ariaLabel={`Select Lane ${laneNum} Color FX or Superknob`}
+                    onChangeColorFx={(next) => api.setLaneColorFx(laneIdx, next)}
+                    onChangeSuperknob={(id) => {
+                      void api.setLaneSuperknob(laneIdx, id);
+                    }}
+                    onOpenStudio={
+                      onOpenSuperknobStudio
+                        ? (presetId) => onOpenSuperknobStudio(laneIdx, presetId)
+                        : undefined
+                    }
                   />
                 </div>
 
@@ -1539,26 +1733,105 @@ export const SampleBank: React.FC<SampleBankProps> = React.memo(
 
                   <DropdownMenu>
                     <DropdownMenuTrigger
-                      disabled={totalBankLoadedCount === 0}
-                      aria-label={`Clear slots in Lane ${laneNum}`}
+                      disabled={
+                        totalBankLoadedCount === 0 &&
+                        lane.mode !== "instrument" &&
+                        !lane.instrument
+                      }
+                      aria-label={
+                        lane.mode === "instrument"
+                          ? `Instrument and clear options for Lane ${laneNum}`
+                          : `Clear slots in Lane ${laneNum}`
+                      }
                       title={
-                        laneLoadedCount > 0
-                          ? `Clear slots in Lane ${laneNum} (${laneLoadedCount} loaded)`
-                          : totalBankLoadedCount > 0
-                            ? `Lane ${laneNum} is empty — click to clear all lanes`
-                            : "No loaded slots to clear"
+                        lane.instrument
+                          ? `Unload ${lane.instrument.name} or clear Lane ${laneNum}`
+                          : lane.mode === "instrument"
+                            ? `Switch Lane ${laneNum} back to Sample Pads or clear slots`
+                            : laneLoadedCount > 0
+                              ? `Clear slots in Lane ${laneNum} (${laneLoadedCount} loaded)`
+                              : totalBankLoadedCount > 0
+                                ? `Lane ${laneNum} is empty — click to clear all lanes`
+                                : "No loaded slots to clear"
                       }
                       className={cn(
                         "inline-flex w-6 shrink-0 cursor-pointer items-center justify-center rounded border transition-all outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-35",
                         isShortRow ? "h-[18px]" : "h-[20px] @[190px]:h-[22px]",
-                        laneLoadedCount > 0
+                        laneLoadedCount > 0 || lane.instrument || lane.mode === "instrument"
                           ? "border-white/[0.14] bg-white/[0.05] text-foreground/80 hover:border-destructive/50 hover:bg-destructive/15 hover:text-destructive data-popup-open:border-destructive/60 data-popup-open:bg-destructive/20 data-popup-open:text-destructive"
                           : "border-white/[0.10] bg-white/[0.03] text-muted-foreground/75 hover:border-destructive/40 hover:bg-destructive/10 hover:text-destructive data-popup-open:border-destructive/50 data-popup-open:bg-destructive/15 data-popup-open:text-destructive"
                       )}
                     >
                       <LaneTrashIcon className={isShortRow ? "size-2.5" : "size-3"} />
                     </DropdownMenuTrigger>
-                    <DropdownMenuContent align="end" sideOffset={4} className="w-52">
+                    <DropdownMenuContent align="end" sideOffset={4} className="w-56">
+                      {(lane.mode === "instrument" || lane.instrument) && (
+                        <>
+                          <DropdownMenuGroup>
+                            <DropdownMenuLabel className="font-mono text-[10px] tracking-wider text-violet-300/90 uppercase">
+                              Instrument · Lane {laneNum}
+                            </DropdownMenuLabel>
+                            {lane.instrument && (
+                              <DropdownMenuItem
+                                variant="destructive"
+                                onClick={() => {
+                                  const name = lane.instrument?.name ?? "instrument";
+                                  void api
+                                    .unloadLaneInstrument(laneIdx)
+                                    .then(() => onNotify(`Unloaded ${name} from Lane ${laneNum}`))
+                                    .catch((err) =>
+                                      onNotify(`Failed to unload instrument: ${String(err)}`)
+                                    );
+                                }}
+                                className="flex items-center gap-2 py-1.5 text-xs"
+                              >
+                                <Trash2 className="size-3.5 shrink-0" />
+                                <div className="min-w-0 flex-1">
+                                  <div className="font-semibold">Unload Instrument</div>
+                                  <div className="truncate font-mono text-[10px] opacity-75">
+                                    {lane.instrument.name}
+                                  </div>
+                                </div>
+                              </DropdownMenuItem>
+                            )}
+                            {lane.mode === "instrument" && (
+                              <DropdownMenuItem
+                                onClick={() => {
+                                  const hadInstrument = Boolean(lane.instrument);
+                                  const name = lane.instrument?.name;
+                                  void (async () => {
+                                    if (hadInstrument) {
+                                      await api.unloadLaneInstrument(laneIdx);
+                                    }
+                                    await api.setLaneMode(laneIdx, "sample");
+                                    if (hadInstrument && name) {
+                                      onNotify(
+                                        `Unloaded ${name} and switched Lane ${laneNum} to Sample Pads`
+                                      );
+                                    }
+                                  })().catch((err) =>
+                                    onNotify(`Failed to reset Lane ${laneNum}: ${String(err)}`)
+                                  );
+                                }}
+                                className="flex items-center gap-2 py-1.5 text-xs"
+                              >
+                                <LayoutGrid className="size-3.5 shrink-0" />
+                                <div className="min-w-0 flex-1">
+                                  <div className="font-semibold">
+                                    {lane.instrument
+                                      ? "Unload & Back to Sample Pads"
+                                      : "Switch to Sample Pads"}
+                                  </div>
+                                  <div className="font-mono text-[10px] opacity-75">
+                                    Return Lane {laneNum} to normal pads
+                                  </div>
+                                </div>
+                              </DropdownMenuItem>
+                            )}
+                          </DropdownMenuGroup>
+                          <DropdownMenuSeparator />
+                        </>
+                      )}
                       <DropdownMenuGroup>
                         <DropdownMenuLabel className="font-mono text-[10px] tracking-wider text-muted-foreground uppercase">
                           Clear Slots · Lane {laneNum}
@@ -1668,6 +1941,7 @@ export const SampleBank: React.FC<SampleBankProps> = React.memo(
                       {activeFxUnits.map((unit) => {
                         const style = FX_UNIT_STYLES[unit.unit] ?? FX_UNIT_STYLES[0];
                         const meta = BEAT_FX_META[unit.kind] ?? BEAT_FX_META.dub_delay;
+                        const fxName = unit.plugin ? unit.plugin.name : meta.label;
                         const bit = 1 << laneIdx;
                         const isMaster = unit.master;
                         const isRouted = !isMaster && (unit.lane_mask & bit) !== 0;
@@ -1683,12 +1957,12 @@ export const SampleBank: React.FC<SampleBankProps> = React.memo(
                         };
 
                         const title = isMaster
-                          ? `${style.label} (${meta.label}) — Master Bus (all lanes) · Click to switch to per-lane routing on Lane ${laneNum}`
+                          ? `${style.label} (${fxName}) — Master Bus (all lanes) · Click to switch to per-lane routing on Lane ${laneNum}`
                           : isLive
-                            ? `${style.label} (${meta.label}) — ACTIVE on Lane ${laneNum} · Click to remove, Shift+Click to solo`
+                            ? `${style.label} (${fxName}) — ACTIVE on Lane ${laneNum} · Click to remove, Shift+Click to solo`
                             : isRouted
-                              ? `${style.label} (${meta.label}) — Assigned to Lane ${laneNum} (FX off) · Click to remove, Shift+Click to solo`
-                              : `${style.label} (${meta.label}) — Click to assign to Lane ${laneNum} · Shift+Click to solo`;
+                              ? `${style.label} (${fxName}) — Assigned to Lane ${laneNum} (FX off) · Click to remove, Shift+Click to solo`
+                              : `${style.label} (${fxName}) — Click to assign to Lane ${laneNum} · Shift+Click to solo`;
 
                         return (
                           <button
@@ -1723,7 +1997,7 @@ export const SampleBank: React.FC<SampleBankProps> = React.memo(
             </div>
           </div>
 
-          {/* Active Page: 4 Sample Pads per lane (4-lane block Page 1: #1–#16, Page 2: #17–#32) */}
+          {/* Active Page: Live Instrument Lane OR 4 Sample Pads per lane */}
           <div
             data-slot-viewport="true"
             className={cn(
@@ -1731,6 +2005,17 @@ export const SampleBank: React.FC<SampleBankProps> = React.memo(
               lane.muted && "opacity-55"
             )}
           >
+            {lane.mode === "instrument" ? (
+              <div className="flex min-h-0 flex-1 flex-col p-1">
+                <InstrumentLaneBody
+                  lane={lane}
+                  allLanes={lanes}
+                  isShortRow={isShortRow}
+                  onOpenPluginPicker={onOpenInstrumentPicker}
+                  onNotify={onNotify}
+                />
+              </div>
+            ) : (
             <div
               key={`p${activePage}-r${blockPage.revision}`}
               className={cn(
@@ -1746,28 +2031,42 @@ export const SampleBank: React.FC<SampleBankProps> = React.memo(
             >
               {visibleSlots.map((slot) => {
                 const isEmpty = slot.state === "empty";
+                const isMidi = !isEmpty && slot.slot_kind === "midi";
                 const slotNum = getBlockSlotNumber(laneIdx, slot.slot_order);
                 const primaryStem: StemType = normalizeStemType(slot.stem_type ?? "drums");
-                const sampleAccent = resolveSampleAccentColor(primaryStem, slot.color);
+                const sampleAccent = isMidi
+                  ? resolveSampleAccentColor(
+                      slot.midi_is_drum_kit ? "drums" : "vocals",
+                      slot.color ?? (slot.midi_is_drum_kit ? "#06b6d4" : "#a855f7")
+                    )
+                  : resolveSampleAccentColor(primaryStem, slot.color);
                 const lengthInfo = isEmpty
                   ? null
                   : formatLoopLength(slot.beat_count, slot.bar_count);
                 const displayLabel = slot.label ? stripTrailingBarTag(slot.label) : "";
                 const trackTitle = slot.track_title?.trim() ?? "";
-                const primaryTitle = trackTitle || displayLabel;
-                const secondaryLabel = trackTitle && displayLabel ? displayLabel : null;
-                const slotActiveStems = isEmpty
-                  ? []
-                  : canonicalizeActiveStems(primaryStem, slot.active_stems);
-                const slotAvailableStems = isEmpty
-                  ? []
-                  : slot.available_stems && slot.available_stems.length > 0
-                    ? STEM_TYPES.filter(
-                        (st) =>
-                          slot.available_stems!.some((a) => normalizeStemType(a) === st) ||
-                          slotActiveStems.includes(st)
-                      )
-                    : slotActiveStems;
+                const primaryTitle = isMidi
+                  ? displayLabel || "MIDI Loop"
+                  : trackTitle || displayLabel;
+                const secondaryLabel = isMidi
+                  ? slot.midi_instrument_name ?? "Warm Poly Synth"
+                  : trackTitle && displayLabel
+                    ? displayLabel
+                    : null;
+                const slotActiveStems =
+                  isEmpty || isMidi
+                    ? []
+                    : canonicalizeActiveStems(primaryStem, slot.active_stems);
+                const slotAvailableStems =
+                  isEmpty || isMidi
+                    ? []
+                    : slot.available_stems && slot.available_stems.length > 0
+                      ? STEM_TYPES.filter(
+                          (st) =>
+                            slot.available_stems!.some((a) => normalizeStemType(a) === st) ||
+                            slotActiveStems.includes(st)
+                        )
+                      : slotActiveStems;
                 const isOneShot = !isEmpty && slot.play_mode === "one_shot";
                 const isKeySyncOff = !isEmpty && slot.key_sync === false;
                 const stopFxKind: StopFxKind = (!isEmpty && slot.stop_fx) || "none";
@@ -1793,13 +2092,14 @@ export const SampleBank: React.FC<SampleBankProps> = React.memo(
                   typeof slot.end_sec === "number" &&
                   Number.isFinite(slot.end_sec) &&
                   slot.end_sec > slot.start_sec;
-                const tempoWarp = isEmpty
-                  ? null
-                  : computeSlotTempoWarp(
-                      slot.bpm,
-                      masterBpm,
-                      slot.warp_enabled !== false
-                    );
+                const tempoWarp =
+                  isEmpty || isMidi
+                    ? null
+                    : computeSlotTempoWarp(
+                        slot.bpm,
+                        masterBpm,
+                        slot.warp_enabled !== false
+                      );
 
                 const isDragSource =
                   dragSourceSlot !== null &&
@@ -1980,7 +2280,7 @@ export const SampleBank: React.FC<SampleBankProps> = React.memo(
                       api.toggleSlot(laneIdx, slot.slot_order, e.shiftKey);
                     }}
                     onContextMenu={(e) => {
-                      if (isEmpty && !onStartKeyLearn) return;
+                      if (isEmpty && !onStartKeyLearn && !onCreateMidiCard) return;
                       e.preventDefault();
                       e.stopPropagation();
                       setSlotMenuState({
@@ -2129,7 +2429,7 @@ export const SampleBank: React.FC<SampleBankProps> = React.memo(
                               ? `\nKeyboard: [${keyBinding.label}] trigger/toggle · [Shift+${keyBinding.label}] instant`
                               : ""
                           }`
-                        : `Click to pick a sample for Lane ${laneNum} · Slot #${slotNum} (Page ${activePage + 1})${
+                        : `Click to pick a sample or MIDI track for Lane ${laneNum} · Slot #${slotNum} (Page ${activePage + 1})${
                             keyboardEnabled && keyBinding ? ` · Key [${keyBinding.label}]` : ""
                           }`
                     }
@@ -2200,18 +2500,35 @@ export const SampleBank: React.FC<SampleBankProps> = React.memo(
                             SWAP
                           </span>
                         )}
-                        {/* Row 1: Cover Art / Stem Glyph, Sharp Titles & Beat-LED Pill */}
+                        {/* Row 1: Cover Art / Stem or MIDI Glyph, Sharp Titles & Beat-LED Pill */}
                         {isShortRow ? (
                           <div className="flex shrink-0 items-center gap-1.5">
-                            <SlotCoverArt
-                              artworkKey={
-                                slot.track_id ? trackArtworkById?.get(slot.track_id) : null
-                              }
-                              title={primaryTitle}
-                              stem={primaryStem}
-                              accentColor={sampleAccent.color}
-                              compact={true}
-                            />
+                            {isMidi ? (
+                              <div
+                                className="flex size-5 shrink-0 items-center justify-center rounded-[5px] border text-white select-none"
+                                style={{
+                                  background: `radial-gradient(circle at 38% 30%, color-mix(in srgb, ${sampleAccent.color} 62%, #ffffff) 0%, ${sampleAccent.color} 48%, color-mix(in srgb, ${sampleAccent.color} 35%, #0c1220) 100%)`,
+                                  borderColor: `color-mix(in srgb, ${sampleAccent.color} 50%, rgba(255, 255, 255, 0.24))`,
+                                }}
+                                aria-hidden="true"
+                              >
+                                {slot.midi_is_drum_kit ? (
+                                  <Drum className="size-3" />
+                                ) : (
+                                  <Piano className="size-3" />
+                                )}
+                              </div>
+                            ) : (
+                              <SlotCoverArt
+                                artworkKey={
+                                  slot.track_id ? trackArtworkById?.get(slot.track_id) : null
+                                }
+                                title={primaryTitle}
+                                stem={primaryStem}
+                                accentColor={sampleAccent.color}
+                                compact={true}
+                              />
+                            )}
                             <div className="min-w-0 flex-1 truncate text-[11px] font-bold leading-tight tracking-[-0.01em] text-[#f8fafc]">
                               {primaryTitle}
                             </div>
@@ -2239,15 +2556,33 @@ export const SampleBank: React.FC<SampleBankProps> = React.memo(
                           </div>
                         ) : (
                           <div className="flex shrink-0 items-center gap-2">
-                            <SlotCoverArt
-                              artworkKey={
-                                slot.track_id ? trackArtworkById?.get(slot.track_id) : null
-                              }
-                              title={primaryTitle}
-                              stem={primaryStem}
-                              accentColor={sampleAccent.color}
-                              compact={false}
-                            />
+                            {isMidi ? (
+                              <div
+                                className="flex size-[34px] shrink-0 items-center justify-center rounded-[7px] border text-white select-none"
+                                style={{
+                                  background: `radial-gradient(circle at 38% 30%, color-mix(in srgb, ${sampleAccent.color} 62%, #ffffff) 0%, ${sampleAccent.color} 48%, color-mix(in srgb, ${sampleAccent.color} 35%, #0c1220) 100%)`,
+                                  borderColor: `color-mix(in srgb, ${sampleAccent.color} 50%, rgba(255, 255, 255, 0.24))`,
+                                  boxShadow: `0 2px 8px color-mix(in srgb, ${sampleAccent.color} 35%, rgba(0, 0, 0, 0.6)), inset 0 1px 0 rgba(255, 255, 255, 0.35)`,
+                                }}
+                                aria-hidden="true"
+                              >
+                                {slot.midi_is_drum_kit ? (
+                                  <Drum className="size-4" />
+                                ) : (
+                                  <Piano className="size-4" />
+                                )}
+                              </div>
+                            ) : (
+                              <SlotCoverArt
+                                artworkKey={
+                                  slot.track_id ? trackArtworkById?.get(slot.track_id) : null
+                                }
+                                title={primaryTitle}
+                                stem={primaryStem}
+                                accentColor={sampleAccent.color}
+                                compact={false}
+                              />
+                            )}
                             <div className="flex min-w-0 flex-1 flex-col gap-0.5">
                               <div className="truncate text-[13.5px] font-bold leading-[1.15] tracking-[-0.01em] text-[#f8fafc]">
                                 {primaryTitle}
@@ -2285,7 +2620,125 @@ export const SampleBank: React.FC<SampleBankProps> = React.memo(
                         {/* Crisp Full-Width Horizontal Divider */}
                         <div className="h-px w-full shrink-0 bg-white/[0.09]" />
 
-                        {/* Row 2: Soft Stem Chip / Interactive Stem Lane Toggles (Left) + Sharp BPM, Delta & Key Dropdown (Right) */}
+                        {/* Row 2: MIDI Controls OR Stem Chip / Interactive Stem Lane Toggles + BPM/Key */}
+                        {isMidi ? (
+                          <div className="flex shrink-0 items-center justify-between gap-1 font-mono leading-none">
+                            <div className="flex min-w-0 items-center gap-1 overflow-hidden">
+                              <span
+                                className={cn(
+                                  "inline-flex shrink-0 items-center rounded-[5px] border font-mono font-extrabold leading-none tracking-[0.06em] uppercase",
+                                  isShortRow
+                                    ? "px-1 py-[2px] text-[8.5px]"
+                                    : "px-1.5 py-[3px] text-[9.5px]"
+                                )}
+                                style={{
+                                  color: `color-mix(in srgb, ${sampleAccent.color} 82%, #ffffff)`,
+                                  backgroundColor: `color-mix(in srgb, ${sampleAccent.color} 22%, rgba(10, 14, 24, 0.6))`,
+                                  borderColor: `color-mix(in srgb, ${sampleAccent.color} 40%, transparent)`,
+                                }}
+                              >
+                                MIDI
+                              </span>
+
+                              {onEditMidiCard && (
+                                <button
+                                  type="button"
+                                  data-slot-control="true"
+                                  onPointerDown={(e) => e.stopPropagation()}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    onEditMidiCard(laneIdx, slot);
+                                  }}
+                                  title="Edit MIDI notes & Piano Roll"
+                                  className={cn(
+                                    "inline-flex shrink-0 cursor-pointer items-center gap-0.5 rounded-[5px] border border-white/[0.14] bg-white/[0.06] font-mono font-bold text-foreground/90 transition-colors hover:border-violet-400/60 hover:bg-violet-500/20 hover:text-white",
+                                    isShortRow
+                                      ? "px-1 py-[2px] text-[8.5px]"
+                                      : "px-1.5 py-[3px] text-[9.5px]"
+                                  )}
+                                >
+                                  <Pencil className={isShortRow ? "size-2" : "size-2.5"} />
+                                  <span>EDIT</span>
+                                </button>
+                              )}
+
+                              {onSelectMidiCardInstrument && (
+                                <button
+                                  type="button"
+                                  data-slot-control="true"
+                                  onPointerDown={(e) => e.stopPropagation()}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    onSelectMidiCardInstrument(laneIdx, slot);
+                                  }}
+                                  title={`Change instrument (Current: ${slot.midi_instrument_name ?? "Warm Poly Synth"})`}
+                                  className={cn(
+                                    "inline-flex min-w-0 cursor-pointer items-center gap-0.5 truncate rounded-[5px] border border-white/[0.12] bg-white/[0.04] font-mono font-semibold text-muted-foreground transition-colors hover:border-sky-400/50 hover:bg-sky-500/15 hover:text-foreground",
+                                    isShortRow
+                                      ? "hidden px-1 py-[2px] text-[8.5px] @[175px]:inline-flex"
+                                      : "hidden px-1.5 py-[3px] text-[9.5px] @[195px]:inline-flex"
+                                  )}
+                                >
+                                  <span className="truncate">
+                                    {slot.midi_instrument_format === "au" ||
+                                    slot.midi_instrument_format === "vst3"
+                                      ? slot.midi_instrument_format.toUpperCase()
+                                      : slot.midi_instrument_format === "sampler"
+                                        ? "SMPL"
+                                        : "INST"}
+                                  </span>
+                                </button>
+                              )}
+
+                              {(slot.midi_instrument_format === "au" ||
+                                slot.midi_instrument_format === "vst3") && (
+                                <button
+                                  type="button"
+                                  data-slot-control="true"
+                                  onPointerDown={(e) => e.stopPropagation()}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    if (slot.midi_plugin_editor_open) {
+                                      void api.closeSlotMidiPluginEditor(laneIdx, slot.slot_order);
+                                    } else {
+                                      void api
+                                        .openSlotMidiPluginEditor(laneIdx, slot.slot_order)
+                                        .catch((err) =>
+                                          onNotify(`Could not open plugin UI: ${String(err)}`)
+                                        );
+                                    }
+                                  }}
+                                  title={
+                                    slot.midi_plugin_editor_open
+                                      ? "Close native plugin UI"
+                                      : "Open native floating plugin UI"
+                                  }
+                                  className={cn(
+                                    "inline-flex shrink-0 cursor-pointer items-center justify-center rounded-[5px] border transition-colors",
+                                    isShortRow ? "p-[2px]" : "p-[3px]",
+                                    slot.midi_plugin_editor_open
+                                      ? "border-emerald-400/70 bg-emerald-500/20 text-emerald-200"
+                                      : "border-white/[0.12] bg-white/[0.04] text-muted-foreground hover:border-white/25 hover:text-foreground"
+                                  )}
+                                >
+                                  <ExternalLink className={isShortRow ? "size-2" : "size-2.5"} />
+                                </button>
+                              )}
+                            </div>
+
+                            <div className="flex shrink-0 items-center gap-1">
+                              {!slot.midi_is_drum_kit && slot.camelot_key && (
+                                <SlotKeyBadgeDropdown
+                                  laneIdx={laneIdx}
+                                  slot={slot}
+                                  nativeKey={slot.camelot_key}
+                                  masterCamelot={masterCamelot}
+                                  isShortRow={isShortRow}
+                                />
+                              )}
+                            </div>
+                          </div>
+                        ) : (
                         <div
                           className={cn(
                             "shrink-0 items-center justify-between gap-1 font-mono leading-none",
@@ -2417,35 +2870,54 @@ export const SampleBank: React.FC<SampleBankProps> = React.memo(
                             )}
                           </div>
                         </div>
+                        )}
 
-                        {/* Row 3: Recessed Waveform Well + Top-Left Keycap, Bottom-Left Compact Stem Dots & Top-Right Exit / Stop FX Overlay */}
+                        {/* Row 3: Recessed Waveform / Mini Piano-Roll Well + Keycap & Exit / Stop FX Overlay */}
                         <div
                           className={cn(
                             "relative flex min-h-0 flex-1 shrink flex-col",
                             isShortRow ? "min-h-[18px]" : "min-h-[34px]"
                           )}
                         >
-                          <SlotWaveform
-                            peaks={slot.waveform_peaks}
-                            stemPeaks={slot.stem_waveform_peaks}
-                            activeStems={slotActiveStems}
-                            laneIdx={laneIdx}
-                            totalBeats={lengthInfo?.beats ?? Math.max(1, slot.bar_count) * 4}
-                            introBeats={introBeats}
-                            outroBeats={outroBeats}
-                            effectiveBpm={masterBpm}
-                            playing={slot.state === "playing"}
-                            queued={slot.state === "queued"}
-                            exiting={isExiting}
-                            color={sampleAccent.color}
-                            energyScore={slot.energy_score}
-                            compact={isShortRow}
-                            className={
-                              isShortRow
-                                ? "mt-0 h-auto min-h-[18px] flex-1 shrink rounded-[5px] border border-white/[0.08] bg-[rgba(7,10,17,0.88)] shadow-[inset_0_1px_3px_rgba(0,0,0,0.75)] ring-0"
-                                : "mt-0 h-auto min-h-[34px] flex-1 shrink rounded-[7px] border border-white/[0.08] bg-[rgba(7,10,17,0.88)] shadow-[inset_0_2px_5px_rgba(0,0,0,0.75)] ring-0"
-                            }
-                          />
+                          {isMidi ? (
+                            <SlotMidiRoll
+                              notes={slot.midi_notes ?? []}
+                              totalBeats={lengthInfo?.beats ?? Math.max(1, slot.bar_count) * 4}
+                              laneIdx={laneIdx}
+                              playing={slot.state === "playing"}
+                              queued={slot.state === "queued"}
+                              exiting={isExiting}
+                              color={sampleAccent.color}
+                              compact={isShortRow}
+                              className={
+                                isShortRow
+                                  ? "mt-0 h-auto min-h-[18px] flex-1 shrink rounded-[5px] border border-white/[0.08] bg-[rgba(7,10,17,0.88)] shadow-[inset_0_1px_3px_rgba(0,0,0,0.75)] ring-0"
+                                  : "mt-0 h-auto min-h-[34px] flex-1 shrink rounded-[7px] border border-white/[0.08] bg-[rgba(7,10,17,0.88)] shadow-[inset_0_2px_5px_rgba(0,0,0,0.75)] ring-0"
+                              }
+                            />
+                          ) : (
+                            <SlotWaveform
+                              peaks={slot.waveform_peaks}
+                              stemPeaks={slot.stem_waveform_peaks}
+                              activeStems={slotActiveStems}
+                              laneIdx={laneIdx}
+                              totalBeats={lengthInfo?.beats ?? Math.max(1, slot.bar_count) * 4}
+                              introBeats={introBeats}
+                              outroBeats={outroBeats}
+                              effectiveBpm={masterBpm}
+                              playing={slot.state === "playing"}
+                              queued={slot.state === "queued"}
+                              exiting={isExiting}
+                              color={sampleAccent.color}
+                              energyScore={slot.energy_score}
+                              compact={isShortRow}
+                              className={
+                                isShortRow
+                                  ? "mt-0 h-auto min-h-[18px] flex-1 shrink rounded-[5px] border border-white/[0.08] bg-[rgba(7,10,17,0.88)] shadow-[inset_0_1px_3px_rgba(0,0,0,0.75)] ring-0"
+                                  : "mt-0 h-auto min-h-[34px] flex-1 shrink rounded-[7px] border border-white/[0.08] bg-[rgba(7,10,17,0.88)] shadow-[inset_0_2px_5px_rgba(0,0,0,0.75)] ring-0"
+                              }
+                            />
+                          )}
                           {isShortRow ? (
                             (showKeycap || stemDotsPill) && (
                               <div
@@ -2546,7 +3018,11 @@ export const SampleBank: React.FC<SampleBankProps> = React.memo(
                                   onPointerDown={(e) => e.stopPropagation()}
                                   onClick={(e) => {
                                     e.stopPropagation();
-                                    onEditSample?.(laneIdx, slot);
+                                    if (isMidi) {
+                                      onEditMidiCard?.(laneIdx, slot);
+                                    } else {
+                                      onEditSample?.(laneIdx, slot);
+                                    }
                                   }}
                                   className={cn(
                                     "pointer-events-auto inline-flex shrink-0 cursor-pointer items-center rounded-[4px] border font-mono font-extrabold leading-none tracking-[0.05em] uppercase shadow-[0_1px_4px_rgba(0,0,0,0.65)] backdrop-blur-[2px] transition-all hover:brightness-125",
@@ -2579,6 +3055,7 @@ export const SampleBank: React.FC<SampleBankProps> = React.memo(
                 );
               })}
             </div>
+            )}
           </div>
         </div>
       );
@@ -2622,6 +3099,9 @@ export const SampleBank: React.FC<SampleBankProps> = React.memo(
         {/* Right-click / … Floating Slot Context Menu */}
         {(() => {
           const menuIsEmpty = slotMenuState ? slotMenuState.slot.state === "empty" : true;
+          const menuIsMidi = slotMenuState
+            ? !menuIsEmpty && slotMenuState.slot.slot_kind === "midi"
+            : false;
           const menuRowInPage = slotMenuState
             ? slotMenuState.slot.slot_order % SLOTS_PER_PAGE
             : 0;
@@ -2652,7 +3132,68 @@ export const SampleBank: React.FC<SampleBankProps> = React.memo(
                   <div className="px-2 py-1 font-mono text-[10px] font-semibold text-muted-foreground">
                     Lane {slotMenuState.laneIdx + 1} · Slot #
                     {getBlockSlotNumber(slotMenuState.laneIdx, slotMenuState.slot.slot_order)}
+                    {menuIsMidi ? " · MIDI" : ""}
                   </div>
+                  {menuIsMidi && onEditMidiCard && (
+                    <DropdownMenuItem
+                      onClick={() => {
+                        const { laneIdx, slot } = slotMenuState;
+                        setSlotMenuState(null);
+                        onEditMidiCard(laneIdx, slot);
+                      }}
+                    >
+                      <Piano className="size-3.5 text-violet-400" />
+                      <span>Edit MIDI &amp; Piano Roll…</span>
+                    </DropdownMenuItem>
+                  )}
+                  {menuIsMidi && onSelectMidiCardInstrument && (
+                    <DropdownMenuItem
+                      onClick={() => {
+                        const { laneIdx, slot } = slotMenuState;
+                        setSlotMenuState(null);
+                        onSelectMidiCardInstrument(laneIdx, slot);
+                      }}
+                    >
+                      <SlidersHorizontal className="size-3.5 text-sky-400" />
+                      <span>Change Instrument…</span>
+                    </DropdownMenuItem>
+                  )}
+                  {menuIsMidi &&
+                    (slotMenuState.slot.midi_instrument_format === "au" ||
+                      slotMenuState.slot.midi_instrument_format === "vst3") && (
+                      <DropdownMenuItem
+                        onClick={() => {
+                          const { laneIdx, slot } = slotMenuState;
+                          setSlotMenuState(null);
+                          if (slot.midi_plugin_editor_open) {
+                            void api.closeSlotMidiPluginEditor(laneIdx, slot.slot_order);
+                          } else {
+                            void api
+                              .openSlotMidiPluginEditor(laneIdx, slot.slot_order)
+                              .catch((err) => onNotify(`Could not open plugin UI: ${String(err)}`));
+                          }
+                        }}
+                      >
+                        <ExternalLink className="size-3.5 text-emerald-400" />
+                        <span>
+                          {slotMenuState.slot.midi_plugin_editor_open
+                            ? "Close Plugin UI"
+                            : "Open Plugin UI"}
+                        </span>
+                      </DropdownMenuItem>
+                    )}
+                  {onCreateMidiCard && (
+                    <DropdownMenuItem
+                      onClick={() => {
+                        const { laneIdx, slot } = slotMenuState;
+                        setSlotMenuState(null);
+                        onCreateMidiCard({ lane: laneIdx, slot: slot.slot_order });
+                      }}
+                    >
+                      <Piano className="size-3.5 text-violet-400" />
+                      <span>{menuIsEmpty ? "New MIDI Track…" : "Replace with New MIDI Track…"}</span>
+                    </DropdownMenuItem>
+                  )}
                   <DropdownMenuItem
                     onClick={() => {
                       const { laneIdx, slot } = slotMenuState;
@@ -2663,16 +3204,16 @@ export const SampleBank: React.FC<SampleBankProps> = React.memo(
                     {menuIsEmpty ? (
                       <>
                         <Plus className="size-3.5 text-sky-400" />
-                        <span>Load Sample…</span>
+                        <span>Load Sample / MIDI…</span>
                       </>
                     ) : (
                       <>
                         <RefreshCw className="size-3.5 text-sky-400" />
-                        <span>Replace Sample…</span>
+                        <span>Replace Sample / MIDI…</span>
                       </>
                     )}
                   </DropdownMenuItem>
-                  {!menuIsEmpty && onEditSample && (
+                  {!menuIsEmpty && !menuIsMidi && onEditSample && (
                     <DropdownMenuItem
                       onClick={() => {
                         const { laneIdx, slot } = slotMenuState;
@@ -2684,7 +3225,7 @@ export const SampleBank: React.FC<SampleBankProps> = React.memo(
                       <span>Edit Sample…</span>
                     </DropdownMenuItem>
                   )}
-                  {!menuIsEmpty && slotMenuState.slot.loop_id && (
+                  {!menuIsEmpty && !menuIsMidi && slotMenuState.slot.loop_id && (
                     <AddToSamplePackSubMenu
                       target={{
                         kind: "loop",
@@ -2698,7 +3239,7 @@ export const SampleBank: React.FC<SampleBankProps> = React.memo(
                       onAfterSelect={() => setSlotMenuState(null)}
                     />
                   )}
-                  {onOpenPrep && !menuIsEmpty && slotMenuState.slot.track_id && (
+                  {onOpenPrep && !menuIsEmpty && !menuIsMidi && slotMenuState.slot.track_id && (
                     <DropdownMenuItem
                       onClick={() => {
                         const tid = slotMenuState.slot.track_id;
@@ -2746,7 +3287,7 @@ export const SampleBank: React.FC<SampleBankProps> = React.memo(
                       )}
                     </div>
                   )}
-                  {slotMenuState.slot.loop_id && (
+                  {(slotMenuState.slot.loop_id || slotMenuState.slot.midi_clip_id) && (
                     <>
                       <DropdownMenuSeparator />
                       <div className="px-2 py-1.5">
@@ -2824,7 +3365,18 @@ export const SampleBank: React.FC<SampleBankProps> = React.memo(
                                       ? (slot.stop_fx_decay ?? meta.defaultDecay)
                                       : meta.defaultDecay;
                                   api.setSlotStopFx(laneIdx, slot.slot_order, kind, beats, decay);
-                                  if (slot.loop_id) {
+                                  if (slot.slot_kind === "midi" && slot.midi_clip_id) {
+                                    void api
+                                      .updateMidiClip({
+                                        id: slot.midi_clip_id,
+                                        stop_fx: kind,
+                                        stop_fx_beats: beats,
+                                        stop_fx_decay: decay,
+                                      })
+                                      .catch((err) => {
+                                        onNotify(`Failed to save Stop FX: ${String(err)}`);
+                                      });
+                                  } else if (slot.loop_id) {
                                     void api
                                       .updateLoop({
                                         id: slot.loop_id,

@@ -84,6 +84,35 @@ pub fn camelot_hour_to_pitch_class(camelot: &str) -> Option<i32> {
     Some(pc)
 }
 
+/// Tonic root pitch class (`0=C .. 11=B`) of a Camelot key, distinguishing minor (`A`) vs major (`B`).
+///
+/// Examples: `"8B"` (C major) -> `0` (C), `"8A"` (A minor) -> `9` (A), `"9A"` (E minor) -> `4` (E).
+pub fn camelot_tonic_pitch_class(camelot: &str) -> Option<u8> {
+    let (_, mode) = parse_camelot_parts(camelot)?;
+    let major_pc = camelot_hour_to_pitch_class(camelot)?;
+    let tonic = if mode == 'A' {
+        (major_pc + 9).rem_euclid(12)
+    } else {
+        major_pc.rem_euclid(12)
+    };
+    Some(tonic as u8)
+}
+
+/// Default MIDI root note nearest to middle C (`C4 = 60`, spanning `G3 = 55` to `F#4 = 66`)
+/// for playing a sample tagged with `camelot` chromatically on a MIDI keyboard.
+///
+/// Falls back to `60` (`C4`) when no valid Camelot key is present.
+pub fn default_root_note_for_camelot(camelot: Option<&str>) -> u8 {
+    let Some(pc) = camelot.and_then(camelot_tonic_pitch_class) else {
+        return 60;
+    };
+    if pc <= 6 {
+        60 + pc
+    } else {
+        60 + pc - 12
+    }
+}
+
 /// Human-readable musical key name for a Camelot code (e.g. `"8A"` -> `"A minor"`).
 pub fn camelot_to_musical_key(camelot: &str) -> Option<&'static str> {
     match camelot.trim().to_ascii_uppercase().as_str() {

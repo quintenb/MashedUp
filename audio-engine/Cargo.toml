@@ -10,6 +10,7 @@ cc = "1"
 
 [dependencies]
 anyhow = "1.0"
+base64 = "0.22"
 cpal = "0.15"
 flacenc = "0.5"
 hidapi = "2.6"
@@ -17,5 +18,7 @@ hound = "3.5"
 midir = "0.10"
 rtrb = "0.3"
 serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
 signalsmith-stretch = "0.1"
 symphonia = { version = "0.5", features = ["all"] }
+vst3 = "0.3"

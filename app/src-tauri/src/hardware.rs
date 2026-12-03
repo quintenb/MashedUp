@@ -527,7 +527,7 @@ impl HardwareManager {
                             display_awake.notify_hardware_activity();
                         }
                         if message.len() >= 3
-                            && (status == 0xB0 || (status == 0x90 && (message[2] & 0x7F) > 0))
+                            && (status == 0xB0 || status == 0x90 || status == 0x80)
                         {
                             let _ = tx.try_send([message[0], message[1], message[2]]);
                         }
@@ -541,16 +541,28 @@ impl HardwareManager {
             .name("mashedup-midi-dispatch".into())
             .spawn(move || {
                 while let Ok(msg) = rx.recv() {
-                    let dispatch = mapper.lock().unwrap().handle_bytes(&msg);
-                    handle_midi_dispatch(
-                        &engine,
-                        &scenes,
-                        &store,
-                        &mapper,
-                        &recordings_dir,
-                        &app,
-                        dispatch,
-                    );
+                    let status = msg[0] & 0xF0;
+                    let is_control_candidate =
+                        status == 0xB0 || (status == 0x90 && (msg[2] & 0x7F) > 0);
+                    if is_control_candidate {
+                        let dispatch = mapper.lock().unwrap().handle_bytes(&msg);
+                        if matches!(dispatch, MidiDispatch::Ignored) {
+                            engine.broadcast_midi_to_instrument_lanes(msg[0], msg[1], msg[2]);
+                        } else {
+                            handle_midi_dispatch(
+                                &engine,
+                                &scenes,
+                                &store,
+                                &mapper,
+                                &recordings_dir,
+                                &app,
+                                dispatch,
+                            );
+                        }
+                    } else {
+                        // NoteOff / NoteOn-vel-0 always forwards straight to armed Instrument Lanes
+                        engine.broadcast_midi_to_instrument_lanes(msg[0], msg[1], msg[2]);
+                    }
                 }
             })
             .map_err(|e| anyhow!("Failed to spawn MIDI dispatch thread: {e}"))?;

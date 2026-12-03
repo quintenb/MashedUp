@@ -312,7 +312,11 @@ export const SampleSetsBar: React.FC<SampleSetsBarProps> = React.memo(({
     const grid: (string | null)[][] = Array.from({ length: NUM_LANES }, (_, laneIdx) => {
       const lane = lanes[laneIdx];
       return Array.from({ length: SLOTS_PER_LANE }, (_, slotIdx) => {
-        const lid = lane?.slots[slotIdx]?.loop_id ?? null;
+        const slot = lane?.slots[slotIdx];
+        const lid =
+          slot?.slot_kind === "midi" && slot.midi_clip_id
+            ? `midi:${slot.midi_clip_id}`
+            : (slot?.loop_id ?? null);
         if (lid !== null) loaded++;
         return lid;
       });

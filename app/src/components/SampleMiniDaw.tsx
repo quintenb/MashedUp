@@ -23,6 +23,7 @@ import {
 } from "lucide-react";
 import { api, isTauri } from "@/api";
 import { DawPieceBrowserModal } from "@/components/DawPieceBrowserModal";
+import { Fader } from "@/components/audio-ui/fader";
 import { Led } from "@/components/audio-ui/led";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -1504,12 +1505,13 @@ export const SampleMiniDaw: React.FC<SampleMiniDawProps> = ({
     };
   };
 
-  const commitClipGainSnapshot = () => {
+  const commitClipGainSnapshot = (committedGain?: number) => {
     const pre = clipGainPreSnapRef.current;
     clipGainPreSnapRef.current = null;
     if (!pre) return;
     const currClip = arrangementRef.current.clips.find((c) => c.id === pre.clipId);
-    if (currClip && Math.abs(currClip.gain - pre.initialGain) > 1e-5) {
+    const finalGain = committedGain ?? currClip?.gain;
+    if (finalGain !== undefined && Math.abs(finalGain - pre.initialGain) > 1e-5) {
       pushHistorySnapshot(pre.snapshot);
     }
   };
@@ -1523,12 +1525,13 @@ export const SampleMiniDaw: React.FC<SampleMiniDawProps> = ({
     };
   };
 
-  const commitLaneVolSnapshot = () => {
+  const commitLaneVolSnapshot = (committedVol?: number) => {
     const pre = laneVolPreSnapRef.current;
     laneVolPreSnapRef.current = null;
     if (!pre) return;
     const currLane = arrangementRef.current.lanes.find((l) => l.index === pre.laneIndex);
-    if (currLane && Math.abs(currLane.volume - pre.initialVolume) > 1e-5) {
+    const finalVol = committedVol ?? currLane?.volume;
+    if (finalVol !== undefined && Math.abs(finalVol - pre.initialVolume) > 1e-5) {
       pushHistorySnapshot(pre.snapshot);
     }
   };
@@ -2027,45 +2030,39 @@ export const SampleMiniDaw: React.FC<SampleMiniDawProps> = ({
                   >
                     S
                   </button>
-                  <input
-                    type="range"
-                    aria-label={`${lane.name} volume`}
-                    min={0}
-                    max={1.5}
-                    step={0.02}
-                    value={lane.volume}
-                    onClick={(e) => e.stopPropagation()}
-                    onPointerDown={(e) => {
-                      e.stopPropagation();
-                      captureLaneVolSnapshot(lane.index, lane.volume);
-                    }}
-                    onFocus={() => captureLaneVolSnapshot(lane.index, lane.volume)}
-                    onPointerUp={commitLaneVolSnapshot}
-                    onPointerCancel={commitLaneVolSnapshot}
-                    onBlur={commitLaneVolSnapshot}
-                    onDoubleClick={(e) => {
-                      e.stopPropagation();
-                      laneVolPreSnapRef.current = null;
-                      commitArrangement((prev) => ({
-                        ...prev,
-                        lanes: prev.lanes.map((l) =>
-                          l.index === lane.index ? { ...l, volume: 1.0 } : l
-                        ),
-                      }));
-                    }}
-                    onChange={(e) => {
-                      captureLaneVolSnapshot(lane.index, lane.volume);
-                      const vol = Number(e.target.value);
-                      updateArrangementLive((prev) => ({
-                        ...prev,
-                        lanes: prev.lanes.map((l) =>
-                          l.index === lane.index ? { ...l, volume: vol } : l
-                        ),
-                      }));
-                    }}
+                  <div
+                    className="min-w-0 flex-1 px-2.5 [&_[data-slot=fader-control]]:min-w-0"
                     title={`Volume: ${Math.round(lane.volume * 100)}% (double-click to reset)`}
-                    className="h-1.5 min-w-0 flex-1 cursor-pointer accent-sky-400"
-                  />
+                    onClick={(e) => e.stopPropagation()}
+                    onPointerDown={(e) => e.stopPropagation()}
+                    onDoubleClick={(e) => e.stopPropagation()}
+                  >
+                    <Fader
+                      aria-label={`${lane.name} volume`}
+                      orientation="horizontal"
+                      size="sm"
+                      min={0}
+                      max={1.5}
+                      step={0.02}
+                      largeStep={0.1}
+                      defaultValue={1.0}
+                      value={lane.volume}
+                      valueLabel="hidden"
+                      formatValue={(v) => `${Math.round(v * 100)}%`}
+                      onValueChange={(vol) => {
+                        captureLaneVolSnapshot(lane.index, lane.volume);
+                        updateArrangementLive((prev) => ({
+                          ...prev,
+                          lanes: prev.lanes.map((l) =>
+                            l.index === lane.index ? { ...l, volume: vol } : l
+                          ),
+                        }));
+                      }}
+                      onValueCommitted={(vol) => {
+                        commitLaneVolSnapshot(vol);
+                      }}
+                    />
+                  </div>
                 </div>
               </div>
             );
@@ -2511,28 +2508,31 @@ export const SampleMiniDaw: React.FC<SampleMiniDawProps> = ({
               {/* Per-Clip Gain */}
               <div className="flex items-center gap-1.5">
                 <Volume2 className="size-3 text-muted-foreground" />
-                <input
-                  type="range"
-                  aria-label="Clip gain"
-                  min={0}
-                  max={2}
-                  step={0.02}
-                  value={selectedClip.gain}
-                  onPointerDown={captureClipGainSnapshot}
-                  onFocus={captureClipGainSnapshot}
-                  onDoubleClick={() => {
-                    clipGainPreSnapRef.current = null;
-                    handleUpdateSelectedClip({ gain: 1.0 }, true);
-                  }}
-                  onChange={(e) => {
-                    captureClipGainSnapshot();
-                    handleUpdateSelectedClip({ gain: Number(e.target.value) }, false);
-                  }}
-                  onPointerUp={commitClipGainSnapshot}
-                  onPointerCancel={commitClipGainSnapshot}
-                  onBlur={commitClipGainSnapshot}
-                  className="h-1.5 w-20 cursor-pointer accent-primary"
-                />
+                <div
+                  className="w-24 px-2.5 [&_[data-slot=fader-control]]:min-w-0"
+                  title="Clip gain (double-click to reset)"
+                >
+                  <Fader
+                    aria-label="Clip gain"
+                    orientation="horizontal"
+                    size="sm"
+                    min={0}
+                    max={2}
+                    step={0.02}
+                    largeStep={0.1}
+                    defaultValue={1.0}
+                    value={selectedClip.gain}
+                    valueLabel="hidden"
+                    formatValue={(v) => gainToDbString(v)}
+                    onValueChange={(gain) => {
+                      captureClipGainSnapshot();
+                      handleUpdateSelectedClip({ gain }, false);
+                    }}
+                    onValueCommitted={(gain) => {
+                      commitClipGainSnapshot(gain);
+                    }}
+                  />
+                </div>
                 <span className="min-w-[44px] font-mono text-[10px] font-semibold text-foreground tabular-nums">
                   {gainToDbString(selectedClip.gain)}
                 </span>

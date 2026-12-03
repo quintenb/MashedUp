@@ -9,15 +9,103 @@ use std::sync::Arc;
 use crate::camelot::compute_key_sync_for_slot_stem;
 use crate::decoder::StereoBuffer;
 use crate::dsp::{ColorFxProcessor, GainSmoother, PeakMeter, StopTailFx};
+use crate::midi_sampler::{BuiltInSampler, SamplerConfig};
+use crate::midi_synth::{BuiltInPreset, BuiltInSynth, MidiSlotSequencer};
+use crate::plugin::{PluginHandle, PluginMidiEvent, PluginTransportInfo};
 use crate::rt_pool::{mix_add_in_place, mix_add_scaled};
+use crate::superknob::{CompiledSuperknob, SuperknobProcessor};
 use crate::types::{
-    default_stop_fx_beats, default_stop_fx_decay, BeatGridData, ColorFxKind, QuantizeMode,
-    SamplePlayMode, StemType, StopFxKind, WarpMode,
+    default_stop_fx_beats, default_stop_fx_decay, BeatGridData, ColorFxKind, MidiClipPattern,
+    QuantizeMode, SamplePlayMode, StemType, StopFxKind, WarpMode,
 };
 use crate::warp::{resolve_octave_tempo_scale, LoopWarper};
 
-/// Up to 3 `Arc<StereoBuffer>`s and 1 `Arc<BeatGridData>` returned for off-thread drop.
-pub type DroppedVoiceResources = ([Option<Arc<StereoBuffer>>; 3], Option<Arc<BeatGridData>>);
+/// Heap-backed resources returned by `StemVoice` for off-thread drop (never dropped on CoreAudio).
+#[derive(Default)]
+pub struct DroppedVoiceResources {
+    pub buffers: [Option<Arc<StereoBuffer>>; 3],
+    pub beatgrid: Option<Arc<BeatGridData>>,
+    pub midi_pattern: Option<Arc<MidiClipPattern>>,
+    pub plugin: Option<Arc<PluginHandle>>,
+}
+
+impl DroppedVoiceResources {
+    pub fn from_audio(buffers: [Option<Arc<StereoBuffer>>; 3], beatgrid: Option<Arc<BeatGridData>>) -> Self {
+        Self {
+            buffers,
+            beatgrid,
+            midi_pattern: None,
+            plugin: None,
+        }
+    }
+
+    pub fn from_midi(
+        pattern: Option<Arc<MidiClipPattern>>,
+        plugin: Option<Arc<PluginHandle>>,
+        sampler_buffer: Option<Arc<StereoBuffer>>,
+    ) -> Self {
+        Self {
+            buffers: [sampler_buffer, None, None],
+            beatgrid: None,
+            midi_pattern: pattern,
+            plugin,
+        }
+    }
+
+    pub fn merge(&mut self, other: Self) {
+        for i in 0..3 {
+            if self.buffers[i].is_none() {
+                self.buffers[i] = other.buffers[i].clone();
+            }
+        }
+        if self.beatgrid.is_none() {
+            self.beatgrid = other.beatgrid;
+        }
+        if self.midi_pattern.is_none() {
+            self.midi_pattern = other.midi_pattern;
+        }
+        if self.plugin.is_none() {
+            self.plugin = other.plugin;
+        }
+    }
+}
+
+/// Pre-loaded MIDI Card slot stored on the audio thread (up to 8 slots per lane alongside audio samples).
+/// Cloning is zero-allocation (`Arc::clone` + `Copy` fields).
+#[derive(Clone)]
+pub struct LoadedSlotMidi {
+    pub pattern: Arc<MidiClipPattern>,
+    pub builtin_preset: BuiltInPreset,
+    pub plugin: Option<Arc<PluginHandle>>,
+    pub sampler_buffer: Option<Arc<StereoBuffer>>,
+    pub sampler_config: SamplerConfig,
+    pub is_drum_kit: bool,
+    pub camelot_bytes: [u8; 4],
+    pub camelot_len: u8,
+    pub key_sync: bool,
+    pub semitone_override: i32,
+    pub play_mode: SamplePlayMode,
+    pub quantize_oneshot: bool,
+    pub stop_fx: StopFxKind,
+    pub stop_fx_beats: f32,
+    pub stop_fx_decay: f32,
+}
+
+impl LoadedSlotMidi {
+    pub fn camelot_str(&self) -> Option<&str> {
+        if self.camelot_len == 0 {
+            None
+        } else {
+            std::str::from_utf8(&self.camelot_bytes[..self.camelot_len as usize]).ok()
+        }
+    }
+}
+
+/// Detached slot content returned by `take_slot_for_move` / accepted by `put_slot_from_move`.
+pub enum MovedSlot {
+    Audio(LoadedSlotAudio),
+    Midi(LoadedSlotMidi),
+}
 
 /// Pre-loaded slot audio + warp parameters stored on the audio thread (up to 8 slots per column).
 /// Cloning is zero-allocation (`Arc::clone` + stack `Copy` fields) so triggering never allocates on CoreAudio!
@@ -151,7 +239,9 @@ pub struct StemVoice {
     sample_rate: u32,
     pub stem_type: StemType,
     pub slots: [Option<LoadedSlotAudio>; 8],
+    pub midi_slots: [Option<LoadedSlotMidi>; 8],
     pub active_slot: Option<usize>,
+    active_is_midi: bool,
     pub volume: f32,
     pub muted: bool,
     pub cue: bool,
@@ -173,6 +263,19 @@ pub struct StemVoice {
     stop_tail: StopTailFx,
     peak: PeakMeter,
     warpers: [LoopWarper; 3],
+    midi_seq: MidiSlotSequencer,
+    midi_synth: BuiltInSynth,
+    midi_sampler: BuiltInSampler,
+    midi_events: Vec<PluginMidiEvent>,
+    pending_midi_events: Vec<PluginMidiEvent>,
+    midi_out_l: Vec<f32>,
+    midi_out_r: Vec<f32>,
+    midi_zero: Vec<f32>,
+    midi_stop_flushed: bool,
+    /// Optional inactive MIDI slot currently auditioning single notes from the MIDI Editor.
+    audition_slot: Option<usize>,
+    audition_events: Vec<PluginMidiEvent>,
+    audition_tail_frames: usize,
     scratch: Vec<f32>,
     stem_scratch: Vec<f32>,
     /// Click-free start/stop envelope (`0.0..=1.0`, ~6ms ramp).
@@ -204,7 +307,9 @@ impl StemVoice {
             sample_rate: sample_rate.max(8000),
             stem_type,
             slots: std::array::from_fn(|_| None),
+            midi_slots: std::array::from_fn(|_| None),
             active_slot: None,
+            active_is_midi: false,
             volume: 0.9,
             muted: false,
             cue: false,
@@ -219,6 +324,18 @@ impl StemVoice {
             stop_tail: StopTailFx::new(sr),
             peak: PeakMeter::new(sr),
             warpers: std::array::from_fn(|si| LoopWarper::new_for_stem(StemType::ALL[si], sample_rate)),
+            midi_seq: MidiSlotSequencer::new(),
+            midi_synth: BuiltInSynth::new(sample_rate),
+            midi_sampler: BuiltInSampler::new(sample_rate),
+            midi_events: Vec::with_capacity(128),
+            pending_midi_events: Vec::with_capacity(64),
+            midi_out_l: vec![0.0; 4096],
+            midi_out_r: vec![0.0; 4096],
+            midi_zero: vec![0.0; 4096],
+            midi_stop_flushed: false,
+            audition_slot: None,
+            audition_events: Vec::with_capacity(32),
+            audition_tail_frames: 0,
             scratch: vec![0.0; 4096 * 2],
             stem_scratch: vec![0.0; 4096 * 2],
             env_gain: 0.0,
@@ -231,8 +348,59 @@ impl StemVoice {
             fade_start_gain: 1.0,
             last_bpm: 124.0,
             pending_handoff: None,
-            pending_drop: ([None, None, None], None),
+            pending_drop: DroppedVoiceResources::default(),
         }
+    }
+
+    #[inline]
+    pub fn has_slot(&self, slot_idx: usize) -> bool {
+        slot_idx < 8 && (self.slots[slot_idx].is_some() || self.midi_slots[slot_idx].is_some())
+    }
+
+    #[inline]
+    pub fn active_slot_is_midi(&self) -> bool {
+        self.active_slot.is_some() && self.active_is_midi
+    }
+
+    #[inline]
+    pub fn has_midi_work(&self) -> bool {
+        if self.active_slot.is_some() && self.active_is_midi {
+            return true;
+        }
+        if let Some(h) = self.pending_handoff {
+            if self.active_is_midi || (h.slot < 8 && self.midi_slots[h.slot].is_some()) {
+                return true;
+            }
+        }
+        false
+    }
+
+    #[inline]
+    pub fn has_midi_audition(&self) -> bool {
+        self.audition_slot.is_some()
+            && (!self.audition_events.is_empty() || self.audition_tail_frames > 0)
+    }
+
+    /// Queue a real-time audition MIDI event for `slot_idx` (e.g. clicking piano keys in MIDI Editor).
+    pub fn queue_slot_midi_audition(&mut self, slot_idx: usize, event: PluginMidiEvent) {
+        if slot_idx >= 8 || self.midi_slots[slot_idx].is_none() {
+            return;
+        }
+        if self.active_slot == Some(slot_idx) && self.active_is_midi && !self.stopping {
+            if self.pending_midi_events.len() < self.pending_midi_events.capacity() {
+                self.pending_midi_events.push(event);
+            }
+            return;
+        }
+        if self.audition_slot != Some(slot_idx) {
+            self.audition_events.clear();
+            self.audition_slot = Some(slot_idx);
+        }
+        if self.audition_events.len() < self.audition_events.capacity() {
+            self.audition_events.push(event);
+        }
+        // Keep plugin/synth rendering release tail cleanly for 4 seconds after last note
+        self.audition_tail_frames = (self.sample_rate as usize) * 4;
     }
 
     pub fn set_sample_rate(&mut self, sample_rate: u32) {
@@ -243,6 +411,8 @@ impl StemVoice {
         self.color_fx.set_sample_rate(sr);
         self.stop_tail.set_sample_rate(sr);
         self.peak = PeakMeter::new(sr);
+        self.midi_synth.set_sample_rate(sr_u32);
+        self.midi_sampler.set_sample_rate(sr_u32);
         for (si, w) in self.warpers.iter_mut().enumerate() {
             w.set_output_sample_rate(sr_u32);
             let target = if (self.audible_stem_mask & (1 << si)) != 0 {
@@ -257,35 +427,168 @@ impl StemVoice {
         if self.active_slot.is_some() && !self.stopping {
             self.env_gain = 0.0;
             if let Some(slot_idx) = self.active_slot {
-                if let Some(slot) = self.slots[slot_idx].as_ref() {
-                    self.stop_tail.arm(
-                        slot_idx,
-                        slot.stop_fx,
-                        slot.stop_fx_beats,
-                        slot.stop_fx_decay,
-                        self.last_bpm,
-                    );
+                if let Some((fx, beats, decay)) = self.slot_stop_fx_tuple(slot_idx) {
+                    self.stop_tail.arm(slot_idx, fx, beats, decay, self.last_bpm);
                 }
             }
         }
     }
 
-    /// Load a decoded loop into `slot_idx` (`0..8`), returning any replaced buffers/grid for off-thread drop.
+    fn slot_stop_fx_tuple(&self, slot_idx: usize) -> Option<(StopFxKind, f32, f32)> {
+        if slot_idx >= 8 {
+            return None;
+        }
+        if let Some(s) = self.slots[slot_idx].as_ref() {
+            return Some((s.stop_fx, s.stop_fx_beats, s.stop_fx_decay));
+        }
+        if let Some(m) = self.midi_slots[slot_idx].as_ref() {
+            return Some((m.stop_fx, m.stop_fx_beats, m.stop_fx_decay));
+        }
+        None
+    }
+
+    fn compute_midi_transpose(
+        midi: &LoadedSlotMidi,
+        master_camelot: &str,
+        auto_key_sync: bool,
+        allow_adjacent_bypass: bool,
+    ) -> i32 {
+        if midi.is_drum_kit {
+            return 0;
+        }
+        compute_key_sync_for_slot_stem(
+            StemType::Instrumental,
+            false,
+            midi.camelot_str(),
+            master_camelot,
+            auto_key_sync && midi.key_sync,
+            midi.semitone_override,
+            allow_adjacent_bypass,
+        )
+        .total_semitones
+    }
+
+    /// Load a decoded loop into `slot_idx` (`0..8`), returning any replaced buffers/grid/MIDI for off-thread drop.
     pub fn load_slot(&mut self, slot_idx: usize, audio: LoadedSlotAudio) -> DroppedVoiceResources {
         if slot_idx >= 8 {
-            return (audio.stem_buffers, Some(audio.beatgrid));
+            return DroppedVoiceResources::from_audio(audio.stem_buffers, Some(audio.beatgrid));
         }
         let (stop_fx, stop_fx_beats, stop_fx_decay) =
             (audio.stop_fx, audio.stop_fx_beats, audio.stop_fx_decay);
-        let replaced = match self.slots[slot_idx].replace(audio) {
-            Some(old) => (old.stem_buffers, Some(old.beatgrid)),
-            None => ([None, None, None], None),
+        let mut dropped = match self.slots[slot_idx].replace(audio) {
+            Some(old) => DroppedVoiceResources::from_audio(old.stem_buffers, Some(old.beatgrid)),
+            None => DroppedVoiceResources::default(),
         };
+        if let Some(old_midi) = self.midi_slots[slot_idx].take() {
+            if self.active_slot == Some(slot_idx) && self.active_is_midi {
+                self.hard_stop();
+            }
+            if self.audition_slot == Some(slot_idx) {
+                self.audition_slot = None;
+                self.audition_events.clear();
+                self.audition_tail_frames = 0;
+            }
+            dropped.merge(DroppedVoiceResources::from_midi(
+                Some(old_midi.pattern),
+                old_midi.plugin,
+                old_midi.sampler_buffer,
+            ));
+        }
         if self.active_slot == Some(slot_idx) && !self.stopping {
             self.stop_tail
                 .update_armed(slot_idx, stop_fx, stop_fx_beats, stop_fx_decay, self.last_bpm);
         }
-        replaced
+        dropped
+    }
+
+    /// Load a loopable MIDI Card into `slot_idx` (`0..8`), replacing any existing Audio or MIDI slot.
+    pub fn load_midi_slot(
+        &mut self,
+        slot_idx: usize,
+        midi: LoadedSlotMidi,
+    ) -> DroppedVoiceResources {
+        if slot_idx >= 8 {
+            return DroppedVoiceResources::from_midi(
+                Some(midi.pattern),
+                midi.plugin,
+                midi.sampler_buffer,
+            );
+        }
+        let (stop_fx, stop_fx_beats, stop_fx_decay) =
+            (midi.stop_fx, midi.stop_fx_beats, midi.stop_fx_decay);
+        let mut dropped = match self.midi_slots[slot_idx].replace(midi) {
+            Some(old) => {
+                DroppedVoiceResources::from_midi(Some(old.pattern), old.plugin, old.sampler_buffer)
+            }
+            None => DroppedVoiceResources::default(),
+        };
+        if let Some(old_audio) = self.slots[slot_idx].take() {
+            if self.active_slot == Some(slot_idx) && !self.active_is_midi {
+                self.hard_stop();
+            }
+            dropped.merge(DroppedVoiceResources::from_audio(
+                old_audio.stem_buffers,
+                Some(old_audio.beatgrid),
+            ));
+        }
+        if self.active_slot == Some(slot_idx) && !self.stopping {
+            self.stop_tail
+                .update_armed(slot_idx, stop_fx, stop_fx_beats, stop_fx_decay, self.last_bpm);
+        }
+        dropped
+    }
+
+    /// Atomically update a loaded MIDI Card's pattern, instrument, or metadata while preserving
+    /// its current beat phase if actively playing!
+    pub fn refresh_midi_slot(
+        &mut self,
+        slot_idx: usize,
+        midi: LoadedSlotMidi,
+        master_camelot: &str,
+        auto_key_sync: bool,
+        allow_adjacent_bypass: bool,
+    ) -> DroppedVoiceResources {
+        if slot_idx >= 8 {
+            return DroppedVoiceResources::from_midi(
+                Some(midi.pattern),
+                midi.plugin,
+                midi.sampler_buffer,
+            );
+        }
+        let mut dropped = match self.midi_slots[slot_idx].replace(midi) {
+            Some(old) => {
+                DroppedVoiceResources::from_midi(Some(old.pattern), old.plugin, old.sampler_buffer)
+            }
+            None => DroppedVoiceResources::default(),
+        };
+        if self.active_slot == Some(slot_idx) && self.active_is_midi && !self.stopping {
+            if let Some(slot) = self.midi_slots[slot_idx].clone() {
+                self.stop_tail.update_armed(
+                    slot_idx,
+                    slot.stop_fx,
+                    slot.stop_fx_beats,
+                    slot.stop_fx_decay,
+                    self.last_bpm,
+                );
+                let transpose = Self::compute_midi_transpose(
+                    &slot,
+                    master_camelot,
+                    auto_key_sync,
+                    allow_adjacent_bypass,
+                );
+                let one_shot = matches!(slot.play_mode, SamplePlayMode::OneShot);
+                let old_pat = self.midi_seq.swap_pattern_preserving_phase(
+                    Arc::clone(&slot.pattern),
+                    one_shot,
+                    transpose,
+                    &mut self.pending_midi_events,
+                );
+                if old_pat.is_some() && dropped.midi_pattern.is_none() {
+                    dropped.midi_pattern = old_pat;
+                }
+            }
+        }
+        dropped
     }
 
     /// Atomically replace a loaded slot's audio/metadata and, if `slot_idx` is currently playing,
@@ -309,22 +612,28 @@ impl StemVoice {
 
         if slot_idx >= 8 {
             return (
-                (audio.stem_buffers, Some(audio.beatgrid)),
-                (warper_dropped_bufs, warper_dropped_grid),
+                DroppedVoiceResources::from_audio(audio.stem_buffers, Some(audio.beatgrid)),
+                DroppedVoiceResources::from_audio(warper_dropped_bufs, warper_dropped_grid),
             );
         }
 
         let old_slot_res = match self.slots[slot_idx].replace(audio) {
-            Some(old) => (old.stem_buffers, Some(old.beatgrid)),
-            None => ([None, None, None], None),
+            Some(old) => DroppedVoiceResources::from_audio(old.stem_buffers, Some(old.beatgrid)),
+            None => DroppedVoiceResources::default(),
         };
 
-        if self.active_slot != Some(slot_idx) || self.stopping {
-            return (old_slot_res, (warper_dropped_bufs, warper_dropped_grid));
+        if self.active_slot != Some(slot_idx) || self.stopping || self.active_is_midi {
+            return (
+                old_slot_res,
+                DroppedVoiceResources::from_audio(warper_dropped_bufs, warper_dropped_grid),
+            );
         }
 
         let Some(slot) = self.slots[slot_idx].clone() else {
-            return (old_slot_res, (warper_dropped_bufs, warper_dropped_grid));
+            return (
+                old_slot_res,
+                DroppedVoiceResources::from_audio(warper_dropped_bufs, warper_dropped_grid),
+            );
         };
 
         self.stop_tail.update_armed(
@@ -421,7 +730,10 @@ impl StemVoice {
 
         if running_mask == 0 {
             self.hard_stop();
-            return (old_slot_res, (warper_dropped_bufs, warper_dropped_grid));
+            return (
+                old_slot_res,
+                DroppedVoiceResources::from_audio(warper_dropped_bufs, warper_dropped_grid),
+            );
         }
 
         // Safety fallback: if audible_mask is 0 (e.g. a stem file was missing), enable the first running stem
@@ -440,12 +752,15 @@ impl StemVoice {
         // 6ms click-free fade-in across the live buffer swap
         self.env_gain = 0.0;
 
-        (old_slot_res, (warper_dropped_bufs, warper_dropped_grid))
+        (
+            old_slot_res,
+            DroppedVoiceResources::from_audio(warper_dropped_bufs, warper_dropped_grid),
+        )
     }
 
     pub fn clear_slot(&mut self, slot_idx: usize) -> DroppedVoiceResources {
         if slot_idx >= 8 {
-            return ([None, None, None], None);
+            return DroppedVoiceResources::default();
         }
         if self
             .pending_handoff
@@ -457,10 +772,31 @@ impl StemVoice {
         if self.active_slot == Some(slot_idx) {
             self.hard_stop();
         }
-        match self.slots[slot_idx].take() {
-            Some(old) => (old.stem_buffers, Some(old.beatgrid)),
-            None => ([None, None, None], None),
+        if self.audition_slot == Some(slot_idx) {
+            self.audition_slot = None;
+            self.audition_events.clear();
+            self.audition_tail_frames = 0;
         }
+        let mut dropped = match self.slots[slot_idx].take() {
+            Some(old) => DroppedVoiceResources::from_audio(old.stem_buffers, Some(old.beatgrid)),
+            None => DroppedVoiceResources::default(),
+        };
+        if let Some(old_midi) = self.midi_slots[slot_idx].take() {
+            let old_pat = if self.active_slot == Some(slot_idx) && self.active_is_midi {
+                self.midi_seq.stop(&mut self.pending_midi_events)
+            } else {
+                None
+            };
+            dropped.merge(DroppedVoiceResources::from_midi(
+                Some(old_midi.pattern),
+                old_midi.plugin,
+                old_midi.sampler_buffer,
+            ));
+            if dropped.midi_pattern.is_none() {
+                dropped.midi_pattern = old_pat;
+            }
+        }
+        dropped
     }
 
     /// Swap two slots within this same column without interrupting playback or pending handoffs.
@@ -469,10 +805,16 @@ impl StemVoice {
             return;
         }
         self.slots.swap(slot_a, slot_b);
+        self.midi_slots.swap(slot_a, slot_b);
         if self.active_slot == Some(slot_a) {
             self.active_slot = Some(slot_b);
         } else if self.active_slot == Some(slot_b) {
             self.active_slot = Some(slot_a);
+        }
+        if self.audition_slot == Some(slot_a) {
+            self.audition_slot = Some(slot_b);
+        } else if self.audition_slot == Some(slot_b) {
+            self.audition_slot = Some(slot_a);
         }
         if let Some(h) = &mut self.pending_handoff {
             if h.slot == slot_a {
@@ -484,7 +826,7 @@ impl StemVoice {
     }
 
     /// Detach a slot for moving/swapping into another lane or deck, fading out playback if it was active.
-    pub fn take_slot_for_move(&mut self, slot_idx: usize) -> Option<LoadedSlotAudio> {
+    pub fn take_slot_for_move(&mut self, slot_idx: usize) -> Option<MovedSlot> {
         if slot_idx >= 8 {
             return None;
         }
@@ -498,24 +840,41 @@ impl StemVoice {
         if self.active_slot == Some(slot_idx) {
             self.hard_stop();
         }
-        self.slots[slot_idx].take()
+        if self.audition_slot == Some(slot_idx) {
+            self.audition_slot = None;
+            self.audition_events.clear();
+            self.audition_tail_frames = 0;
+        }
+        if let Some(audio) = self.slots[slot_idx].take() {
+            return Some(MovedSlot::Audio(audio));
+        }
+        if let Some(midi) = self.midi_slots[slot_idx].take() {
+            return Some(MovedSlot::Midi(midi));
+        }
+        None
     }
 
     /// Install an optional slot coming from another lane or deck, returning any replaced resources for off-thread drop.
     pub fn put_slot_from_move(
         &mut self,
         slot_idx: usize,
-        audio: Option<LoadedSlotAudio>,
+        moved: Option<MovedSlot>,
     ) -> DroppedVoiceResources {
         if slot_idx >= 8 {
-            return match audio {
-                Some(a) => (a.stem_buffers, Some(a.beatgrid)),
-                None => ([None, None, None], None),
+            return match moved {
+                Some(MovedSlot::Audio(a)) => {
+                    DroppedVoiceResources::from_audio(a.stem_buffers, Some(a.beatgrid))
+                }
+                Some(MovedSlot::Midi(m)) => {
+                    DroppedVoiceResources::from_midi(Some(m.pattern), m.plugin, m.sampler_buffer)
+                }
+                None => DroppedVoiceResources::default(),
             };
         }
-        match std::mem::replace(&mut self.slots[slot_idx], audio) {
-            Some(old) => (old.stem_buffers, Some(old.beatgrid)),
-            None => ([None, None, None], None),
+        match moved {
+            Some(MovedSlot::Audio(audio)) => self.load_slot(slot_idx, audio),
+            Some(MovedSlot::Midi(midi)) => self.load_midi_slot(slot_idx, midi),
+            None => self.clear_slot(slot_idx),
         }
     }
 
@@ -546,27 +905,103 @@ impl StemVoice {
         allow_adjacent_bypass: bool,
         native_playback: bool,
     ) -> DroppedVoiceResources {
-        let mut dropped_bufs: [Option<Arc<StereoBuffer>>; 3] = [None, None, None];
-        let mut dropped_grid: Option<Arc<BeatGridData>> = None;
+        let mut dropped = DroppedVoiceResources::default();
 
         if slot_idx >= 8 {
-            return (dropped_bufs, dropped_grid);
+            return dropped;
         }
+
+        // Branch A: MIDI Card slot!
+        if let Some(midi_slot) = self.midi_slots[slot_idx].clone() {
+            // If outgoing slot had tail Stop FX, fire its tail seamlessly underneath!
+            if let Some(prev_idx) = self.active_slot {
+                if !self.stopping {
+                    if let Some((prev_fx, _, _)) = self.slot_stop_fx_tuple(prev_idx) {
+                        if prev_fx.is_tail_fx() {
+                            self.stop_tail.trigger_tail(self.last_bpm, false);
+                        }
+                    }
+                }
+            }
+            self.stop_tail.cancel_tape_stop();
+            self.stop_tail.finish_fade_feed();
+
+            if self.active_slot.is_none() && !self.color_fx.has_tail() {
+                self.color_fx.reset();
+            }
+            // Stop any running audio warpers cleanly
+            for w in &mut self.warpers {
+                w.stop();
+            }
+            self.running_stem_mask = 0;
+            self.audible_stem_mask = 0;
+
+            self.pending_handoff = None;
+            self.active_slot = Some(slot_idx);
+            self.active_is_midi = true;
+            self.stopping = false;
+            self.midi_stop_flushed = false;
+            self.stop_fade_mode = ActiveStopMode::Cut;
+            self.env_gain = 0.0;
+            if self.audition_slot == Some(slot_idx) {
+                self.audition_slot = None;
+                self.audition_events.clear();
+                self.audition_tail_frames = 0;
+            }
+            self.stop_tail.arm(
+                slot_idx,
+                midi_slot.stop_fx,
+                midi_slot.stop_fx_beats,
+                midi_slot.stop_fx_decay,
+                self.last_bpm,
+            );
+            self.active_auto_gain = 1.0;
+            self.vol_smoother.set_immediate(self.effective_target_gain());
+
+            let transpose = if native_playback {
+                midi_slot.semitone_override
+            } else {
+                Self::compute_midi_transpose(
+                    &midi_slot,
+                    master_camelot,
+                    auto_key_sync,
+                    allow_adjacent_bypass,
+                )
+            };
+            let one_shot = matches!(midi_slot.play_mode, SamplePlayMode::OneShot);
+            dropped.midi_pattern = self.midi_seq.start(
+                Arc::clone(&midi_slot.pattern),
+                one_shot,
+                transpose,
+                &mut self.pending_midi_events,
+            );
+            return dropped;
+        }
+
+        // Branch B: Audio Sample slot!
         let Some(slot) = self.slots[slot_idx].clone() else {
-            return (dropped_bufs, dropped_grid);
+            return dropped;
         };
 
         // If an outgoing slot was actively playing with a tail Stop FX (EchoOut / ReverbOut / DubWash),
         // launch its tail seamlessly on the outgoing bank so it rings out underneath the newly triggered slot!
         if let Some(prev_idx) = self.active_slot {
             if !self.stopping {
-                if let Some(prev_slot) = self.slots[prev_idx].as_ref() {
-                    if prev_slot.stop_fx.is_tail_fx() {
+                if let Some((prev_fx, _, _)) = self.slot_stop_fx_tuple(prev_idx) {
+                    if prev_fx.is_tail_fx() {
                         self.stop_tail.trigger_tail(self.last_bpm, false);
                     }
                 }
             }
         }
+        // If outgoing slot was MIDI, stop its sequencer cleanly
+        if self.active_is_midi {
+            dropped.midi_pattern = self.midi_seq.stop(&mut self.pending_midi_events);
+            self.midi_synth.all_notes_off();
+            self.midi_sampler.all_notes_off();
+            self.active_is_midi = false;
+        }
+
         self.stop_tail.cancel_tape_stop();
         self.stop_tail.finish_fade_feed();
 
@@ -575,6 +1010,7 @@ impl StemVoice {
         }
         self.pending_handoff = None;
         self.active_slot = Some(slot_idx);
+        self.active_is_midi = false;
         self.stopping = false;
         self.stop_fade_mode = ActiveStopMode::Cut;
         self.env_gain = 0.0;
@@ -647,9 +1083,9 @@ impl StemVoice {
                             slot.end_sec,
                         )
                     };
-                    dropped_bufs[si] = old_b;
-                    if dropped_grid.is_none() {
-                        dropped_grid = old_g;
+                    dropped.buffers[si] = old_b;
+                    if dropped.beatgrid.is_none() {
+                        dropped.beatgrid = old_g;
                     }
                     running_mask |= bit;
                     if is_active {
@@ -678,7 +1114,7 @@ impl StemVoice {
         self.running_stem_mask = running_mask;
         self.audible_stem_mask = audible_mask;
 
-        (dropped_bufs, dropped_grid)
+        dropped
     }
 
     /// Smoothly update which stems are audible on the currently playing slot (click-free 6ms ramp).
@@ -730,6 +1166,10 @@ impl StemVoice {
         if self.slot_is_oneshot(slot_idx) {
             return true;
         }
+        if self.active_is_midi {
+            self.midi_seq.arm_finish_at_end();
+            return true;
+        }
         let mut armed_any = false;
         for (si, w) in self.warpers.iter_mut().enumerate() {
             if (self.running_stem_mask & (1 << si)) != 0 && w.arm_finish_at_end() {
@@ -744,6 +1184,10 @@ impl StemVoice {
     pub fn cancel_finish_at_end(&mut self) -> bool {
         if self.active_slot.is_none() || self.stopping || !self.is_exiting_outro() {
             return false;
+        }
+        if self.active_is_midi {
+            self.midi_seq.cancel_finish_at_end();
+            return true;
         }
         let can_cancel_all = StemType::ALL.into_iter().all(|st| {
             let si = st.index();
@@ -774,6 +1218,7 @@ impl StemVoice {
             if !self.stopping
                 && !self.is_exiting_outro()
                 && !self.slot_is_oneshot(slot_idx)
+                && !self.active_is_midi
                 && self.slots[slot_idx]
                     .as_ref()
                     .map(|s| s.outro_beats > 1e-4)
@@ -795,12 +1240,15 @@ impl StemVoice {
 
     #[inline]
     pub fn is_exiting_outro(&self) -> bool {
-        self.active_slot.is_some()
-            && !self.stopping
-            && self
-                .primary_running_warper()
-                .map(|w| w.is_exiting_outro())
-                .unwrap_or(false)
+        if self.active_slot.is_none() || self.stopping {
+            return false;
+        }
+        if self.active_is_midi {
+            return self.midi_seq.is_exiting();
+        }
+        self.primary_running_warper()
+            .map(|w| w.is_exiting_outro())
+            .unwrap_or(false)
     }
 
     /// Returns the slot currently finishing its loop / playing its musical outro before stopping.
@@ -836,12 +1284,12 @@ impl StemVoice {
             return;
         }
 
-        let (kind, beats, decay) = self.slots[slot_idx]
-            .as_ref()
-            .map(|s| (s.stop_fx, s.stop_fx_beats, s.stop_fx_decay))
+        let (kind, beats, decay) = self
+            .slot_stop_fx_tuple(slot_idx)
             .unwrap_or((StopFxKind::None, default_stop_fx_beats(), default_stop_fx_decay()));
 
         self.stopping = true;
+        self.midi_stop_flushed = false;
         match kind {
             StopFxKind::None => {
                 self.stop_fade_mode = ActiveStopMode::Cut;
@@ -935,6 +1383,14 @@ impl StemVoice {
                 self.stop_tail
                     .update_armed(slot_idx, kind, clamped_beats, clamped_decay, self.last_bpm);
             }
+        } else if let Some(midi) = self.midi_slots.get_mut(slot_idx).and_then(|s| s.as_mut()) {
+            midi.stop_fx = kind;
+            midi.stop_fx_beats = clamped_beats;
+            midi.stop_fx_decay = clamped_decay;
+            if self.active_slot == Some(slot_idx) && !self.stopping {
+                self.stop_tail
+                    .update_armed(slot_idx, kind, clamped_beats, clamped_decay, self.last_bpm);
+            }
         }
     }
 
@@ -958,8 +1414,23 @@ impl StemVoice {
         self.color_fx.set_param(self.filter_val);
     }
 
-    pub fn set_color_fx(&mut self, kind: ColorFxKind) {
-        self.color_fx.set_kind(kind);
+    pub fn set_color_fx(&mut self, kind: ColorFxKind) -> Option<Box<SuperknobProcessor>> {
+        self.color_fx.set_kind(kind)
+    }
+
+    pub fn set_superknob(
+        &mut self,
+        processor: Box<SuperknobProcessor>,
+    ) -> Option<Box<SuperknobProcessor>> {
+        self.color_fx.set_superknob(processor)
+    }
+
+    pub fn update_superknob_config(
+        &mut self,
+        preset_id_hash: u64,
+        compiled: &Arc<CompiledSuperknob>,
+    ) -> Option<Arc<CompiledSuperknob>> {
+        self.color_fx.update_superknob_config(preset_id_hash, compiled)
     }
 
     pub fn color_fx(&self) -> ColorFxKind {
@@ -988,9 +1459,13 @@ impl StemVoice {
         }
     }
 
-    /// Apply a sub-block sample-accurate launch delay to all running stem warpers in this voice.
+    /// Apply a sub-block sample-accurate launch delay to all running stem warpers (or MIDI sequencer) in this voice.
     pub fn set_start_delay_frames(&mut self, delay_frames: usize) {
         if self.active_slot.is_none() || delay_frames == 0 {
+            return;
+        }
+        if self.active_is_midi {
+            self.midi_seq.set_start_delay_frames(delay_frames);
             return;
         }
         for (si, w) in self.warpers.iter_mut().enumerate() {
@@ -1003,7 +1478,7 @@ impl StemVoice {
     /// Position all running stem warpers at an explicit initial `loop_beat` before rendering
     /// (used for quantized vocal `pickup_ms` lead-in and beat-synced immediate launches).
     pub fn set_initial_loop_beat(&mut self, loop_beat: f64, master_bpm: f64) {
-        if self.active_slot.is_none() {
+        if self.active_slot.is_none() || self.active_is_midi {
             return;
         }
         for (si, w) in self.warpers.iter_mut().enumerate() {
@@ -1017,6 +1492,10 @@ impl StemVoice {
     /// so immediate / unquantized launches lock dead-tight to the Master Clock beat & bar grid.
     pub fn align_start_to_master_beat(&mut self, master_beat_pos: f64, master_bpm: f64) {
         if self.active_slot.is_none() {
+            return;
+        }
+        if self.active_is_midi {
+            self.midi_seq.align_to_master_beat(master_beat_pos);
             return;
         }
         for (si, w) in self.warpers.iter_mut().enumerate() {
@@ -1142,6 +1621,9 @@ impl StemVoice {
         if self.active_slot.is_none() || self.stopping {
             return None;
         }
+        if self.active_is_midi {
+            return Some(self.midi_seq.length_beats());
+        }
         let w = self.primary_running_warper()?;
         Some(w.master_beats_per_loop(master_bpm))
     }
@@ -1150,6 +1632,11 @@ impl StemVoice {
     pub fn master_beats_until_loop_end(&self, _master_bpm: f64) -> Option<f64> {
         if self.active_slot.is_none() || self.stopping {
             return None;
+        }
+        if self.active_is_midi {
+            let len = self.midi_seq.length_beats();
+            let pos = self.midi_seq.progress() as f64 * len;
+            return Some((len - pos).max(0.0));
         }
         let w = self.primary_running_warper()?;
         let loop_beats = w.loop_len_beats();
@@ -1215,6 +1702,14 @@ impl StemVoice {
         if self.stopping || self.slot_is_oneshot(active_idx) {
             return false;
         }
+        if self.active_is_midi {
+            let len = self.midi_seq.length_beats();
+            if len < 1.0 - 1e-3 {
+                return false;
+            }
+            let rem = len.rem_euclid(1.0);
+            return rem < 1e-3 || (1.0 - rem) < 1e-3;
+        }
         let Some(warper) = self.primary_running_warper() else {
             return false;
         };
@@ -1231,7 +1726,7 @@ impl StemVoice {
 
     /// Smoothly phase-align all running stem warpers in this voice to `master_beat_pos` (mod 1 beat).
     pub fn sync_phase_to_master_beat(&mut self, master_beat_pos: f64, master_bpm: f64) {
-        if self.active_slot.is_none() || self.stopping {
+        if self.active_slot.is_none() || self.stopping || self.active_is_midi {
             return;
         }
         for (si, w) in self.warpers.iter_mut().enumerate() {
@@ -1242,19 +1737,29 @@ impl StemVoice {
     }
 
     pub fn slot_is_oneshot(&self, slot_idx: usize) -> bool {
-        self.slots
-            .get(slot_idx)
-            .and_then(|s| s.as_ref())
-            .map(|s| matches!(s.play_mode, SamplePlayMode::OneShot))
-            .unwrap_or(false)
+        if slot_idx >= 8 {
+            return false;
+        }
+        if let Some(s) = self.slots[slot_idx].as_ref() {
+            return matches!(s.play_mode, SamplePlayMode::OneShot);
+        }
+        if let Some(m) = self.midi_slots[slot_idx].as_ref() {
+            return matches!(m.play_mode, SamplePlayMode::OneShot);
+        }
+        false
     }
 
     pub fn slot_is_unquantized_oneshot(&self, slot_idx: usize) -> bool {
-        self.slots
-            .get(slot_idx)
-            .and_then(|s| s.as_ref())
-            .map(|s| matches!(s.play_mode, SamplePlayMode::OneShot) && !s.quantize_oneshot)
-            .unwrap_or(false)
+        if slot_idx >= 8 {
+            return false;
+        }
+        if let Some(s) = self.slots[slot_idx].as_ref() {
+            return matches!(s.play_mode, SamplePlayMode::OneShot) && !s.quantize_oneshot;
+        }
+        if let Some(m) = self.midi_slots[slot_idx].as_ref() {
+            return matches!(m.play_mode, SamplePlayMode::OneShot) && !m.quantize_oneshot;
+        }
+        false
     }
 
     pub fn set_slot_key_sync(
@@ -1267,7 +1772,7 @@ impl StemVoice {
     ) {
         if let Some(slot) = self.slots.get_mut(slot_idx).and_then(|s| s.as_mut()) {
             slot.key_sync = key_sync;
-            if self.active_slot == Some(slot_idx) {
+            if self.active_slot == Some(slot_idx) && !self.active_is_midi {
                 let cam = slot.camelot_str();
                 let ov = slot.semitone_override;
                 let is_drums_only_slot = (slot.active_stem_mask & !StemType::Drums.bit()) == 0;
@@ -1287,18 +1792,37 @@ impl StemVoice {
                     }
                 }
             }
+        } else if let Some(midi) = self.midi_slots.get_mut(slot_idx).and_then(|s| s.as_mut()) {
+            midi.key_sync = key_sync;
+            if self.active_slot == Some(slot_idx) && self.active_is_midi {
+                let st = Self::compute_midi_transpose(
+                    midi,
+                    master_camelot,
+                    auto_key_sync,
+                    allow_adjacent_bypass,
+                );
+                self.midi_seq.set_transpose(st, &mut self.pending_midi_events);
+            }
         }
     }
 
     pub fn set_slot_play_mode(&mut self, slot_idx: usize, play_mode: SamplePlayMode) {
         if let Some(slot) = self.slots.get_mut(slot_idx).and_then(|s| s.as_mut()) {
             slot.play_mode = play_mode;
+        } else if let Some(midi) = self.midi_slots.get_mut(slot_idx).and_then(|s| s.as_mut()) {
+            midi.play_mode = play_mode;
+            if self.active_slot == Some(slot_idx) && self.active_is_midi {
+                self.midi_seq
+                    .set_one_shot(matches!(play_mode, SamplePlayMode::OneShot));
+            }
         }
     }
 
     pub fn set_slot_quantize_oneshot(&mut self, slot_idx: usize, quantize_oneshot: bool) {
         if let Some(slot) = self.slots.get_mut(slot_idx).and_then(|s| s.as_mut()) {
             slot.quantize_oneshot = quantize_oneshot;
+        } else if let Some(midi) = self.midi_slots.get_mut(slot_idx).and_then(|s| s.as_mut()) {
+            midi.quantize_oneshot = quantize_oneshot;
         }
     }
 
@@ -1332,7 +1856,10 @@ impl StemVoice {
         let mut dropped_grid: Option<Arc<BeatGridData>> = None;
 
         let Some(slot) = self.slots.get_mut(slot_idx).and_then(|s| s.as_mut()) else {
-            return ((dropped_bufs, dropped_grid), new_buffers);
+            return (
+                DroppedVoiceResources::from_audio(dropped_bufs, dropped_grid),
+                new_buffers,
+            );
         };
 
         for si in 0..3 {
@@ -1349,13 +1876,19 @@ impl StemVoice {
         }
         let valid_mask = (mask & 0b111) & avail_mask;
         if valid_mask == 0 {
-            return ((dropped_bufs, dropped_grid), new_buffers);
+            return (
+                DroppedVoiceResources::from_audio(dropped_bufs, dropped_grid),
+                new_buffers,
+            );
         }
 
         slot.active_stem_mask = valid_mask;
 
-        if self.active_slot != Some(slot_idx) {
-            return ((dropped_bufs, dropped_grid), new_buffers);
+        if self.active_slot != Some(slot_idx) || self.active_is_midi {
+            return (
+                DroppedVoiceResources::from_audio(dropped_bufs, dropped_grid),
+                new_buffers,
+            );
         }
 
         // Clones only Arc handles (strong count stays >= 2 via `self.slots[slot_idx]`, zero RT dealloc).
@@ -1448,7 +1981,10 @@ impl StemVoice {
         }
 
         self.audible_stem_mask = valid_mask & self.running_stem_mask;
-        ((dropped_bufs, dropped_grid), new_buffers)
+        (
+            DroppedVoiceResources::from_audio(dropped_bufs, dropped_grid),
+            new_buffers,
+        )
     }
 
     pub fn set_slot_semitone_override(
@@ -1461,7 +1997,7 @@ impl StemVoice {
     ) {
         if let Some(slot) = self.slots.get_mut(slot_idx).and_then(|s| s.as_mut()) {
             slot.semitone_override = semitones.clamp(-24, 24);
-            if self.active_slot == Some(slot_idx) {
+            if self.active_slot == Some(slot_idx) && !self.active_is_midi {
                 let cam = slot.camelot_str();
                 let ov = slot.semitone_override;
                 let ks = slot.key_sync;
@@ -1482,6 +2018,17 @@ impl StemVoice {
                     }
                 }
             }
+        } else if let Some(midi) = self.midi_slots.get_mut(slot_idx).and_then(|s| s.as_mut()) {
+            midi.semitone_override = semitones.clamp(-24, 24);
+            if self.active_slot == Some(slot_idx) && self.active_is_midi {
+                let st = Self::compute_midi_transpose(
+                    midi,
+                    master_camelot,
+                    auto_key_sync,
+                    allow_adjacent_bypass,
+                );
+                self.midi_seq.set_transpose(st, &mut self.pending_midi_events);
+            }
         }
     }
 
@@ -1492,7 +2039,17 @@ impl StemVoice {
         allow_adjacent_bypass: bool,
     ) {
         if let Some(active) = self.active_slot {
-            if let Some(slot) = &self.slots[active] {
+            if self.active_is_midi {
+                if let Some(midi) = &self.midi_slots[active] {
+                    let st = Self::compute_midi_transpose(
+                        midi,
+                        master_camelot,
+                        auto_key_sync,
+                        allow_adjacent_bypass,
+                    );
+                    self.midi_seq.set_transpose(st, &mut self.pending_midi_events);
+                }
+            } else if let Some(slot) = &self.slots[active] {
                 let cam = slot.camelot_str();
                 let ov = slot.semitone_override;
                 let ks = slot.key_sync;
@@ -1532,7 +2089,11 @@ impl StemVoice {
 
     pub fn progress(&self) -> f32 {
         if self.active_slot.is_some() {
-            self.primary_running_warper().map(|w| w.progress()).unwrap_or(0.0)
+            if self.active_is_midi {
+                self.midi_seq.progress()
+            } else {
+                self.primary_running_warper().map(|w| w.progress()).unwrap_or(0.0)
+            }
         } else {
             0.0
         }
@@ -1542,6 +2103,11 @@ impl StemVoice {
     pub fn frames_until_loop_end(&self, master_bpm: f64) -> Option<usize> {
         if self.active_slot.is_none() || self.stopping {
             return None;
+        }
+        if self.active_is_midi {
+            return self
+                .midi_seq
+                .frames_until_loop_end(master_bpm, self.sample_rate);
         }
         self.primary_running_warper()?.frames_until_loop_end(master_bpm)
     }
@@ -1569,9 +2135,9 @@ impl StemVoice {
         self.pending_handoff.is_some()
     }
 
-    /// Drain any old `Arc` buffers/beatgrids swapped out during a mid-block split handoff for off-thread drop.
+    /// Drain any old `Arc` buffers/beatgrids/patterns/plugins swapped out during a mid-block split handoff for off-thread drop.
     pub fn take_pending_drop(&mut self) -> DroppedVoiceResources {
-        std::mem::replace(&mut self.pending_drop, ([None, None, None], None))
+        std::mem::take(&mut self.pending_drop)
     }
 
     pub fn position_sec(&self) -> f64 {
@@ -1633,6 +2199,79 @@ impl StemVoice {
             return;
         }
         self.render_segment(master_bpm, frames, deck_out, col_cue_out);
+    }
+
+    /// Process a live external stereo planar source (e.g. a hosted AU/VST3 Instrument plugin
+    /// running on this lane in `LaneMode::Instrument`) through the lane's full mixer strip:
+    /// Bipolar Color FX, smooth volume/mute gain, peak meter, and Master + Headphone Cue buses.
+    pub fn process_external_planar(
+        &mut self,
+        in_l: &[f32],
+        in_r: &[f32],
+        master_bpm: f64,
+        frames: usize,
+        deck_out: &mut [f32],
+        col_cue_out: &mut [f32],
+    ) {
+        self.last_bpm = master_bpm;
+        let n = frames
+            .min(self.scratch.len() / 2)
+            .min(in_l.len())
+            .min(in_r.len());
+        if n == 0 {
+            return;
+        }
+        // Reset active_auto_gain to unity for live instruments so lane volume fader is 1:1
+        if (self.active_auto_gain - 1.0).abs() > 1e-4 {
+            self.active_auto_gain = 1.0;
+            self.vol_smoother.set_target(self.effective_target_gain());
+        }
+
+        for i in 0..n {
+            let l = in_l[i];
+            let r = in_r[i];
+            self.scratch[i * 2] = if l.is_finite() { l } else { 0.0 };
+            self.scratch[i * 2 + 1] = if r.is_finite() { r } else { 0.0 };
+        }
+
+        let post_fader_fx = self.color_fx.is_post_fader();
+
+        if self.color_fx.is_fast_bypass() && self.vol_smoother.is_settled() {
+            let gain = self.vol_smoother.current();
+            if gain > 1e-6 {
+                for i in 0..n {
+                    self.scratch[i * 2] *= gain;
+                    self.scratch[i * 2 + 1] *= gain;
+                }
+            } else {
+                self.scratch[..n * 2].fill(0.0);
+            }
+        } else if post_fader_fx {
+            for i in 0..n {
+                let gain = self.vol_smoother.next();
+                self.scratch[i * 2] *= gain;
+                self.scratch[i * 2 + 1] *= gain;
+            }
+            self.color_fx
+                .process_block(&mut self.scratch[..n * 2], n, master_bpm);
+        } else {
+            self.color_fx
+                .process_block(&mut self.scratch[..n * 2], n, master_bpm);
+            for i in 0..n {
+                let gain = self.vol_smoother.next();
+                self.scratch[i * 2] *= gain;
+                self.scratch[i * 2 + 1] *= gain;
+            }
+        }
+
+        for i in 0..n {
+            self.peak
+                .observe(self.scratch[i * 2].abs().max(self.scratch[i * 2 + 1].abs()));
+        }
+        mix_add_in_place(&mut deck_out[..n * 2], &self.scratch[..n * 2]);
+        if self.cue {
+            mix_add_in_place(&mut col_cue_out[..n * 2], &self.scratch[..n * 2]);
+        }
     }
 
     #[inline]
@@ -1735,7 +2374,7 @@ impl StemVoice {
 
         // Time-based Color FX (Space, DubEcho) run post-fader/post-mute so tails ring out on mute/stop;
         // tonal/nonlinear Color FX (Filter, Crush, Jet) run pre-fader so saturation stays level-independent.
-        let post_fader_fx = matches!(self.color_fx.kind(), ColorFxKind::Space | ColorFxKind::DubEcho);
+        let post_fader_fx = self.color_fx.is_post_fader();
         let fast_gain = !self.stopping && self.env_gain >= 1.0 && self.vol_smoother.is_settled();
 
         if self.color_fx.is_fast_bypass() && fast_gain {
@@ -1868,6 +2507,364 @@ impl StemVoice {
             for w in &mut self.warpers {
                 w.stop();
             }
+        }
+    }
+
+    /// Render this lane when its active slot (or pending split handoff) involves a MIDI Card.
+    /// Runs on the CoreAudio IO thread so hosted AU/VST3 instruments execute with guaranteed thread affinity.
+    pub fn render_midi_into(
+        &mut self,
+        master_bpm: f64,
+        transport: &PluginTransportInfo,
+        frames: usize,
+        deck_out: &mut [f32],
+        col_cue_out: &mut [f32],
+    ) {
+        if let Some(handoff) = self.pending_handoff.take() {
+            let split = handoff.split_frame.min(frames);
+            if split > 0 {
+                if self.active_is_midi {
+                    self.render_midi_segment(
+                        master_bpm,
+                        transport,
+                        split,
+                        &mut deck_out[..split * 2],
+                        &mut col_cue_out[..split * 2],
+                    );
+                } else {
+                    self.render_segment(
+                        master_bpm,
+                        split,
+                        &mut deck_out[..split * 2],
+                        &mut col_cue_out[..split * 2],
+                    );
+                }
+            }
+            let cam_str =
+                std::str::from_utf8(&handoff.camelot_bytes[..handoff.camelot_len as usize])
+                    .unwrap_or("8A");
+            let old = self.trigger_slot(handoff.slot, cam_str, true, handoff.allow_adjacent);
+            self.clear_pickup_offset();
+            self.pending_drop.merge(old);
+            let rem = frames.saturating_sub(split);
+            if rem > 0 {
+                if self.active_is_midi {
+                    self.render_midi_segment(
+                        master_bpm,
+                        transport,
+                        rem,
+                        &mut deck_out[split * 2..frames * 2],
+                        &mut col_cue_out[split * 2..frames * 2],
+                    );
+                } else {
+                    self.render_segment(
+                        master_bpm,
+                        rem,
+                        &mut deck_out[split * 2..frames * 2],
+                        &mut col_cue_out[split * 2..frames * 2],
+                    );
+                }
+            }
+            return;
+        }
+        self.render_midi_segment(master_bpm, transport, frames, deck_out, col_cue_out);
+    }
+
+    fn render_midi_segment(
+        &mut self,
+        master_bpm: f64,
+        transport: &PluginTransportInfo,
+        frames: usize,
+        deck_out: &mut [f32],
+        col_cue_out: &mut [f32],
+    ) {
+        self.last_bpm = master_bpm;
+        let n = frames
+            .min(self.scratch.len() / 2)
+            .min(self.midi_out_l.len())
+            .min(self.midi_out_r.len());
+        if n == 0 {
+            return;
+        }
+
+        let Some(slot_idx) = self.active_slot else {
+            return;
+        };
+        if !self.active_is_midi {
+            return;
+        }
+        let Some(midi_slot) = self.midi_slots[slot_idx].as_ref() else {
+            self.active_slot = None;
+            self.active_is_midi = false;
+            self.stopping = false;
+            return;
+        };
+
+        self.midi_events.clear();
+        for ev in self.pending_midi_events.drain(..) {
+            if self.midi_events.len() < self.midi_events.capacity() {
+                self.midi_events.push(ev);
+            }
+        }
+
+        let keep_sequencing_while_stopping = matches!(
+            self.stop_fade_mode,
+            ActiveStopMode::FadeOut | ActiveStopMode::TapeStop
+        );
+        if !self.stopping || keep_sequencing_while_stopping {
+            self.midi_seq
+                .advance_block(master_bpm, self.sample_rate, n, &mut self.midi_events);
+        } else if !self.midi_stop_flushed {
+            self.midi_stop_flushed = true;
+            let dropped_pat = self.midi_seq.stop(&mut self.midi_events);
+            if dropped_pat.is_some() && self.pending_drop.midi_pattern.is_none() {
+                self.pending_drop.midi_pattern = dropped_pat;
+            }
+        }
+
+        // Render instrument (hosted AU/VST3 plugin, built-in sample library Sampler, or built-in synth/808 kit)
+        if let Some(ref plugin) = midi_slot.plugin {
+            plugin.process_rt(
+                &self.midi_zero[..n],
+                &self.midi_zero[..n],
+                &mut self.midi_out_l[..n],
+                &mut self.midi_out_r[..n],
+                n,
+                transport,
+                &self.midi_events,
+            );
+        } else if let Some(ref sample_buf) = midi_slot.sampler_buffer {
+            self.midi_sampler.process_rt(
+                sample_buf,
+                midi_slot.sampler_config,
+                &mut self.midi_out_l[..n],
+                &mut self.midi_out_r[..n],
+                n,
+                &self.midi_events,
+            );
+        } else {
+            self.midi_synth.process_rt(
+                midi_slot.builtin_preset,
+                &mut self.midi_out_l[..n],
+                &mut self.midi_out_r[..n],
+                n,
+                &self.midi_events,
+            );
+        }
+
+        for i in 0..n {
+            let l = self.midi_out_l[i];
+            let r = self.midi_out_r[i];
+            self.scratch[i * 2] = if l.is_finite() { l } else { 0.0 };
+            self.scratch[i * 2 + 1] = if r.is_finite() { r } else { 0.0 };
+        }
+
+        // Identical lane mixer strip: Color FX, Volume/Mute smoother, Start/Stop envelope, Stop FX tails!
+        let post_fader_fx = self.color_fx.is_post_fader();
+        let fast_gain = !self.stopping && self.env_gain >= 1.0 && self.vol_smoother.is_settled();
+
+        if self.color_fx.is_fast_bypass() && fast_gain {
+            let gain = self.vol_smoother.current();
+            if gain > 1e-6 {
+                let slice = &mut self.scratch[..n * 2];
+                for i in 0..n {
+                    slice[i * 2] *= gain;
+                    slice[i * 2 + 1] *= gain;
+                }
+            } else {
+                self.scratch[..n * 2].fill(0.0);
+            }
+        } else if post_fader_fx {
+            for i in 0..n {
+                let env = self.step_env_gain();
+                let gain = self.vol_smoother.next() * env;
+                self.scratch[i * 2] *= gain;
+                self.scratch[i * 2 + 1] *= gain;
+            }
+            self.color_fx
+                .process_block(&mut self.scratch[..n * 2], n, master_bpm);
+        } else {
+            self.color_fx
+                .process_block(&mut self.scratch[..n * 2], n, master_bpm);
+            for i in 0..n {
+                let env = self.step_env_gain();
+                let gain = self.vol_smoother.next() * env;
+                self.scratch[i * 2] *= gain;
+                self.scratch[i * 2 + 1] *= gain;
+            }
+        }
+
+        if !self.stopping {
+            self.stop_tail.capture_block(&self.scratch[..n * 2], n);
+            if self.stop_tail.has_tail() {
+                self.stop_tail
+                    .mix_tails_into(None, &mut self.scratch[..n * 2], n, master_bpm);
+            }
+        } else {
+            match self.stop_fade_mode {
+                ActiveStopMode::TailCrossfade => {
+                    self.stem_scratch[..n * 2].copy_from_slice(&self.scratch[..n * 2]);
+                    self.stop_tail.mix_tails_into(
+                        Some(&self.stem_scratch[..n * 2]),
+                        &mut self.scratch[..n * 2],
+                        n,
+                        master_bpm,
+                    );
+                }
+                ActiveStopMode::TapeStop => {
+                    self.stop_tail
+                        .process_tape_stop_block(&mut self.scratch[..n * 2], n);
+                    if self.stop_tail.has_tail() {
+                        self.stop_tail
+                            .mix_tails_into(None, &mut self.scratch[..n * 2], n, master_bpm);
+                    }
+                }
+                ActiveStopMode::Cut | ActiveStopMode::FadeOut => {
+                    if self.stop_tail.has_tail() {
+                        self.stop_tail
+                            .mix_tails_into(None, &mut self.scratch[..n * 2], n, master_bpm);
+                    }
+                }
+            }
+        }
+
+        for i in 0..n {
+            self.peak
+                .observe(self.scratch[i * 2].abs().max(self.scratch[i * 2 + 1].abs()));
+        }
+        mix_add_in_place(&mut deck_out[..n * 2], &self.scratch[..n * 2]);
+        if self.cue {
+            mix_add_in_place(&mut col_cue_out[..n * 2], &self.scratch[..n * 2]);
+        }
+
+        let seq_finished = !self.stopping && self.midi_seq.is_finished();
+        if seq_finished {
+            if let Some(m) = self.midi_slots[slot_idx].as_ref() {
+                if m.stop_fx.is_tail_fx() {
+                    self.stop_tail.trigger_tail(master_bpm, false);
+                }
+            }
+        }
+
+        let stop_finished = if self.stopping {
+            match self.stop_fade_mode {
+                ActiveStopMode::TapeStop => !self.stop_tail.is_tape_stopping(),
+                _ => self.env_gain <= 1e-5,
+            }
+        } else {
+            false
+        };
+
+        if stop_finished || seq_finished {
+            if self.stop_fade_mode == ActiveStopMode::TailCrossfade {
+                self.stop_tail.finish_fade_feed();
+            }
+            self.stop_tail.cancel_tape_stop();
+            let mut flush_evs = [PluginMidiEvent::all_notes_off(0); 1];
+            let dropped_pat = self.midi_seq.stop(&mut self.pending_midi_events);
+            if dropped_pat.is_some() && self.pending_drop.midi_pattern.is_none() {
+                self.pending_drop.midi_pattern = dropped_pat;
+            }
+            if let Some(m) = self.midi_slots[slot_idx].as_ref() {
+                if let Some(ref plugin) = m.plugin {
+                    // Deliver final All Notes Off directly so plugin stops cleanly
+                    plugin.process_rt(
+                        &self.midi_zero[..1],
+                        &self.midi_zero[..1],
+                        &mut self.midi_out_l[..1],
+                        &mut self.midi_out_r[..1],
+                        1,
+                        transport,
+                        &flush_evs,
+                    );
+                } else {
+                    self.midi_synth.all_notes_off();
+                    self.midi_sampler.all_notes_off();
+                }
+            }
+            let _ = &mut flush_evs;
+            self.pending_midi_events.clear();
+            self.active_slot = None;
+            self.active_is_midi = false;
+            self.stopping = false;
+            self.midi_stop_flushed = false;
+            self.stop_fade_mode = ActiveStopMode::Cut;
+            self.env_gain = 0.0;
+        }
+    }
+
+    /// Render single-note MIDI Editor auditioning for an inactive MIDI slot directly into the Cue preview bus
+    /// without interrupting any active audio sample or MIDI card on this lane!
+    pub fn render_midi_audition_into(
+        &mut self,
+        transport: &PluginTransportInfo,
+        frames: usize,
+        cue_out: &mut [f32],
+    ) {
+        let Some(slot_idx) = self.audition_slot else {
+            return;
+        };
+        if self.active_slot == Some(slot_idx) && self.active_is_midi {
+            self.audition_slot = None;
+            self.audition_events.clear();
+            self.audition_tail_frames = 0;
+            return;
+        }
+        let n = frames
+            .min(self.midi_out_l.len())
+            .min(self.midi_out_r.len())
+            .min(cue_out.len() / 2);
+        if n == 0 {
+            return;
+        }
+        let Some(midi_slot) = self.midi_slots[slot_idx].as_ref() else {
+            self.audition_slot = None;
+            self.audition_events.clear();
+            self.audition_tail_frames = 0;
+            return;
+        };
+        if let Some(ref plugin) = midi_slot.plugin {
+            plugin.process_rt(
+                &self.midi_zero[..n],
+                &self.midi_zero[..n],
+                &mut self.midi_out_l[..n],
+                &mut self.midi_out_r[..n],
+                n,
+                transport,
+                &self.audition_events,
+            );
+        } else if let Some(ref sample_buf) = midi_slot.sampler_buffer {
+            self.midi_sampler.process_rt(
+                sample_buf,
+                midi_slot.sampler_config,
+                &mut self.midi_out_l[..n],
+                &mut self.midi_out_r[..n],
+                n,
+                &self.audition_events,
+            );
+        } else {
+            self.midi_synth.process_rt(
+                midi_slot.builtin_preset,
+                &mut self.midi_out_l[..n],
+                &mut self.midi_out_r[..n],
+                n,
+                &self.audition_events,
+            );
+        }
+        self.audition_events.clear();
+        for i in 0..n {
+            let l = self.midi_out_l[i];
+            let r = self.midi_out_r[i];
+            if l.is_finite() {
+                cue_out[i * 2] += l;
+            }
+            if r.is_finite() {
+                cue_out[i * 2 + 1] += r;
+            }
+        }
+        self.audition_tail_frames = self.audition_tail_frames.saturating_sub(n);
+        if self.audition_tail_frames == 0 {
+            self.audition_slot = None;
         }
     }
 }

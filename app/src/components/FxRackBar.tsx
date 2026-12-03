@@ -1,12 +1,27 @@
 import React, { useCallback, useMemo, useRef, useState } from "react";
-import { ChevronLeft, ChevronRight, Plus, Power, Trash2, Zap } from "lucide-react";
+import {
+  Check,
+  ChevronDown,
+  ChevronLeft,
+  ChevronRight,
+  ExternalLink,
+  Plug,
+  Plus,
+  Power,
+  Trash2,
+  Zap,
+} from "lucide-react";
 import { api } from "@/api";
 import { Knob } from "@/components/audio-ui/knob";
 import { Led } from "@/components/audio-ui/led";
 import {
   DropdownMenu,
   DropdownMenuContent,
+  DropdownMenuGroup,
   DropdownMenuItem,
+  DropdownMenuLabel,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import {
   Select,
@@ -34,6 +49,7 @@ interface FxRackBarProps {
   visibleLaneCount: VisibleLaneCount;
   onAddFx: (slotIdx: number, kind?: BeatFxKind) => void;
   onRemoveFx: (unitIdx: number) => void;
+  onPickPlugin: (unitIdx: number) => void;
 }
 
 const SLOT_INDICES = [0, 1, 2] as const;
@@ -104,7 +120,8 @@ const formatPercent = (v: number) => `${Math.round(v * 100)}%`;
 const EmptyFxSlotCard: React.FC<{
   slotIdx: number;
   onAdd: (slotIdx: number, kind?: BeatFxKind) => void;
-}> = React.memo(({ slotIdx, onAdd }) => {
+  onPickPlugin: (slotIdx: number) => void;
+}> = React.memo(({ slotIdx, onAdd, onPickPlugin }) => {
   const style = FX_UNIT_STYLES[slotIdx] ?? FX_UNIT_STYLES[0];
   return (
     <div className="@container flex min-h-[54px] min-w-0 flex-col items-center justify-center gap-1.5 rounded-[12px] border border-dashed border-white/[0.08] bg-black/15 px-3 py-2 text-center transition-colors hover:border-primary/45 hover:bg-primary/[0.05] @[440px]:flex-row @[440px]:justify-between @[440px]:gap-2">
@@ -129,6 +146,15 @@ const EmptyFxSlotCard: React.FC<{
             {BEAT_FX_META[fxId].label}
           </button>
         ))}
+        <button
+          type="button"
+          onClick={() => onPickPlugin(slotIdx)}
+          className="inline-flex cursor-pointer items-center gap-1 rounded border border-sky-400/35 bg-sky-500/12 px-1.5 py-0.5 font-mono text-[9.5px] font-semibold text-sky-300 transition-colors hover:border-sky-400/70 hover:bg-sky-500/20"
+          title={`Load an installed AU or VST3 Effect plugin into ${style.label}`}
+        >
+          <Plug className="size-2.5" />
+          AU/VST3
+        </button>
       </div>
     </div>
   );
@@ -138,11 +164,14 @@ const FxModuleCard: React.FC<{
   unit: FxUnitSnapshot;
   visibleLaneCount: VisibleLaneCount;
   onContextMenu: (unitIdx: number, clientX: number, clientY: number) => void;
-}> = React.memo(({ unit, visibleLaneCount, onContextMenu }) => {
+  onPickPlugin: (unitIdx: number) => void;
+}> = React.memo(({ unit, visibleLaneCount, onContextMenu, onPickPlugin }) => {
   const holdActiveRef = useRef(false);
   const [isHolding, setIsHolding] = useState(false);
   const style = FX_UNIT_STYLES[unit.unit] ?? FX_UNIT_STYLES[0];
   const meta = BEAT_FX_META[unit.kind] ?? BEAT_FX_META.dub_delay;
+  const plugin = unit.plugin ?? null;
+  const displayTitle = plugin ? plugin.name : meta.label;
   const divIdx = Math.max(
     0,
     BEAT_DIVISIONS.findIndex((d) => d.id === unit.beat_div)
@@ -255,83 +284,219 @@ const FxModuleCard: React.FC<{
 
         <div className="flex min-w-0 flex-1 flex-col justify-center gap-1">
           <div className="flex min-w-0 items-center gap-1.5">
-            <Select
-              value={unit.kind}
-              onValueChange={(val) => {
-                if (val) api.setFxUnitKind(unit.unit, val as BeatFxKind);
-              }}
-            >
-              <SelectTrigger
-                size="sm"
-                className="w-[116px] border-white/[0.10] bg-[rgba(7,10,17,0.65)] px-2 py-0 text-[11px] font-semibold shadow-[inset_0_1px_2px_rgba(0,0,0,0.5)] data-[size=sm]:h-[22px]"
+            <DropdownMenu>
+              <DropdownMenuTrigger
+                className={cn(
+                  "group flex h-[22px] cursor-pointer items-center justify-between gap-1.5 rounded-[min(var(--radius-md),10px)] border border-white/[0.10] bg-[rgba(7,10,17,0.65)] px-2 py-0 text-[11px] font-semibold text-foreground shadow-[inset_0_1px_2px_rgba(0,0,0,0.5)] transition-colors outline-none select-none hover:border-white/20 hover:bg-[rgba(12,16,26,0.85)] focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/50 data-popup-open:border-white/25 data-popup-open:bg-[rgba(14,19,30,0.92)]",
+                  plugin ? "w-[144px]" : "w-[116px]"
+                )}
                 aria-label={`${style.label} Effect`}
-                title={meta.description}
+                title={
+                  plugin
+                    ? `${plugin.name} (${plugin.format.toUpperCase()} · ${plugin.manufacturer})`
+                    : meta.description
+                }
               >
-                <SelectValue>
-                  <span className="truncate">{meta.label}</span>
-                </SelectValue>
-              </SelectTrigger>
-              <SelectContent align="start">
-                {BEAT_FX_LIST.map((fxId) => {
-                  const m = BEAT_FX_META[fxId];
-                  return (
-                    <SelectItem key={fxId} value={fxId} className="text-xs">
-                      <span className="font-semibold">{m.label}</span>
-                      <span className="ml-auto rounded bg-secondary px-1 font-mono text-[9px] text-muted-foreground">
-                        {m.modeTag}
-                      </span>
-                    </SelectItem>
-                  );
-                })}
-              </SelectContent>
-            </Select>
+                <span className="flex min-w-0 items-center gap-1">
+                  {plugin && (
+                    <span
+                      className={cn(
+                        "shrink-0 rounded px-1 py-px font-mono text-[8px] font-bold uppercase leading-none",
+                        plugin.format === "vst3"
+                          ? "bg-amber-500/20 text-amber-300"
+                          : "bg-sky-500/20 text-sky-300"
+                      )}
+                    >
+                      {plugin.format}
+                    </span>
+                  )}
+                  <span className="truncate">{displayTitle}</span>
+                </span>
+                <ChevronDown className="size-3 shrink-0 text-muted-foreground transition-transform duration-150 group-data-popup-open:rotate-180" />
+              </DropdownMenuTrigger>
+              <DropdownMenuContent
+                align="start"
+                side="bottom"
+                sideOffset={5}
+                className="w-[248px] rounded-xl border border-white/[0.12] bg-[#141925]/98 p-1.5 shadow-[0_14px_36px_-6px_rgba(0,0,0,0.85),0_0_0_1px_rgba(255,255,255,0.04)] ring-0 backdrop-blur-md"
+              >
+                {plugin && (
+                  <div
+                    className={cn(
+                      "mb-1 flex items-start gap-2 rounded-lg border px-2 py-1.5 select-none",
+                      plugin.format === "vst3"
+                        ? "border-amber-400/25 bg-amber-500/[0.08]"
+                        : "border-sky-400/25 bg-sky-500/[0.08]"
+                    )}
+                  >
+                    <span className="mt-[2px] flex w-3.5 shrink-0 items-center justify-center">
+                      <Check
+                        className="size-3.5 stroke-[2.5]"
+                        style={{ color: style.accent }}
+                      />
+                    </span>
+                    <div className="min-w-0 flex-1">
+                      <div className="truncate text-[12px] font-semibold leading-tight text-foreground">
+                        {plugin.name}
+                      </div>
+                      {plugin.manufacturer && (
+                        <div className="mt-0.5 truncate text-[10px] leading-tight text-muted-foreground/85">
+                          {plugin.manufacturer}
+                        </div>
+                      )}
+                    </div>
+                    <span
+                      className={cn(
+                        "mt-[1px] inline-flex min-w-[46px] shrink-0 items-center justify-center rounded border px-1.5 py-[2px] font-mono text-[9px] font-bold uppercase leading-none",
+                        plugin.format === "vst3"
+                          ? "border-amber-400/35 bg-amber-500/20 text-amber-300"
+                          : "border-sky-400/35 bg-sky-500/20 text-sky-300"
+                      )}
+                    >
+                      {plugin.format}
+                    </span>
+                  </div>
+                )}
+
+                <DropdownMenuItem
+                  onClick={() => onPickPlugin(unit.unit)}
+                  className="flex cursor-pointer items-center gap-2 rounded-md px-2 py-1.5 text-[11.5px] font-medium text-sky-300 transition-colors data-highlighted:bg-sky-500/15 data-highlighted:text-sky-200"
+                >
+                  <Plug className="size-3.5 shrink-0 text-sky-400" />
+                  <span className="min-w-0 flex-1 truncate">
+                    {plugin ? "Change Plugin…" : "Load Plugin…"}
+                  </span>
+                  <span className="shrink-0 rounded border border-sky-400/25 bg-sky-500/10 px-1.5 py-[2px] font-mono text-[8.5px] font-semibold tracking-wide text-sky-300/85 uppercase leading-none">
+                    AU / VST3
+                  </span>
+                </DropdownMenuItem>
+
+                <DropdownMenuSeparator className="my-1.5 bg-white/[0.08]" />
+
+                <DropdownMenuGroup>
+                  <DropdownMenuLabel className="px-2 pt-0.5 pb-1 text-[9.5px] font-semibold tracking-[0.09em] text-muted-foreground/65 uppercase">
+                    Built-in Effects
+                  </DropdownMenuLabel>
+                  {BEAT_FX_LIST.map((fxId) => {
+                    const m = BEAT_FX_META[fxId];
+                    const isSelected = !plugin && unit.kind === fxId;
+                    return (
+                      <DropdownMenuItem
+                        key={fxId}
+                        onClick={() => api.setFxUnitKind(unit.unit, fxId)}
+                        className={cn(
+                          "flex cursor-pointer items-center gap-2 rounded-md px-2 py-1.5 text-[12px] transition-colors data-highlighted:bg-white/[0.08] data-highlighted:text-foreground",
+                          isSelected
+                            ? "bg-white/[0.06] text-foreground"
+                            : "text-foreground/85"
+                        )}
+                      >
+                        <span className="flex w-3.5 shrink-0 items-center justify-center">
+                          {isSelected && (
+                            <Check
+                              className="size-3.5 stroke-[2.5]"
+                              style={{ color: style.accent }}
+                            />
+                          )}
+                        </span>
+                        <span
+                          className={cn(
+                            "min-w-0 flex-1 truncate",
+                            isSelected ? "font-semibold" : "font-medium"
+                          )}
+                        >
+                          {m.label}
+                        </span>
+                        <span
+                          className={cn(
+                            "inline-flex min-w-[46px] shrink-0 items-center justify-center rounded border px-1.5 py-[2px] font-mono text-[8.5px] font-semibold tracking-wider uppercase leading-none",
+                            m.modeTag === "SEND"
+                              ? "border-teal-400/20 bg-teal-500/[0.10] text-teal-300/85"
+                              : "border-white/[0.09] bg-white/[0.04] text-muted-foreground/85"
+                          )}
+                        >
+                          {m.modeTag}
+                        </span>
+                      </DropdownMenuItem>
+                    );
+                  })}
+                </DropdownMenuGroup>
+              </DropdownMenuContent>
+            </DropdownMenu>
           </div>
 
           <div className="flex min-w-0 items-center gap-1.5">
-            {/* Beat-Synced Division Stepper */}
-            <div className="audio-screen flex h-[22px] shrink-0 items-center rounded-md border border-white/[0.10] bg-[rgba(7,10,17,0.72)] px-0.5">
+            {plugin ? (
               <button
                 type="button"
-                onClick={() => stepDivision(-1)}
-                className="inline-flex size-4 cursor-pointer items-center justify-center rounded text-muted-foreground hover:bg-white/10 hover:text-foreground"
-                aria-label={`${style.label} shorter beat division`}
-                title="Shorter beat division"
-              >
-                <ChevronLeft className="size-3" />
-              </button>
-              <Select
-                value={unit.beat_div}
-                onValueChange={(val) => {
-                  if (val) api.setFxUnitBeatDiv(unit.unit, val as BeatDivision);
+                onClick={() => {
+                  if (plugin.editor_open) {
+                    void api.closeFxPluginEditor(unit.unit);
+                  } else {
+                    void api.openFxPluginEditor(unit.unit);
+                  }
                 }}
+                title={
+                  plugin.editor_open
+                    ? `Close ${plugin.name} window`
+                    : `Open ${plugin.name} native floating UI`
+                }
+                className={cn(
+                  "inline-flex h-[22px] shrink-0 cursor-pointer items-center gap-1 rounded border px-2 font-mono text-[9.5px] font-bold transition-colors",
+                  plugin.editor_open
+                    ? "border-emerald-400/80 bg-emerald-500/25 text-emerald-200 hover:bg-emerald-500/35"
+                    : "border-sky-400/50 bg-sky-500/15 text-sky-200 hover:border-sky-400/80 hover:bg-sky-500/25"
+                )}
               >
-                <SelectTrigger
-                  size="sm"
-                  hideIcon
-                  className="w-[32px] cursor-pointer justify-center gap-0 rounded border-0 bg-transparent px-1 py-0 font-mono text-[10px] font-bold shadow-none hover:bg-white/10 focus-visible:ring-0 data-[size=sm]:h-[18px] data-[size=sm]:rounded dark:bg-transparent dark:hover:bg-white/10"
-                  aria-label={`${style.label} Beat Division`}
-                  title="Select beat division"
-                >
-                  <SelectValue className="justify-center">{divLabel}</SelectValue>
-                </SelectTrigger>
-                <SelectContent align="center">
-                  {BEAT_DIVISIONS.map((d) => (
-                    <SelectItem key={d.id} value={d.id} className="font-mono text-xs">
-                      {d.label} beat{d.id === "beat1" ? "" : "s"}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
-              <button
-                type="button"
-                onClick={() => stepDivision(1)}
-                className="inline-flex size-4 cursor-pointer items-center justify-center rounded text-muted-foreground hover:bg-white/10 hover:text-foreground"
-                aria-label={`${style.label} longer beat division`}
-                title="Longer beat division"
-              >
-                <ChevronRight className="size-3" />
+                <ExternalLink className="size-2.5" />
+                {plugin.editor_open ? "UI OPEN" : "OPEN UI"}
               </button>
-            </div>
+            ) : (
+              /* Beat-Synced Division Stepper */
+              <div className="audio-screen flex h-[22px] shrink-0 items-center rounded-md border border-white/[0.10] bg-[rgba(7,10,17,0.72)] px-0.5">
+                <button
+                  type="button"
+                  onClick={() => stepDivision(-1)}
+                  className="inline-flex size-4 cursor-pointer items-center justify-center rounded text-muted-foreground hover:bg-white/10 hover:text-foreground"
+                  aria-label={`${style.label} shorter beat division`}
+                  title="Shorter beat division"
+                >
+                  <ChevronLeft className="size-3" />
+                </button>
+                <Select
+                  value={unit.beat_div}
+                  onValueChange={(val) => {
+                    if (val) api.setFxUnitBeatDiv(unit.unit, val as BeatDivision);
+                  }}
+                >
+                  <SelectTrigger
+                    size="sm"
+                    hideIcon
+                    className="w-[32px] cursor-pointer justify-center gap-0 rounded border-0 bg-transparent px-1 py-0 font-mono text-[10px] font-bold shadow-none hover:bg-white/10 focus-visible:ring-0 data-[size=sm]:h-[18px] data-[size=sm]:rounded dark:bg-transparent dark:hover:bg-white/10"
+                    aria-label={`${style.label} Beat Division`}
+                    title="Select beat division"
+                  >
+                    <SelectValue className="justify-center">{divLabel}</SelectValue>
+                  </SelectTrigger>
+                  <SelectContent align="center">
+                    {BEAT_DIVISIONS.map((d) => (
+                      <SelectItem key={d.id} value={d.id} className="font-mono text-xs">
+                        {d.label} beat{d.id === "beat1" ? "" : "s"}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+                <button
+                  type="button"
+                  onClick={() => stepDivision(1)}
+                  className="inline-flex size-4 cursor-pointer items-center justify-center rounded text-muted-foreground hover:bg-white/10 hover:text-foreground"
+                  aria-label={`${style.label} longer beat division`}
+                  title="Longer beat division"
+                >
+                  <ChevronRight className="size-3" />
+                </button>
+              </div>
+            )}
 
             <button
               type="button"
@@ -397,34 +562,36 @@ const FxModuleCard: React.FC<{
             <span className="audio-print text-[8.5px]">WET</span>
           </div>
 
-          <div className="flex flex-col items-center gap-[2px]">
-            <Knob
-              aria-label={`${style.label} ${meta.paramLabel}`}
-              size="xs"
-              className="size-7"
-              dragMode="vertical"
-              min={0}
-              max={1}
-              step={0.01}
-              defaultValue={0.6}
-              value={unit.param}
-              valueLabel="auto"
-              formatValue={formatPercent}
-              onValueChange={(v) => api.setFxUnitParam(unit.unit, v)}
-            />
-            <span className="audio-print inline-grid place-items-center text-[8.5px]">
-              {BEAT_FX_LIST.map((fxId) => (
-                <span
-                  key={fxId}
-                  aria-hidden="true"
-                  className="invisible col-start-1 row-start-1"
-                >
-                  {BEAT_FX_META[fxId].paramLabel}
-                </span>
-              ))}
-              <span className="col-start-1 row-start-1">{meta.paramLabel}</span>
-            </span>
-          </div>
+          {!plugin && (
+            <div className="flex flex-col items-center gap-[2px]">
+              <Knob
+                aria-label={`${style.label} ${meta.paramLabel}`}
+                size="xs"
+                className="size-7"
+                dragMode="vertical"
+                min={0}
+                max={1}
+                step={0.01}
+                defaultValue={0.6}
+                value={unit.param}
+                valueLabel="auto"
+                formatValue={formatPercent}
+                onValueChange={(v) => api.setFxUnitParam(unit.unit, v)}
+              />
+              <span className="audio-print inline-grid place-items-center text-[8.5px]">
+                {BEAT_FX_LIST.map((fxId) => (
+                  <span
+                    key={fxId}
+                    aria-hidden="true"
+                    className="invisible col-start-1 row-start-1"
+                  >
+                    {BEAT_FX_META[fxId].paramLabel}
+                  </span>
+                ))}
+                <span className="col-start-1 row-start-1">{meta.paramLabel}</span>
+              </span>
+            </div>
+          )}
         </div>
 
         <span className="hidden h-9 w-px shrink-0 bg-white/[0.08] @[410px]:block" aria-hidden="true" />
@@ -484,7 +651,7 @@ const FxModuleCard: React.FC<{
 });
 
 export const FxRackBar: React.FC<FxRackBarProps> = React.memo(
-  ({ fxUnits, visibleSlots, visibleLaneCount, onAddFx, onRemoveFx }) => {
+  ({ fxUnits, visibleSlots, visibleLaneCount, onAddFx, onRemoveFx, onPickPlugin }) => {
     const [fxContextMenu, setFxContextMenu] = useState<{
       unitIdx: number;
       clientX: number;
@@ -544,6 +711,7 @@ export const FxRackBar: React.FC<FxRackBarProps> = React.memo(
                   key={`empty-${slotIdx}`}
                   slotIdx={slotIdx}
                   onAdd={onAddFx}
+                  onPickPlugin={onPickPlugin}
                 />
               );
             }
@@ -553,6 +721,7 @@ export const FxRackBar: React.FC<FxRackBarProps> = React.memo(
                 unit={unit}
                 visibleLaneCount={visibleLaneCount}
                 onContextMenu={handleOpenContextMenu}
+                onPickPlugin={onPickPlugin}
               />
             );
           })}
@@ -574,8 +743,36 @@ export const FxRackBar: React.FC<FxRackBarProps> = React.memo(
               onContextMenu={(e) => e.preventDefault()}
             >
               <div className="px-2 py-1 font-mono text-[10px] font-semibold text-muted-foreground">
-                {fxContextMenuStyle.label} · {fxContextMenuMeta.label}
+                {fxContextMenuStyle.label} ·{" "}
+                {fxContextMenuUnit.plugin ? fxContextMenuUnit.plugin.name : fxContextMenuMeta.label}
               </div>
+              <DropdownMenuItem
+                onClick={() => {
+                  const unitIdx = fxContextMenuUnit.unit;
+                  setFxContextMenu(null);
+                  onPickPlugin(unitIdx);
+                }}
+              >
+                <Plug className="size-3.5 text-sky-400" />
+                <span>
+                  {fxContextMenuUnit.plugin
+                    ? "Change AU / VST3 Plugin…"
+                    : "Load AU / VST3 Plugin…"}
+                </span>
+              </DropdownMenuItem>
+              {fxContextMenuUnit.plugin && (
+                <DropdownMenuItem
+                  onClick={() => {
+                    const unitIdx = fxContextMenuUnit.unit;
+                    setFxContextMenu(null);
+                    void api.unloadFxPlugin(unitIdx);
+                  }}
+                >
+                  <Trash2 className="size-3.5" />
+                  <span>Unload Plugin (Back to Built-in FX)</span>
+                </DropdownMenuItem>
+              )}
+              <DropdownMenuSeparator />
               <DropdownMenuItem
                 variant="destructive"
                 onClick={() => {

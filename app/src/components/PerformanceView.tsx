@@ -42,18 +42,27 @@ import {
   type LaneSnapshot,
   type LoopDto,
   type MashupSetDto,
+  type MidiClipDto,
+  type PluginDescriptor,
   type SamplePackDto,
   type SlotPage,
   type SlotPickerTarget,
   type SlotSnapshot,
   type StemType,
+  type SuperknobPreset,
   type VisibleLaneCount,
 } from "@/types";
 import { isPointerOverDeleteDropzone } from "./DragDeleteMorphOverlay";
-import { FxRackBar } from "./FxRackBar";
+import { FX_UNIT_STYLES, FxRackBar } from "./FxRackBar";
+import { InstrumentPickerModal, type SelectedInstrumentChoice } from "./InstrumentPickerModal";
+import { PluginPickerModal, type PluginPickerTarget } from "./PluginPickerModal";
 import { SampleBank } from "./SampleBank";
 import { SamplePickerModal, type F1BrowseModalHandle } from "./SamplePickerModal";
 import { SampleSetsBar } from "./SampleSetsBar";
+import {
+  SuperknobEditorModal,
+  type SuperknobStudioTarget,
+} from "./SuperknobEditorModal";
 import { StemBadges } from "./StemBadges";
 
 const SLOT_DRAG_THRESHOLD_PX = 6;
@@ -250,6 +259,9 @@ interface PerformanceViewProps {
   onSetsChanged: () => void;
   onRefreshLibrary?: () => void;
   onEditSample?: (laneIdx: number, slot: SlotSnapshot) => void;
+  onCreateMidiCard?: (target: SlotPickerTarget) => void;
+  onEditMidiCard?: (laneIdx: number, slot: SlotSnapshot) => void;
+  onOpenMidiClipEditor?: (clipId: string, target?: SlotPickerTarget | null) => void;
   onOpenPrep: (trackId: string) => void;
   onPrepareSongForSlot: (filePath: string, target: SlotPickerTarget) => void;
   onEnsurePerformanceView?: () => void;
@@ -284,6 +296,9 @@ export const PerformanceView: React.FC<PerformanceViewProps> = React.memo(
     onSetsChanged,
     onRefreshLibrary,
     onEditSample,
+    onCreateMidiCard,
+    onEditMidiCard,
+    onOpenMidiClipEditor,
     onOpenPrep,
     onPrepareSongForSlot,
     onEnsurePerformanceView,
@@ -319,6 +334,27 @@ export const PerformanceView: React.FC<PerformanceViewProps> = React.memo(
         ),
       [visibleLaneCount, layout, keyboardConfig.mode, keyboardConfig.customBindings]
     );
+
+    const [superknobs, setSuperknobs] = useState<SuperknobPreset[]>([]);
+    const [superknobStudio, setSuperknobStudio] = useState<SuperknobStudioTarget | null>(null);
+
+    useEffect(() => {
+      if (!isTauri()) return;
+      let cancelled = false;
+      api
+        .listSuperknobs()
+        .then((list) => {
+          if (!cancelled) setSuperknobs(list);
+        })
+        .catch(() => {});
+      return () => {
+        cancelled = true;
+      };
+    }, []);
+
+    const handleOpenSuperknobStudio = useCallback((laneIdx: number, presetId?: string) => {
+      setSuperknobStudio({ laneIdx, presetId });
+    }, []);
 
     const updateKeyboardConfig = useCallback(
       (updater: (prev: KeyboardMappingConfig) => KeyboardMappingConfig) => {
@@ -1191,22 +1227,25 @@ export const PerformanceView: React.FC<PerformanceViewProps> = React.memo(
             : slotSnap.track_title?.trim() || "Sample";
           const locLabel = `Lane ${laneIdx + 1} · #${getBlockSlotNumber(laneIdx, slotOrder)}`;
           const restoreLoopId = slotSnap.loop_id;
+          const restoreMidiClipId = slotSnap.slot_kind === "midi" ? slotSnap.midi_clip_id : null;
           api
             .clearSlot(laneIdx, slotOrder)
             .then(() => {
               toast(`Removed “${sampleLabel}” from ${locLabel}`, {
-                action: restoreLoopId
-                  ? {
-                      label: "Undo",
-                      onClick: () => {
-                        api
-                          .loadSampleToSlot(laneIdx, slotOrder, restoreLoopId)
-                          .catch((err) =>
-                            onNotifyRef.current(`Failed to restore sample: ${String(err)}`)
+                action:
+                  restoreMidiClipId || restoreLoopId
+                    ? {
+                        label: "Undo",
+                        onClick: () => {
+                          const restorePromise = restoreMidiClipId
+                            ? api.loadMidiClipToSlot(laneIdx, slotOrder, restoreMidiClipId)
+                            : api.loadSampleToSlot(laneIdx, slotOrder, restoreLoopId!);
+                          restorePromise.catch((err) =>
+                            onNotifyRef.current(`Failed to restore slot: ${String(err)}`)
                           );
-                      },
-                    }
-                  : undefined,
+                        },
+                      }
+                    : undefined,
               });
             })
             .catch((err) => {
@@ -1498,22 +1537,26 @@ export const PerformanceView: React.FC<PerformanceViewProps> = React.memo(
           if (droppedOnDelete) {
             const srcLocLabel = `Lane ${src.lane + 1} · #${getBlockSlotNumber(src.lane, src.slot)}`;
             const restoreLoopId = src.snapshot.loop_id;
+            const restoreMidiClipId =
+              src.snapshot.slot_kind === "midi" ? src.snapshot.midi_clip_id : null;
             api
               .clearSlot(src.lane, src.slot)
               .then(() => {
                 toast(`Removed “${sampleLabel}” from ${srcLocLabel}`, {
-                  action: restoreLoopId
-                    ? {
-                        label: "Undo",
-                        onClick: () => {
-                          api
-                            .loadSampleToSlot(src.lane, src.slot, restoreLoopId)
-                            .catch((err) =>
-                              onNotifyRef.current(`Failed to restore sample: ${String(err)}`)
+                  action:
+                    restoreMidiClipId || restoreLoopId
+                      ? {
+                          label: "Undo",
+                          onClick: () => {
+                            const restorePromise = restoreMidiClipId
+                              ? api.loadMidiClipToSlot(src.lane, src.slot, restoreMidiClipId)
+                              : api.loadSampleToSlot(src.lane, src.slot, restoreLoopId!);
+                            restorePromise.catch((err) =>
+                              onNotifyRef.current(`Failed to restore slot: ${String(err)}`)
                             );
-                        },
-                      }
-                    : undefined,
+                          },
+                        }
+                      : undefined,
                 });
               })
               .catch((err) => {
@@ -1645,6 +1688,7 @@ export const PerformanceView: React.FC<PerformanceViewProps> = React.memo(
     const handleRemoveFx = useCallback((unitIdx: number) => {
       api.setFxUnitEnabled(unitIdx, false);
       api.setFxUnitRouting(unitIdx, 0, false);
+      void api.unloadFxPlugin(unitIdx);
       setVisibleFxSlots((prev) => {
         const next = prev.filter((i) => i !== unitIdx);
         try {
@@ -1656,6 +1700,102 @@ export const PerformanceView: React.FC<PerformanceViewProps> = React.memo(
       });
     }, []);
 
+    const [pluginPicker, setPluginPicker] = useState<{
+      kind: "fx" | "instrument";
+      index: number;
+      target: PluginPickerTarget;
+    } | null>(null);
+
+    const [midiInstrumentPicker, setMidiInstrumentPicker] = useState<{
+      laneIdx: number;
+      slot: SlotSnapshot;
+    } | null>(null);
+
+    const handleOpenMidiCardInstrumentPicker = useCallback(
+      (laneIdx: number, slot: SlotSnapshot) => {
+        if (slot.slot_kind !== "midi" || !slot.midi_clip_id) return;
+        setMidiInstrumentPicker({ laneIdx, slot });
+      },
+      []
+    );
+
+    const handleSelectMidiCardInstrument = useCallback(
+      async (selection: SelectedInstrumentChoice) => {
+        if (!midiInstrumentPicker?.slot.midi_clip_id) return;
+        const clipId = midiInstrumentPicker.slot.midi_clip_id;
+        await api.setMidiClipInstrument({
+          clipId,
+          instrumentId: selection.instrumentId,
+          instrumentName: selection.instrumentName,
+          instrumentFormat: selection.instrumentFormat,
+          isDrumKit: selection.isDrumKit,
+          samplerRootNote: selection.samplerRootNote ?? null,
+          samplerPreserveFormants: selection.samplerPreserveFormants ?? null,
+          targetLane: midiInstrumentPicker.laneIdx,
+          targetSlot: midiInstrumentPicker.slot.slot_order,
+          openEditor:
+            selection.instrumentFormat === "au" || selection.instrumentFormat === "vst3",
+        });
+        onNotify(`Switched MIDI card instrument to “${selection.instrumentName}”`);
+      },
+      [midiInstrumentPicker, onNotify]
+    );
+
+    const handleOpenFxPluginPicker = useCallback(
+      (unitIdx: number) => {
+        const style = FX_UNIT_STYLES[unitIdx] ?? FX_UNIT_STYLES[0];
+        const existing = fxUnits.find((u) => u.unit === unitIdx)?.plugin ?? null;
+        setPluginPicker({
+          kind: "fx",
+          index: unitIdx,
+          target: {
+            category: "effect",
+            title: `Load Effect Plugin · ${style.label}`,
+            subtitle: `AU & VST3 real-time audio effects routed through ${style.label}`,
+            currentPluginId: existing?.plugin_id ?? null,
+          },
+        });
+      },
+      [fxUnits]
+    );
+
+    const handleOpenLaneInstrumentPicker = useCallback(
+      (laneIdx: number) => {
+        const existing = lanes[laneIdx]?.instrument ?? null;
+        setPluginPicker({
+          kind: "instrument",
+          index: laneIdx,
+          target: {
+            category: "instrument",
+            title: `Load Instrument Plugin · Lane ${laneIdx + 1}`,
+            subtitle: "AU & VST3 instruments (e.g. Virtual Riot Superslicer, AUSampler, synths) synced to Master BPM",
+            currentPluginId: existing?.plugin_id ?? null,
+          },
+        });
+      },
+      [lanes]
+    );
+
+    const handleSelectPlugin = useCallback(
+      async (plugin: PluginDescriptor) => {
+        if (!pluginPicker) return;
+        if (pluginPicker.kind === "fx") {
+          const unitIdx = pluginPicker.index;
+          handleAddFx(unitIdx);
+          await api.loadFxPlugin(unitIdx, plugin.id, true);
+          const style = FX_UNIT_STYLES[unitIdx] ?? FX_UNIT_STYLES[0];
+          onNotify(`Loaded ${plugin.format.toUpperCase()} FX "${plugin.name}" into ${style.label}`);
+        } else {
+          const laneIdx = pluginPicker.index;
+          await api.loadLaneInstrument(laneIdx, plugin.id, true);
+          onNotify(
+            `Loaded ${plugin.format.toUpperCase()} Instrument "${plugin.name}" into Lane ${laneIdx + 1}`
+          );
+        }
+      },
+      [pluginPicker, handleAddFx, onNotify]
+    );
+
     const handlePickSample = useCallback(
       async (target: SlotPickerTarget, sample: LoopDto) => {
         try {
@@ -1665,6 +1805,21 @@ export const PerformanceView: React.FC<PerformanceViewProps> = React.memo(
           );
         } catch (err) {
           onNotify(`Failed to load sample: ${String(err)}`);
+          throw err;
+        }
+      },
+      [onNotify]
+    );
+
+    const handlePickMidiClip = useCallback(
+      async (target: SlotPickerTarget, clip: MidiClipDto) => {
+        try {
+          await api.loadMidiClipToSlot(target.lane, target.slot, clip.id);
+          onNotify(
+            `Loaded MIDI “${clip.label}” into Lane ${target.lane + 1} · Slot #${getBlockSlotNumber(target.lane, target.slot)}`
+          );
+        } catch (err) {
+          onNotify(`Failed to load MIDI card: ${String(err)}`);
           throw err;
         }
       },
@@ -1847,22 +2002,29 @@ export const PerformanceView: React.FC<PerformanceViewProps> = React.memo(
       const slotSnap =
         lanes[selectedSlot.lane]?.slots.find((s) => s.slot_order === selectedSlot.slot) ?? null;
       const isEmpty = !slotSnap || slotSnap.state === "empty";
+      const isMidi = !isEmpty && slotSnap.slot_kind === "midi";
       const displayLabel = slotSnap?.label ? stripTrailingBarTag(slotSnap.label) : "";
       const trackTitle = slotSnap?.track_title?.trim() ?? "";
-      const title = isEmpty ? null : trackTitle || displayLabel || "Sample";
+      const title = isEmpty
+        ? null
+        : isMidi
+          ? displayLabel || "MIDI Loop"
+          : trackTitle || displayLabel || "Sample";
       const primaryStem: StemType = normalizeStemType(slotSnap?.stem_type ?? "drums");
-      const activeStems = isEmpty
-        ? []
-        : canonicalizeActiveStems(primaryStem, slotSnap.active_stems);
-      const availableStems = isEmpty
-        ? []
-        : slotSnap.available_stems && slotSnap.available_stems.length > 0
-          ? STEM_TYPES.filter(
-              (st) =>
-                slotSnap.available_stems!.some((a) => normalizeStemType(a) === st) ||
-                activeStems.includes(st)
-            )
-          : activeStems;
+      const activeStems =
+        isEmpty || isMidi
+          ? []
+          : canonicalizeActiveStems(primaryStem, slotSnap.active_stems);
+      const availableStems =
+        isEmpty || isMidi
+          ? []
+          : slotSnap.available_stems && slotSnap.available_stems.length > 0
+            ? STEM_TYPES.filter(
+                (st) =>
+                  slotSnap.available_stems!.some((a) => normalizeStemType(a) === st) ||
+                  activeStems.includes(st)
+              )
+            : activeStems;
       return {
         laneNumber: selectedSlot.lane + 1,
         slotNumber: getBlockSlotNumber(selectedSlot.lane, selectedSlot.slot),
@@ -1934,6 +2096,7 @@ export const PerformanceView: React.FC<PerformanceViewProps> = React.memo(
             visibleLaneCount={visibleLaneCount}
             onAddFx={handleAddFx}
             onRemoveFx={handleRemoveFx}
+            onPickPlugin={handleOpenFxPluginPicker}
           />
         )}
 
@@ -1948,11 +2111,16 @@ export const PerformanceView: React.FC<PerformanceViewProps> = React.memo(
           trackArtworkById={trackArtworkById}
           samplePacks={samplePacks}
           onRefreshLibrary={onRefreshLibrary}
-          f1Units={f1Units}
           blockPages={blockPages}
           onSetBlockPage={handleSetBlockPage}
           onOpenSamplePicker={setPickerTarget}
+          onOpenInstrumentPicker={handleOpenLaneInstrumentPicker}
+          superknobs={superknobs}
+          onOpenSuperknobStudio={handleOpenSuperknobStudio}
           onEditSample={onEditSample}
+          onCreateMidiCard={onCreateMidiCard}
+          onEditMidiCard={onEditMidiCard}
+          onSelectMidiCardInstrument={handleOpenMidiCardInstrumentPicker}
           onOpenPrep={onOpenPrep}
           onNotify={onNotify}
           dragSourceSlot={dragSourceSlot}
@@ -1972,12 +2140,19 @@ export const PerformanceView: React.FC<PerformanceViewProps> = React.memo(
 
         {activeDrag && (() => {
           const { source, target, isDelete } = activeDrag;
+          const isMidiDrag = source.snapshot.slot_kind === "midi";
           const primaryStem: StemType = source.snapshot.stem_type ?? "drums";
-          const accent = resolveSampleAccentColor(primaryStem, source.snapshot.color);
-          const stems = canonicalizeActiveStems(primaryStem, source.snapshot.active_stems);
+          const accent = isMidiDrag
+            ? resolveSampleAccentColor("instrumental", source.snapshot.color ?? "#8b5cf6")
+            : resolveSampleAccentColor(primaryStem, source.snapshot.color);
+          const stems = isMidiDrag
+            ? []
+            : canonicalizeActiveStems(primaryStem, source.snapshot.active_stems);
           const label = source.snapshot.label
             ? stripTrailingBarTag(source.snapshot.label)
-            : "Sample";
+            : isMidiDrag
+              ? "MIDI Loop"
+              : "Sample";
           const vw = typeof window !== "undefined" ? window.innerWidth : 1200;
           const vh = typeof window !== "undefined" ? window.innerHeight : 800;
           const initX = Math.min(ghostPosRef.current.x + 14, Math.max(8, vw - 220));
@@ -2003,7 +2178,13 @@ export const PerformanceView: React.FC<PerformanceViewProps> = React.memo(
               }}
             >
               <div className="flex items-center gap-1.5 font-mono text-[9.5px]">
-                <StemBadges stems={stems} compact />
+                {isMidiDrag ? (
+                  <span className="rounded bg-violet-500/25 px-1.5 py-0.5 text-[9px] font-bold uppercase text-violet-200 ring-1 ring-violet-400/40">
+                    MIDI · {source.snapshot.midi_instrument_name ?? "Synth"}
+                  </span>
+                ) : (
+                  <StemBadges stems={stems} compact />
+                )}
                 {source.snapshot.camelot_key && (
                   <span
                     className="font-bold"
@@ -2061,8 +2242,50 @@ export const PerformanceView: React.FC<PerformanceViewProps> = React.memo(
             setPickerTarget(null);
           }}
           onPickSample={handlePickSample}
+          onPickMidiClip={handlePickMidiClip}
+          onCreateMidiCard={onCreateMidiCard}
+          onEditMidiClip={onOpenMidiClipEditor}
           onPickAllSamples={handlePickAllSamples}
           onPrepareSongForSlot={onPrepareSongForSlot}
+        />
+
+        <PluginPickerModal
+          target={pluginPicker?.target ?? null}
+          onClose={() => setPluginPicker(null)}
+          onSelect={handleSelectPlugin}
+        />
+
+        <InstrumentPickerModal
+          open={midiInstrumentPicker !== null}
+          title={
+            midiInstrumentPicker
+              ? `Select Instrument · ${
+                  midiInstrumentPicker.slot.label
+                    ? stripTrailingBarTag(midiInstrumentPicker.slot.label)
+                    : "MIDI Card"
+                }`
+              : "Select Instrument"
+          }
+          subtitle={
+            midiInstrumentPicker
+              ? `Lane ${midiInstrumentPicker.laneIdx + 1} · Slot #${getBlockSlotNumber(
+                  midiInstrumentPicker.laneIdx,
+                  midiInstrumentPicker.slot.slot_order
+                )} · Built-in synth, Sample Library chop, or AU / VST3 plugin`
+              : undefined
+          }
+          currentInstrumentId={midiInstrumentPicker?.slot.midi_instrument_id ?? null}
+          onClose={() => setMidiInstrumentPicker(null)}
+          onSelect={handleSelectMidiCardInstrument}
+        />
+
+        <SuperknobEditorModal
+          target={superknobStudio}
+          lanes={lanes}
+          superknobs={superknobs}
+          onClose={() => setSuperknobStudio(null)}
+          onCatalogChange={setSuperknobs}
+          onNotify={onNotify}
         />
       </div>
     );

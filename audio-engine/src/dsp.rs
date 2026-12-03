@@ -9,7 +9,9 @@
 //! - Equal-power crossfader law & Peak Meter
 
 use std::f32::consts::{FRAC_1_SQRT_2, FRAC_PI_2, PI, TAU};
+use std::sync::Arc;
 
+use crate::superknob::{CompiledSuperknob, SuperknobProcessor};
 use crate::types::{BeatDivision, BeatFxKind, ColorFxKind, StopFxKind};
 
 /// Smooth exponential 1-pole gain ramper (~5ms time constant) to avoid clicks.
@@ -472,7 +474,7 @@ impl PeakMeter {
 }
 
 #[inline]
-fn flush_denormal(v: f32) -> f32 {
+pub(crate) fn flush_denormal(v: f32) -> f32 {
     if v.abs() < 1e-24 || !v.is_finite() {
         0.0
     } else {
@@ -757,7 +759,7 @@ impl LookaheadLimiter {
 
 /// Fast smooth sine approximation for phase in `[0.0, 1.0)` turns (~0.001 max error, zero libm calls).
 #[inline]
-fn fast_sin_turns(phase: f32) -> f32 {
+pub(crate) fn fast_sin_turns(phase: f32) -> f32 {
     // Map [0, 1) -> [-1, 1)
     let x = phase.fract() * 2.0 - 1.0;
     // Parabolic approximation y = 4 * x * (1 - |x|) refined with 0.225 * (y*|y| - y)
@@ -771,7 +773,7 @@ fn fast_sin_turns(phase: f32) -> f32 {
 
 /// Pre-allocated power-of-2 stereo ring buffer with linear interpolation (zero RT allocations).
 #[derive(Debug, Clone)]
-struct StereoDelayLine {
+pub(crate) struct StereoDelayLine {
     buf_l: Vec<f32>,
     buf_r: Vec<f32>,
     mask: usize,
@@ -779,7 +781,7 @@ struct StereoDelayLine {
 }
 
 impl StereoDelayLine {
-    fn new(min_samples: usize) -> Self {
+    pub(crate) fn new(min_samples: usize) -> Self {
         let len = min_samples.max(64).next_power_of_two();
         Self {
             buf_l: vec![0.0; len],
@@ -789,19 +791,19 @@ impl StereoDelayLine {
         }
     }
 
-    fn reset(&mut self) {
+    pub(crate) fn reset(&mut self) {
         self.buf_l.fill(0.0);
         self.buf_r.fill(0.0);
         self.write_pos = 0;
     }
 
     #[inline]
-    fn capacity(&self) -> usize {
+    pub(crate) fn capacity(&self) -> usize {
         self.buf_l.len()
     }
 
     #[inline]
-    fn write(&mut self, l: f32, r: f32) {
+    pub(crate) fn write(&mut self, l: f32, r: f32) {
         self.buf_l[self.write_pos] = flush_denormal(l);
         self.buf_r[self.write_pos] = flush_denormal(r);
         self.write_pos = (self.write_pos + 1) & self.mask;
@@ -809,7 +811,7 @@ impl StereoDelayLine {
 
     /// Read `(l, r)` at fractional `delay_samples` behind the most recently written sample.
     #[inline]
-    fn read_lerp(&self, delay_samples: f32) -> (f32, f32) {
+    pub(crate) fn read_lerp(&self, delay_samples: f32) -> (f32, f32) {
         let max_d = (self.buf_l.len() - 2) as f32;
         let d = delay_samples.clamp(1.0, max_d);
         let d_int = d.floor() as usize;
@@ -824,7 +826,7 @@ impl StereoDelayLine {
 
     /// Read `(l, r)` at an absolute fractional ring-buffer position (used by BeatRepeat & TapeStop).
     #[inline]
-    fn read_abs_lerp(&self, abs_pos: f64) -> (f32, f32) {
+    pub(crate) fn read_abs_lerp(&self, abs_pos: f64) -> (f32, f32) {
         let len = self.buf_l.len() as f64;
         let wrapped = abs_pos.rem_euclid(len);
         let idx0 = (wrapped.floor() as usize) & self.mask;
@@ -839,7 +841,7 @@ impl StereoDelayLine {
 /// Fast stereo 1-pole low-pass / high-pass filter for feedback & tone shaping,
 /// with cached cutoff coefficient so stationary knobs never call `exp()` per sample.
 #[derive(Debug, Clone, Copy)]
-struct StereoOnePole {
+pub(crate) struct StereoOnePole {
     z_l: f32,
     z_r: f32,
     coeff: f32,
@@ -848,7 +850,7 @@ struct StereoOnePole {
 }
 
 impl StereoOnePole {
-    fn new(sample_rate: f32, cutoff_hz: f32) -> Self {
+    pub(crate) fn new(sample_rate: f32, cutoff_hz: f32) -> Self {
         let mut s = Self {
             z_l: 0.0,
             z_r: 0.0,
@@ -861,7 +863,7 @@ impl StereoOnePole {
     }
 
     #[inline]
-    fn set_cutoff(&mut self, sample_rate: f32, cutoff_hz: f32) {
+    pub(crate) fn set_cutoff(&mut self, sample_rate: f32, cutoff_hz: f32) {
         let sr = sample_rate.max(8000.0);
         let fc = cutoff_hz.clamp(15.0, sr * 0.45);
         if (fc - self.cached_fc).abs() <= 0.25 && (sr - self.cached_sr).abs() <= 1.0 {
@@ -872,13 +874,13 @@ impl StereoOnePole {
         self.coeff = (-TAU * fc / sr).exp();
     }
 
-    fn reset(&mut self) {
+    pub(crate) fn reset(&mut self) {
         self.z_l = 0.0;
         self.z_r = 0.0;
     }
 
     #[inline]
-    fn process_lp(&mut self, x_l: f32, x_r: f32) -> (f32, f32) {
+    pub(crate) fn process_lp(&mut self, x_l: f32, x_r: f32) -> (f32, f32) {
         let a = 1.0 - self.coeff;
         self.z_l = flush_denormal(self.z_l * self.coeff + x_l * a);
         self.z_r = flush_denormal(self.z_r * self.coeff + x_r * a);
@@ -886,7 +888,7 @@ impl StereoOnePole {
     }
 
     #[inline]
-    fn process_hp(&mut self, x_l: f32, x_r: f32) -> (f32, f32) {
+    pub(crate) fn process_hp(&mut self, x_l: f32, x_r: f32) -> (f32, f32) {
         let (lp_l, lp_r) = self.process_lp(x_l, x_r);
         (x_l - lp_l, x_r - lp_r)
     }
@@ -964,7 +966,7 @@ impl AllpassFilter {
 /// Lush, zero-allocation stereo algorithmic DJ reverb (4 damped combs + 2 allpasses per channel)
 /// with built-in input high-pass so bass/kick never muddies wash-outs.
 #[derive(Debug, Clone)]
-struct StereoReverb {
+pub(crate) struct StereoReverb {
     sample_rate: f32,
     combs_l: [CombFilter; 4],
     combs_r: [CombFilter; 4],
@@ -979,7 +981,7 @@ impl StereoReverb {
     const ALLPASS_TUNINGS_44K: [usize; 2] = [556, 441];
     const STEREO_SPREAD_44K: usize = 23;
 
-    fn new(sample_rate: f32) -> Self {
+    pub(crate) fn new(sample_rate: f32) -> Self {
         let sr = sample_rate.max(8000.0);
         let scale = sr / 44100.0;
         let spread = ((Self::STEREO_SPREAD_44K as f32) * scale).round().max(1.0) as usize;
@@ -1006,7 +1008,7 @@ impl StereoReverb {
         }
     }
 
-    fn reset(&mut self) {
+    pub(crate) fn reset(&mut self) {
         for c in &mut self.combs_l {
             c.reset();
         }
@@ -1024,13 +1026,13 @@ impl StereoReverb {
     }
 
     #[inline]
-    fn has_tail(&self) -> bool {
+    pub(crate) fn has_tail(&self) -> bool {
         self.tail_env > 1e-4
     }
 
     /// Process one stereo sample, returning the pure wet reverb signal.
     #[inline]
-    fn process_wet(
+    pub(crate) fn process_wet(
         &mut self,
         in_l: f32,
         in_r: f32,
@@ -1074,12 +1076,13 @@ impl StereoReverb {
 // Layer 1: Switchable 5-Mode Bipolar Color FX (Per Deck + Per Stem Column)
 // ============================================================================
 
-/// 1-Knob Bipolar Color FX Processor (`-1.0` .. `0.0` bypass .. `+1.0`) supporting 5 DJ modes:
-/// `Filter`, `Space`, `DubEcho`, `Crush`, and `Jet`.
+/// 1-Knob Bipolar Color FX Processor (`-1.0` .. `0.0` bypass .. `+1.0`) supporting 5 DJ modes
+/// (`Filter`, `Space`, `DubEcho`, `Crush`, `Jet`) plus any modular multi-FX `SuperknobProcessor`.
 #[derive(Debug, Clone)]
 pub struct ColorFxProcessor {
     sample_rate: f32,
     kind: ColorFxKind,
+    superknob: Option<Box<SuperknobProcessor>>,
     param_smooth: GainSmoother,
     filter: BipolarFilter,
     wash_hp: StereoOnePole,
@@ -1107,6 +1110,7 @@ impl ColorFxProcessor {
         Self {
             sample_rate: sr,
             kind: ColorFxKind::Filter,
+            superknob: None,
             param_smooth: GainSmoother::new(0.0, sr, 8.0),
             filter: BipolarFilter::new(sr),
             wash_hp: StereoOnePole::new(sr, 30.0),
@@ -1131,9 +1135,15 @@ impl ColorFxProcessor {
         let sr = sample_rate.max(8000.0);
         let target = self.param_smooth.target;
         let kind = self.kind;
+        let mut superknob = self.superknob.take();
         *self = Self::new(sr);
         self.kind = kind;
         self.param_smooth.set_immediate(target);
+        if let Some(sk) = superknob.as_mut() {
+            sk.set_sample_rate(sr);
+            sk.set_param(target);
+        }
+        self.superknob = superknob;
         if kind == ColorFxKind::Filter {
             self.filter.set_param(target);
         }
@@ -1151,10 +1161,16 @@ impl ColorFxProcessor {
         self.crush_phase = 0.0;
         self.crush_hold_l = 0.0;
         self.crush_hold_r = 0.0;
+        if let Some(sk) = self.superknob.as_mut() {
+            sk.reset();
+        }
     }
 
-    pub fn set_kind(&mut self, kind: ColorFxKind) {
-        if self.kind != kind {
+    /// Switch to a classic Color FX mode, returning any previously installed `SuperknobProcessor`
+    /// so the caller can defer-drop it off the real-time thread.
+    pub fn set_kind(&mut self, kind: ColorFxKind) -> Option<Box<SuperknobProcessor>> {
+        let old_sk = self.superknob.take();
+        if self.kind != kind || old_sk.is_some() {
             self.kind = kind;
             let target = self.param_smooth.target;
             self.filter.set_param(if kind == ColorFxKind::Filter {
@@ -1169,24 +1185,65 @@ impl ColorFxProcessor {
                 self.delay_tail_hold = 0;
             }
         }
+        old_sk
+    }
+
+    /// Install a pre-built `SuperknobProcessor` onto this lane, returning any previous one
+    /// for deferred drop off the audio thread.
+    pub fn set_superknob(
+        &mut self,
+        mut processor: Box<SuperknobProcessor>,
+    ) -> Option<Box<SuperknobProcessor>> {
+        processor.set_param(self.param_smooth.target);
+        self.superknob.replace(processor)
+    }
+
+    /// Hot-swap a live Superknob's compiled mappings/base parameters without resetting delay/reverb
+    /// buffers, when its `preset_id_hash` and stage topology match. Returns the replaced `Arc`
+    /// for deferred drop off-thread.
+    pub fn update_superknob_config(
+        &mut self,
+        preset_id_hash: u64,
+        compiled: &Arc<CompiledSuperknob>,
+    ) -> Option<Arc<CompiledSuperknob>> {
+        if let Some(sk) = self.superknob.as_mut() {
+            if sk.preset_id_hash() == preset_id_hash && sk.matches_topology(compiled) {
+                return Some(sk.swap_config(Arc::clone(compiled)));
+            }
+        }
+        None
     }
 
     pub fn kind(&self) -> ColorFxKind {
         self.kind
     }
 
+    /// True when this lane's active FX should run post-fader so reverb/delay tails ring out cleanly.
+    #[inline]
+    pub fn is_post_fader(&self) -> bool {
+        if let Some(sk) = self.superknob.as_deref() {
+            return sk.is_post_fader();
+        }
+        matches!(self.kind, ColorFxKind::Space | ColorFxKind::DubEcho)
+    }
+
     #[inline]
     pub fn set_param(&mut self, value: f32) {
         let v = value.clamp(-1.0, 1.0);
         self.param_smooth.set_target(v);
-        if self.kind == ColorFxKind::Filter {
+        if let Some(sk) = self.superknob.as_mut() {
+            sk.set_param(v);
+        } else if self.kind == ColorFxKind::Filter {
             self.filter.set_param(v);
         }
     }
 
-    /// True when `Space` or `DubEcho` still has an audible decaying tail that should ring out.
+    /// True when `Space`, `DubEcho`, or an active Superknob still has an audible decaying tail.
     #[inline]
     pub fn has_tail(&self) -> bool {
+        if let Some(sk) = self.superknob.as_deref() {
+            return sk.has_tail();
+        }
         match self.kind {
             ColorFxKind::Space => self.reverb.has_tail(),
             ColorFxKind::DubEcho => self.delay_tail_env > 1e-4 || self.delay_tail_hold > 0,
@@ -1198,6 +1255,9 @@ impl ColorFxProcessor {
     /// delay line passthrough (`Jet` keeps its delay line warm when bypassed).
     #[inline]
     pub fn is_fast_bypass(&self) -> bool {
+        if let Some(sk) = self.superknob.as_deref() {
+            return sk.is_fast_bypass();
+        }
         self.kind != ColorFxKind::Jet
             && self.param_smooth.is_settled()
             && self.param_smooth.current().abs() < 0.015
@@ -1216,6 +1276,10 @@ impl ColorFxProcessor {
 
     #[inline]
     pub fn process_stereo(&mut self, in_l: f32, in_r: f32, bpm: f64) -> (f32, f32) {
+        if let Some(sk) = self.superknob.as_mut() {
+            let _ = self.param_smooth.next();
+            return sk.process_stereo(in_l, in_r, bpm);
+        }
         let p = self.param_smooth.next();
         let active = p.abs() >= 0.015;
 
@@ -1421,6 +1485,15 @@ impl ColorFxProcessor {
             return;
         }
         let n = frames.min(buf.len() / 2);
+        if let Some(sk) = self.superknob.as_mut() {
+            if !self.param_smooth.is_settled() {
+                for _ in 0..n {
+                    self.param_smooth.next();
+                }
+            }
+            sk.process_block(buf, n, bpm);
+            return;
+        }
         match self.kind {
             ColorFxKind::Filter => {
                 // Keep param_smooth in lockstep if knob moved, while filter owns its own smoother

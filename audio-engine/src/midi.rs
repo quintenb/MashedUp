@@ -1091,9 +1091,13 @@ mod tests {
             .map(|lane| LaneSnapshot {
                 lane,
                 label: None,
+                mode: crate::types::LaneMode::Sample,
+                instrument_enabled: true,
+                instrument: None,
                 volume: 1.0,
                 filter: 0.0,
                 color_fx: ColorFxKind::DubEcho,
+                superknob_id: None,
                 muted: lane == 1,
                 cue: lane == 0,
                 active_slot: None,

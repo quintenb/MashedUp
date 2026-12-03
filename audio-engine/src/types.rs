@@ -1,6 +1,23 @@
 //! Shared types, enums, configurations, and real-time telemetry snapshots for MashedUp.
 
+use std::sync::Arc;
+
 use serde::{Deserialize, Serialize};
+
+use crate::decoder::StereoBuffer;
+use crate::midi_sampler::{SamplerConfig, SamplerPitchMode};
+use crate::plugin::PluginSlotSnapshot;
+
+/// Operating mode of one of the 16 performance lanes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum LaneMode {
+    /// Standard 8-slot sample pad bank lane.
+    #[default]
+    Sample,
+    /// Live real-time hosted AU / VST3 instrument lane (tempo-synced + MIDI playable).
+    Instrument,
+}
 
 /// Total sample lanes in the unified Sample Bank (`16` lanes × `8` slots = 128 pads).
 pub const NUM_LANES: usize = 16;
@@ -429,8 +446,9 @@ impl BeatDivision {
 pub const FX_ALL_LANES_MASK: u16 = 0xFFFF;
 pub const FX_FIRST_8_LANES_MASK: u16 = 0x00FF;
 
-/// Snapshot of one assignable Beat-Synced FX Unit (`FX 1`..`FX 4`).
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+/// Snapshot of one assignable Beat-Synced FX Unit (`FX 1`..`FX 4`), which can run either
+/// a built-in Beat FX or a live hosted AU / VST3 Effect plugin.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FxUnitSnapshot {
     pub unit: usize,
     pub enabled: bool,
@@ -444,6 +462,9 @@ pub struct FxUnitSnapshot {
     pub lane_mask: u16,
     /// When true, applies directly to the Master bus (all lanes combined).
     pub master: bool,
+    /// When `Some`, this FX unit hosts a live real-time AU / VST3 effect plugin instead of built-in DSP.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plugin: Option<PluginSlotSnapshot>,
 }
 
 impl FxUnitSnapshot {
@@ -458,6 +479,7 @@ impl FxUnitSnapshot {
                 beat_div: BeatDivision::Beat3_4,
                 lane_mask: 0,
                 master: false,
+                plugin: None,
             },
             1 => Self {
                 unit: 1,
@@ -468,6 +490,7 @@ impl FxUnitSnapshot {
                 beat_div: BeatDivision::Beat1_4,
                 lane_mask: 0,
                 master: false,
+                plugin: None,
             },
             2 => Self {
                 unit: 2,
@@ -478,6 +501,7 @@ impl FxUnitSnapshot {
                 beat_div: BeatDivision::Beat1_2,
                 lane_mask: 0,
                 master: false,
+                plugin: None,
             },
             _ => Self {
                 unit: 3,
@@ -488,6 +512,7 @@ impl FxUnitSnapshot {
                 beat_div: BeatDivision::Beat1_8,
                 lane_mask: 0,
                 master: false,
+                plugin: None,
             },
         }
     }
@@ -885,6 +910,141 @@ pub struct LoopSlotMeta {
     pub beatgrid: BeatGridData,
 }
 
+/// Kind of content loaded into a Sample Bank slot (`audio` stem sample vs `midi` pattern card).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum SlotKind {
+    #[default]
+    Audio,
+    Midi,
+}
+
+/// Single MIDI note event inside a loopable MIDI Card pattern (beat-relative coordinates).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct MidiNoteEvent {
+    /// MIDI pitch (`0..=127`, where `60` = C4 / Middle C, `36` = C1 / 808 Kick).
+    pub pitch: u8,
+    /// Start position in beats relative to Beat 0 of the MIDI loop (`>= 0.0`).
+    pub start_beat: f64,
+    /// Note duration in beats (`> 0.0`).
+    pub duration_beats: f64,
+    /// MIDI note-on velocity (`1..=127`).
+    pub velocity: u8,
+}
+
+/// Immutable loopable MIDI sequence owned behind `Arc` on the real-time audio thread.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MidiClipPattern {
+    /// Total loop length in beats (e.g. `4.0` = 1 bar, `8.0` = 2 bars, `16.0` = 4 bars).
+    pub length_beats: f64,
+    /// MIDI notes sorted by `start_beat`.
+    pub notes: Vec<MidiNoteEvent>,
+}
+
+impl Default for MidiClipPattern {
+    fn default() -> Self {
+        Self {
+            length_beats: 16.0,
+            notes: Vec::new(),
+        }
+    }
+}
+
+impl MidiClipPattern {
+    /// Sanitize & sort notes by `(start_beat, pitch)` off-thread before handing to CoreAudio.
+    pub fn normalized(mut self) -> Self {
+        self.length_beats = if self.length_beats.is_finite() {
+            self.length_beats.clamp(0.25, 256.0)
+        } else {
+            16.0
+        };
+        self.notes.retain(|n| {
+            n.start_beat.is_finite()
+                && n.duration_beats.is_finite()
+                && n.start_beat >= 0.0
+                && n.start_beat < self.length_beats
+                && n.duration_beats > 0.0
+        });
+        for n in &mut self.notes {
+            n.pitch = n.pitch.min(127);
+            n.velocity = n.velocity.clamp(1, 127);
+            n.duration_beats = n.duration_beats.clamp(0.03125, self.length_beats * 2.0);
+        }
+        self.notes.sort_by(|a, b| {
+            a.start_beat
+                .partial_cmp(&b.start_beat)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.pitch.cmp(&b.pitch))
+        });
+        self
+    }
+}
+
+fn default_sampler_root_note() -> u8 {
+    60
+}
+
+/// Metadata & MIDI pattern for one loopable MIDI Card loaded into any Sample Bank slot.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MidiSlotMeta {
+    pub clip_id: String,
+    pub label: String,
+    /// `"builtin:poly_synth"`, `"builtin:drums_808"`, `"sample:<loop_id>"`, `"au:..."`, or `"vst3:..."`.
+    pub instrument_id: String,
+    pub instrument_name: String,
+    /// `"builtin"`, `"sampler"`, `"au"`, or `"vst3"`.
+    pub instrument_format: String,
+    #[serde(default)]
+    pub plugin_state_b64: Option<String>,
+    #[serde(default)]
+    pub is_drum_kit: bool,
+    #[serde(default = "default_sampler_root_note")]
+    pub sampler_root_note: u8,
+    #[serde(default)]
+    pub sampler_pitch_mode: SamplerPitchMode,
+    #[serde(default = "default_true_bool")]
+    pub sampler_preserve_formants: bool,
+    #[serde(default)]
+    pub sampler_one_shot: bool,
+    /// Decoded stereo PCM for `instrument_format == "sampler"` (hydrated off the audio thread).
+    #[serde(skip)]
+    pub sampler_buffer: Option<Arc<StereoBuffer>>,
+    pub pattern: MidiClipPattern,
+    #[serde(default)]
+    pub camelot_key: Option<String>,
+    #[serde(default = "default_true_bool")]
+    pub key_sync: bool,
+    #[serde(default)]
+    pub semitone_override: i32,
+    #[serde(default)]
+    pub play_mode: SamplePlayMode,
+    #[serde(default)]
+    pub quantize_oneshot: bool,
+    #[serde(default)]
+    pub color: Option<String>,
+    #[serde(default)]
+    pub stop_fx: StopFxKind,
+    #[serde(default = "default_stop_fx_beats")]
+    pub stop_fx_beats: f32,
+    #[serde(default = "default_stop_fx_decay")]
+    pub stop_fx_decay: f32,
+}
+
+impl MidiSlotMeta {
+    pub fn sampler_config(&self) -> SamplerConfig {
+        SamplerConfig {
+            root_note: self.sampler_root_note.min(127),
+            pitch_mode: self.sampler_pitch_mode,
+            preserve_formants: self.sampler_preserve_formants,
+            one_shot: self.sampler_one_shot,
+        }
+    }
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
 /// Playback status of a single slot in a column.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -941,7 +1101,37 @@ impl SlotStemWaveforms {
 pub struct SlotSnapshot {
     pub slot_order: usize,
     pub state: SlotState,
+    /// `"audio"` for stem sample cards, `"midi"` for loopable MIDI cards.
+    #[serde(default)]
+    pub slot_kind: SlotKind,
     pub loop_id: Option<String>,
+    /// Unique ID of the MIDI clip when `slot_kind == SlotKind::Midi`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub midi_clip_id: Option<String>,
+    /// Selected instrument identifier (`"builtin:..."`, `"au:..."`, or `"vst3:..."`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub midi_instrument_id: Option<String>,
+    /// Human-readable selected instrument name (e.g. `"Warm Poly Synth"`, `"Vital"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub midi_instrument_name: Option<String>,
+    /// Instrument format (`"builtin"`, `"sampler"`, `"au"`, or `"vst3"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub midi_instrument_format: Option<String>,
+    /// Sampler root MIDI note when `midi_instrument_format == Some("sampler")`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub midi_sampler_root_note: Option<u8>,
+    /// Sampler pitch engine mode (`"repitch"` or `"warp"`) when using a sample instrument.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub midi_sampler_pitch_mode: Option<SamplerPitchMode>,
+    /// True when this MIDI card's AU/VST3 native floating plugin window is currently open.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub midi_plugin_editor_open: bool,
+    /// True for unpitched drum-kit MIDI cards (exempt from Master Key pitch transposition).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub midi_is_drum_kit: bool,
+    /// MIDI notes for mini piano-roll rendering on Sample Bank cards (omitted when unchanged).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub midi_notes: Option<Vec<MidiNoteEvent>>,
     pub track_id: Option<String>,
     pub track_title: Option<String>,
     pub label: Option<String>,
@@ -1011,7 +1201,17 @@ impl SlotSnapshot {
         Self {
             slot_order,
             state: SlotState::Empty,
+            slot_kind: SlotKind::Audio,
             loop_id: None,
+            midi_clip_id: None,
+            midi_instrument_id: None,
+            midi_instrument_name: None,
+            midi_instrument_format: None,
+            midi_sampler_root_note: None,
+            midi_sampler_pitch_mode: None,
+            midi_plugin_editor_open: false,
+            midi_is_drum_kit: false,
+            midi_notes: None,
             track_id: None,
             track_title: None,
             label: None,
@@ -1057,10 +1257,22 @@ pub struct LaneSnapshot {
     /// Optional user-assigned lane label (e.g. `"Drums"`, `"Vox"`, `"Perc"`).
     #[serde(default)]
     pub label: Option<String>,
+    /// Operating mode (`sample` pad bank vs live hosted `instrument` plugin).
+    #[serde(default)]
+    pub mode: LaneMode,
+    /// Whether this lane's live Instrument plugin is currently armed/running (unmuted into the lane).
+    #[serde(default)]
+    pub instrument_enabled: bool,
+    /// Live hosted AU / VST3 instrument snapshot when `mode == LaneMode::Instrument`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instrument: Option<PluginSlotSnapshot>,
     pub volume: f32,
     pub filter: f32, // -1.0 .. 0.0 (bypass) .. +1.0 (active Color FX bipolar amount)
     #[serde(default)]
     pub color_fx: ColorFxKind,
+    /// When `Some`, this lane's 1-knob Color FX runs the specified Superknob preset ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub superknob_id: Option<String>,
     pub muted: bool,
     pub cue: bool,
     pub active_slot: Option<usize>,

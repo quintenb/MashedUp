@@ -5,16 +5,20 @@ import {
   ChevronDown,
   ChevronRight,
   Clock,
+  Drum,
   Headphones,
   Layers,
   Library,
   Loader2,
   Music2,
   Package,
+  Pencil,
+  Piano,
   Plus,
   Search,
   Sparkles,
   Square,
+  Trash2,
   Wand2,
   X,
   Zap,
@@ -47,6 +51,7 @@ import {
 } from "@/lib/samplePlacement";
 import { cn } from "@/lib/utils";
 import { AddToSamplePackSubMenu } from "./AddToSamplePackMenu";
+import { SlotMidiRoll } from "./SlotMidiRoll";
 import { SlotWaveform } from "./SlotWaveform";
 import { StemBadges } from "./StemBadges";
 import {
@@ -66,6 +71,7 @@ import {
   type LibraryRowDto,
   type LoopDto,
   type LoopWaveformDataDto,
+  type MidiClipDto,
   type SamplePackDto,
   type SlotPickerTarget,
   type StemType,
@@ -95,6 +101,9 @@ interface SamplePickerModalProps {
   onNotify?: (msg: string) => void;
   onClose: () => void;
   onPickSample: (target: SlotPickerTarget, sample: LoopDto) => Promise<void>;
+  onPickMidiClip?: (target: SlotPickerTarget, clip: MidiClipDto) => Promise<void>;
+  onCreateMidiCard?: (target: SlotPickerTarget) => void;
+  onEditMidiClip?: (clipId: string, target?: SlotPickerTarget | null) => void;
   onPickAllSamples: (songTitle: string, plan: SongColorLoadPlan) => Promise<void>;
   onPrepareSongForSlot: (filePath: string, target: SlotPickerTarget) => void;
 }
@@ -105,6 +114,7 @@ const CARD_WAVEFORM_BINS = 384;
 type PickerSource =
   | { kind: "recent" }
   | { kind: "with_samples" }
+  | { kind: "midi" }
   | { kind: "all" }
   | { kind: "pack"; packId: string; name: string }
   | { kind: "folder"; path: string; name: string };
@@ -123,6 +133,8 @@ function pickerSourceKey(source: PickerSource): string {
       return "recent";
     case "with_samples":
       return "with_samples";
+    case "midi":
+      return "midi";
     case "all":
       return "all";
     case "pack":
@@ -360,6 +372,9 @@ export const SamplePickerModal: React.FC<SamplePickerModalProps> = ({
   onNotify,
   onClose,
   onPickSample,
+  onPickMidiClip,
+  onCreateMidiCard,
+  onEditMidiClip,
   onPickAllSamples,
   onPrepareSongForSlot,
 }) => {
@@ -372,6 +387,9 @@ export const SamplePickerModal: React.FC<SamplePickerModalProps> = ({
   const [folderChildren, setFolderChildren] = useState<Record<string, FolderNodeDto[]>>({});
   const [loadingSubfolders, setLoadingSubfolders] = useState<Set<string>>(() => new Set());
   const [localPacks, setLocalPacks] = useState<SamplePackDto[]>([]);
+  const [midiClips, setMidiClips] = useState<MidiClipDto[]>([]);
+  const [loadingMidiClips, setLoadingMidiClips] = useState(false);
+  const [midiSearch, setMidiSearch] = useState("");
   const [source, setSource] = useState<PickerSource>({ kind: "recent" });
   const [rows, setRows] = useState<LibraryRowDto[]>([]);
   const [loadingRows, setLoadingRows] = useState(false);
@@ -392,6 +410,7 @@ export const SamplePickerModal: React.FC<SamplePickerModalProps> = ({
   const [browseStep, setBrowseStep] = useState<"songs" | "samples">("songs");
   const [keyboardPane, setKeyboardPane] = useState<PickerKeyboardPane | null>(null);
   const [selectedSampleIdx, setSelectedSampleIdx] = useState(0);
+  const [selectedMidiIdx, setSelectedMidiIdx] = useState(0);
   const [sampleContextMenu, setSampleContextMenu] = useState<{
     sample: LoopDto;
     clientX: number;
@@ -411,8 +430,11 @@ export const SamplePickerModal: React.FC<SamplePickerModalProps> = ({
   const songItemRefs = useRef<Map<string, HTMLButtonElement | null>>(new Map());
   const sampleItemRefs = useRef<Map<string, HTMLDivElement | null>>(new Map());
   const sampleGridRef = useRef<HTMLDivElement | null>(null);
+  const midiItemRefs = useRef<Map<string, HTMLDivElement | null>>(new Map());
+  const midiGridRef = useRef<HTMLDivElement | null>(null);
   const sidebarRef = useRef<HTMLElement | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
+  const midiSearchInputRef = useRef<HTMLInputElement | null>(null);
 
   const samplePacks = samplePacksProp ?? localPacks;
 
@@ -420,6 +442,7 @@ export const SamplePickerModal: React.FC<SamplePickerModalProps> = ({
     const items: PickerSidebarItem[] = [
       { key: "recent", source: { kind: "recent" } },
       { key: "with_samples", source: { kind: "with_samples" } },
+      { key: "midi", source: { kind: "midi" } },
       { key: "all", source: { kind: "all" } },
     ];
     for (const pack of samplePacks) {
@@ -500,10 +523,32 @@ export const SamplePickerModal: React.FC<SamplePickerModalProps> = ({
     }
   }, [onRefreshLibrary, samplePacksProp]);
 
-  // Load library folders & packs when picker opens
+  // Load library folders, packs & MIDI clips when picker opens
   useEffect(() => {
     if (!open) return;
     let cancelled = false;
+    setLoadingMidiClips(true);
+    api
+      .listMidiClips()
+      .then((list) => {
+        if (!cancelled) setMidiClips(list);
+      })
+      .catch(() => {
+        if (!cancelled) setMidiClips([]);
+      })
+      .finally(() => {
+        if (!cancelled) setLoadingMidiClips(false);
+      });
+    const unlistenMidi = api
+      .onMidiClipsUpdated(() => {
+        api
+          .listMidiClips()
+          .then((list) => {
+            if (!cancelled) setMidiClips(list);
+          })
+          .catch(() => {});
+      })
+      .catch(() => () => {});
     api
       .listLibraryFolders()
       .then((list) => {
@@ -520,6 +565,7 @@ export const SamplePickerModal: React.FC<SamplePickerModalProps> = ({
     }
     return () => {
       cancelled = true;
+      unlistenMidi.then((u) => u()).catch(() => {});
     };
   }, [open, samplePacksProp]);
 
@@ -579,7 +625,7 @@ export const SamplePickerModal: React.FC<SamplePickerModalProps> = ({
 
   // Load rows whenever picker opens or active source changes
   useEffect(() => {
-    if (!open) return;
+    if (!open || source.kind === "midi") return;
     let cancelled = false;
     setLoadingRows(true);
     const load = async () => {
@@ -808,9 +854,11 @@ export const SamplePickerModal: React.FC<SamplePickerModalProps> = ({
       if (didAuditionRef.current) {
         didAuditionRef.current = false;
         api.stopCuePreview().catch(() => {});
+        api.stopMidiPreview().catch(() => {});
       }
       setSource({ kind: "recent" });
       setSearch("");
+      setMidiSearch("");
       setKeyMatchOnly(false);
       setBpmMatchOnly(false);
       setSelectedRow(null);
@@ -841,6 +889,18 @@ export const SamplePickerModal: React.FC<SamplePickerModalProps> = ({
     });
   }, [rows, search, keyMatchOnly, bpmMatchOnly, masterCamelot, masterBpm]);
 
+  const filteredMidiClips = useMemo(() => {
+    const q = midiSearch.trim().toLowerCase();
+    if (!q) return midiClips;
+    return midiClips.filter((clip) => {
+      if (clip.label.toLowerCase().includes(q)) return true;
+      if (clip.instrument_name.toLowerCase().includes(q)) return true;
+      if (clip.camelot_key && clip.camelot_key.toLowerCase().includes(q)) return true;
+      if (clip.instrument_format.toLowerCase().includes(q)) return true;
+      return false;
+    });
+  }, [midiClips, midiSearch]);
+
   // Reset browse & keyboard state whenever picker opens or target changes
   useEffect(() => {
     if (open) {
@@ -848,8 +908,21 @@ export const SamplePickerModal: React.FC<SamplePickerModalProps> = ({
       setBrowseStep("songs");
       setKeyboardPane(null);
       setSelectedSampleIdx(0);
+      setSelectedMidiIdx(0);
     }
   }, [open, target?.lane, target?.slot]);
+
+  // Keep selectedMidiIdx inside filteredMidiClips
+  useEffect(() => {
+    if (!open) return;
+    if (filteredMidiClips.length === 0) {
+      if (selectedMidiIdx !== 0) setSelectedMidiIdx(0);
+      return;
+    }
+    if (selectedMidiIdx >= filteredMidiClips.length) {
+      setSelectedMidiIdx(Math.max(0, filteredMidiClips.length - 1));
+    }
+  }, [open, filteredMidiClips, selectedMidiIdx]);
 
   // Keep selectedRow inside filteredRows when search/source changes
   useEffect(() => {
@@ -923,6 +996,7 @@ export const SamplePickerModal: React.FC<SamplePickerModalProps> = ({
   useEffect(() => {
     if (
       !open ||
+      source.kind === "midi" ||
       !(
         (f1BrowseActive && browseStep === "samples") ||
         keyboardPane === "samples"
@@ -934,13 +1008,36 @@ export const SamplePickerModal: React.FC<SamplePickerModalProps> = ({
     if (!activeSample) return;
     const el = sampleItemRefs.current.get(activeSample.id);
     el?.scrollIntoView({ block: "nearest" });
-  }, [open, f1BrowseActive, browseStep, keyboardPane, selectedSampleIdx, samples]);
+  }, [open, source.kind, f1BrowseActive, browseStep, keyboardPane, selectedSampleIdx, samples]);
 
-  // Auto-audition the focused sample in Headphone Cue while browsing samples with the F1 knob
   useEffect(() => {
-    const shouldAutoAudition =
+    if (
+      !open ||
+      source.kind !== "midi" ||
+      !(f1BrowseActive || keyboardPane === "samples")
+    ) {
+      return;
+    }
+    const activeClip = filteredMidiClips[selectedMidiIdx];
+    if (!activeClip) return;
+    const el = midiItemRefs.current.get(activeClip.id);
+    el?.scrollIntoView({ block: "nearest" });
+  }, [open, source.kind, f1BrowseActive, keyboardPane, selectedMidiIdx, filteredMidiClips]);
+
+  // Auto-audition the focused sample or MIDI track in Headphone Cue while browsing with the F1 knob
+  useEffect(() => {
+    const isMidiBrowse =
       open &&
       f1BrowseActive &&
+      source.kind === "midi" &&
+      !loadingMidiClips &&
+      !assigningId &&
+      !loadingAll;
+
+    const isSampleBrowse =
+      open &&
+      f1BrowseActive &&
+      source.kind !== "midi" &&
       browseStep === "samples" &&
       !loadingSamples &&
       !assigningId &&
@@ -948,42 +1045,49 @@ export const SamplePickerModal: React.FC<SamplePickerModalProps> = ({
       Boolean(selectedRow?.track_id) &&
       samplesForTrackIdRef.current === selectedRow?.track_id;
 
-    if (!shouldAutoAudition) {
+    if (!isMidiBrowse && !isSampleBrowse) {
       lastAutoAuditionSampleIdRef.current = null;
       if (autoAuditioningRef.current) {
         autoAuditioningRef.current = false;
         didAuditionRef.current = false;
         api.stopCuePreview().catch(() => {});
+        api.stopMidiPreview().catch(() => {});
       }
       return;
     }
 
-    const activeSample = samples[selectedSampleIdx];
-    if (!activeSample) {
+    const activeId = isMidiBrowse
+      ? filteredMidiClips[selectedMidiIdx]?.id ?? null
+      : samples[selectedSampleIdx]?.id ?? null;
+
+    if (!activeId) {
       lastAutoAuditionSampleIdRef.current = null;
       if (autoAuditioningRef.current) {
         autoAuditioningRef.current = false;
         didAuditionRef.current = false;
         api.stopCuePreview().catch(() => {});
+        api.stopMidiPreview().catch(() => {});
       }
       return;
     }
 
-    if (lastAutoAuditionSampleIdRef.current === activeSample.id) {
+    if (lastAutoAuditionSampleIdRef.current === activeId) {
       return;
     }
 
     const isInitialEntry = !autoAuditioningRef.current;
-    const sampleId = activeSample.id;
     let cancelled = false;
 
     const trigger = () => {
       if (cancelled) return;
-      lastAutoAuditionSampleIdRef.current = sampleId;
+      lastAutoAuditionSampleIdRef.current = activeId;
       autoAuditioningRef.current = true;
       didAuditionRef.current = true;
-      api.startCuePreview(sampleId, false, true).catch(() => {
-        if (!cancelled && lastAutoAuditionSampleIdRef.current === sampleId) {
+      const startPromise = isMidiBrowse
+        ? api.startMidiPreview(activeId)
+        : api.startCuePreview(activeId, false, true);
+      startPromise.catch(() => {
+        if (!cancelled && lastAutoAuditionSampleIdRef.current === activeId) {
           autoAuditioningRef.current = false;
           didAuditionRef.current = false;
         }
@@ -1004,13 +1108,17 @@ export const SamplePickerModal: React.FC<SamplePickerModalProps> = ({
     };
   }, [
     open,
+    source.kind,
     f1BrowseActive,
     browseStep,
     selectedSampleIdx,
+    selectedMidiIdx,
     loadingSamples,
+    loadingMidiClips,
     assigningId,
     loadingAll,
     samples,
+    filteredMidiClips,
     selectedRow?.track_id,
   ]);
 
@@ -1047,8 +1155,31 @@ export const SamplePickerModal: React.FC<SamplePickerModalProps> = ({
       if (didAuditionRef.current || cuePreviewLoopId) {
         didAuditionRef.current = false;
         await api.stopCuePreview().catch(() => {});
+        await api.stopMidiPreview().catch(() => {});
       }
       await onPickSample(target, sample);
+      onClose();
+    } finally {
+      setAssigningId(null);
+    }
+  };
+
+  const handleSelectMidiClip = async (clip: MidiClipDto) => {
+    if (!target || assigningId || loadingAll) return;
+    autoAuditioningRef.current = false;
+    lastAutoAuditionSampleIdRef.current = null;
+    setAssigningId(clip.id);
+    try {
+      if (didAuditionRef.current || cuePreviewLoopId) {
+        didAuditionRef.current = false;
+        await api.stopCuePreview().catch(() => {});
+        await api.stopMidiPreview().catch(() => {});
+      }
+      if (onPickMidiClip) {
+        await onPickMidiClip(target, clip);
+      } else {
+        await api.loadMidiClipToSlot(target.lane, target.slot, clip.id);
+      }
       onClose();
     } finally {
       setAssigningId(null);
@@ -1060,6 +1191,8 @@ export const SamplePickerModal: React.FC<SamplePickerModalProps> = ({
   openRef.current = open;
   const filteredRowsRef = useRef(filteredRows);
   filteredRowsRef.current = filteredRows;
+  const filteredMidiClipsRef = useRef(filteredMidiClips);
+  filteredMidiClipsRef.current = filteredMidiClips;
   const selectedRowRef = useRef(selectedRow);
   selectedRowRef.current = selectedRow;
   const samplesRef = useRef(samples);
@@ -1074,10 +1207,14 @@ export const SamplePickerModal: React.FC<SamplePickerModalProps> = ({
   keyboardPaneRef.current = keyboardPane;
   const selectedSampleIdxRef = useRef(selectedSampleIdx);
   selectedSampleIdxRef.current = selectedSampleIdx;
+  const selectedMidiIdxRef = useRef(selectedMidiIdx);
+  selectedMidiIdxRef.current = selectedMidiIdx;
   const sourceRef = useRef(source);
   sourceRef.current = source;
   const searchRef = useRef(search);
   searchRef.current = search;
+  const midiSearchRef = useRef(midiSearch);
+  midiSearchRef.current = midiSearch;
   const expandedFoldersRef = useRef(expandedFolders);
   expandedFoldersRef.current = expandedFolders;
   const visibleSidebarItemsRef = useRef(visibleSidebarItems);
@@ -1086,6 +1223,8 @@ export const SamplePickerModal: React.FC<SamplePickerModalProps> = ({
   targetRef.current = target;
   const handleSelectSampleRef = useRef(handleSelectSample);
   handleSelectSampleRef.current = handleSelectSample;
+  const handleSelectMidiClipRef = useRef(handleSelectMidiClip);
+  handleSelectMidiClipRef.current = handleSelectMidiClip;
   const handleToggleFolderExpandRef = useRef(handleToggleFolderExpand);
   handleToggleFolderExpandRef.current = handleToggleFolderExpand;
   const onPrepareSongForSlotRef = useRef(onPrepareSongForSlot);
@@ -1120,7 +1259,8 @@ export const SamplePickerModal: React.FC<SamplePickerModalProps> = ({
     };
 
     const getSampleGridColumns = (): number => {
-      const gridEl = sampleGridRef.current;
+      const gridEl =
+        sourceRef.current.kind === "midi" ? midiGridRef.current : sampleGridRef.current;
       if (!gridEl) return 1;
       const template = window.getComputedStyle(gridEl).gridTemplateColumns;
       if (!template || template === "none") return 1;
@@ -1128,7 +1268,25 @@ export const SamplePickerModal: React.FC<SamplePickerModalProps> = ({
       return Math.max(1, count);
     };
 
+    const enterMidiPane = () => {
+      const list = filteredMidiClipsRef.current;
+      if (list.length === 0) return;
+      keyboardPaneRef.current = "samples";
+      browseStepRef.current = "samples";
+      selectedMidiIdxRef.current = Math.max(
+        0,
+        Math.min(list.length - 1, selectedMidiIdxRef.current)
+      );
+      setKeyboardPane("samples");
+      setBrowseStep("samples");
+      setSelectedMidiIdx(selectedMidiIdxRef.current);
+    };
+
     const enterSamplesPane = (allowPrepareFallback: boolean) => {
+      if (sourceRef.current.kind === "midi") {
+        enterMidiPane();
+        return;
+      }
       const row = selectedRowRef.current;
       if (!row || loadingRowsRef.current) return;
       if (!row.track_id) {
@@ -1177,7 +1335,22 @@ export const SamplePickerModal: React.FC<SamplePickerModalProps> = ({
         void api.stopCuePreview().catch(() => {});
       } else {
         didAuditionRef.current = true;
+        void api.stopMidiPreview().catch(() => {});
         void api.startCuePreview(sample.id, false, true).catch(() => {
+          didAuditionRef.current = false;
+        });
+      }
+    };
+
+    const toggleCueForMidiClip = (clip: MidiClipDto) => {
+      if (cuePreviewLoopIdRef.current === clip.id) {
+        autoAuditioningRef.current = false;
+        didAuditionRef.current = false;
+        void api.stopMidiPreview().catch(() => {});
+      } else {
+        didAuditionRef.current = true;
+        void api.stopCuePreview().catch(() => {});
+        void api.startMidiPreview(clip.id).catch(() => {
           didAuditionRef.current = false;
         });
       }
@@ -1194,25 +1367,45 @@ export const SamplePickerModal: React.FC<SamplePickerModalProps> = ({
         return;
       }
 
-      const inSearch = e.target === searchInputRef.current;
+      const inSongSearch = e.target === searchInputRef.current;
+      const inMidiSearch = e.target === midiSearchInputRef.current;
+      const inSearch = inSongSearch || inMidiSearch;
       const inOtherTextInput = !inSearch && isTextEntryTarget(e.target);
       if (inOtherTextInput) return;
 
-      // Spacebar -> Toggle Headphone Cue on focused sample, or stop active cue audition
+      const isMidiSource = sourceRef.current.kind === "midi";
+
+      // Spacebar -> Toggle Headphone Cue on focused sample / MIDI track, or stop active cue audition
       if (e.code === "Space" && !e.metaKey && !e.ctrlKey && !e.altKey) {
         if (inSearch) return;
         const pane = keyboardPaneRef.current;
-        const activeSample =
-          pane === "samples" ? samplesRef.current[selectedSampleIdxRef.current] ?? null : null;
-
-        if (activeSample) {
-          e.preventDefault();
-          e.stopPropagation();
-          spaceHandled = true;
-          if (!e.repeat) {
-            toggleCueForSample(activeSample);
+        if (isMidiSource) {
+          const activeClip =
+            pane === "samples"
+              ? filteredMidiClipsRef.current[selectedMidiIdxRef.current] ?? null
+              : null;
+          if (activeClip) {
+            e.preventDefault();
+            e.stopPropagation();
+            spaceHandled = true;
+            if (!e.repeat) {
+              toggleCueForMidiClip(activeClip);
+            }
+            return;
           }
-          return;
+        } else {
+          const activeSample =
+            pane === "samples" ? samplesRef.current[selectedSampleIdxRef.current] ?? null : null;
+
+          if (activeSample) {
+            e.preventDefault();
+            e.stopPropagation();
+            spaceHandled = true;
+            if (!e.repeat) {
+              toggleCueForSample(activeSample);
+            }
+            return;
+          }
         }
         if (cuePreviewLoopIdRef.current) {
           e.preventDefault();
@@ -1220,18 +1413,22 @@ export const SamplePickerModal: React.FC<SamplePickerModalProps> = ({
           spaceHandled = true;
           if (!e.repeat) {
             void api.stopCuePreview().catch(() => {});
+            void api.stopMidiPreview().catch(() => {});
           }
         }
         return;
       }
 
-      // Arrow key navigation across Sidebar <-> Songs <-> Samples grid
+      // Arrow key navigation across Sidebar <-> Songs <-> Samples / MIDI grid
       const dir = parseArrowDirection(e.key);
       if (dir && !e.metaKey && !e.ctrlKey && !e.altKey) {
         if (inSearch) {
           if (dir === "left" || dir === "right") {
-            if (searchRef.current.length > 0) return;
-            searchInputRef.current?.blur();
+            const activeSearchLen = inMidiSearch
+              ? midiSearchRef.current.length
+              : searchRef.current.length;
+            if (activeSearchLen > 0) return;
+            (e.target as HTMLElement).blur();
             e.preventDefault();
             e.stopPropagation();
             if (dir === "left") {
@@ -1242,9 +1439,25 @@ export const SamplePickerModal: React.FC<SamplePickerModalProps> = ({
             }
             return;
           }
-          // Up / Down directly steps through the Songs list while keeping search fast
           e.preventDefault();
           e.stopPropagation();
+          if (inMidiSearch) {
+            const list = filteredMidiClipsRef.current;
+            if (list.length === 0) return;
+            const nextIdx = stepListIndex(
+              selectedMidiIdxRef.current,
+              dir === "down" ? 1 : -1,
+              list.length
+            );
+            keyboardPaneRef.current = "samples";
+            browseStepRef.current = "samples";
+            selectedMidiIdxRef.current = nextIdx;
+            setKeyboardPane("samples");
+            setBrowseStep("samples");
+            setSelectedMidiIdx(nextIdx);
+            return;
+          }
+          // Up / Down directly steps through the Songs list while keeping search fast
           const list = filteredRowsRef.current;
           if (list.length === 0) return;
           const curIdx = selectedRowRef.current
@@ -1272,6 +1485,24 @@ export const SamplePickerModal: React.FC<SamplePickerModalProps> = ({
           if (dir === "left") {
             keyboardPaneRef.current = "sidebar";
             setKeyboardPane("sidebar");
+            return;
+          }
+          if (isMidiSource) {
+            const list = filteredMidiClipsRef.current;
+            if (list.length === 0) return;
+            keyboardPaneRef.current = "samples";
+            browseStepRef.current = "samples";
+            setKeyboardPane("samples");
+            setBrowseStep("samples");
+            if (dir === "up" || dir === "down") {
+              const nextIdx = stepListIndex(
+                selectedMidiIdxRef.current,
+                dir === "down" ? 1 : -1,
+                list.length
+              );
+              selectedMidiIdxRef.current = nextIdx;
+              setSelectedMidiIdx(nextIdx);
+            }
             return;
           }
           if (dir === "right") {
@@ -1321,6 +1552,10 @@ export const SamplePickerModal: React.FC<SamplePickerModalProps> = ({
               void handleToggleFolderExpandRef.current(curItem.folderNode);
               return;
             }
+            if (sourceRef.current.kind === "midi") {
+              enterMidiPane();
+              return;
+            }
             keyboardPaneRef.current = "songs";
             browseStepRef.current = "songs";
             setKeyboardPane("songs");
@@ -1339,6 +1574,15 @@ export const SamplePickerModal: React.FC<SamplePickerModalProps> = ({
         }
 
         if (pane === "songs") {
+          if (isMidiSource) {
+            if (dir === "left") {
+              keyboardPaneRef.current = "sidebar";
+              setKeyboardPane("sidebar");
+            } else {
+              enterMidiPane();
+            }
+            return;
+          }
           if (dir === "left") {
             keyboardPaneRef.current = "sidebar";
             setKeyboardPane("sidebar");
@@ -1363,6 +1607,29 @@ export const SamplePickerModal: React.FC<SamplePickerModalProps> = ({
         }
 
         if (pane === "samples") {
+          if (isMidiSource) {
+            const list = filteredMidiClipsRef.current;
+            if (list.length === 0) {
+              keyboardPaneRef.current = "sidebar";
+              setKeyboardPane("sidebar");
+              return;
+            }
+            const cols = getSampleGridColumns();
+            const { index, exitedLeft } = stepGridIndex(
+              selectedMidiIdxRef.current,
+              dir,
+              list.length,
+              cols
+            );
+            if (exitedLeft) {
+              keyboardPaneRef.current = "sidebar";
+              setKeyboardPane("sidebar");
+              return;
+            }
+            selectedMidiIdxRef.current = index;
+            setSelectedMidiIdx(index);
+            return;
+          }
           const list = samplesRef.current;
           if (list.length === 0) {
             keyboardPaneRef.current = "songs";
@@ -1394,7 +1661,16 @@ export const SamplePickerModal: React.FC<SamplePickerModalProps> = ({
       // Enter key -> activate focused item in current pane
       if (e.key === "Enter" && !e.metaKey && !e.ctrlKey && !e.altKey) {
         if (e.repeat) return;
-        if (inSearch) {
+        if (inMidiSearch) {
+          const clip = filteredMidiClipsRef.current[selectedMidiIdxRef.current];
+          if (!clip) return;
+          e.preventDefault();
+          e.stopPropagation();
+          midiSearchInputRef.current?.blur();
+          void handleSelectMidiClipRef.current(clip);
+          return;
+        }
+        if (inSongSearch) {
           if (filteredRowsRef.current.length === 0) return;
           e.preventDefault();
           e.stopPropagation();
@@ -1414,6 +1690,8 @@ export const SamplePickerModal: React.FC<SamplePickerModalProps> = ({
           const curItem = items.find((it) => it.key === curKey);
           if (curItem?.folderNode?.has_children) {
             void handleToggleFolderExpandRef.current(curItem.folderNode);
+          } else if (sourceRef.current.kind === "midi") {
+            enterMidiPane();
           } else {
             keyboardPaneRef.current = "songs";
             browseStepRef.current = "songs";
@@ -1429,6 +1707,13 @@ export const SamplePickerModal: React.FC<SamplePickerModalProps> = ({
         }
 
         if (pane === "samples") {
+          if (isMidiSource) {
+            const clip = filteredMidiClipsRef.current[selectedMidiIdxRef.current];
+            if (clip) {
+              void handleSelectMidiClipRef.current(clip);
+            }
+            return;
+          }
           const row = selectedRowRef.current;
           if (
             loadingSamplesRef.current ||
@@ -1475,6 +1760,14 @@ export const SamplePickerModal: React.FC<SamplePickerModalProps> = ({
     browseHandleRef.current = {
       handleEncoderTurn: (delta: number) => {
         if (!openRef.current || delta === 0) return;
+        if (sourceRef.current.kind === "midi") {
+          const list = filteredMidiClipsRef.current;
+          if (list.length === 0) return;
+          const nextIdx = Math.max(0, Math.min(list.length - 1, selectedMidiIdxRef.current + delta));
+          selectedMidiIdxRef.current = nextIdx;
+          setSelectedMidiIdx(nextIdx);
+          return;
+        }
         if (browseStepRef.current === "songs") {
           const list = filteredRowsRef.current;
           if (list.length === 0) return;
@@ -1498,6 +1791,17 @@ export const SamplePickerModal: React.FC<SamplePickerModalProps> = ({
       },
       handleEncoderPush: (shift: boolean) => {
         if (!openRef.current) return;
+        if (sourceRef.current.kind === "midi") {
+          if (shift) {
+            onCloseRef.current();
+            return;
+          }
+          const clip = filteredMidiClipsRef.current[selectedMidiIdxRef.current];
+          if (clip) {
+            void handleSelectMidiClipRef.current(clip);
+          }
+          return;
+        }
         if (browseStepRef.current === "songs") {
           if (shift) {
             onCloseRef.current();
@@ -1578,9 +1882,39 @@ export const SamplePickerModal: React.FC<SamplePickerModalProps> = ({
       api.stopCuePreview().catch(() => {});
     } else {
       didAuditionRef.current = true;
+      api.stopMidiPreview().catch(() => {});
       api.startCuePreview(sample.id, false, true).catch(() => {
         didAuditionRef.current = false;
       });
+    }
+  };
+
+  const toggleMidiAudition = (e: React.MouseEvent, clip: MidiClipDto) => {
+    e.stopPropagation();
+    if (cuePreviewLoopId === clip.id) {
+      didAuditionRef.current = false;
+      api.stopMidiPreview().catch(() => {});
+    } else {
+      didAuditionRef.current = true;
+      api.stopCuePreview().catch(() => {});
+      api.startMidiPreview(clip.id).catch(() => {
+        didAuditionRef.current = false;
+      });
+    }
+  };
+
+  const handleDeleteMidiClip = async (e: React.MouseEvent, clip: MidiClipDto) => {
+    e.stopPropagation();
+    try {
+      if (cuePreviewLoopId === clip.id) {
+        didAuditionRef.current = false;
+        await api.stopMidiPreview().catch(() => {});
+      }
+      await api.deleteMidiClip(clip.id);
+      setMidiClips((prev) => prev.filter((c) => c.id !== clip.id));
+      onNotify?.(`Deleted MIDI card “${clip.label}”`);
+    } catch (err) {
+      onNotify?.(`Failed to delete MIDI card: ${String(err)}`);
     }
   };
 
@@ -1598,17 +1932,19 @@ export const SamplePickerModal: React.FC<SamplePickerModalProps> = ({
       ? "Recent"
       : source.kind === "with_samples"
         ? "With Samples"
-        : source.kind === "all"
-          ? "All Songs"
-          : source.kind === "pack"
-            ? source.name
-            : source.name;
+        : source.kind === "midi"
+          ? "MIDI"
+          : source.kind === "all"
+            ? "All Songs"
+            : source.kind === "pack"
+              ? source.name
+              : source.name;
 
   return (
     <div
       ref={containerRef}
       role="region"
-      aria-label="Pick Sample from Library"
+      aria-label="Pick Sample or MIDI from Library"
       className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-lg border border-white/[0.09] bg-[#0b0b0d]"
     >
       {/* Top Action Header */}
@@ -1628,7 +1964,7 @@ export const SamplePickerModal: React.FC<SamplePickerModalProps> = ({
             {laneLabel} · {slotLabel}
           </span>
           <span className="truncate text-sm font-semibold text-foreground">
-            Pick Sample from Library
+            Pick Sample or MIDI from Library
           </span>
         </div>
 
@@ -1710,6 +2046,24 @@ export const SamplePickerModal: React.FC<SamplePickerModalProps> = ({
               >
                 <Layers className="size-3.5 shrink-0 text-emerald-400" />
                 <span className="truncate text-left">With Samples</span>
+              </button>
+
+              <button
+                type="button"
+                data-picker-sidebar-key="midi"
+                onClick={() => setSource({ kind: "midi" })}
+                className={cn(
+                  "flex h-[29px] items-center gap-2 rounded-[6px] px-2 text-[12.5px] font-medium transition-colors",
+                  source.kind === "midi"
+                    ? "bg-violet-500/22 text-violet-200 ring-1 ring-violet-400/50"
+                    : "text-zinc-300 hover:bg-white/[0.06] hover:text-white"
+                )}
+              >
+                <Piano className="size-3.5 shrink-0 text-violet-400" />
+                <span className="truncate text-left">MIDI</span>
+                <span className="ml-auto font-mono text-[10.5px] opacity-70">
+                  {midiClips.length}
+                </span>
               </button>
 
               <button
@@ -1815,6 +2169,343 @@ export const SamplePickerModal: React.FC<SamplePickerModalProps> = ({
           </div>
         </aside>
 
+        {source.kind === "midi" ? (
+          /* FULL-WIDTH MIDI TRACKS BROWSER */
+          <div className="flex min-h-0 min-w-0 flex-1 flex-col bg-[#090a0f]">
+            <div className="flex shrink-0 flex-wrap items-center justify-between gap-2.5 border-b border-white/[0.08] bg-[#101117] px-4 py-2.5">
+              <div className="flex min-w-0 items-center gap-2.5">
+                <div className="flex size-8 shrink-0 items-center justify-center rounded-lg bg-violet-500/20 text-violet-300 ring-1 ring-violet-400/40">
+                  <Piano className="size-4" />
+                </div>
+                <div className="min-w-0">
+                  <div className="text-sm font-semibold text-foreground">
+                    MIDI Tracks
+                    <span className="ml-2 font-mono text-xs font-normal text-muted-foreground">
+                      {loadingMidiClips ? "Loading…" : `${filteredMidiClips.length} saved`}
+                    </span>
+                  </div>
+                  <div className="text-[11px] text-muted-foreground">
+                    Loopable MIDI tracks with built-in synths, drums, or AU / VST3 plugins — synced to Master BPM
+                  </div>
+                </div>
+              </div>
+
+              <div className="flex items-center gap-2">
+                <div className="relative w-60">
+                  <Search className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-muted-foreground" />
+                  <Input
+                    ref={midiSearchInputRef}
+                    value={midiSearch}
+                    onChange={(e) => setMidiSearch(e.target.value)}
+                    placeholder="Search MIDI tracks, instruments…"
+                    className="h-7 bg-background/80 pr-7 pl-8 text-xs"
+                  />
+                  {midiSearch && (
+                    <button
+                      type="button"
+                      onClick={() => setMidiSearch("")}
+                      aria-label="Clear MIDI search"
+                      className="absolute top-1/2 right-2 -translate-y-1/2 text-zinc-500 hover:text-zinc-200"
+                    >
+                      <X className="size-3.5" />
+                    </button>
+                  )}
+                </div>
+                {onCreateMidiCard && (
+                  <Button
+                    type="button"
+                    size="xs"
+                    onClick={() => {
+                      if (didAuditionRef.current || cuePreviewLoopId) {
+                        didAuditionRef.current = false;
+                        api.stopCuePreview().catch(() => {});
+                        api.stopMidiPreview().catch(() => {});
+                      }
+                      onClose();
+                      onCreateMidiCard(target);
+                    }}
+                    className="h-7 gap-1.5 bg-violet-600 px-3 text-xs font-semibold text-white hover:bg-violet-500"
+                  >
+                    <Plus className="size-3.5" />
+                    New MIDI Track
+                  </Button>
+                )}
+              </div>
+            </div>
+
+            <div className="@container min-h-0 flex-1 overflow-y-auto p-4">
+              {loadingMidiClips ? (
+                <div className="flex h-48 items-center justify-center gap-2 text-xs text-muted-foreground">
+                  <Loader2 className="size-4 animate-spin" />
+                  <span>Loading MIDI tracks…</span>
+                </div>
+              ) : filteredMidiClips.length === 0 ? (
+                <div className="flex h-full min-h-[260px] flex-col items-center justify-center gap-3 rounded-xl border border-dashed border-violet-400/20 bg-violet-500/[0.02] p-6 text-center">
+                  <div className="flex size-11 items-center justify-center rounded-full bg-violet-500/20 text-violet-300">
+                    <Piano className="size-5" />
+                  </div>
+                  <div className="space-y-1">
+                    <p className="text-sm font-semibold text-foreground">
+                      {midiSearch.trim()
+                        ? "No matching MIDI tracks"
+                        : "No MIDI tracks created yet"}
+                    </p>
+                    <p className="max-w-sm text-xs text-muted-foreground">
+                      Create a loopable MIDI track, pick any built-in synth/808 drum kit or installed AU/VST3 instrument, and load it directly into{" "}
+                      <span className="font-mono font-semibold text-foreground">
+                        {laneLabel} · {slotLabel}
+                      </span>
+                      .
+                    </p>
+                  </div>
+                  {onCreateMidiCard && (
+                    <Button
+                      size="sm"
+                      className="gap-1.5 bg-violet-600 text-xs font-semibold text-white hover:bg-violet-500"
+                      onClick={() => {
+                        onClose();
+                        onCreateMidiCard(target);
+                      }}
+                    >
+                      <Plus className="size-3.5" />
+                      Create MIDI Track in {laneLabel} · {slotLabel}
+                    </Button>
+                  )}
+                </div>
+              ) : (
+                <div
+                  ref={midiGridRef}
+                  className="grid grid-cols-1 gap-3 @[560px]:grid-cols-2 @[920px]:grid-cols-3 @[1260px]:grid-cols-4"
+                >
+                  {filteredMidiClips.map((clip, clipIdx) => {
+                    const accent = resolveSampleAccentColor(
+                      "instrumental",
+                      clip.color ?? "#8b5cf6"
+                    );
+                    const isAuditioning = cuePreviewLoopId === clip.id;
+                    const isAssigning = assigningId === clip.id;
+                    const isF1FocusedMidi = f1BrowseActive && selectedMidiIdx === clipIdx;
+                    const isKeyboardFocusedMidi =
+                      !f1BrowseActive &&
+                      keyboardPane === "samples" &&
+                      selectedMidiIdx === clipIdx;
+                    const isOneShot = clip.play_mode === "one_shot";
+                    const isDrumKit = clip.instrument_id === "builtin:drums_808";
+                    const barsLabel = formatBarsShort(
+                      clip.length_beats,
+                      Math.max(1, Math.round(clip.length_beats / 4))
+                    );
+                    const formatTag =
+                      clip.instrument_format === "au"
+                        ? "AU"
+                        : clip.instrument_format === "vst3"
+                          ? "VST3"
+                          : clip.instrument_format === "sampler"
+                            ? "SAMPLER"
+                            : "SYNTH";
+
+                    return (
+                      <div
+                        key={clip.id}
+                        ref={(el) => {
+                          if (el) midiItemRefs.current.set(clip.id, el);
+                          else midiItemRefs.current.delete(clip.id);
+                        }}
+                        role="button"
+                        tabIndex={0}
+                        onClick={() => void handleSelectMidiClip(clip)}
+                        onMouseEnter={() => setSelectedMidiIdx(clipIdx)}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter" || e.key === " ") {
+                            e.preventDefault();
+                            void handleSelectMidiClip(clip);
+                          }
+                        }}
+                        style={{
+                          backgroundImage: isAuditioning
+                            ? `linear-gradient(180deg, color-mix(in srgb, ${accent.color} 26%, #1c2435) 0%, color-mix(in srgb, ${accent.color} 16%, #131926) 100%)`
+                            : `linear-gradient(180deg, color-mix(in srgb, ${accent.color} 14%, #212838) 0%, color-mix(in srgb, ${accent.color} 7%, #171c28) 100%)`,
+                          borderColor: isF1FocusedMidi
+                            ? "#38bdf8"
+                            : isKeyboardFocusedMidi
+                              ? "#34d399"
+                              : isAuditioning
+                                ? `color-mix(in srgb, ${accent.color} 60%, rgba(255, 255, 255, 0.2))`
+                                : `color-mix(in srgb, ${accent.color} 40%, rgba(255, 255, 255, 0.14))`,
+                          boxShadow: isF1FocusedMidi
+                            ? "0 0 0 2px rgba(56, 189, 248, 0.85), 0 0 22px -4px rgba(56, 189, 248, 0.65)"
+                            : isKeyboardFocusedMidi
+                              ? "0 0 0 2px rgba(52, 211, 153, 0.88), 0 0 22px -4px rgba(52, 211, 153, 0.6)"
+                              : isAuditioning
+                                ? `inset 0 1px 0 color-mix(in srgb, ${accent.color} 35%, rgba(255, 255, 255, 0.14)), 0 0 18px -5px color-mix(in srgb, ${accent.color} 55%, transparent), 0 4px 12px -3px rgba(0, 0, 0, 0.65)`
+                                : "inset 0 1px 0 rgba(255, 255, 255, 0.12), 0 4px 12px -3px rgba(0, 0, 0, 0.6)",
+                        }}
+                        className="group/card relative flex cursor-pointer flex-col gap-2 overflow-hidden rounded-[12px] border px-2.5 py-2.5 select-none outline-none transition-all hover:brightness-110 focus-visible:ring-1 focus-visible:ring-ring"
+                      >
+                        {/* Row 1: Glyph, Title + Instrument, Length/1-Shot Pill, Cue Audition */}
+                        <div className="flex shrink-0 items-center gap-2">
+                          <div
+                            className="flex size-[34px] shrink-0 items-center justify-center rounded-[7px] border text-white"
+                            style={{
+                              background: `radial-gradient(circle at 38% 30%, color-mix(in srgb, ${accent.color} 62%, #ffffff) 0%, ${accent.color} 48%, color-mix(in srgb, ${accent.color} 35%, #0c1220) 100%)`,
+                              borderColor: `color-mix(in srgb, ${accent.color} 50%, rgba(255, 255, 255, 0.24))`,
+                              boxShadow: `0 2px 8px color-mix(in srgb, ${accent.color} 35%, rgba(0, 0, 0, 0.6)), inset 0 1px 0 rgba(255, 255, 255, 0.35)`,
+                            }}
+                          >
+                            {isDrumKit ? (
+                              <Drum className="size-4" />
+                            ) : (
+                              <Piano className="size-4" />
+                            )}
+                          </div>
+                          <div className="flex min-w-0 flex-1 flex-col gap-0.5">
+                            <div className="truncate text-[13px] font-bold leading-[1.15] tracking-[-0.01em] text-[#f8fafc]">
+                              {clip.label}
+                            </div>
+                            <div className="truncate text-[10.5px] leading-[1.2] text-[#a7b4c9]">
+                              {clip.instrument_name}
+                            </div>
+                          </div>
+
+                          <div className="flex shrink-0 items-center gap-1">
+                            {isOneShot ? (
+                              <span className="inline-flex h-6 shrink-0 items-center gap-1 rounded-full bg-[rgba(8,12,20,0.84)] px-2 font-mono text-[9.5px] font-extrabold tracking-[0.05em] text-amber-300 uppercase shadow-[inset_0_1px_3px_rgba(0,0,0,0.75),0_0_0_1px_rgba(251,191,36,0.36)]">
+                                <Zap className="size-2.5 shrink-0" />
+                                1-SHOT
+                              </span>
+                            ) : (
+                              <span className="inline-flex h-6 shrink-0 items-center rounded-full bg-[rgba(8,12,20,0.84)] px-2 font-mono text-[10.5px] font-bold leading-none text-[#e2e8f0] shadow-[inset_0_1px_3px_rgba(0,0,0,0.75),0_0_0_1px_rgba(255,255,255,0.12)]">
+                                {barsLabel}
+                              </span>
+                            )}
+                            <button
+                              type="button"
+                              onClick={(e) => toggleMidiAudition(e, clip)}
+                              title={
+                                isAuditioning
+                                  ? "Stop Cue Audition"
+                                  : "Audition in Headphone Cue"
+                              }
+                              className={cn(
+                                "inline-flex size-6 shrink-0 items-center justify-center rounded-[7px] border transition-colors",
+                                isAuditioning
+                                  ? "border-sky-400 bg-sky-500 text-slate-950 hover:bg-sky-400"
+                                  : "border-white/[0.14] bg-white/[0.06] text-[#cbd5e1] hover:border-white/30 hover:bg-white/[0.14] hover:text-white"
+                              )}
+                            >
+                              {isAuditioning ? (
+                                <Square className="size-2.5 fill-current" />
+                              ) : (
+                                <Headphones className="size-3.5" />
+                              )}
+                            </button>
+                          </div>
+                        </div>
+
+                        <div className="h-px w-full shrink-0 bg-white/[0.09]" />
+
+                        {/* Row 2: MIDI + Format Badges, Key, Notes count, Edit/Delete */}
+                        <div className="flex shrink-0 items-center justify-between gap-1.5 font-mono leading-none">
+                          <div className="flex min-w-0 items-center gap-1">
+                            <span
+                              className="inline-flex shrink-0 items-center rounded-[5px] border px-1.5 py-[3px] text-[9.5px] font-extrabold tracking-[0.06em] uppercase"
+                              style={{
+                                color: `color-mix(in srgb, ${accent.color} 78%, #ffffff)`,
+                                backgroundColor: `color-mix(in srgb, ${accent.color} 22%, rgba(10, 14, 24, 0.55))`,
+                                borderColor: `color-mix(in srgb, ${accent.color} 32%, transparent)`,
+                              }}
+                            >
+                              MIDI
+                            </span>
+                            <span className="inline-flex shrink-0 items-center rounded-[5px] border border-white/[0.12] bg-black/35 px-1.5 py-[3px] text-[9.5px] font-semibold text-zinc-300">
+                              {formatTag}
+                            </span>
+                            <span className="text-[10px] text-zinc-400">
+                              {clip.notes.length} {clip.notes.length === 1 ? "note" : "notes"}
+                            </span>
+                          </div>
+
+                          <div className="flex shrink-0 items-center gap-1">
+                            {clip.camelot_key && !isDrumKit && (
+                              <span
+                                className="inline-flex items-center rounded-[5px] border border-white/[0.1] bg-black/30 px-1.5 py-[3px] text-[10px] font-bold"
+                                style={{
+                                  color: CAMELOT_COLORS[clip.camelot_key] ?? undefined,
+                                }}
+                              >
+                                {clip.camelot_key}
+                              </span>
+                            )}
+                            {onEditMidiClip && (
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  onClose();
+                                  onEditMidiClip(clip.id, target);
+                                }}
+                                title="Edit MIDI Track in Piano Roll"
+                                className="inline-flex size-5 items-center justify-center rounded border border-white/[0.1] bg-white/[0.04] text-zinc-300 hover:border-violet-400/50 hover:bg-violet-500/20 hover:text-white"
+                              >
+                                <Pencil className="size-2.5" />
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              onClick={(e) => void handleDeleteMidiClip(e, clip)}
+                              title="Delete MIDI Track"
+                              className="inline-flex size-5 items-center justify-center rounded border border-white/[0.1] bg-white/[0.04] text-zinc-400 hover:border-rose-500/50 hover:bg-rose-500/20 hover:text-rose-200"
+                            >
+                              <Trash2 className="size-2.5" />
+                            </button>
+                          </div>
+                        </div>
+
+                        {/* Row 3: Recessed Mini Piano Roll + Load Badge */}
+                        <div className="relative">
+                          <SlotMidiRoll
+                            notes={clip.notes}
+                            totalBeats={clip.length_beats}
+                            color={accent.color}
+                            playing={isAuditioning}
+                            previewMode={isAuditioning}
+                            className="h-[42px] shrink-0 rounded-[7px] border border-white/[0.08] bg-[rgba(7,10,17,0.88)] shadow-[inset_0_2px_5px_rgba(0,0,0,0.75)]"
+                          />
+                          <span
+                            className={cn(
+                              "pointer-events-none absolute right-1.5 bottom-1.5 inline-flex items-center gap-1 rounded-md px-2 py-0.5 font-mono text-[10px] font-bold shadow-md transition-opacity",
+                              isAssigning
+                                ? "bg-primary text-primary-foreground opacity-100"
+                                : isF1FocusedMidi
+                                  ? "bg-sky-400 text-slate-950 opacity-100"
+                                  : isKeyboardFocusedMidi
+                                    ? "bg-emerald-400 text-slate-950 opacity-100"
+                                    : "bg-violet-500 text-white opacity-0 group-hover/card:opacity-100"
+                            )}
+                          >
+                            {isAssigning ? (
+                              <Loader2 className="size-3 animate-spin" />
+                            ) : (
+                              <Check className="size-3" />
+                            )}
+                            {isAssigning
+                              ? "Loading…"
+                              : isF1FocusedMidi
+                                ? "Push to Load"
+                                : isKeyboardFocusedMidi
+                                  ? "Enter · Load"
+                                  : "Load"}
+                          </span>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          </div>
+        ) : (
+          <>
         {/* PANE 2: SONGS LIST */}
         <div
           className={cn(
@@ -2551,17 +3242,26 @@ export const SamplePickerModal: React.FC<SamplePickerModalProps> = ({
             </div>
           )}
         </div>
+          </>
+        )}
       </div>
 
       {f1BrowseActive ? (
         <div className="flex shrink-0 items-center justify-between gap-2 border-t border-sky-500/30 bg-sky-500/10 px-4 py-1.5 font-mono text-[10.5px] text-sky-200">
           <span className="font-bold tracking-wider uppercase text-sky-300">
-            F1 Browse · {browseStep === "songs" ? "Step 1: Song" : "Step 2: Sample"}
+            F1 Browse ·{" "}
+            {source.kind === "midi"
+              ? "MIDI Track"
+              : browseStep === "songs"
+                ? "Step 1: Song"
+                : "Step 2: Sample"}
           </span>
           <span className="text-sky-200/85">
-            {browseStep === "songs"
-              ? "Turn Knob: Scroll Songs · Push Knob: Choose Sample · Shift+Push: Back to Deck · Browse: Exit"
-              : "Turn Knob: Audition Sample (Headphone Cue) · Push Knob: Load Sample · Shift+Push: Back to Songs · Browse: Exit"}
+            {source.kind === "midi"
+              ? "Turn Knob: Audition MIDI Track (Headphone Cue) · Push Knob: Load to Slot · Shift+Push: Back to Deck · Browse: Exit"
+              : browseStep === "songs"
+                ? "Turn Knob: Scroll Songs · Push Knob: Choose Sample · Shift+Push: Back to Deck · Browse: Exit"
+                : "Turn Knob: Audition Sample (Headphone Cue) · Push Knob: Load Sample · Shift+Push: Back to Songs · Browse: Exit"}
           </span>
         </div>
       ) : (
@@ -2569,16 +3269,22 @@ export const SamplePickerModal: React.FC<SamplePickerModalProps> = ({
           <span className="text-zinc-300">
             {keyboardPane === "sidebar"
               ? "Sidebar"
-              : keyboardPane === "samples"
-                ? "Samples"
-                : "Songs"}
+              : source.kind === "midi"
+                ? "MIDI Tracks"
+                : keyboardPane === "samples"
+                  ? "Samples"
+                  : "Songs"}
           </span>
           <span>
-            {keyboardPane === "samples"
-              ? "←↑↓→ Select Sample · Space: Cue Preview · Enter: Load to Slot · ← Songs · Esc: Close"
-              : keyboardPane === "sidebar"
-                ? "↑↓ Source · → Expand / Songs · ← Collapse · Esc: Close"
-                : "↑↓ Songs · → / Enter: Choose Sample · ← Sidebar · Esc: Close"}
+            {source.kind === "midi"
+              ? keyboardPane === "sidebar"
+                ? "↑↓ Source · → MIDI Tracks · Esc: Close"
+                : "←↑↓→ Select MIDI Track · Space: Cue Preview · Enter: Load to Slot · ← Sidebar · Esc: Close"
+              : keyboardPane === "samples"
+                ? "←↑↓→ Select Sample · Space: Cue Preview · Enter: Load to Slot · ← Songs · Esc: Close"
+                : keyboardPane === "sidebar"
+                  ? "↑↓ Source · → Expand / Songs · ← Collapse · Esc: Close"
+                  : "↑↓ Songs · → / Enter: Choose Sample · ← Sidebar · Esc: Close"}
           </span>
         </div>
       )}

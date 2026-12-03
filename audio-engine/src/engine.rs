@@ -25,20 +25,32 @@ use crate::decoder::{AudioBufferCache, StereoBuffer};
 use crate::dsp::{
     soft_clip, BeatFxUnit, GainSmoother, LookaheadLimiter, PeakMeter, SubsonicFilter,
 };
+use crate::midi_sampler::{BuiltInSampler, SamplerConfig};
+use crate::midi_synth::{
+    list_builtin_instruments, BuiltInInstrumentInfo, BuiltInPreset, BuiltInSynth,
+    MidiSlotSequencer,
+};
+use crate::plugin::{
+    scan_all_plugins, PluginCategory, PluginDescriptor, PluginHandle, PluginMidiEvent,
+    PluginParamInfo, PluginSlotSnapshot, PluginTransportInfo,
+};
 use crate::quantizer::{MasterClock, QuantizedAction, QuantizerQueue};
 use crate::recorder::{LiveSetRecorder, RecorderTap};
 #[cfg(target_os = "macos")]
 use crate::rt_pool::{get_macos_device_buffer_frame_size, list_macos_output_devices};
 use crate::rt_pool::{mix_add_in_place, RtDeckPool};
+use crate::superknob::{
+    hash_preset_id, CompiledSuperknob, SuperknobPreset, SuperknobProcessor,
+};
 use crate::types::{
     canonicalize_active_stems, default_stop_fx_beats, default_stop_fx_decay, has_pitched_stem,
     lufs_to_auto_gain_linear, stems_to_mask, AudioDeviceInfo, AudioRoutingConfig, BeatDivision,
-    BeatFxKind, BeatGridData, ColorFxKind, EngineTelemetry, FxUnitSnapshot, LaneSnapshot,
-    LiveMeterFrame, LoopSlotMeta, QuantizeMode, RecorderFormat, SamplePlayMode, SlotSnapshot,
-    SlotState, SlotStemWaveforms, StemType, StopFxKind, WarpMode, NUM_LANES, SLOTS_PER_LANE,
-    SLOTS_PER_PAGE,
+    BeatFxKind, BeatGridData, ColorFxKind, EngineTelemetry, FxUnitSnapshot, LaneMode, LaneSnapshot,
+    LiveMeterFrame, LoopSlotMeta, MidiClipPattern, MidiSlotMeta, QuantizeMode, RecorderFormat,
+    SamplePlayMode, SlotKind, SlotSnapshot, SlotState, SlotStemWaveforms, StemType, StopFxKind,
+    WarpMode, NUM_LANES, SLOTS_PER_LANE, SLOTS_PER_PAGE,
 };
-use crate::voice::{DroppedVoiceResources, LoadedSlotAudio, StemVoice};
+use crate::voice::{DroppedVoiceResources, LoadedSlotAudio, LoadedSlotMidi, StemVoice};
 
 const MAX_CALLBACK_FRAMES: usize = 2048;
 
@@ -46,6 +58,10 @@ const MAX_CALLBACK_FRAMES: usize = 2048;
 pub enum DeferredDrop {
     Buffer(Arc<StereoBuffer>),
     BeatGrid(Arc<BeatGridData>),
+    MidiPattern(Arc<MidiClipPattern>),
+    Plugin(Arc<PluginHandle>),
+    Superknob(Box<SuperknobProcessor>),
+    SuperknobConfig(Arc<CompiledSuperknob>),
 }
 
 /// Commands sent from the UI / Hardware Controller to the CoreAudio callback via lock-free `rtrb`.
@@ -55,6 +71,12 @@ pub enum AudioCommand {
         slot: usize,
         audio: LoadedSlotAudio,
     },
+    /// Load a loopable MIDI Card into `(lane, slot)`, replacing any Audio or MIDI slot there.
+    LoadMidiSlot {
+        lane: usize,
+        slot: usize,
+        midi: LoadedSlotMidi,
+    },
     /// Atomically replace a loaded slot's audio/beatgrid/stems and cleanly transition any
     /// actively playing warpers onto the updated buffers at the preserved loop beat phase.
     RefreshSlot {
@@ -62,6 +84,46 @@ pub enum AudioCommand {
         slot: usize,
         audio: LoadedSlotAudio,
     },
+    /// Atomically update a loaded MIDI Card's pattern/instrument/metadata while preserving beat phase!
+    RefreshMidiSlot {
+        lane: usize,
+        slot: usize,
+        midi: LoadedSlotMidi,
+    },
+    /// Deliver an audition MIDI note/CC to a MIDI Card slot (even while inactive, rendered into Cue!).
+    AuditionSlotMidi {
+        lane: usize,
+        slot: usize,
+        event: PluginMidiEvent,
+    },
+    /// Start looping MIDI clip preview in the Cue preview bus (for MIDI Editor & Picker auditioning).
+    StartMidiPreview {
+        pattern: Arc<MidiClipPattern>,
+        builtin_preset: BuiltInPreset,
+        plugin: Option<Arc<PluginHandle>>,
+        sampler_buffer: Option<Arc<StereoBuffer>>,
+        sampler_config: SamplerConfig,
+        transpose: i32,
+        one_shot: bool,
+        seq: u32,
+    },
+    /// Live-update the currently playing MIDI preview pattern preserving beat phase.
+    UpdateMidiPreviewPattern {
+        pattern: Arc<MidiClipPattern>,
+        sampler_buffer: Option<Arc<StereoBuffer>>,
+        sampler_config: SamplerConfig,
+        transpose: i32,
+        one_shot: bool,
+    },
+    /// Audition a single MIDI note/CC on the standalone preview synth/plugin/sampler.
+    AuditionPreviewMidi {
+        builtin_preset: BuiltInPreset,
+        plugin: Option<Arc<PluginHandle>>,
+        sampler_buffer: Option<Arc<StereoBuffer>>,
+        sampler_config: SamplerConfig,
+        event: PluginMidiEvent,
+    },
+    StopMidiPreview,
     ClearSlot {
         lane: usize,
         slot: usize,
@@ -101,6 +163,14 @@ pub enum AudioCommand {
     SetLaneColorFx {
         lane: usize,
         kind: ColorFxKind,
+    },
+    SetLaneSuperknob {
+        lane: usize,
+        processor: Box<SuperknobProcessor>,
+    },
+    UpdateSuperknobConfig {
+        preset_id_hash: u64,
+        compiled: Arc<CompiledSuperknob>,
     },
     SetLaneMute {
         lane: usize,
@@ -177,6 +247,31 @@ pub enum AudioCommand {
         unit: usize,
         lane_mask: u16,
         master: bool,
+    },
+    /// Attach or detach a live AU / VST3 Effect plugin inside one of the 4 FX Rack units.
+    SetFxPlugin {
+        unit: usize,
+        plugin: Option<Arc<PluginHandle>>,
+    },
+    /// Switch a lane between `Sample` (8 pad slots) and `Instrument` (live AU/VST3 instrument).
+    SetLaneMode {
+        lane: usize,
+        mode: LaneMode,
+    },
+    /// Attach or detach a live AU / VST3 Instrument plugin on a lane.
+    SetLaneInstrument {
+        lane: usize,
+        plugin: Option<Arc<PluginHandle>>,
+    },
+    /// Enable/disable (unmute/mute with smooth ramp + MIDI All Notes Off) a lane's Instrument plugin.
+    SetLaneInstrumentEnabled {
+        lane: usize,
+        enabled: bool,
+    },
+    /// Deliver a real-time MIDI event (NoteOn, NoteOff, CC) to an Instrument lane.
+    SendLaneMidi {
+        lane: usize,
+        event: PluginMidiEvent,
     },
     SetMasterBpm(f64),
     SetMasterKey {
@@ -362,6 +457,17 @@ pub struct AudioKernel {
     cue_preview_sync_to_master: bool,
     cue_preview_seq: u32,
     cue_preview_buf: Vec<f32>,
+    midi_preview_seq: MidiSlotSequencer,
+    midi_preview_synth: BuiltInSynth,
+    midi_preview_sampler: BuiltInSampler,
+    midi_preview_builtin_preset: BuiltInPreset,
+    midi_preview_plugin: Option<Arc<PluginHandle>>,
+    midi_preview_sampler_buf: Option<Arc<StereoBuffer>>,
+    midi_preview_sampler_config: SamplerConfig,
+    midi_preview_active: bool,
+    midi_preview_audition_tail: usize,
+    midi_preview_events: Vec<PluginMidiEvent>,
+    midi_preview_pending_events: Vec<PluginMidiEvent>,
     track_preview_buf: Option<Arc<StereoBuffer>>,
     track_preview_stems: [Option<Arc<StereoBuffer>>; 3],
     track_preview_stem_mask: u8,
@@ -375,8 +481,22 @@ pub struct AudioKernel {
     master_buf: Vec<f32>,
     cue_buf: Vec<f32>,
     fx_units: [BeatFxUnit; 4],
+    fx_plugins: [Option<Arc<PluginHandle>>; 4],
+    fx_plugin_wet_smoothers: [GainSmoother; 4],
     fx_in_buf: Vec<f32>,
     fx_out_buf: Vec<f32>,
+
+    lane_modes: [LaneMode; NUM_LANES],
+    lane_instruments: [Option<Arc<PluginHandle>>; NUM_LANES],
+    lane_instrument_enabled: [bool; NUM_LANES],
+    lane_instrument_env: [GainSmoother; NUM_LANES],
+    lane_midi_queues: [Vec<PluginMidiEvent>; NUM_LANES],
+    plugin_in_l: Vec<f32>,
+    plugin_in_r: Vec<f32>,
+    plugin_out_l: Vec<f32>,
+    plugin_out_r: Vec<f32>,
+    plugin_zero: Vec<f32>,
+    total_samples_rendered: i64,
 
     master_peak_l: PeakMeter,
     master_peak_r: PeakMeter,
@@ -429,6 +549,17 @@ impl AudioKernel {
             cue_preview_sync_to_master: true,
             cue_preview_seq: 0,
             cue_preview_buf: vec![0.0; MAX_CALLBACK_FRAMES * 2],
+            midi_preview_seq: MidiSlotSequencer::new(),
+            midi_preview_synth: BuiltInSynth::new(sr),
+            midi_preview_sampler: BuiltInSampler::new(sr),
+            midi_preview_builtin_preset: BuiltInPreset::PolySynth,
+            midi_preview_plugin: None,
+            midi_preview_sampler_buf: None,
+            midi_preview_sampler_config: SamplerConfig::default(),
+            midi_preview_active: false,
+            midi_preview_audition_tail: 0,
+            midi_preview_events: Vec::with_capacity(128),
+            midi_preview_pending_events: Vec::with_capacity(64),
             track_preview_buf: None,
             track_preview_stems: [None, None, None],
             track_preview_stem_mask: 0b111,
@@ -444,8 +575,21 @@ impl AudioKernel {
             master_buf: vec![0.0; MAX_CALLBACK_FRAMES * 2],
             cue_buf: vec![0.0; MAX_CALLBACK_FRAMES * 2],
             fx_units: std::array::from_fn(|i| BeatFxUnit::new(sr as f32, i)),
+            fx_plugins: std::array::from_fn(|_| None),
+            fx_plugin_wet_smoothers: std::array::from_fn(|_| GainSmoother::new(0.0, sr as f32, 6.0)),
             fx_in_buf: vec![0.0; MAX_CALLBACK_FRAMES * 2],
             fx_out_buf: vec![0.0; MAX_CALLBACK_FRAMES * 2],
+            lane_modes: [LaneMode::Sample; NUM_LANES],
+            lane_instruments: std::array::from_fn(|_| None),
+            lane_instrument_enabled: [true; NUM_LANES],
+            lane_instrument_env: std::array::from_fn(|_| GainSmoother::new(1.0, sr as f32, 6.0)),
+            lane_midi_queues: std::array::from_fn(|_| Vec::with_capacity(64)),
+            plugin_in_l: vec![0.0; MAX_CALLBACK_FRAMES],
+            plugin_in_r: vec![0.0; MAX_CALLBACK_FRAMES],
+            plugin_out_l: vec![0.0; MAX_CALLBACK_FRAMES],
+            plugin_out_r: vec![0.0; MAX_CALLBACK_FRAMES],
+            plugin_zero: vec![0.0; MAX_CALLBACK_FRAMES],
+            total_samples_rendered: 0,
             master_peak_l: PeakMeter::new(sr as f32),
             master_peak_r: PeakMeter::new(sr as f32),
             cue_peak_l: PeakMeter::new(sr as f32),
@@ -511,6 +655,8 @@ impl AudioKernel {
                 }
             }
             self.cue_preview.set_sample_rate(sr);
+            self.midi_preview_synth.set_sample_rate(sr);
+            self.midi_preview_sampler.set_sample_rate(sr);
             self.track_preview_env_step = 1.0 / (0.006 * sr as f32).max(32.0);
             for si in 0..3 {
                 let target = if (self.track_preview_stem_mask & (1 << si)) != 0 {
@@ -531,6 +677,22 @@ impl AudioKernel {
             for unit in &mut self.fx_units {
                 unit.set_sample_rate(sr as f32);
             }
+            for u in 0..4 {
+                let target = if self.fx_units[u].enabled {
+                    self.fx_units[u].wet
+                } else {
+                    0.0
+                };
+                self.fx_plugin_wet_smoothers[u] = GainSmoother::new(target, sr as f32, 6.0);
+            }
+            for lane in 0..NUM_LANES {
+                let target = if self.lane_instrument_enabled[lane] {
+                    1.0
+                } else {
+                    0.0
+                };
+                self.lane_instrument_env[lane] = GainSmoother::new(target, sr as f32, 6.0);
+            }
         }
 
         if self.track_preview_playing {
@@ -544,11 +706,17 @@ impl AudioKernel {
     }
 
     fn defer_drop(&mut self, res: DroppedVoiceResources) {
-        for b in res.0.into_iter().flatten() {
+        for b in res.buffers.into_iter().flatten() {
             let _ = self.garbage_tx.push(DeferredDrop::Buffer(b));
         }
-        if let Some(g) = res.1 {
+        if let Some(g) = res.beatgrid {
             let _ = self.garbage_tx.push(DeferredDrop::BeatGrid(g));
+        }
+        if let Some(p) = res.midi_pattern {
+            let _ = self.garbage_tx.push(DeferredDrop::MidiPattern(p));
+        }
+        if let Some(pl) = res.plugin {
+            let _ = self.garbage_tx.push(DeferredDrop::Plugin(pl));
         }
     }
 
@@ -690,7 +858,7 @@ impl AudioKernel {
         let any_target = slots
             .iter()
             .enumerate()
-            .any(|(lane, s)| s.map(|idx| self.voice(lane).slots.get(idx).and_then(|x| x.as_ref()).is_some()).unwrap_or(false));
+            .any(|(lane, s)| s.map(|idx| self.voice(lane).has_slot(idx)).unwrap_or(false));
         if any_target {
             self.clock.playing = true;
         }
@@ -827,15 +995,33 @@ impl AudioKernel {
             match cmd {
                 AudioCommand::LoadSlot { lane, slot, audio } => {
                     if lane >= NUM_LANES {
-                        self.defer_drop((audio.stem_buffers, Some(audio.beatgrid)));
+                        self.defer_drop(DroppedVoiceResources::from_audio(
+                            audio.stem_buffers,
+                            Some(audio.beatgrid),
+                        ));
                         continue;
                     }
                     let old = self.voice_mut(lane).load_slot(slot, audio);
                     self.defer_drop(old);
                 }
+                AudioCommand::LoadMidiSlot { lane, slot, midi } => {
+                    if lane >= NUM_LANES {
+                        self.defer_drop(DroppedVoiceResources::from_midi(
+                            Some(midi.pattern),
+                            midi.plugin,
+                            midi.sampler_buffer,
+                        ));
+                        continue;
+                    }
+                    let old = self.voice_mut(lane).load_midi_slot(slot, midi);
+                    self.defer_drop(old);
+                }
                 AudioCommand::RefreshSlot { lane, slot, audio } => {
                     if lane >= NUM_LANES {
-                        self.defer_drop((audio.stem_buffers, Some(audio.beatgrid)));
+                        self.defer_drop(DroppedVoiceResources::from_audio(
+                            audio.stem_buffers,
+                            Some(audio.beatgrid),
+                        ));
                         continue;
                     }
                     let (cam, len) = self.master_camelot();
@@ -852,6 +1038,134 @@ impl AudioKernel {
                     );
                     self.defer_drop(old_slot);
                     self.defer_drop(old_warper);
+                }
+                AudioCommand::RefreshMidiSlot { lane, slot, midi } => {
+                    if lane >= NUM_LANES {
+                        self.defer_drop(DroppedVoiceResources::from_midi(
+                            Some(midi.pattern),
+                            midi.plugin,
+                            midi.sampler_buffer,
+                        ));
+                        continue;
+                    }
+                    let (cam, len) = self.master_camelot();
+                    let cam_str = std::str::from_utf8(&cam[..len as usize]).unwrap_or("8A");
+                    let allow_adjacent = self.allow_adjacent_key;
+                    let old = self.voice_mut(lane).refresh_midi_slot(
+                        slot,
+                        midi,
+                        cam_str,
+                        true,
+                        allow_adjacent,
+                    );
+                    self.defer_drop(old);
+                }
+                AudioCommand::AuditionSlotMidi { lane, slot, event } => {
+                    if lane < NUM_LANES {
+                        self.voice_mut(lane).queue_slot_midi_audition(slot, event);
+                    }
+                }
+                AudioCommand::StartMidiPreview {
+                    pattern,
+                    builtin_preset,
+                    plugin,
+                    sampler_buffer,
+                    sampler_config,
+                    transpose,
+                    one_shot,
+                    seq,
+                } => {
+                    self.cue_preview_seq = seq;
+                    self.cue_preview.stop();
+                    self.track_preview_playing = false;
+                    self.midi_preview_builtin_preset = builtin_preset;
+                    if let Some(old_p) = std::mem::replace(&mut self.midi_preview_plugin, plugin) {
+                        let _ = self.garbage_tx.push(DeferredDrop::Plugin(old_p));
+                    }
+                    if let Some(old_b) =
+                        std::mem::replace(&mut self.midi_preview_sampler_buf, sampler_buffer)
+                    {
+                        let _ = self.garbage_tx.push(DeferredDrop::Buffer(old_b));
+                    }
+                    self.midi_preview_sampler_config = sampler_config;
+                    self.midi_preview_sampler.all_notes_off();
+                    self.midi_preview_pending_events.clear();
+                    if let Some(old_pat) = self.midi_preview_seq.start(
+                        pattern,
+                        one_shot,
+                        transpose,
+                        &mut self.midi_preview_pending_events,
+                    ) {
+                        let _ = self.garbage_tx.push(DeferredDrop::MidiPattern(old_pat));
+                    }
+                    self.midi_preview_active = true;
+                }
+                AudioCommand::UpdateMidiPreviewPattern {
+                    pattern,
+                    sampler_buffer,
+                    sampler_config,
+                    transpose,
+                    one_shot,
+                } => {
+                    if self.midi_preview_active {
+                        if let Some(old_b) =
+                            std::mem::replace(&mut self.midi_preview_sampler_buf, sampler_buffer)
+                        {
+                            let _ = self.garbage_tx.push(DeferredDrop::Buffer(old_b));
+                        }
+                        self.midi_preview_sampler_config = sampler_config;
+                        if let Some(old_pat) = self.midi_preview_seq.swap_pattern_preserving_phase(
+                            pattern,
+                            one_shot,
+                            transpose,
+                            &mut self.midi_preview_pending_events,
+                        ) {
+                            let _ = self.garbage_tx.push(DeferredDrop::MidiPattern(old_pat));
+                        }
+                    } else {
+                        let _ = self.garbage_tx.push(DeferredDrop::MidiPattern(pattern));
+                        if let Some(b) = sampler_buffer {
+                            let _ = self.garbage_tx.push(DeferredDrop::Buffer(b));
+                        }
+                    }
+                }
+                AudioCommand::AuditionPreviewMidi {
+                    builtin_preset,
+                    plugin,
+                    sampler_buffer,
+                    sampler_config,
+                    event,
+                } => {
+                    self.midi_preview_builtin_preset = builtin_preset;
+                    if plugin.is_some() || !self.midi_preview_active {
+                        if let Some(old_p) =
+                            std::mem::replace(&mut self.midi_preview_plugin, plugin)
+                        {
+                            let _ = self.garbage_tx.push(DeferredDrop::Plugin(old_p));
+                        }
+                    }
+                    if let Some(old_b) =
+                        std::mem::replace(&mut self.midi_preview_sampler_buf, sampler_buffer)
+                    {
+                        let _ = self.garbage_tx.push(DeferredDrop::Buffer(old_b));
+                    }
+                    self.midi_preview_sampler_config = sampler_config;
+                    if self.midi_preview_pending_events.len()
+                        < self.midi_preview_pending_events.capacity()
+                    {
+                        self.midi_preview_pending_events.push(event);
+                    }
+                    self.midi_preview_audition_tail = (self.sample_rate as usize) * 4;
+                }
+                AudioCommand::StopMidiPreview => {
+                    if let Some(old_pat) =
+                        self.midi_preview_seq.stop(&mut self.midi_preview_pending_events)
+                    {
+                        let _ = self.garbage_tx.push(DeferredDrop::MidiPattern(old_pat));
+                    }
+                    self.midi_preview_synth.all_notes_off();
+                    self.midi_preview_sampler.all_notes_off();
+                    self.midi_preview_active = false;
                 }
                 AudioCommand::ClearSlot { lane, slot } => {
                     if lane >= NUM_LANES {
@@ -1038,6 +1352,17 @@ impl AudioKernel {
                         self.cue_preview.hard_stop();
                     }
                     self.track_preview_playing = false;
+                    if self.midi_preview_active {
+                        if let Some(old_pat) = self
+                            .midi_preview_seq
+                            .stop(&mut self.midi_preview_pending_events)
+                        {
+                            let _ = self.garbage_tx.push(DeferredDrop::MidiPattern(old_pat));
+                        }
+                        self.midi_preview_synth.all_notes_off();
+                        self.midi_preview_sampler.all_notes_off();
+                        self.midi_preview_active = false;
+                    }
                 }
                 AudioCommand::SetLaneVolume { lane, volume } => {
                     if lane < NUM_LANES {
@@ -1051,8 +1376,33 @@ impl AudioKernel {
                 }
                 AudioCommand::SetLaneColorFx { lane, kind } => {
                     if lane < NUM_LANES {
-                        self.voice_mut(lane).set_color_fx(kind);
+                        if let Some(old_sk) = self.voice_mut(lane).set_color_fx(kind) {
+                            let _ = self.garbage_tx.push(DeferredDrop::Superknob(old_sk));
+                        }
                     }
+                }
+                AudioCommand::SetLaneSuperknob { lane, processor } => {
+                    if lane < NUM_LANES {
+                        if let Some(old_sk) = self.voice_mut(lane).set_superknob(processor) {
+                            let _ = self.garbage_tx.push(DeferredDrop::Superknob(old_sk));
+                        }
+                    } else {
+                        let _ = self.garbage_tx.push(DeferredDrop::Superknob(processor));
+                    }
+                }
+                AudioCommand::UpdateSuperknobConfig {
+                    preset_id_hash,
+                    compiled,
+                } => {
+                    for l in 0..NUM_LANES {
+                        if let Some(old_cfg) = self
+                            .voice_mut(l)
+                            .update_superknob_config(preset_id_hash, &compiled)
+                        {
+                            let _ = self.garbage_tx.push(DeferredDrop::SuperknobConfig(old_cfg));
+                        }
+                    }
+                    let _ = self.garbage_tx.push(DeferredDrop::SuperknobConfig(compiled));
                 }
                 AudioCommand::SetLaneMute { lane, muted } => {
                     if lane < NUM_LANES {
@@ -1184,6 +1534,8 @@ impl AudioKernel {
                 AudioCommand::SetFxUnitEnabled { unit, enabled } => {
                     if let Some(u) = self.fx_units.get_mut(unit) {
                         u.set_enabled(enabled);
+                        let target = if enabled { u.wet } else { 0.0 };
+                        self.fx_plugin_wet_smoothers[unit].set_target(target);
                     }
                 }
                 AudioCommand::SetFxUnitKind { unit, kind } => {
@@ -1194,6 +1546,8 @@ impl AudioKernel {
                 AudioCommand::SetFxUnitWet { unit, wet } => {
                     if let Some(u) = self.fx_units.get_mut(unit) {
                         u.set_wet(wet);
+                        let target = if u.enabled { u.wet } else { 0.0 };
+                        self.fx_plugin_wet_smoothers[unit].set_target(target);
                     }
                 }
                 AudioCommand::SetFxUnitParam { unit, param } => {
@@ -1213,6 +1567,67 @@ impl AudioKernel {
                 } => {
                     if let Some(u) = self.fx_units.get_mut(unit) {
                         u.set_routing(lane_mask, master);
+                    }
+                }
+                AudioCommand::SetFxPlugin { unit, plugin } => {
+                    if unit < 4 {
+                        let old = std::mem::replace(&mut self.fx_plugins[unit], plugin);
+                        if let Some(old_p) = old {
+                            let _ = self.garbage_tx.push(DeferredDrop::Plugin(old_p));
+                        }
+                        let target = if self.fx_plugins[unit].is_some() && self.fx_units[unit].enabled {
+                            self.fx_units[unit].wet
+                        } else {
+                            0.0
+                        };
+                        self.fx_plugin_wet_smoothers[unit].set_target(target);
+                    } else if let Some(p) = plugin {
+                        let _ = self.garbage_tx.push(DeferredDrop::Plugin(p));
+                    }
+                }
+                AudioCommand::SetLaneMode { lane, mode } => {
+                    if lane < NUM_LANES {
+                        self.lane_modes[lane] = mode;
+                        if mode == LaneMode::Instrument {
+                            // Stop any active sample pad on this lane when switching into Instrument mode
+                            self.voice_mut(lane).stop();
+                            self.quantizer.clear_lane(lane);
+                        } else {
+                            // Send All Notes Off when switching back to Sample mode
+                            if self.lane_midi_queues[lane].len() < self.lane_midi_queues[lane].capacity() {
+                                self.lane_midi_queues[lane].push(PluginMidiEvent::all_notes_off(0));
+                            }
+                        }
+                    }
+                }
+                AudioCommand::SetLaneInstrument { lane, plugin } => {
+                    if lane < NUM_LANES {
+                        let old = std::mem::replace(&mut self.lane_instruments[lane], plugin);
+                        if let Some(old_p) = old {
+                            let _ = self.garbage_tx.push(DeferredDrop::Plugin(old_p));
+                        }
+                        self.lane_midi_queues[lane].clear();
+                    } else if let Some(p) = plugin {
+                        let _ = self.garbage_tx.push(DeferredDrop::Plugin(p));
+                    }
+                }
+                AudioCommand::SetLaneInstrumentEnabled { lane, enabled } => {
+                    if lane < NUM_LANES {
+                        self.lane_instrument_enabled[lane] = enabled;
+                        self.lane_instrument_env[lane].set_target(if enabled { 1.0 } else { 0.0 });
+                        if !enabled
+                            && self.lane_midi_queues[lane].len()
+                                < self.lane_midi_queues[lane].capacity()
+                        {
+                            self.lane_midi_queues[lane].push(PluginMidiEvent::all_notes_off(0));
+                        }
+                    }
+                }
+                AudioCommand::SendLaneMidi { lane, event } => {
+                    if lane < NUM_LANES
+                        && self.lane_midi_queues[lane].len() < self.lane_midi_queues[lane].capacity()
+                    {
+                        self.lane_midi_queues[lane].push(event);
                     }
                 }
                 AudioCommand::SetMasterBpm(bpm) => {
@@ -1498,11 +1913,17 @@ impl AudioKernel {
                             let delay = ((frac * frames as f64).round() as usize).min(frames);
                             self.voice_mut(lane).set_start_delay_frames(delay);
                         }
-                        for b in old.0.into_iter().flatten() {
+                        for b in old.buffers.into_iter().flatten() {
                             let _ = self.garbage_tx.push(DeferredDrop::Buffer(b));
                         }
-                        if let Some(g) = old.1 {
+                        if let Some(g) = old.beatgrid {
                             let _ = self.garbage_tx.push(DeferredDrop::BeatGrid(g));
+                        }
+                        if let Some(p) = old.midi_pattern {
+                            let _ = self.garbage_tx.push(DeferredDrop::MidiPattern(p));
+                        }
+                        if let Some(pl) = old.plugin {
+                            let _ = self.garbage_tx.push(DeferredDrop::Plugin(pl));
                         }
                     }
                     QuantizedAction::StopLane { lane } => {
@@ -1555,11 +1976,15 @@ impl AudioKernel {
         self.master_buf[..frames * 2].fill(0.0);
         self.cue_buf[..frames * 2].fill(0.0);
 
-        // Pre-check whether any Beat FX unit needs individual per-lane taps inside each 4-lane group
+        // Pre-check whether any Beat FX unit (or hosted AU/VST3 FX plugin) needs individual per-lane taps
         let mut group_needs_lane_taps = [false; 4];
-        for unit in &self.fx_units {
-            let needs_tap = unit.is_active_or_tail()
-                || matches!(unit.kind, BeatFxKind::BeatRepeat | BeatFxKind::TapeStop);
+        for (u, unit) in self.fx_units.iter().enumerate() {
+            let needs_tap = if self.fx_plugins[u].is_some() {
+                unit.enabled || self.fx_plugin_wet_smoothers[u].current() > 1e-5
+            } else {
+                unit.is_active_or_tail()
+                    || matches!(unit.kind, BeatFxKind::BeatRepeat | BeatFxKind::TapeStop)
+            };
             if !unit.master && needs_tap && unit.lane_mask != 0 {
                 for gi in 0..4 {
                     let group_bits = (unit.lane_mask >> (gi * 4)) & 0xF;
@@ -1569,6 +1994,18 @@ impl AudioKernel {
                 }
             }
         }
+
+        // Build zero-alloc musical transport snapshot for all hosted AU/VST3 plugins this block
+        let transport = PluginTransportInfo {
+            sample_rate: self.sample_rate as f64,
+            bpm: master_bpm,
+            beat_position: prev_master_beat,
+            bar_position: (prev_master_beat / 4.0).floor() * 4.0,
+            sample_time: self.total_samples_rendered,
+            playing: if self.clock.playing { 1 } else { 0 },
+            _pad: [0; 7],
+        };
+        self.total_samples_rendered = self.total_samples_rendered.wrapping_add(frames as i64);
 
         let mut group_has_audio = [false; 4];
 
@@ -1581,18 +2018,20 @@ impl AudioKernel {
 
         for gi in 0..4 {
             let group = &mut self.groups[gi];
-            let any_active = group
-                .voices
-                .iter()
-                .any(|v| v.active_slot.is_some() || v.has_pending_handoff() || v.has_fx_tail());
+            let any_active = group.voices.iter().any(|v| {
+                !v.has_midi_work()
+                    && (v.active_slot.is_some() || v.has_pending_handoff() || v.has_fx_tail())
+            });
             if !any_active {
                 for k in 0..4 {
-                    group.voices[k].render_into(
-                        master_bpm,
-                        frames,
-                        &mut group.post_out,
-                        &mut group.cue_out,
-                    );
+                    if !group.voices[k].has_midi_work() {
+                        group.voices[k].render_into(
+                            master_bpm,
+                            frames,
+                            &mut group.post_out,
+                            &mut group.cue_out,
+                        );
+                    }
                     group.lane_has_audio[k] = false;
                 }
                 continue;
@@ -1624,21 +2063,145 @@ impl AudioKernel {
             unsafe { render_lane_group_job(ptr, bpm, f, xf, taps) };
         }
 
+        // 3.5. Render any MIDI Card slots on the CoreAudio IO thread (guarantees AU/VST3 thread affinity
+        //      and handles Audio<->MIDI split handoffs cleanly while feeding each lane's Color FX, Volume,
+        //      Mute, Cue, Stop FX, and Beat FX A/B/C tap!).
+        let n_samples = frames * 2;
+        for lane in 0..NUM_LANES {
+            let gi = lane / 4;
+            let k = lane % 4;
+            if !self.groups[gi].voices[k].has_midi_work() {
+                continue;
+            }
+            let group = &mut self.groups[gi];
+            if !group_has_audio[gi] {
+                group.post_out[..n_samples].fill(0.0);
+                group.cue_out[..n_samples].fill(0.0);
+                group_has_audio[gi] = true;
+            }
+            if group_needs_lane_taps[gi] {
+                group.lane_bufs[k][..n_samples].fill(0.0);
+                group.voices[k].render_midi_into(
+                    master_bpm,
+                    &transport,
+                    frames,
+                    &mut group.lane_bufs[k],
+                    &mut group.cue_out,
+                );
+                mix_add_in_place(
+                    &mut group.post_out[..n_samples],
+                    &group.lane_bufs[k][..n_samples],
+                );
+            } else {
+                group.voices[k].render_midi_into(
+                    master_bpm,
+                    &transport,
+                    frames,
+                    &mut group.post_out,
+                    &mut group.cue_out,
+                );
+            }
+            group.lane_has_audio[k] = true;
+        }
+
         // Drain any voice resources replaced during sample-accurate end-of-loop split handoffs
         for group in &mut self.groups {
             for voice in &mut group.voices {
                 let old = voice.take_pending_drop();
-                for b in old.0.into_iter().flatten() {
+                for b in old.buffers.into_iter().flatten() {
                     let _ = self.garbage_tx.push(DeferredDrop::Buffer(b));
                 }
-                if let Some(g) = old.1 {
+                if let Some(g) = old.beatgrid {
                     let _ = self.garbage_tx.push(DeferredDrop::BeatGrid(g));
+                }
+                if let Some(p) = old.midi_pattern {
+                    let _ = self.garbage_tx.push(DeferredDrop::MidiPattern(p));
+                }
+                if let Some(pl) = old.plugin {
+                    let _ = self.garbage_tx.push(DeferredDrop::Plugin(pl));
                 }
             }
         }
 
+        // 3a. Render any Live Instrument Lanes (AU / VST3 instruments) synced to MasterClock,
+        //     routing each instrument through its lane's Color FX, Volume, Mute, Cue & FX A/B/C tap!
+        for lane in 0..NUM_LANES {
+            if self.lane_modes[lane] != LaneMode::Instrument {
+                continue;
+            }
+            let gi = lane / 4;
+            let k = lane % 4;
+            let Some(ref plugin) = self.lane_instruments[lane] else {
+                self.lane_midi_queues[lane].clear();
+                continue;
+            };
+            let inst_audible = self.lane_instrument_enabled[lane]
+                || self.lane_instrument_env[lane].current() > 1e-5
+                || !self.lane_midi_queues[lane].is_empty();
+            if !inst_audible {
+                continue;
+            }
+
+            plugin.process_rt(
+                &self.plugin_zero[..frames],
+                &self.plugin_zero[..frames],
+                &mut self.plugin_out_l[..frames],
+                &mut self.plugin_out_r[..frames],
+                frames,
+                &transport,
+                &self.lane_midi_queues[lane],
+            );
+            self.lane_midi_queues[lane].clear();
+
+            // Apply smooth 6 ms Run/Stop envelope to prevent clicks when arming/disarming lane
+            if !self.lane_instrument_env[lane].is_settled() {
+                for i in 0..frames {
+                    let g = self.lane_instrument_env[lane].next();
+                    self.plugin_out_l[i] *= g;
+                    self.plugin_out_r[i] *= g;
+                }
+            } else {
+                let g = self.lane_instrument_env[lane].current();
+                if g <= 1e-6 {
+                    self.plugin_out_l[..frames].fill(0.0);
+                    self.plugin_out_r[..frames].fill(0.0);
+                }
+            }
+
+            let group = &mut self.groups[gi];
+            if !group_has_audio[gi] {
+                group.post_out[..n_samples].fill(0.0);
+                group.cue_out[..n_samples].fill(0.0);
+                group_has_audio[gi] = true;
+            }
+            if group_needs_lane_taps[gi] {
+                group.lane_bufs[k][..n_samples].fill(0.0);
+                group.voices[k].process_external_planar(
+                    &self.plugin_out_l[..frames],
+                    &self.plugin_out_r[..frames],
+                    master_bpm,
+                    frames,
+                    &mut group.lane_bufs[k],
+                    &mut group.cue_out,
+                );
+                mix_add_in_place(
+                    &mut group.post_out[..n_samples],
+                    &group.lane_bufs[k][..n_samples],
+                );
+            } else {
+                group.voices[k].process_external_planar(
+                    &self.plugin_out_l[..frames],
+                    &self.plugin_out_r[..frames],
+                    master_bpm,
+                    frames,
+                    &mut group.post_out,
+                    &mut group.cue_out,
+                );
+            }
+            group.lane_has_audio[k] = true;
+        }
+
         // Vector-sum all active lane groups' Master & Headphone Cue outputs via Apple vDSP / NEON
-        let n_samples = frames * 2;
         for gi in 0..4 {
             if group_has_audio[gi] {
                 let group = &self.groups[gi];
@@ -1647,7 +2210,7 @@ impl AudioKernel {
             }
         }
 
-        // 3b. Process 4 Assignable Beat-Synced Performance FX Units (per-lane bitmask or Master)
+        // 3b. Process 4 Assignable Beat-Synced Performance FX Units (built-in Beat FX OR hosted AU/VST3 FX)
         let unit_bps = if self.clock.playing {
             (master_bpm / 60.0) / (self.sample_rate.max(8000) as f64)
         } else {
@@ -1656,6 +2219,88 @@ impl AudioKernel {
         for u in 0..4 {
             let lane_mask = self.fx_units[u].lane_mask;
             let is_master = self.fx_units[u].master;
+
+            if let Some(ref plugin) = self.fx_plugins[u] {
+                let plugin_active =
+                    self.fx_units[u].enabled || self.fx_plugin_wet_smoothers[u].current() > 1e-5;
+                if !plugin_active || (!is_master && lane_mask == 0) {
+                    continue;
+                }
+
+                if is_master {
+                    self.fx_in_buf[..n_samples].copy_from_slice(&self.master_buf[..n_samples]);
+                } else {
+                    self.fx_in_buf[..n_samples].fill(0.0);
+                    for gi in 0..4 {
+                        if !group_has_audio[gi] {
+                            continue;
+                        }
+                        let group_bits = (lane_mask >> (gi * 4)) & 0xF;
+                        if group_bits == 0 {
+                            continue;
+                        }
+                        let group = &self.groups[gi];
+                        if group_bits == 0xF {
+                            mix_add_in_place(
+                                &mut self.fx_in_buf[..n_samples],
+                                &group.post_out[..n_samples],
+                            );
+                        } else {
+                            for k in 0..4 {
+                                if (group_bits & (1 << k)) != 0 && group.lane_has_audio[k] {
+                                    mix_add_in_place(
+                                        &mut self.fx_in_buf[..n_samples],
+                                        &group.lane_bufs[k][..n_samples],
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+
+                for i in 0..frames {
+                    self.plugin_in_l[i] = self.fx_in_buf[i * 2];
+                    self.plugin_in_r[i] = self.fx_in_buf[i * 2 + 1];
+                }
+
+                plugin.process_rt(
+                    &self.plugin_in_l[..frames],
+                    &self.plugin_in_r[..frames],
+                    &mut self.plugin_out_l[..frames],
+                    &mut self.plugin_out_r[..frames],
+                    frames,
+                    &transport,
+                    &[],
+                );
+
+                // Smooth click-free Dry/Wet & ON/HOLD blend
+                for i in 0..frames {
+                    let wet = self.fx_plugin_wet_smoothers[u].next().clamp(0.0, 1.0);
+                    let dry = 1.0 - wet;
+                    let wl = if self.plugin_out_l[i].is_finite() {
+                        self.plugin_out_l[i]
+                    } else {
+                        0.0
+                    };
+                    let wr = if self.plugin_out_r[i].is_finite() {
+                        self.plugin_out_r[i]
+                    } else {
+                        0.0
+                    };
+                    self.fx_out_buf[i * 2] = self.fx_in_buf[i * 2] * dry + wl * wet;
+                    self.fx_out_buf[i * 2 + 1] = self.fx_in_buf[i * 2 + 1] * dry + wr * wet;
+                }
+
+                if is_master {
+                    self.master_buf[..n_samples].copy_from_slice(&self.fx_out_buf[..n_samples]);
+                } else {
+                    for k in 0..n_samples {
+                        self.master_buf[k] += self.fx_out_buf[k] - self.fx_in_buf[k];
+                    }
+                }
+                continue;
+            }
+
             let active = self.fx_units[u].is_active_or_tail();
             let needs_passthrough = !active
                 && matches!(
@@ -1877,6 +2522,80 @@ impl AudioKernel {
             }
         }
 
+        // 4c. Render MIDI Card Editor / Picker Preview & single-note piano audition into Cue bus!
+        let mut midi_preview_audible = false;
+        for lane in 0..NUM_LANES {
+            let voice = &mut self.groups[lane / 4].voices[lane % 4];
+            if voice.has_midi_audition() {
+                midi_preview_audible = true;
+                voice.render_midi_audition_into(&transport, frames, &mut self.cue_buf);
+            }
+        }
+        let run_standalone_midi_preview = self.midi_preview_active
+            || !self.midi_preview_pending_events.is_empty()
+            || self.midi_preview_audition_tail > 0
+            || self.midi_preview_synth.has_active_voices()
+            || self.midi_preview_sampler.has_active_voices();
+        if run_standalone_midi_preview {
+            midi_preview_audible = true;
+            self.midi_preview_events.clear();
+            for ev in self.midi_preview_pending_events.drain(..) {
+                if self.midi_preview_events.len() < self.midi_preview_events.capacity() {
+                    self.midi_preview_events.push(ev);
+                }
+            }
+            if self.midi_preview_active {
+                self.midi_preview_seq.advance_block(
+                    master_bpm,
+                    self.sample_rate,
+                    frames,
+                    &mut self.midi_preview_events,
+                );
+                if self.midi_preview_seq.is_finished() {
+                    self.midi_preview_active = false;
+                }
+            }
+            if let Some(ref plugin) = self.midi_preview_plugin {
+                plugin.process_rt(
+                    &self.plugin_zero[..frames],
+                    &self.plugin_zero[..frames],
+                    &mut self.plugin_out_l[..frames],
+                    &mut self.plugin_out_r[..frames],
+                    frames,
+                    &transport,
+                    &self.midi_preview_events,
+                );
+            } else if let Some(ref sample_buf) = self.midi_preview_sampler_buf {
+                self.midi_preview_sampler.process_rt(
+                    sample_buf,
+                    self.midi_preview_sampler_config,
+                    &mut self.plugin_out_l[..frames],
+                    &mut self.plugin_out_r[..frames],
+                    frames,
+                    &self.midi_preview_events,
+                );
+            } else {
+                self.midi_preview_synth.process_rt(
+                    self.midi_preview_builtin_preset,
+                    &mut self.plugin_out_l[..frames],
+                    &mut self.plugin_out_r[..frames],
+                    frames,
+                    &self.midi_preview_events,
+                );
+            }
+            for i in 0..frames {
+                let l = self.plugin_out_l[i];
+                let r = self.plugin_out_r[i];
+                if l.is_finite() {
+                    self.cue_buf[i * 2] += l;
+                }
+                if r.is_finite() {
+                    self.cue_buf[i * 2 + 1] += r;
+                }
+            }
+            self.midi_preview_audition_tail = self.midi_preview_audition_tail.saturating_sub(frames);
+        }
+
         // 5. Subsonic HPF (28 Hz) + Stereo-Linked 3 ms Lookahead Brickwall Limiter + C1 safety clip,
         //    tap Master Recorder, and route to CoreAudio channels!
         out.fill(0.0);
@@ -1934,7 +2653,8 @@ impl AudioKernel {
                 out[base + cl_ch] = soft_clip(hp_l);
                 out[base + cr_ch] = soft_clip(hp_r);
             } else {
-                let (out_l, out_r) = if cue_preview_audible || track_preview_audible {
+                let (out_l, out_r) =
+                    if cue_preview_audible || track_preview_audible || midi_preview_audible {
                         (
                             soft_clip(m_l * 0.35 + raw_c_l),
                             soft_clip(m_r * 0.35 + raw_c_r),
@@ -1976,10 +2696,16 @@ impl AudioKernel {
                 },
                 cue_peak_l: self.cue_peak_l.level(),
                 cue_peak_r: self.cue_peak_r.level(),
-                cue_preview_active: self.cue_preview.active_slot.is_some()
-                    && !self.cue_preview.is_stopping(),
+                cue_preview_active: (self.cue_preview.active_slot.is_some()
+                    && !self.cue_preview.is_stopping())
+                    || self.midi_preview_active,
                 cue_preview_exiting: self.cue_preview.is_exiting_outro(),
-                cue_preview_position_sec: self.cue_preview.position_sec(),
+                cue_preview_position_sec: if self.midi_preview_active {
+                    // Expose MIDI preview beat progress as exact beat coordinate for Editor playhead
+                    self.midi_preview_seq.progress() as f64 * self.midi_preview_seq.length_beats()
+                } else {
+                    self.cue_preview.position_sec()
+                },
                 cue_preview_seq: self.cue_preview_seq,
                 track_preview_playing: self.track_preview_playing,
                 track_preview_position_sec: track_preview_pos_sec,
@@ -2021,6 +2747,10 @@ unsafe fn render_lane_group_job(
     if needs_lane_taps {
         for k in 0..4 {
             let voice = &mut group.voices[k];
+            if voice.has_midi_work() {
+                group.lane_has_audio[k] = false;
+                continue;
+            }
             let active =
                 voice.active_slot.is_some() || voice.has_pending_handoff() || voice.has_fx_tail();
             if active {
@@ -2046,6 +2776,10 @@ unsafe fn render_lane_group_job(
     } else {
         for k in 0..4 {
             let voice = &mut group.voices[k];
+            if voice.has_midi_work() {
+                group.lane_has_audio[k] = false;
+                continue;
+            }
             let active =
                 voice.active_slot.is_some() || voice.has_pending_handoff() || voice.has_fx_tail();
             voice.render_into(master_bpm, frames, &mut group.post_out, &mut group.cue_out);
@@ -2082,37 +2816,85 @@ impl SlotWaveformData {
 /// Non-RT mirror of lane state merged with real-time `AudioStateFrame` to build `EngineTelemetry`.
 struct MirrorLane {
     label: Option<String>,
+    mode: LaneMode,
+    instrument_enabled: bool,
+    instrument_handle: Option<Arc<PluginHandle>>,
     volume: f32,
     filter: f32,
     color_fx: ColorFxKind,
+    superknob_id: Option<String>,
+    superknob_stage_kinds: Vec<crate::superknob::SuperknobModuleKind>,
     muted: bool,
     cue: bool,
     slots: [Option<LoopSlotMeta>; SLOTS_PER_LANE],
     slot_waveforms: [SlotWaveformData; SLOTS_PER_LANE],
+    midi_slots: [Option<MidiSlotMeta>; SLOTS_PER_LANE],
+    midi_plugins: [Option<Arc<PluginHandle>>; SLOTS_PER_LANE],
 }
 
 impl MirrorLane {
     fn new() -> Self {
         Self {
             label: None,
+            mode: LaneMode::Sample,
+            instrument_enabled: true,
+            instrument_handle: None,
             volume: 0.9,
             filter: 0.0,
             color_fx: ColorFxKind::Filter,
+            superknob_id: None,
+            superknob_stage_kinds: Vec::new(),
             muted: false,
             cue: false,
             slots: std::array::from_fn(|_| None),
             slot_waveforms: std::array::from_fn(|_| SlotWaveformData::default()),
+            midi_slots: std::array::from_fn(|_| None),
+            midi_plugins: std::array::from_fn(|_| None),
         }
+    }
+
+    fn has_slot(&self, slot: usize) -> bool {
+        slot < SLOTS_PER_LANE && (self.slots[slot].is_some() || self.midi_slots[slot].is_some())
     }
 
     fn set_slot(&mut self, slot: usize, meta: LoopSlotMeta, waveform: SlotWaveformData) {
         self.slots[slot] = Some(meta);
         self.slot_waveforms[slot] = waveform;
+        if let Some(old_p) = self.midi_plugins[slot].take() {
+            old_p.close_editor();
+        }
+        self.midi_slots[slot] = None;
+    }
+
+    fn set_midi_slot(
+        &mut self,
+        slot: usize,
+        meta: MidiSlotMeta,
+        plugin: Option<Arc<PluginHandle>>,
+    ) {
+        self.slots[slot] = None;
+        self.slot_waveforms[slot].clear();
+        let replacing_different = match (&self.midi_plugins[slot], &plugin) {
+            (Some(old), Some(new)) => !Arc::ptr_eq(old, new),
+            (Some(_), None) => true,
+            _ => false,
+        };
+        if replacing_different {
+            if let Some(old_p) = &self.midi_plugins[slot] {
+                old_p.close_editor();
+            }
+        }
+        self.midi_slots[slot] = Some(meta);
+        self.midi_plugins[slot] = plugin;
     }
 
     fn clear_slot(&mut self, slot: usize) {
         self.slots[slot] = None;
         self.slot_waveforms[slot].clear();
+        self.midi_slots[slot] = None;
+        if let Some(old_p) = self.midi_plugins[slot].take() {
+            old_p.close_editor();
+        }
     }
 }
 
@@ -2153,6 +2935,8 @@ struct EngineInner {
     playing: bool,
     lanes: [MirrorLane; NUM_LANES],
     fx_units: [FxUnitSnapshot; 4],
+    fx_plugin_handles: [Option<Arc<PluginHandle>>; 4],
+    plugin_catalog: Option<Vec<PluginDescriptor>>,
     cue_preview_loop_id: Option<String>,
     cue_preview_loaded_mask: u8,
     cue_preview_position_sec: f64,
@@ -2179,6 +2963,7 @@ pub struct TelemetrySyncState {
         bool,
         bool,
         bool,
+        u32,
     )>,
     last_waveform_rev: Option<u64>,
     last_meter: Option<LiveMeterFrame>,
@@ -2233,6 +3018,8 @@ impl AudioEngine {
             playing: true,
             lanes: std::array::from_fn(|_| MirrorLane::new()),
             fx_units: std::array::from_fn(FxUnitSnapshot::default_unit),
+            fx_plugin_handles: std::array::from_fn(|_| None),
+            plugin_catalog: None,
             cue_preview_loop_id: None,
             cue_preview_loaded_mask: 0,
             cue_preview_position_sec: 0.0,
@@ -2545,7 +3332,7 @@ impl AudioEngine {
         let bank_was_empty = inner
             .lanes
             .iter()
-            .all(|l| l.slots.iter().all(|s| s.is_none()));
+            .all(|l| (0..SLOTS_PER_LANE).all(|si| !l.has_slot(si)));
         inner.lanes[lane].set_slot(slot, meta, waveform);
         let _ = inner
             .cmd_tx
@@ -2819,7 +3606,7 @@ impl AudioEngine {
         drain_garbage(&mut inner);
         let mut cleared = 0usize;
         for slot in range {
-            if inner.lanes[lane].slots[slot].is_some() {
+            if inner.lanes[lane].has_slot(slot) {
                 cleared += 1;
             }
             inner.lanes[lane].clear_slot(slot);
@@ -2839,7 +3626,7 @@ impl AudioEngine {
         let mut cleared = 0usize;
         for lane in 0..NUM_LANES {
             for slot in 0..SLOTS_PER_LANE {
-                if inner.lanes[lane].slots[slot].is_some() {
+                if inner.lanes[lane].has_slot(slot) {
                     cleared += 1;
                     inner.lanes[lane].clear_slot(slot);
                     let _ = inner.cmd_tx.push(AudioCommand::ClearSlot { lane, slot });
@@ -2853,7 +3640,7 @@ impl AudioEngine {
         cleared
     }
 
-    /// Move a loaded sample from `(src_lane, src_slot)` to `(dst_lane, dst_slot)`,
+    /// Move a loaded sample or MIDI card from `(src_lane, src_slot)` to `(dst_lane, dst_slot)`,
     /// swapping if the destination slot is already occupied. Returns `Ok(true)` if swapped, `Ok(false)` if moved or no-op.
     pub fn move_or_swap_slot(
         &self,
@@ -2879,17 +3666,21 @@ impl AudioEngine {
         let mut inner = self.inner.lock().unwrap();
         drain_garbage(&mut inner);
 
-        if inner.lanes[src_lane].slots[src_slot].is_none() {
+        if !inner.lanes[src_lane].has_slot(src_slot) {
             return Ok(false);
         }
 
         let mut src_meta = inner.lanes[src_lane].slots[src_slot].take();
         let src_wf = std::mem::take(&mut inner.lanes[src_lane].slot_waveforms[src_slot]);
+        let src_midi = inner.lanes[src_lane].midi_slots[src_slot].take();
+        let src_midi_plugin = inner.lanes[src_lane].midi_plugins[src_slot].take();
 
         let mut dst_meta = inner.lanes[dst_lane].slots[dst_slot].take();
         let dst_wf = std::mem::take(&mut inner.lanes[dst_lane].slot_waveforms[dst_slot]);
+        let dst_midi = inner.lanes[dst_lane].midi_slots[dst_slot].take();
+        let dst_midi_plugin = inner.lanes[dst_lane].midi_plugins[dst_slot].take();
 
-        let swapped = dst_meta.is_some();
+        let swapped = dst_meta.is_some() || dst_midi.is_some();
 
         if let Some(m) = &mut src_meta {
             m.slot_order = dst_slot;
@@ -2900,9 +3691,13 @@ impl AudioEngine {
 
         inner.lanes[dst_lane].slots[dst_slot] = src_meta;
         inner.lanes[dst_lane].slot_waveforms[dst_slot] = src_wf;
+        inner.lanes[dst_lane].midi_slots[dst_slot] = src_midi;
+        inner.lanes[dst_lane].midi_plugins[dst_slot] = src_midi_plugin;
 
         inner.lanes[src_lane].slots[src_slot] = dst_meta;
         inner.lanes[src_lane].slot_waveforms[src_slot] = dst_wf;
+        inner.lanes[src_lane].midi_slots[src_slot] = dst_midi;
+        inner.lanes[src_lane].midi_plugins[src_slot] = dst_midi_plugin;
 
         let _ = inner.cmd_tx.push(AudioCommand::MoveOrSwapSlot {
             src_lane,
@@ -2922,7 +3717,7 @@ impl AudioEngine {
         }
         let mut inner = self.inner.lock().unwrap();
         drain_garbage(&mut inner);
-        if inner.lanes[lane].slots[slot].is_some() {
+        if inner.lanes[lane].has_slot(slot) {
             inner.playing = true;
             let _ = inner.cmd_tx.push(AudioCommand::TriggerSlot { lane, slot });
             self.bump_rev();
@@ -2935,7 +3730,7 @@ impl AudioEngine {
         }
         let mut inner = self.inner.lock().unwrap();
         drain_garbage(&mut inner);
-        if inner.lanes[lane].slots[slot].is_some() {
+        if inner.lanes[lane].has_slot(slot) {
             inner.playing = true;
             let _ = inner.cmd_tx.push(AudioCommand::ToggleSlot {
                 lane,
@@ -3019,10 +3814,98 @@ impl AudioEngine {
         }
         let mut inner = self.inner.lock().unwrap();
         inner.lanes[lane].color_fx = kind;
+        inner.lanes[lane].superknob_id = None;
+        inner.lanes[lane].superknob_stage_kinds.clear();
         let _ = inner
             .cmd_tx
             .push(AudioCommand::SetLaneColorFx { lane, kind });
         self.bump_rev();
+    }
+
+    /// Assign a compiled Superknob multi-FX macro rack to a lane's 1-knob Color FX slot.
+    pub fn set_lane_superknob(&self, lane: usize, preset: &SuperknobPreset) {
+        if lane >= NUM_LANES {
+            return;
+        }
+        let clean = preset.clone().sanitized();
+        let mut inner = self.inner.lock().unwrap();
+        let sr = inner
+            .stream
+            .as_ref()
+            .map(|s| s.sample_rate)
+            .unwrap_or(inner.routing.sample_rate)
+            .max(8000) as f32;
+        let initial_param = inner.lanes[lane].filter;
+        let processor = Box::new(SuperknobProcessor::from_preset(&clean, sr, initial_param));
+        inner.lanes[lane].superknob_id = Some(clean.id.clone());
+        inner.lanes[lane].superknob_stage_kinds =
+            clean.stages.iter().map(|s| s.kind).collect();
+        let _ = inner
+            .cmd_tx
+            .push(AudioCommand::SetLaneSuperknob { lane, processor });
+        self.bump_rev();
+    }
+
+    /// Hot-update every lane currently running `preset.id` (used when editing a Superknob live).
+    /// Preserves delay/reverb tail buffers when the stage chain topology is unchanged; smoothly
+    /// swaps a freshly compiled processor when stages were added, removed, or reordered.
+    pub fn update_superknob_live(&self, preset: &SuperknobPreset) {
+        let clean = preset.clone().sanitized();
+        let mut inner = self.inner.lock().unwrap();
+        let sr = inner
+            .stream
+            .as_ref()
+            .map(|s| s.sample_rate)
+            .unwrap_or(inner.routing.sample_rate)
+            .max(8000) as f32;
+        let new_kinds: Vec<crate::superknob::SuperknobModuleKind> =
+            clean.stages.iter().map(|s| s.kind).collect();
+
+        let mut needs_config_swap = false;
+        for lane in 0..NUM_LANES {
+            if inner.lanes[lane].superknob_id.as_deref() != Some(clean.id.as_str()) {
+                continue;
+            }
+            if inner.lanes[lane].superknob_stage_kinds == new_kinds {
+                needs_config_swap = true;
+            } else {
+                let initial_param = inner.lanes[lane].filter;
+                let processor =
+                    Box::new(SuperknobProcessor::from_preset(&clean, sr, initial_param));
+                inner.lanes[lane].superknob_stage_kinds = new_kinds.clone();
+                let _ = inner
+                    .cmd_tx
+                    .push(AudioCommand::SetLaneSuperknob { lane, processor });
+            }
+        }
+        if needs_config_swap {
+            let compiled = Arc::new(clean.compile());
+            let _ = inner.cmd_tx.push(AudioCommand::UpdateSuperknobConfig {
+                preset_id_hash: hash_preset_id(&clean.id),
+                compiled,
+            });
+        }
+        self.bump_rev();
+    }
+
+    /// Revert any lanes currently using a deleted Superknob back to standard `Filter`.
+    pub fn clear_superknob_id(&self, preset_id: &str) {
+        let mut inner = self.inner.lock().unwrap();
+        let mut changed = false;
+        for lane in 0..NUM_LANES {
+            if inner.lanes[lane].superknob_id.as_deref() == Some(preset_id) {
+                inner.lanes[lane].superknob_id = None;
+                inner.lanes[lane].superknob_stage_kinds.clear();
+                let kind = inner.lanes[lane].color_fx;
+                let _ = inner
+                    .cmd_tx
+                    .push(AudioCommand::SetLaneColorFx { lane, kind });
+                changed = true;
+            }
+        }
+        if changed {
+            self.bump_rev();
+        }
     }
 
     pub fn cycle_lane_color_fx(&self, lane: usize) -> Option<ColorFxKind> {
@@ -3030,7 +3913,13 @@ impl AudioEngine {
             return None;
         }
         let mut inner = self.inner.lock().unwrap();
-        let next = inner.lanes[lane].color_fx.next();
+        let next = if inner.lanes[lane].superknob_id.is_some() {
+            inner.lanes[lane].superknob_id = None;
+            inner.lanes[lane].superknob_stage_kinds.clear();
+            ColorFxKind::Filter
+        } else {
+            inner.lanes[lane].color_fx.next()
+        };
         inner.lanes[lane].color_fx = next;
         let _ = inner
             .cmd_tx
@@ -3044,13 +3933,19 @@ impl AudioEngine {
             return None;
         }
         let mut inner = self.inner.lock().unwrap();
-        let next = inner.lanes[start_lane].color_fx.next();
+        let next = if inner.lanes[start_lane].superknob_id.is_some() {
+            ColorFxKind::Filter
+        } else {
+            inner.lanes[start_lane].color_fx.next()
+        };
         for offset in 0..4usize {
             let Some(lane) = start_lane.checked_add(offset) else {
                 break;
             };
             if lane < NUM_LANES {
                 inner.lanes[lane].color_fx = next;
+                inner.lanes[lane].superknob_id = None;
+                inner.lanes[lane].superknob_stage_kinds.clear();
                 let _ = inner
                     .cmd_tx
                     .push(AudioCommand::SetLaneColorFx { lane, kind: next });
@@ -3144,6 +4039,8 @@ impl AudioEngine {
         let st = semitones.clamp(-24, 24);
         if let Some(meta) = inner.lanes[lane].slots[slot].as_mut() {
             meta.semitone_override = st;
+        } else if let Some(midi) = inner.lanes[lane].midi_slots[slot].as_mut() {
+            midi.semitone_override = st;
         }
         let _ = inner.cmd_tx.push(AudioCommand::SetSlotSemitoneOverride {
             lane,
@@ -3160,6 +4057,8 @@ impl AudioEngine {
         let mut inner = self.inner.lock().unwrap();
         if let Some(meta) = inner.lanes[lane].slots[slot].as_mut() {
             meta.key_sync = key_sync;
+        } else if let Some(midi) = inner.lanes[lane].midi_slots[slot].as_mut() {
+            midi.key_sync = key_sync;
         }
         let _ = inner.cmd_tx.push(AudioCommand::SetSlotKeySync {
             lane,
@@ -3176,6 +4075,8 @@ impl AudioEngine {
         let mut inner = self.inner.lock().unwrap();
         if let Some(meta) = inner.lanes[lane].slots[slot].as_mut() {
             meta.play_mode = play_mode;
+        } else if let Some(midi) = inner.lanes[lane].midi_slots[slot].as_mut() {
+            midi.play_mode = play_mode;
         }
         let _ = inner.cmd_tx.push(AudioCommand::SetSlotPlayMode {
             lane,
@@ -3192,6 +4093,8 @@ impl AudioEngine {
         let mut inner = self.inner.lock().unwrap();
         if let Some(meta) = inner.lanes[lane].slots[slot].as_mut() {
             meta.quantize_oneshot = quantize_oneshot;
+        } else if let Some(midi) = inner.lanes[lane].midi_slots[slot].as_mut() {
+            midi.quantize_oneshot = quantize_oneshot;
         }
         let _ = inner.cmd_tx.push(AudioCommand::SetSlotQuantizeOneshot {
             lane,
@@ -3243,6 +4146,10 @@ impl AudioEngine {
             meta.stop_fx = stop_fx;
             meta.stop_fx_beats = beats;
             meta.stop_fx_decay = decay;
+        } else if let Some(midi) = inner.lanes[lane].midi_slots[slot].as_mut() {
+            midi.stop_fx = stop_fx;
+            midi.stop_fx_beats = beats;
+            midi.stop_fx_decay = decay;
         }
         let _ = inner.cmd_tx.push(AudioCommand::SetSlotStopFx {
             lane,
@@ -3350,6 +4257,14 @@ impl AudioEngine {
             return;
         }
         let mut inner = self.inner.lock().unwrap();
+        if let Some(old_plugin) = inner.fx_plugin_handles[unit].take() {
+            old_plugin.close_editor();
+            inner.fx_units[unit].plugin = None;
+            let _ = inner.cmd_tx.push(AudioCommand::SetFxPlugin {
+                unit,
+                plugin: None,
+            });
+        }
         inner.fx_units[unit].kind = kind;
         let _ = inner.cmd_tx.push(AudioCommand::SetFxUnitKind { unit, kind });
         self.bump_rev();
@@ -3458,6 +4373,751 @@ impl AudioEngine {
             .push(AudioCommand::SetFxUnitBeatDiv { unit, beat_div });
         self.bump_rev();
         Some(beat_div)
+    }
+
+    // -------------------------------------------------------------------------
+    // Live AU & VST3 Plugin Hosting (FX Rack Units + Instrument Lanes)
+    // -------------------------------------------------------------------------
+
+    /// Discover installed AU (AUv2/AUv3) and VST3 plugins (cached until `refresh == true`).
+    pub fn list_plugins(&self, refresh: bool) -> Vec<PluginDescriptor> {
+        if !refresh {
+            let inner = self.inner.lock().unwrap();
+            if let Some(ref cached) = inner.plugin_catalog {
+                return cached.clone();
+            }
+        }
+        let scanned = scan_all_plugins();
+        let mut inner = self.inner.lock().unwrap();
+        inner.plugin_catalog = Some(scanned.clone());
+        scanned
+    }
+
+    fn resolve_plugin_descriptor(&self, plugin_id: &str) -> Result<PluginDescriptor> {
+        let catalog = self.list_plugins(false);
+        if let Some(found) = catalog.into_iter().find(|p| p.id == plugin_id) {
+            return Ok(found);
+        }
+        let fresh = self.list_plugins(true);
+        fresh
+            .into_iter()
+            .find(|p| p.id == plugin_id)
+            .ok_or_else(|| anyhow!("Plugin not found: {plugin_id}"))
+    }
+
+    /// Load an AU or VST3 Effect plugin into FX Rack unit `0..4`.
+    pub fn load_fx_plugin(&self, unit: usize, plugin_id: &str) -> Result<PluginSlotSnapshot> {
+        if unit >= 4 {
+            return Err(anyhow!("FX unit index out of range: {unit}"));
+        }
+        let desc = self.resolve_plugin_descriptor(plugin_id)?;
+        if desc.category != PluginCategory::Effect {
+            return Err(anyhow!(
+                "'{}' is an Instrument plugin — load it into an Instrument Lane instead",
+                desc.name
+            ));
+        }
+        let sr = {
+            let inner = self.inner.lock().unwrap();
+            inner.routing.sample_rate.max(44100)
+        };
+        let handle = PluginHandle::instantiate(desc, sr, MAX_CALLBACK_FRAMES as u32)?;
+        let snap = handle.snapshot();
+
+        let old = {
+            let mut inner = self.inner.lock().unwrap();
+            drain_garbage(&mut inner);
+            let old = inner.fx_plugin_handles[unit].take();
+            inner.fx_plugin_handles[unit] = Some(Arc::clone(&handle));
+            inner.fx_units[unit].plugin = Some(snap.clone());
+            inner.fx_units[unit].enabled = true;
+            inner.fx_units[unit].wet = 1.0;
+            let _ = inner.cmd_tx.push(AudioCommand::SetFxUnitWet { unit, wet: 1.0 });
+            let _ = inner.cmd_tx.push(AudioCommand::SetFxUnitEnabled {
+                unit,
+                enabled: true,
+            });
+            let _ = inner.cmd_tx.push(AudioCommand::SetFxPlugin {
+                unit,
+                plugin: Some(handle),
+            });
+            old
+        };
+        if let Some(old) = old {
+            old.close_editor();
+        }
+        self.bump_rev();
+        Ok(snap)
+    }
+
+    pub fn unload_fx_plugin(&self, unit: usize) {
+        if unit >= 4 {
+            return;
+        }
+        let old = {
+            let mut inner = self.inner.lock().unwrap();
+            let old = inner.fx_plugin_handles[unit].take();
+            inner.fx_units[unit].plugin = None;
+            let _ = inner.cmd_tx.push(AudioCommand::SetFxPlugin {
+                unit,
+                plugin: None,
+            });
+            drain_garbage(&mut inner);
+            old
+        };
+        if let Some(old) = old {
+            old.close_editor();
+        }
+        self.bump_rev();
+    }
+
+    pub fn open_fx_plugin_editor(&self, unit: usize) -> Result<()> {
+        if unit >= 4 {
+            return Err(anyhow!("FX unit index out of range: {unit}"));
+        }
+        let handle = {
+            let inner = self.inner.lock().unwrap();
+            inner.fx_plugin_handles[unit]
+                .as_ref()
+                .cloned()
+                .ok_or_else(|| anyhow!("No plugin loaded in FX unit {}", unit + 1))?
+        };
+        let label = ['A', 'B', 'C', 'D'].get(unit).copied().unwrap_or('?');
+        let title = format!("FX {label} · {}", handle.descriptor.name);
+        handle.open_editor(&title)?;
+        self.bump_rev();
+        Ok(())
+    }
+
+    pub fn close_fx_plugin_editor(&self, unit: usize) {
+        if unit >= 4 {
+            return;
+        }
+        let handle = {
+            let inner = self.inner.lock().unwrap();
+            inner.fx_plugin_handles[unit].as_ref().cloned()
+        };
+        if let Some(h) = handle {
+            h.close_editor();
+            self.bump_rev();
+        }
+    }
+
+    pub fn get_fx_plugin_params(&self, unit: usize) -> Vec<PluginParamInfo> {
+        if unit >= 4 {
+            return Vec::new();
+        }
+        let handle = {
+            let inner = self.inner.lock().unwrap();
+            inner.fx_plugin_handles[unit].as_ref().cloned()
+        };
+        handle.map(|h| h.list_parameters()).unwrap_or_default()
+    }
+
+    pub fn set_fx_plugin_param(&self, unit: usize, param_id: u64, value: f32) -> Result<()> {
+        if unit >= 4 {
+            return Err(anyhow!("FX unit index out of range: {unit}"));
+        }
+        let handle = {
+            let inner = self.inner.lock().unwrap();
+            inner.fx_plugin_handles[unit]
+                .as_ref()
+                .cloned()
+                .ok_or_else(|| anyhow!("No plugin loaded in FX unit {}", unit + 1))?
+        };
+        handle.set_parameter(param_id, value)
+    }
+
+    /// Switch a lane (`0..16`) between `Sample` pad mode and `Instrument` live plugin mode.
+    pub fn set_lane_mode(&self, lane: usize, mode: LaneMode) {
+        if lane >= NUM_LANES {
+            return;
+        }
+        let editor_to_close = {
+            let mut inner = self.inner.lock().unwrap();
+            if inner.lanes[lane].mode == mode {
+                return;
+            }
+            inner.lanes[lane].mode = mode;
+            let _ = inner
+                .cmd_tx
+                .push(AudioCommand::SetLaneMode { lane, mode });
+            if mode == LaneMode::Sample {
+                inner.lanes[lane].instrument_handle.as_ref().cloned()
+            } else {
+                None
+            }
+        };
+        if let Some(handle) = editor_to_close {
+            handle.close_editor();
+        }
+        self.bump_rev();
+    }
+
+    /// Load an AU or VST3 Instrument plugin onto a lane (`0..16`) and switch it to `Instrument` mode.
+    pub fn load_lane_instrument(
+        &self,
+        lane: usize,
+        plugin_id: &str,
+    ) -> Result<PluginSlotSnapshot> {
+        if lane >= NUM_LANES {
+            return Err(anyhow!("Lane index out of range: {lane}"));
+        }
+        let desc = self.resolve_plugin_descriptor(plugin_id)?;
+        if desc.category != PluginCategory::Instrument {
+            return Err(anyhow!(
+                "'{}' is an Effect plugin — load it into FX A/B/C instead",
+                desc.name
+            ));
+        }
+        let sr = {
+            let inner = self.inner.lock().unwrap();
+            inner.routing.sample_rate.max(44100)
+        };
+        let handle = PluginHandle::instantiate(desc, sr, MAX_CALLBACK_FRAMES as u32)?;
+        let snap = handle.snapshot();
+
+        let old = {
+            let mut inner = self.inner.lock().unwrap();
+            drain_garbage(&mut inner);
+            let old = inner.lanes[lane].instrument_handle.take();
+            inner.lanes[lane].mode = LaneMode::Instrument;
+            inner.lanes[lane].instrument_enabled = true;
+            inner.lanes[lane].instrument_handle = Some(Arc::clone(&handle));
+            let _ = inner.cmd_tx.push(AudioCommand::SetLaneMode {
+                lane,
+                mode: LaneMode::Instrument,
+            });
+            let _ = inner.cmd_tx.push(AudioCommand::SetLaneInstrumentEnabled {
+                lane,
+                enabled: true,
+            });
+            let _ = inner.cmd_tx.push(AudioCommand::SetLaneInstrument {
+                lane,
+                plugin: Some(handle),
+            });
+            old
+        };
+        if let Some(old) = old {
+            old.close_editor();
+        }
+        self.bump_rev();
+        Ok(snap)
+    }
+
+    pub fn unload_lane_instrument(&self, lane: usize) {
+        if lane >= NUM_LANES {
+            return;
+        }
+        let old = {
+            let mut inner = self.inner.lock().unwrap();
+            let old = inner.lanes[lane].instrument_handle.take();
+            let _ = inner.cmd_tx.push(AudioCommand::SetLaneInstrument {
+                lane,
+                plugin: None,
+            });
+            drain_garbage(&mut inner);
+            old
+        };
+        if let Some(old) = old {
+            old.close_editor();
+        }
+        self.bump_rev();
+    }
+
+    pub fn open_lane_instrument_editor(&self, lane: usize) -> Result<()> {
+        if lane >= NUM_LANES {
+            return Err(anyhow!("Lane index out of range: {lane}"));
+        }
+        let handle = {
+            let inner = self.inner.lock().unwrap();
+            inner.lanes[lane]
+                .instrument_handle
+                .as_ref()
+                .cloned()
+                .ok_or_else(|| anyhow!("No instrument loaded on Lane {}", lane + 1))?
+        };
+        let title = format!("Lane {} · {}", lane + 1, handle.descriptor.name);
+        handle.open_editor(&title)?;
+        self.bump_rev();
+        Ok(())
+    }
+
+    pub fn close_lane_instrument_editor(&self, lane: usize) {
+        if lane >= NUM_LANES {
+            return;
+        }
+        let handle = {
+            let inner = self.inner.lock().unwrap();
+            inner.lanes[lane].instrument_handle.as_ref().cloned()
+        };
+        if let Some(h) = handle {
+            h.close_editor();
+            self.bump_rev();
+        }
+    }
+
+    pub fn set_lane_instrument_enabled(&self, lane: usize, enabled: bool) {
+        if lane >= NUM_LANES {
+            return;
+        }
+        let mut inner = self.inner.lock().unwrap();
+        inner.lanes[lane].instrument_enabled = enabled;
+        let _ = inner
+            .cmd_tx
+            .push(AudioCommand::SetLaneInstrumentEnabled { lane, enabled });
+        self.bump_rev();
+    }
+
+    pub fn send_lane_midi(&self, lane: usize, event: PluginMidiEvent) {
+        if lane >= NUM_LANES {
+            return;
+        }
+        let mut inner = self.inner.lock().unwrap();
+        let _ = inner
+            .cmd_tx
+            .push(AudioCommand::SendLaneMidi { lane, event });
+    }
+
+    /// Forward an incoming hardware MIDI event (NoteOn/NoteOff/CC) to all enabled Instrument Lanes.
+    pub fn broadcast_midi_to_instrument_lanes(&self, status: u8, data1: u8, data2: u8) {
+        let mut inner = self.inner.lock().unwrap();
+        let event = PluginMidiEvent::new(0, status, data1, data2);
+        for lane in 0..NUM_LANES {
+            if inner.lanes[lane].mode == LaneMode::Instrument
+                && inner.lanes[lane].instrument_enabled
+                && inner.lanes[lane].instrument_handle.is_some()
+            {
+                let _ = inner
+                    .cmd_tx
+                    .push(AudioCommand::SendLaneMidi { lane, event });
+            }
+        }
+    }
+
+    pub fn get_lane_instrument_params(&self, lane: usize) -> Vec<PluginParamInfo> {
+        if lane >= NUM_LANES {
+            return Vec::new();
+        }
+        let handle = {
+            let inner = self.inner.lock().unwrap();
+            inner.lanes[lane].instrument_handle.as_ref().cloned()
+        };
+        handle.map(|h| h.list_parameters()).unwrap_or_default()
+    }
+
+    pub fn set_lane_instrument_param(
+        &self,
+        lane: usize,
+        param_id: u64,
+        value: f32,
+    ) -> Result<()> {
+        if lane >= NUM_LANES {
+            return Err(anyhow!("Lane index out of range: {lane}"));
+        }
+        let handle = {
+            let inner = self.inner.lock().unwrap();
+            inner.lanes[lane]
+                .instrument_handle
+                .as_ref()
+                .cloned()
+                .ok_or_else(|| anyhow!("No instrument loaded on Lane {}", lane + 1))?
+        };
+        handle.set_parameter(param_id, value)
+    }
+
+    // =========================================================================
+    // Loopable MIDI Cards (Sample Bank slots alongside Audio Samples)
+    // =========================================================================
+
+    pub fn list_builtin_instruments(&self) -> Vec<BuiltInInstrumentInfo> {
+        list_builtin_instruments()
+    }
+
+    fn instantiate_midi_instrument_plugin(
+        &self,
+        instrument_id: &str,
+        instrument_format: &str,
+        plugin_state_b64: Option<&str>,
+    ) -> Result<(BuiltInPreset, Option<Arc<PluginHandle>>)> {
+        if instrument_format == "sampler" || instrument_id.starts_with("sample:") {
+            return Ok((BuiltInPreset::PolySynth, None));
+        }
+        if let Some(preset) = BuiltInPreset::from_instrument_id(instrument_id) {
+            return Ok((preset, None));
+        }
+        let plugins = self.list_plugins(false);
+        let desc = plugins
+            .into_iter()
+            .find(|p| p.id == instrument_id)
+            .or_else(|| {
+                self.list_plugins(true)
+                    .into_iter()
+                    .find(|p| p.id == instrument_id)
+            });
+        let Some(desc) = desc else {
+            return Err(anyhow!("Instrument plugin not found: {instrument_id}"));
+        };
+        if desc.category != PluginCategory::Instrument {
+            return Err(anyhow!("Plugin '{}' is not an Instrument plugin", desc.name));
+        }
+        let sample_rate = self.inner.lock().unwrap().routing.sample_rate.max(44100);
+        let handle = PluginHandle::instantiate(desc, sample_rate, MAX_CALLBACK_FRAMES as u32)?;
+        if let Some(b64) = plugin_state_b64 {
+            if !b64.trim().is_empty() {
+                let _ = handle.set_state_base64(b64);
+            }
+        }
+        Ok((BuiltInPreset::PolySynth, Some(handle)))
+    }
+
+    fn build_loaded_slot_midi(
+        meta: &MidiSlotMeta,
+        builtin_preset: BuiltInPreset,
+        plugin: Option<Arc<PluginHandle>>,
+    ) -> LoadedSlotMidi {
+        let (camelot_bytes, camelot_len) =
+            LoadedSlotAudio::encode_camelot(meta.camelot_key.as_deref());
+        let is_sampler =
+            meta.instrument_format == "sampler" || meta.instrument_id.starts_with("sample:");
+        LoadedSlotMidi {
+            pattern: Arc::new(meta.pattern.clone().normalized()),
+            builtin_preset,
+            plugin,
+            sampler_buffer: if is_sampler {
+                meta.sampler_buffer.clone()
+            } else {
+                None
+            },
+            sampler_config: meta.sampler_config(),
+            is_drum_kit: meta.is_drum_kit || (!is_sampler && builtin_preset.is_drum_kit()),
+            camelot_bytes,
+            camelot_len,
+            key_sync: meta.key_sync,
+            semitone_override: meta.semitone_override.clamp(-24, 24),
+            play_mode: meta.play_mode,
+            quantize_oneshot: meta.quantize_oneshot,
+            stop_fx: meta.stop_fx,
+            stop_fx_beats: meta.stop_fx_beats.clamp(0.25, 8.0),
+            stop_fx_decay: meta.stop_fx_decay.clamp(0.0, 1.0),
+        }
+    }
+
+    /// Load a loopable MIDI Card into `(lane, slot)`, instantiating its AU/VST3 instrument (if any)
+    /// off the audio thread and swapping it cleanly into CoreAudio.
+    pub fn load_midi_into_slot(
+        &self,
+        lane: usize,
+        slot: usize,
+        mut meta: MidiSlotMeta,
+    ) -> Result<()> {
+        if lane >= NUM_LANES {
+            return Err(anyhow!("Invalid lane index {lane} (expected 0..{NUM_LANES})"));
+        }
+        if slot >= SLOTS_PER_LANE {
+            return Err(anyhow!(
+                "Invalid slot index {slot} (expected 0..{SLOTS_PER_LANE})"
+            ));
+        }
+        meta.pattern = meta.pattern.normalized();
+
+        let (builtin_preset, plugin) = match self.instantiate_midi_instrument_plugin(
+            &meta.instrument_id,
+            &meta.instrument_format,
+            meta.plugin_state_b64.as_deref(),
+        ) {
+            Ok(pair) => pair,
+            Err(err) => {
+                // Graceful fallback to Warm Poly Synth if a saved AU/VST3 plugin is unavailable
+                if !meta.instrument_id.starts_with("builtin:") {
+                    eprintln!(
+                        "MIDI Card '{}' plugin '{}' unavailable ({err}); falling back to Warm Poly Synth",
+                        meta.label, meta.instrument_id
+                    );
+                    (BuiltInPreset::PolySynth, None)
+                } else {
+                    return Err(err);
+                }
+            }
+        };
+
+        let rt_midi = Self::build_loaded_slot_midi(&meta, builtin_preset, plugin.clone());
+
+        let mut inner = self.inner.lock().unwrap();
+        drain_garbage(&mut inner);
+        inner.lanes[lane].set_midi_slot(slot, meta, plugin);
+        let _ = inner.cmd_tx.push(AudioCommand::LoadMidiSlot {
+            lane,
+            slot,
+            midi: rt_midi,
+        });
+        self.bump_waveform_rev();
+        self.bump_rev();
+        Ok(())
+    }
+
+    /// Live-refresh every loaded Sample Bank slot holding `meta.clip_id` (plus active MIDI preview!).
+    /// Reuses existing live AU/VST3 `PluginHandle` instances when `instrument_id` hasn't changed so
+    /// editing MIDI notes NEVER reloads plugins or closes floating plugin windows!
+    pub fn refresh_midi_clip_if_loaded(&self, mut meta: MidiSlotMeta) -> Result<bool> {
+        meta.pattern = meta.pattern.normalized();
+        let targets: Vec<(usize, usize, Option<Arc<PluginHandle>>)> = {
+            let inner = self.inner.lock().unwrap();
+            let mut found = Vec::new();
+            for lane in 0..NUM_LANES {
+                for slot in 0..SLOTS_PER_LANE {
+                    if let Some(existing) = &inner.lanes[lane].midi_slots[slot] {
+                        if existing.clip_id == meta.clip_id {
+                            let reused = if existing.instrument_id == meta.instrument_id {
+                                inner.lanes[lane].midi_plugins[slot].clone()
+                            } else {
+                                None
+                            };
+                            found.push((lane, slot, reused));
+                        }
+                    }
+                }
+            }
+            found
+        };
+
+        // Also live-update active MIDI preview if auditioning this clip!
+        {
+            let mut inner = self.inner.lock().unwrap();
+            if inner.cue_preview_loop_id.as_deref() == Some(meta.clip_id.as_str()) {
+                let transpose = if meta.is_drum_kit {
+                    0
+                } else {
+                    compute_key_sync_for_slot_stem(
+                        StemType::Instrumental,
+                        false,
+                        meta.camelot_key.as_deref(),
+                        &inner.master_camelot,
+                        meta.key_sync,
+                        meta.semitone_override,
+                        inner.allow_adjacent_key,
+                    )
+                    .total_semitones
+                };
+                let is_sampler = meta.instrument_format == "sampler"
+                    || meta.instrument_id.starts_with("sample:");
+                let _ = inner.cmd_tx.push(AudioCommand::UpdateMidiPreviewPattern {
+                    pattern: Arc::new(meta.pattern.clone()),
+                    sampler_buffer: if is_sampler {
+                        meta.sampler_buffer.clone()
+                    } else {
+                        None
+                    },
+                    sampler_config: meta.sampler_config(),
+                    transpose,
+                    one_shot: matches!(meta.play_mode, SamplePlayMode::OneShot),
+                });
+            }
+        }
+
+        if targets.is_empty() {
+            return Ok(false);
+        }
+
+        let mut prepared = Vec::with_capacity(targets.len());
+        for (lane, slot, reused_plugin) in targets {
+            let (builtin_preset, plugin) = if let Some(handle) = reused_plugin {
+                (BuiltInPreset::PolySynth, Some(handle))
+            } else {
+                self.instantiate_midi_instrument_plugin(
+                    &meta.instrument_id,
+                    &meta.instrument_format,
+                    meta.plugin_state_b64.as_deref(),
+                )?
+            };
+            let rt_midi = Self::build_loaded_slot_midi(&meta, builtin_preset, plugin.clone());
+            prepared.push((lane, slot, plugin, rt_midi));
+        }
+
+        let mut inner = self.inner.lock().unwrap();
+        drain_garbage(&mut inner);
+        for (lane, slot, plugin, rt_midi) in prepared {
+            inner.lanes[lane].set_midi_slot(slot, meta.clone(), plugin);
+            let _ = inner.cmd_tx.push(AudioCommand::RefreshMidiSlot {
+                lane,
+                slot,
+                midi: rt_midi,
+            });
+        }
+        self.bump_waveform_rev();
+        self.bump_rev();
+        Ok(true)
+    }
+
+    pub fn open_slot_midi_plugin_editor(&self, lane: usize, slot: usize) -> Result<()> {
+        if lane >= NUM_LANES || slot >= SLOTS_PER_LANE {
+            return Err(anyhow!("Slot out of range"));
+        }
+        let (handle, title) = {
+            let inner = self.inner.lock().unwrap();
+            let h = inner.lanes[lane].midi_plugins[slot]
+                .as_ref()
+                .cloned()
+                .ok_or_else(|| anyhow!("No AU/VST3 instrument loaded on this MIDI card"))?;
+            let card_label = inner.lanes[lane].midi_slots[slot]
+                .as_ref()
+                .map(|m| m.label.as_str())
+                .unwrap_or("MIDI Card");
+            let title = format!("{} — {} (L{})", h.descriptor.name, card_label, lane + 1);
+            (h, title)
+        };
+        handle.open_editor(&title)?;
+        self.bump_rev();
+        Ok(())
+    }
+
+    pub fn close_slot_midi_plugin_editor(&self, lane: usize, slot: usize) {
+        if lane >= NUM_LANES || slot >= SLOTS_PER_LANE {
+            return;
+        }
+        let handle = {
+            let inner = self.inner.lock().unwrap();
+            inner.lanes[lane].midi_plugins[slot].as_ref().cloned()
+        };
+        if let Some(h) = handle {
+            h.close_editor();
+            self.bump_rev();
+        }
+    }
+
+    pub fn capture_slot_midi_plugin_state(&self, lane: usize, slot: usize) -> Option<String> {
+        if lane >= NUM_LANES || slot >= SLOTS_PER_LANE {
+            return None;
+        }
+        let handle = {
+            let inner = self.inner.lock().unwrap();
+            inner.lanes[lane].midi_plugins[slot].as_ref().cloned()
+        }?;
+        handle.get_state_base64().ok()
+    }
+
+    /// Audition a single MIDI note (NoteOn / NoteOff) from the MIDI Editor piano keyboard or note click.
+    pub fn audition_midi_note(
+        &self,
+        lane_slot_hint: Option<(usize, usize)>,
+        instrument_id: &str,
+        pitch: u8,
+        velocity: u8,
+        note_on: bool,
+        sampler_buffer: Option<Arc<StereoBuffer>>,
+        sampler_config: SamplerConfig,
+    ) {
+        let ev = if note_on {
+            PluginMidiEvent::note_on(0, pitch, velocity.clamp(1, 127))
+        } else {
+            PluginMidiEvent::note_off(0, pitch)
+        };
+
+        // If the MIDI card is loaded in a Sample Bank slot and matches `instrument_id`, audition
+        // directly through that slot's live instrument (critical for AU/VST3 & loaded samplers!).
+        if let Some((lane, slot)) = lane_slot_hint {
+            if lane < NUM_LANES && slot < SLOTS_PER_LANE {
+                let mut inner = self.inner.lock().unwrap();
+                if let Some(existing) = &inner.lanes[lane].midi_slots[slot] {
+                    if existing.instrument_id == instrument_id {
+                        let _ = inner.cmd_tx.push(AudioCommand::AuditionSlotMidi {
+                            lane,
+                            slot,
+                            event: ev,
+                        });
+                        return;
+                    }
+                }
+            }
+        }
+
+        let preset = BuiltInPreset::from_instrument_id(instrument_id)
+            .unwrap_or(BuiltInPreset::PolySynth);
+        let mut inner = self.inner.lock().unwrap();
+        let _ = inner.cmd_tx.push(AudioCommand::AuditionPreviewMidi {
+            builtin_preset: preset,
+            plugin: None,
+            sampler_buffer,
+            sampler_config,
+            event: ev,
+        });
+    }
+
+    /// Start looping MIDI preview in the Cue preview bus (for MIDI Editor or Slot Picker audition).
+    pub fn start_midi_preview(
+        &self,
+        mut meta: MidiSlotMeta,
+        lane_slot_hint: Option<(usize, usize)>,
+    ) -> Result<()> {
+        meta.pattern = meta.pattern.normalized();
+
+        let is_sampler =
+            meta.instrument_format == "sampler" || meta.instrument_id.starts_with("sample:");
+        let (builtin_preset, plugin) = if is_sampler {
+            (BuiltInPreset::PolySynth, None)
+        } else if let Some(p) = BuiltInPreset::from_instrument_id(&meta.instrument_id) {
+            (p, None)
+        } else {
+            let _ = lane_slot_hint;
+            match self.instantiate_midi_instrument_plugin(
+                &meta.instrument_id,
+                &meta.instrument_format,
+                meta.plugin_state_b64.as_deref(),
+            ) {
+                Ok(pair) => pair,
+                Err(_) => (BuiltInPreset::PolySynth, None),
+            }
+        };
+
+        let mut inner = self.inner.lock().unwrap();
+        drain_garbage(&mut inner);
+        self.cue_preview_gen.fetch_add(1, Ordering::SeqCst);
+        self.track_preview_gen.fetch_add(1, Ordering::SeqCst);
+        inner.cue_preview_seq = inner.cue_preview_seq.wrapping_add(1);
+        let seq = inner.cue_preview_seq;
+        inner.cue_preview_loop_id = Some(meta.clip_id.clone());
+        inner.cue_preview_loaded_mask = 0;
+        inner.cue_preview_position_sec = 0.0;
+        inner.track_preview_playing = false;
+
+        let transpose = if meta.is_drum_kit || (!is_sampler && builtin_preset.is_drum_kit()) {
+            0
+        } else {
+            compute_key_sync_for_slot_stem(
+                StemType::Instrumental,
+                false,
+                meta.camelot_key.as_deref(),
+                &inner.master_camelot,
+                meta.key_sync,
+                meta.semitone_override,
+                inner.allow_adjacent_key,
+            )
+            .total_semitones
+        };
+
+        let sampler_config = meta.sampler_config();
+        let sampler_buffer = if is_sampler {
+            meta.sampler_buffer.clone()
+        } else {
+            None
+        };
+
+        let _ = inner.cmd_tx.push(AudioCommand::StartMidiPreview {
+            pattern: Arc::new(meta.pattern),
+            builtin_preset,
+            plugin,
+            sampler_buffer,
+            sampler_config,
+            transpose,
+            one_shot: matches!(meta.play_mode, SamplePlayMode::OneShot),
+            seq,
+        });
+        self.bump_rev();
+        Ok(())
+    }
+
+    pub fn stop_midi_preview(&self) {
+        self.stop_cue_preview();
     }
 
     /// Set the global Master Clock BPM (all warped lanes lock directly to this tempo).
@@ -3642,6 +5302,7 @@ impl AudioEngine {
         inner.cue_preview_loop_id = None;
         inner.cue_preview_loaded_mask = 0;
         let _ = inner.cmd_tx.push(AudioCommand::StopCuePreview);
+        let _ = inner.cmd_tx.push(AudioCommand::StopMidiPreview);
         self.bump_rev();
     }
 
@@ -3972,7 +5633,7 @@ impl AudioEngine {
         let mut any_slot = false;
         for lane in 0..NUM_LANES {
             if let Some(slot) = active_slots[lane] {
-                if slot < SLOTS_PER_LANE && inner.lanes[lane].slots[slot].is_some() {
+                if inner.lanes[lane].has_slot(slot) {
                     validated[lane] = Some(slot);
                     any_slot = true;
                 }
@@ -4025,6 +5686,27 @@ impl AudioEngine {
 
         let cue_exiting = cue_active && f.cue_preview_seq == inner.cue_preview_seq && f.cue_preview_exiting;
 
+        let mut plugin_editor_mask: u32 = 0;
+        for u in 0..4 {
+            if inner.fx_plugin_handles[u]
+                .as_ref()
+                .map(|h| h.is_editor_open())
+                .unwrap_or(false)
+            {
+                plugin_editor_mask |= 1u32 << u;
+            }
+        }
+        for lane in 0..NUM_LANES {
+            if inner.lanes[lane]
+                .instrument_handle
+                .as_ref()
+                .map(|h| h.is_editor_open())
+                .unwrap_or(false)
+            {
+                plugin_editor_mask |= 1u32 << (4 + lane);
+            }
+        }
+
         let structural_key = (
             rev,
             f.active_slots,
@@ -4035,6 +5717,7 @@ impl AudioEngine {
             cue_exiting,
             tp_playing,
             is_rec,
+            plugin_editor_mask,
         );
 
         let full_telemetry = if sync.last_structural_key.as_ref() != Some(&structural_key) {
@@ -4589,15 +6272,114 @@ fn build_telemetry_locked(inner: &mut EngineInner, include_waveforms: bool) -> E
 
             let slots: Vec<SlotSnapshot> = (0..SLOTS_PER_LANE)
                 .map(|slot_idx| {
-            let Some(meta) = &ml.slots[slot_idx] else {
-                return SlotSnapshot::empty(slot_idx);
-            };
             let state = if active_slot == Some(slot_idx) {
                 SlotState::Playing
             } else if queued_slot == Some(slot_idx) {
                 SlotState::Queued
             } else {
                 SlotState::Loaded
+            };
+
+            if let Some(midi) = &ml.midi_slots[slot_idx] {
+                let decision = if midi.is_drum_kit {
+                    compute_key_sync_for_slot_stem(
+                        StemType::Drums,
+                        true,
+                        None,
+                        &master_cam,
+                        false,
+                        0,
+                        allow_adjacent,
+                    )
+                } else {
+                    compute_key_sync_for_slot_stem(
+                        StemType::Instrumental,
+                        false,
+                        midi.camelot_key.as_deref(),
+                        &master_cam,
+                        midi.key_sync,
+                        midi.semitone_override,
+                        allow_adjacent,
+                    )
+                };
+                let beat_count = midi.pattern.length_beats.round().max(1.0) as usize;
+                let bar_count = ((midi.pattern.length_beats / 4.0).round() as usize).max(1);
+                let plugin_editor_open = ml.midi_plugins[slot_idx]
+                    .as_ref()
+                    .map(|p| p.is_editor_open())
+                    .unwrap_or(false);
+                return SlotSnapshot {
+                    slot_order: slot_idx,
+                    state,
+                    slot_kind: SlotKind::Midi,
+                    loop_id: None,
+                    midi_clip_id: Some(midi.clip_id.clone()),
+                    midi_instrument_id: Some(midi.instrument_id.clone()),
+                    midi_instrument_name: Some(midi.instrument_name.clone()),
+                    midi_instrument_format: Some(midi.instrument_format.clone()),
+                    midi_sampler_root_note: if midi.instrument_format == "sampler" {
+                        Some(midi.sampler_root_note)
+                    } else {
+                        None
+                    },
+                    midi_sampler_pitch_mode: if midi.instrument_format == "sampler" {
+                        Some(midi.sampler_pitch_mode)
+                    } else {
+                        None
+                    },
+                    midi_plugin_editor_open: plugin_editor_open,
+                    midi_is_drum_kit: midi.is_drum_kit,
+                    midi_notes: if include_waveforms {
+                        Some(midi.pattern.notes.clone())
+                    } else {
+                        None
+                    },
+                    track_id: None,
+                    track_title: Some(midi.instrument_name.clone()),
+                    label: Some(midi.label.clone()),
+                    lyrics_text: None,
+                    stem_type: Some(if midi.is_drum_kit {
+                        StemType::Drums
+                    } else {
+                        StemType::Instrumental
+                    }),
+                    active_stems: vec![if midi.is_drum_kit {
+                        StemType::Drums
+                    } else {
+                        StemType::Instrumental
+                    }],
+                    available_stems: Vec::new(),
+                    bar_count,
+                    beat_count,
+                    pickup_ms: 0.0,
+                    intro_beats: 0.0,
+                    outro_beats: 0.0,
+                    energy_score: 0.75,
+                    seam_score: 1.0,
+                    warp_mode: WarpMode::BeatLock,
+                    bpm: Some(master_bpm),
+                    camelot_key: midi.camelot_key.clone(),
+                    semitone_override: midi.semitone_override,
+                    auto_semitones: decision.auto_semitones,
+                    applied_semitones: decision.total_semitones,
+                    key_distance_warning: decision.amber_warning,
+                    key_sync: midi.key_sync,
+                    play_mode: midi.play_mode,
+                    quantize_oneshot: midi.quantize_oneshot,
+                    warp_enabled: true,
+                    start_sec: None,
+                    end_sec: None,
+                    color: midi.color.clone(),
+                    stop_fx: midi.stop_fx,
+                    stop_fx_beats: midi.stop_fx_beats,
+                    stop_fx_decay: midi.stop_fx_decay,
+                    waveform_peaks: None,
+                    stem_waveform_peaks: None,
+                };
+            }
+
+            let Some(meta) = &ml.slots[slot_idx] else {
+                return SlotSnapshot::empty(slot_idx);
             };
             let active_stems = canonicalize_active_stems(meta.stem_type, &meta.active_stems);
             let available_stems: Vec<StemType> = {
@@ -4637,7 +6419,17 @@ fn build_telemetry_locked(inner: &mut EngineInner, include_waveforms: bool) -> E
             SlotSnapshot {
                 slot_order: slot_idx,
                 state,
+                slot_kind: SlotKind::Audio,
                 loop_id: Some(meta.loop_id.clone()),
+                midi_clip_id: None,
+                midi_instrument_id: None,
+                midi_instrument_name: None,
+                midi_instrument_format: None,
+                midi_sampler_root_note: None,
+                midi_sampler_pitch_mode: None,
+                midi_plugin_editor_open: false,
+                midi_is_drum_kit: false,
+                midi_notes: None,
                 track_id: Some(meta.track_id.clone()),
                 track_title: Some(meta.track_title.clone()),
                 label: Some(meta.label.clone()),
@@ -4686,9 +6478,13 @@ fn build_telemetry_locked(inner: &mut EngineInner, include_waveforms: bool) -> E
         LaneSnapshot {
             lane,
             label: ml.label.clone(),
+            mode: ml.mode,
+            instrument_enabled: ml.instrument_enabled,
+            instrument: ml.instrument_handle.as_ref().map(|h| h.snapshot()),
             volume: ml.volume,
             filter: ml.filter,
             color_fx: ml.color_fx,
+            superknob_id: ml.superknob_id.clone(),
             muted: ml.muted,
             cue: ml.cue,
             active_slot,
@@ -4766,7 +6562,11 @@ fn build_telemetry_locked(inner: &mut EngineInner, include_waveforms: bool) -> E
         audio_running: inner.stream.is_some(),
         active_device: inner.active_device.clone(),
         lanes,
-        fx_units: inner.fx_units,
+        fx_units: std::array::from_fn(|u| {
+            let mut snap = inner.fx_units[u].clone();
+            snap.plugin = inner.fx_plugin_handles[u].as_ref().map(|h| h.snapshot());
+            snap
+        }),
     }
 }
 
@@ -6963,6 +8763,8 @@ mod tests {
                 playing: true,
                 lanes: std::array::from_fn(|_| MirrorLane::new()),
                 fx_units: std::array::from_fn(FxUnitSnapshot::default_unit),
+                fx_plugin_handles: std::array::from_fn(|_| None),
+                plugin_catalog: None,
                 cue_preview_loop_id: None,
                 cue_preview_loaded_mask: 0,
                 cue_preview_position_sec: 0.0,
@@ -8777,6 +10579,8 @@ mod tests {
                 playing: true,
                 lanes: std::array::from_fn(|_| MirrorLane::new()),
                 fx_units: std::array::from_fn(FxUnitSnapshot::default_unit),
+                fx_plugin_handles: std::array::from_fn(|_| None),
+                plugin_catalog: None,
                 cue_preview_loop_id: None,
                 cue_preview_loaded_mask: 0,
                 cue_preview_position_sec: 0.0,
@@ -9014,6 +10818,8 @@ mod tests {
                 playing: true,
                 lanes: std::array::from_fn(|_| MirrorLane::new()),
                 fx_units: std::array::from_fn(FxUnitSnapshot::default_unit),
+                fx_plugin_handles: std::array::from_fn(|_| None),
+                plugin_catalog: None,
                 cue_preview_loop_id: None,
                 cue_preview_loaded_mask: 0,
                 cue_preview_position_sec: 0.0,
@@ -9251,5 +11057,292 @@ mod tests {
             dropped_count += 1;
         }
         assert!(dropped_count >= 2, "Replaced slot/warper resources must be deferred off-thread");
+    }
+
+    #[test]
+    fn midi_card_slot_loops_syncs_refreshes_and_stops_cleanly_on_audio_kernel() {
+        use crate::types::MidiNoteEvent;
+
+        let (mut cmd_tx, cmd_rx) = RingBuffer::new(64);
+        let (tel_tx, mut tel_rx) = RingBuffer::new(32);
+        let (g_tx, mut g_rx) = RingBuffer::new(64);
+        let routing = AudioRoutingConfig {
+            master_channels: [0, 1],
+            cue_channels: [2, 3],
+            ..Default::default()
+        };
+        let mut kernel = AudioKernel::new(48000, &routing, cmd_rx, tel_tx, g_tx);
+
+        let pat1 = Arc::new(MidiClipPattern {
+            length_beats: 4.0,
+            notes: vec![
+                MidiNoteEvent {
+                    pitch: 60,
+                    start_beat: 0.0,
+                    duration_beats: 1.0,
+                    velocity: 110,
+                },
+                MidiNoteEvent {
+                    pitch: 67,
+                    start_beat: 2.0,
+                    duration_beats: 1.0,
+                    velocity: 110,
+                },
+            ],
+        });
+        let midi_slot = LoadedSlotMidi {
+            pattern: pat1,
+            builtin_preset: BuiltInPreset::PolySynth,
+            plugin: None,
+            sampler_buffer: None,
+            sampler_config: SamplerConfig::default(),
+            is_drum_kit: false,
+            camelot_bytes: *b"8A\0\0",
+            camelot_len: 2,
+            key_sync: true,
+            semitone_override: 0,
+            play_mode: SamplePlayMode::Loop,
+            quantize_oneshot: false,
+            stop_fx: StopFxKind::None,
+            stop_fx_beats: 0.75,
+            stop_fx_decay: 0.62,
+        };
+
+        cmd_tx
+            .push(AudioCommand::LoadMidiSlot {
+                lane: 2,
+                slot: 1,
+                midi: midi_slot.clone(),
+            })
+            .unwrap();
+        cmd_tx
+            .push(AudioCommand::ToggleSlot {
+                lane: 2,
+                slot: 1,
+                immediate: false,
+            })
+            .unwrap();
+
+        let mut out = vec![0.0_f32; 256 * 4];
+        let mut peak = 0.0_f32;
+        for _ in 0..30 {
+            out.fill(0.0);
+            kernel.process_output(&mut out, 4);
+            for frame in out.chunks_exact(4) {
+                assert!(frame[0].is_finite() && frame[1].is_finite());
+                peak = peak.max(frame[0].abs()).max(frame[1].abs());
+            }
+        }
+        assert!(
+            peak > 0.02,
+            "Expected audible MIDI Card output on Master bus, got peak={peak}"
+        );
+        assert_eq!(kernel.voice(2).active_slot, Some(1));
+        let prog_before = kernel.voice(2).progress();
+        assert!(prog_before > 0.01 && prog_before < 0.99);
+
+        // Live-refresh MIDI pattern preserving beat phase
+        let mut updated = midi_slot.clone();
+        updated.pattern = Arc::new(MidiClipPattern {
+            length_beats: 4.0,
+            notes: vec![MidiNoteEvent {
+                pitch: 64,
+                start_beat: 0.0,
+                duration_beats: 2.0,
+                velocity: 115,
+            }],
+        });
+        cmd_tx
+            .push(AudioCommand::RefreshMidiSlot {
+                lane: 2,
+                slot: 1,
+                midi: updated,
+            })
+            .unwrap();
+        kernel.process_output(&mut out, 4);
+        let prog_after = kernel.voice(2).progress();
+        assert!(prog_after > prog_before);
+
+        // Toggle playing MIDI slot once -> arms play-to-end (exiting_slot == Some(1))
+        cmd_tx
+            .push(AudioCommand::ToggleSlot {
+                lane: 2,
+                slot: 1,
+                immediate: false,
+            })
+            .unwrap();
+        kernel.process_output(&mut out, 4);
+        assert_eq!(kernel.voice(2).exiting_slot(), Some(1));
+
+        // Render through loop end (~4 beats at 124 BPM) -> stops cleanly
+        for _ in 0..500 {
+            kernel.process_output(&mut out, 4);
+            if kernel.voice(2).active_slot.is_none() {
+                break;
+            }
+        }
+        assert_eq!(kernel.voice(2).active_slot, None);
+
+        // Move MIDI card to Lane 5 Slot 3 and verify telemetry + garbage defer-drop
+        cmd_tx
+            .push(AudioCommand::MoveOrSwapSlot {
+                src_lane: 2,
+                src_slot: 1,
+                dst_lane: 5,
+                dst_slot: 3,
+            })
+            .unwrap();
+        kernel.process_output(&mut out, 4);
+        assert!(!kernel.voice(2).has_slot(1));
+        assert!(kernel.voice(5).has_slot(3));
+
+        while tel_rx.pop().is_ok() {}
+        let mut dropped_patterns = 0usize;
+        while let Ok(item) = g_rx.pop() {
+            if matches!(item, DeferredDrop::MidiPattern(_)) {
+                dropped_patterns += 1;
+            }
+        }
+        assert!(
+            dropped_patterns >= 1,
+            "Expected replaced MIDI pattern to be deferred off-thread"
+        );
+    }
+
+    #[test]
+    fn sampler_midi_card_plays_toggles_repitch_warp_and_defers_buffer_drop() {
+        let routing = AudioRoutingConfig {
+            master_channels: [0, 1],
+            cue_channels: [2, 3],
+            ..AudioRoutingConfig::default()
+        };
+        let (mut cmd_tx, cmd_rx) = RingBuffer::<AudioCommand>::new(64);
+        let (tel_tx, mut tel_rx) = RingBuffer::<AudioStateFrame>::new(32);
+        let (g_tx, mut g_rx) = RingBuffer::<DeferredDrop>::new(64);
+        let mut kernel = AudioKernel::new(44100, &routing, cmd_rx, tel_tx, g_tx);
+
+        // Synthetic 440 Hz stereo sample (0.6 s)
+        let frames = (44100.0 * 0.6) as usize;
+        let mut pcm = Vec::with_capacity(frames * 2);
+        for i in 0..frames {
+            let s = (std::f32::consts::TAU * 440.0 * i as f32 / 44100.0).sin() * 0.65;
+            pcm.push(s);
+            pcm.push(s);
+        }
+        let sample_buf = Arc::new(StereoBuffer {
+            sample_rate: 44100,
+            samples: pcm,
+            start_frame_offset: 0,
+        });
+
+        let pat = Arc::new(MidiClipPattern {
+            length_beats: 4.0,
+            notes: vec![crate::types::MidiNoteEvent {
+                pitch: 64, // E4
+                start_beat: 0.0,
+                duration_beats: 2.0,
+                velocity: 115,
+            }],
+        });
+
+        let repitch_slot = LoadedSlotMidi {
+            pattern: Arc::clone(&pat),
+            builtin_preset: BuiltInPreset::PolySynth,
+            plugin: None,
+            sampler_buffer: Some(Arc::clone(&sample_buf)),
+            sampler_config: SamplerConfig {
+                root_note: 57, // A3 (8A)
+                pitch_mode: crate::midi_sampler::SamplerPitchMode::Repitch,
+                preserve_formants: true,
+                one_shot: false,
+            },
+            is_drum_kit: false,
+            camelot_bytes: *b"8A\0\0",
+            camelot_len: 2,
+            key_sync: true,
+            semitone_override: 0,
+            play_mode: SamplePlayMode::Loop,
+            quantize_oneshot: false,
+            stop_fx: StopFxKind::None,
+            stop_fx_beats: 0.75,
+            stop_fx_decay: 0.62,
+        };
+
+        cmd_tx
+            .push(AudioCommand::LoadMidiSlot {
+                lane: 1,
+                slot: 0,
+                midi: repitch_slot.clone(),
+            })
+            .unwrap();
+        cmd_tx
+            .push(AudioCommand::ToggleSlot {
+                lane: 1,
+                slot: 0,
+                immediate: true,
+            })
+            .unwrap();
+
+        let mut out = vec![0.0_f32; 256 * 4];
+        let mut repitch_peak = 0.0_f32;
+        for _ in 0..16 {
+            out.fill(0.0);
+            kernel.process_output(&mut out, 4);
+            for frame in out.chunks_exact(4) {
+                assert!(frame[0].is_finite() && frame[1].is_finite());
+                repitch_peak = repitch_peak.max(frame[0].abs()).max(frame[1].abs());
+            }
+        }
+        assert!(
+            repitch_peak > 0.02,
+            "Expected audible Sampler MIDI output in Repitch mode, got {repitch_peak}"
+        );
+
+        // Live-toggle to Warp mode while playing, preserving phase
+        let prog_before = kernel.voice(1).progress();
+        let mut warp_slot = repitch_slot;
+        warp_slot.sampler_config.pitch_mode = crate::midi_sampler::SamplerPitchMode::Warp;
+        cmd_tx
+            .push(AudioCommand::RefreshMidiSlot {
+                lane: 1,
+                slot: 0,
+                midi: warp_slot,
+            })
+            .unwrap();
+
+        let mut warp_peak = 0.0_f32;
+        for _ in 0..40 {
+            out.fill(0.0);
+            kernel.process_output(&mut out, 4);
+            for frame in out.chunks_exact(4) {
+                assert!(frame[0].is_finite() && frame[1].is_finite());
+                warp_peak = warp_peak.max(frame[0].abs()).max(frame[1].abs());
+            }
+        }
+        assert!(
+            kernel.voice(1).progress() > prog_before,
+            "Expected phase to advance continuously across Repitch -> Warp toggle"
+        );
+        assert!(
+            warp_peak > 0.02,
+            "Expected audible Sampler MIDI output in Warp mode, got {warp_peak}"
+        );
+
+        // Clear slot and confirm sampler Arc<StereoBuffer> is deferred off-thread
+        cmd_tx
+            .push(AudioCommand::ClearSlot { lane: 1, slot: 0 })
+            .unwrap();
+        kernel.process_output(&mut out, 4);
+        while tel_rx.pop().is_ok() {}
+        let mut dropped_bufs = 0usize;
+        while let Ok(item) = g_rx.pop() {
+            if matches!(item, DeferredDrop::Buffer(_)) {
+                dropped_bufs += 1;
+            }
+        }
+        assert!(
+            dropped_bufs >= 1,
+            "Expected replaced/cleared sampler StereoBuffer to be deferred off-thread"
+        );
     }
 }

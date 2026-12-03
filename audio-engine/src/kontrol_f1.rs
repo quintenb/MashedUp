@@ -555,7 +555,9 @@ pub fn build_f1_led_report(
     out[9..17].copy_from_slice(&left_digit);
 
     // Bytes 17..25: Control button LEDs (Browse, Size, Type, Reverse, Shift, Capture, Quant, Sync)
-    let any_lane_fx = focused.iter().any(|l| l.color_fx != ColorFxKind::Filter);
+    let any_lane_fx = focused
+        .iter()
+        .any(|l| l.color_fx != ColorFxKind::Filter || l.superknob_id.is_some());
     let fx_on = fx_units[block_idx].enabled;
     let any_playing = focused.iter().any(|l| l.active_slot.is_some());
     out[17] = if unit.browse_mode {
@@ -670,7 +672,7 @@ pub fn build_f1_led_report(
     for col in 0..4usize {
         let off = 73 + (3 - col) * 2;
         let brightness = if unit.shift_held {
-            if focused[col].color_fx != ColorFxKind::Filter {
+            if focused[col].color_fx != ColorFxKind::Filter || focused[col].superknob_id.is_some() {
                 0x7F
             } else {
                 0x18
@@ -765,9 +767,13 @@ mod tests {
                 LaneSnapshot {
                     lane,
                     label: None,
+                    mode: crate::types::LaneMode::Sample,
+                    instrument_enabled: true,
+                    instrument: None,
                     volume: 0.9,
                     filter: 0.0,
                     color_fx: ColorFxKind::Filter,
+                    superknob_id: None,
                     muted: false,
                     cue: false,
                     active_slot: Some(0),

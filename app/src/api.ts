@@ -9,7 +9,9 @@ import type {
   AudioRoutingConfig,
   BeatDivision,
   BeatFxKind,
+  BuiltInInstrumentInfo,
   ColorFxKind,
+  CreateMidiClipInput,
   CreateSamplePackInput,
   DawBakeResult,
   DawClipSourceKind,
@@ -17,6 +19,7 @@ import type {
   DawSourceWaveformResult,
   DjayImportSummaryDto,
   EngineTelemetry,
+  ExportedPluginSampleDto,
   F1BrowseEvent,
   FolderNodeDto,
   HardwareStatusDto,
@@ -26,6 +29,7 @@ import type {
   HubSetSummary,
   IngestJobDto,
   LalalAiTestResultDto,
+  LaneMode,
   LibraryRowDto,
   LiveMeterFrame,
   LoopDto,
@@ -34,10 +38,14 @@ import type {
   MashupSetDto,
   MashupSetSampleDto,
   MidiBinding,
+  MidiClipDto,
   MusicAiTestResultDto,
   OpenRouterTestResultDto,
   PackManifest,
   PackProgressEvent,
+  PluginDescriptor,
+  PluginParamInfo,
+  PluginSlotSnapshot,
   PrepareProgressEvent,
   PrepareTrackResultDto,
   PublishPackResultDto,
@@ -55,10 +63,12 @@ import type {
   StemSeparatorSettingsDto,
   StemSeparatorSettingsInput,
   StemType,
+  SuperknobPreset,
   StemWaveformsDto,
   StopFxKind,
   TrackDetailDto,
   TrackDto,
+  UpdateMidiClipInput,
   UpdateSamplePackInput,
   WarpMode,
 } from "./types";
@@ -137,6 +147,14 @@ export const api = {
     invokeCoalesced(`lane:flt:${lane}`, "set_lane_filter", { lane, filter }),
   setLaneColorFx: (lane: number, kind: ColorFxKind) =>
     invoke<void>("set_lane_color_fx", { lane, kind }),
+  listSuperknobs: () => invoke<SuperknobPreset[]>("list_superknobs"),
+  setLaneSuperknob: (lane: number, superknobId: string) =>
+    invoke<void>("set_lane_superknob", { lane, superknobId }),
+  previewSuperknobLive: (preset: SuperknobPreset) =>
+    invokeCoalesced(`superknob:preview:${preset.id}`, "preview_superknob_live", { preset }),
+  saveSuperknob: (preset: SuperknobPreset) =>
+    invoke<SuperknobPreset[]>("save_superknob", { preset }),
+  deleteSuperknob: (id: string) => invoke<SuperknobPreset[]>("delete_superknob", { id }),
   setLaneMute: (lane: number, muted: boolean) => invoke<void>("set_lane_mute", { lane, muted }),
   setLaneCue: (lane: number, cue: boolean) => invoke<void>("set_lane_cue", { lane, cue }),
   setLaneLabel: (lane: number, label: string | null) =>
@@ -183,6 +201,53 @@ export const api = {
     invoke<void>("set_fx_unit_beat_div", { unit, beatDiv }),
   setFxUnitRouting: (unit: number, laneMask: number, master: boolean) =>
     invoke<void>("set_fx_unit_routing", { unit, laneMask, master }),
+
+  // Live Real-Time AU & VST3 Plugin Hosting (FX Rack + Instrument Lanes)
+  listAudioPlugins: (refresh = false) =>
+    invoke<PluginDescriptor[]>("list_audio_plugins", { refresh }),
+  loadFxPlugin: (unit: number, pluginId: string, openEditor = true) =>
+    invoke<PluginSlotSnapshot>("load_fx_plugin", { unit, pluginId, openEditor }),
+  unloadFxPlugin: (unit: number) =>
+    invoke<void>("unload_fx_plugin", { unit }),
+  openFxPluginEditor: (unit: number) =>
+    invoke<void>("open_fx_plugin_editor", { unit }),
+  closeFxPluginEditor: (unit: number) =>
+    invoke<void>("close_fx_plugin_editor", { unit }),
+  getFxPluginParams: (unit: number) =>
+    invoke<PluginParamInfo[]>("get_fx_plugin_params", { unit }),
+  setFxPluginParam: (unit: number, paramId: number, value: number) =>
+    invokeCoalesced(`fx:plugin-param:${unit}:${paramId}`, "set_fx_plugin_param", {
+      unit,
+      paramId,
+      value,
+    }),
+
+  setLaneMode: (lane: number, mode: LaneMode) =>
+    invoke<void>("set_lane_mode", { lane, mode }),
+  loadLaneInstrument: (lane: number, pluginId: string, openEditor = true) =>
+    invoke<PluginSlotSnapshot>("load_lane_instrument", { lane, pluginId, openEditor }),
+  unloadLaneInstrument: (lane: number) =>
+    invoke<void>("unload_lane_instrument", { lane }),
+  openLaneInstrumentEditor: (lane: number) =>
+    invoke<void>("open_lane_instrument_editor", { lane }),
+  closeLaneInstrumentEditor: (lane: number) =>
+    invoke<void>("close_lane_instrument_editor", { lane }),
+  setLaneInstrumentEnabled: (lane: number, enabled: boolean) =>
+    invoke<void>("set_lane_instrument_enabled", { lane, enabled }),
+  sendLaneMidiNote: (lane: number, note: number, velocity: number, noteOn: boolean) =>
+    invoke<void>("send_lane_midi_note", { lane, note, velocity, noteOn }),
+  sendLaneMidiCc: (lane: number, cc: number, value: number) =>
+    invoke<void>("send_lane_midi_cc", { lane, cc, value }),
+  getLaneInstrumentParams: (lane: number) =>
+    invoke<PluginParamInfo[]>("get_lane_instrument_params", { lane }),
+  setLaneInstrumentParam: (lane: number, paramId: number, value: number) =>
+    invokeCoalesced(`lane:inst-param:${lane}:${paramId}`, "set_lane_instrument_param", {
+      lane,
+      paramId,
+      value,
+    }),
+  exportSampleForPlugin: (loopId: string, reveal = true) =>
+    invoke<ExportedPluginSampleDto>("export_sample_for_plugin", { loopId, reveal }),
 
   // Headphone Cue Preview & Prep Whole-Track Preview
   startCuePreview: (loopId: string, preloadAllStems = false, syncToMaster = true) =>
@@ -607,7 +672,93 @@ export const api = {
     return Array.isArray(selected) ? selected[0] ?? null : selected;
   },
 
+  // Loopable MIDI Cards CRUD, Live Slot Sync, Instrument & Audition
+  listBuiltinInstruments: () => invoke<BuiltInInstrumentInfo[]>("list_builtin_instruments"),
+  listMidiClips: () => invoke<MidiClipDto[]>("list_midi_clips"),
+  getMidiClip: (clipId: string) => invoke<MidiClipDto | null>("get_midi_clip", { clipId }),
+  createMidiClip: (
+    input: CreateMidiClipInput,
+    target?: { lane: number; slot: number } | null
+  ) =>
+    invoke<MidiClipDto>("create_midi_clip", {
+      input,
+      targetLane: target?.lane ?? null,
+      targetSlot: target?.slot ?? null,
+    }),
+  updateMidiClip: (input: UpdateMidiClipInput) =>
+    invoke<MidiClipDto>("update_midi_clip", { input }),
+  deleteMidiClip: (clipId: string) => invoke<void>("delete_midi_clip", { clipId }),
+  loadMidiClipToSlot: (lane: number, slot: number, clipId: string) =>
+    invoke<MidiClipDto>("load_midi_clip_to_slot", { lane, slot, clipId }),
+  setMidiClipInstrument: (args: {
+    clipId: string;
+    instrumentId: string;
+    instrumentName: string;
+    instrumentFormat: string;
+    isDrumKit: boolean;
+    samplerRootNote?: number | null;
+    samplerPitchMode?: string | null;
+    samplerPreserveFormants?: boolean | null;
+    samplerOneShot?: boolean | null;
+    targetLane?: number | null;
+    targetSlot?: number | null;
+    openEditor?: boolean;
+  }) =>
+    invoke<MidiClipDto>("set_midi_clip_instrument", {
+      clipId: args.clipId,
+      instrumentId: args.instrumentId,
+      instrumentName: args.instrumentName,
+      instrumentFormat: args.instrumentFormat,
+      isDrumKit: args.isDrumKit,
+      samplerRootNote: args.samplerRootNote ?? null,
+      samplerPitchMode: args.samplerPitchMode ?? null,
+      samplerPreserveFormants: args.samplerPreserveFormants ?? null,
+      samplerOneShot: args.samplerOneShot ?? null,
+      targetLane: args.targetLane ?? null,
+      targetSlot: args.targetSlot ?? null,
+      openEditor: args.openEditor ?? false,
+    }),
+  openSlotMidiPluginEditor: (lane: number, slot: number) =>
+    invoke<void>("open_slot_midi_plugin_editor", { lane, slot }),
+  closeSlotMidiPluginEditor: (lane: number, slot: number) =>
+    invoke<void>("close_slot_midi_plugin_editor", { lane, slot }),
+  saveSlotMidiPluginState: (lane: number, slot: number, clipId: string) =>
+    invoke<boolean>("save_slot_midi_plugin_state", { lane, slot, clipId }),
+  auditionMidiNote: (args: {
+    instrumentId: string;
+    pitch: number;
+    velocity: number;
+    noteOn: boolean;
+    lane?: number | null;
+    slot?: number | null;
+    samplerRootNote?: number | null;
+    samplerPitchMode?: string | null;
+    samplerPreserveFormants?: boolean | null;
+    samplerOneShot?: boolean | null;
+  }) =>
+    invoke<void>("audition_midi_note", {
+      instrumentId: args.instrumentId,
+      pitch: args.pitch,
+      velocity: args.velocity,
+      noteOn: args.noteOn,
+      lane: args.lane ?? null,
+      slot: args.slot ?? null,
+      samplerRootNote: args.samplerRootNote ?? null,
+      samplerPitchMode: args.samplerPitchMode ?? null,
+      samplerPreserveFormants: args.samplerPreserveFormants ?? null,
+      samplerOneShot: args.samplerOneShot ?? null,
+    }),
+  startMidiPreview: (clipId: string, target?: { lane: number; slot: number } | null) =>
+    invoke<void>("start_midi_preview", {
+      clipId,
+      lane: target?.lane ?? null,
+      slot: target?.slot ?? null,
+    }),
+  stopMidiPreview: () => invoke<void>("stop_midi_preview"),
+
   // Event Subscriptions
+  onMidiClipsUpdated: (cb: () => void): Promise<UnlistenFn> =>
+    listen<boolean>("mashedup://midi-clips-updated", () => cb()),
   onTelemetry: (cb: (t: EngineTelemetry) => void): Promise<UnlistenFn> =>
     listen<EngineTelemetry>("mashedup://telemetry", (e) => cb(e.payload)),
   onMeters: (cb: (m: LiveMeterFrame) => void): Promise<UnlistenFn> =>

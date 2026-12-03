@@ -7,29 +7,37 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::UNIX_EPOCH;
 
 use chrono::Utc;
+use mashedup_audio_engine::camelot::default_root_note_for_camelot;
 use mashedup_audio_engine::decoder::StereoBuffer;
 use mashedup_audio_engine::engine::{
     compute_slot_waveform_peaks_with_wings, effective_beatgrid_for_loop, AudioEngine,
     SlotWaveformData, SLOT_WAVEFORM_BINS,
 };
 use mashedup_audio_engine::midi::{MidiBinding, MidiTarget};
+use mashedup_audio_engine::midi_sampler::{SamplerConfig, SamplerPitchMode};
+use mashedup_audio_engine::midi_synth::BuiltInInstrumentInfo;
+use mashedup_audio_engine::plugin::{
+    PluginDescriptor, PluginMidiEvent, PluginParamInfo, PluginSlotSnapshot,
+};
+use mashedup_audio_engine::superknob::{builtin_superknobs, SuperknobPreset};
 use mashedup_audio_engine::types::{
-    canonicalize_active_stems, stems_to_mask, AudioDeviceInfo, AudioRoutingConfig, BeatDivision,
-    BeatFxKind, BeatGridData, ColorFxKind, EngineTelemetry, QuantizeMode, RecorderFormat,
-    SamplePlayMode, SlotStemWaveforms, StemType, StopFxKind, WarpMode, NUM_LANES, SLOTS_PER_LANE,
+    canonicalize_active_stems, has_pitched_stem, stems_to_mask, AudioDeviceInfo,
+    AudioRoutingConfig, BeatDivision, BeatFxKind, BeatGridData, ColorFxKind, EngineTelemetry,
+    LaneMode, MidiSlotMeta, QuantizeMode, RecorderFormat, SamplePlayMode, SlotKind,
+    SlotStemWaveforms, StemType, StopFxKind, WarpMode, NUM_LANES, SLOTS_PER_LANE,
 };
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, State};
 
 use crate::db::{
-    resolve_stem_file, AddLoopsToSamplePackResult, CreateSamplePackInput, LibraryStore, LoopDto,
-    LoopFilterQuery, LoopUpdateInput, MashupSceneDto, MashupSetDto, MashupSetSampleDto,
-    NewLoopInput, PrepSlotAssignment, SamplePackDto, SectionDto, TrackDetailDto, TrackDto,
-    UpdateSamplePackInput,
+    resolve_stem_file, AddLoopsToSamplePackResult, CreateMidiClipInput, CreateSamplePackInput,
+    LibraryStore, LoopDto, LoopFilterQuery, LoopUpdateInput, MashupSceneDto, MashupSetDto,
+    MashupSetSampleDto, MidiClipDto, NewLoopInput, PrepSlotAssignment, SamplePackDto, SectionDto,
+    TrackDetailDto, TrackDto, UpdateMidiClipInput, UpdateSamplePackInput,
 };
 use crate::hardware::HardwareStatusDto;
 use crate::ingest::{
@@ -207,6 +215,143 @@ pub fn set_lane_filter(state: State<'_, AppState>, lane: usize, filter: f32) {
 #[tauri::command]
 pub fn set_lane_color_fx(state: State<'_, AppState>, lane: usize, kind: ColorFxKind) {
     state.engine.set_lane_color_fx(lane, kind);
+}
+
+const SUPERKNOBS_SETTINGS_KEY: &str = "superknobs_v1";
+
+fn load_saved_superknobs(store: &LibraryStore) -> Vec<SuperknobPreset> {
+    store
+        .get_setting(SUPERKNOBS_SETTINGS_KEY)
+        .and_then(|json| serde_json::from_str::<Vec<SuperknobPreset>>(&json).ok())
+        .unwrap_or_default()
+}
+
+fn merge_superknobs_catalog(saved: Vec<SuperknobPreset>) -> Vec<SuperknobPreset> {
+    let builtins = builtin_superknobs();
+    let mut saved_by_id: HashMap<String, SuperknobPreset> = saved
+        .into_iter()
+        .map(|p| {
+            let clean = p.sanitized();
+            (clean.id.clone(), clean)
+        })
+        .collect();
+
+    let mut catalog: Vec<SuperknobPreset> = Vec::with_capacity(builtins.len() + saved_by_id.len());
+    for factory in builtins {
+        if let Some(mut override_p) = saved_by_id.remove(&factory.id) {
+            override_p.builtin = true;
+            catalog.push(override_p);
+        } else {
+            catalog.push(factory);
+        }
+    }
+    let mut custom: Vec<SuperknobPreset> = saved_by_id
+        .into_values()
+        .map(|mut p| {
+            p.builtin = false;
+            p
+        })
+        .collect();
+    custom.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    catalog.extend(custom);
+    catalog
+}
+
+#[tauri::command]
+pub async fn list_superknobs(state: State<'_, AppState>) -> Result<Vec<SuperknobPreset>, String> {
+    let store = Arc::clone(&state.store);
+    tauri::async_runtime::spawn_blocking(move || {
+        let saved = load_saved_superknobs(&store);
+        merge_superknobs_catalog(saved)
+    })
+    .await
+    .map_err(|e| format!("Failed to list superknobs: {e}"))
+}
+
+#[tauri::command]
+pub async fn set_lane_superknob(
+    state: State<'_, AppState>,
+    lane: usize,
+    superknob_id: String,
+) -> Result<(), String> {
+    let store = Arc::clone(&state.store);
+    let engine = Arc::clone(&state.engine);
+    tauri::async_runtime::spawn_blocking(move || {
+        let saved = load_saved_superknobs(&store);
+        let catalog = merge_superknobs_catalog(saved);
+        let preset = catalog
+            .into_iter()
+            .find(|p| p.id == superknob_id)
+            .ok_or_else(|| format!("Superknob '{superknob_id}' not found"))?;
+        engine.set_lane_superknob(lane, &preset);
+        Ok(())
+    })
+    .await
+    .map_err(|e| format!("Failed to set lane superknob: {e}"))?
+}
+
+#[tauri::command]
+pub fn preview_superknob_live(state: State<'_, AppState>, preset: SuperknobPreset) {
+    state.engine.update_superknob_live(&preset);
+}
+
+#[tauri::command]
+pub async fn save_superknob(
+    state: State<'_, AppState>,
+    preset: SuperknobPreset,
+) -> Result<Vec<SuperknobPreset>, String> {
+    let store = Arc::clone(&state.store);
+    let engine = Arc::clone(&state.engine);
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut clean = preset.sanitized();
+        let is_factory = builtin_superknobs().iter().any(|b| b.id == clean.id);
+        clean.builtin = is_factory;
+
+        let mut saved = load_saved_superknobs(&store);
+        if let Some(existing) = saved.iter_mut().find(|p| p.id == clean.id) {
+            *existing = clean.clone();
+        } else {
+            saved.push(clean.clone());
+        }
+        let json = serde_json::to_string(&saved)
+            .map_err(|e| format!("Failed to serialize superknobs: {e}"))?;
+        store
+            .set_setting(SUPERKNOBS_SETTINGS_KEY, &json)
+            .map_err(|e| format!("Failed to save superknobs: {e}"))?;
+        engine.update_superknob_live(&clean);
+        Ok(merge_superknobs_catalog(saved))
+    })
+    .await
+    .map_err(|e| format!("Failed to save superknob: {e}"))?
+}
+
+#[tauri::command]
+pub async fn delete_superknob(
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<Vec<SuperknobPreset>, String> {
+    let store = Arc::clone(&state.store);
+    let engine = Arc::clone(&state.engine);
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut saved = load_saved_superknobs(&store);
+        saved.retain(|p| p.id != id);
+        let json = serde_json::to_string(&saved)
+            .map_err(|e| format!("Failed to serialize superknobs: {e}"))?;
+        store
+            .set_setting(SUPERKNOBS_SETTINGS_KEY, &json)
+            .map_err(|e| format!("Failed to save superknobs: {e}"))?;
+
+        if let Some(factory) = builtin_superknobs().into_iter().find(|b| b.id == id) {
+            // Resetting a customized factory Superknob back to factory defaults
+            engine.update_superknob_live(&factory);
+        } else {
+            // Deleting a custom Superknob reverts any lanes using it back to classic Color FX
+            engine.clear_superknob_id(&id);
+        }
+        Ok(merge_superknobs_catalog(saved))
+    })
+    .await
+    .map_err(|e| format!("Failed to delete superknob: {e}"))?
 }
 
 #[tauri::command]
@@ -946,7 +1091,18 @@ pub async fn save_mashup_set(
         let lanes_state: Vec<Vec<Option<String>>> = tel
             .lanes
             .iter()
-            .map(|l| l.slots.iter().map(|s| s.loop_id.clone()).collect())
+            .map(|l| {
+                l.slots
+                    .iter()
+                    .map(|s| {
+                        if s.slot_kind == SlotKind::Midi {
+                            s.midi_clip_id.as_ref().map(|cid| format!("midi:{cid}"))
+                        } else {
+                            s.loop_id.clone()
+                        }
+                    })
+                    .collect()
+            })
             .collect();
 
         let resolved_id = set_id
@@ -1049,7 +1205,12 @@ pub async fn load_mashup_set(
             for (lane, lane_slots) in lanes_loops.iter().take(NUM_LANES).enumerate() {
                 for (slot, lid_opt) in lane_slots.iter().take(SLOTS_PER_LANE).enumerate() {
                     if let Some(lid) = lid_opt.as_ref() {
-                        if let Ok(meta) = store.get_loop_slot_meta(lid) {
+                        if let Some(clip_id) = lid.strip_prefix("midi:") {
+                            if let Ok(Some(clip)) = store.get_midi_clip(clip_id) {
+                                let meta = hydrate_midi_slot_meta(&store, &engine, &clip);
+                                let _ = engine.load_midi_into_slot(lane, slot, meta);
+                            }
+                        } else if let Ok(meta) = store.get_loop_slot_meta(lid) {
                             let tid = meta.track_id.clone();
                             if engine.load_sample_into_slot(lane, slot, meta).is_ok()
                                 && touched_tracks.insert(tid.clone())
@@ -3010,6 +3171,834 @@ pub async fn get_daw_source_waveform(
         .map_err(err_str)
     })
     .await
+}
+
+// =============================================================================
+// Live Real-Time AU & VST3 Plugin Hosting (FX Rack Units + Instrument Lanes)
+// =============================================================================
+
+#[tauri::command]
+pub async fn list_audio_plugins(
+    state: State<'_, AppState>,
+    refresh: Option<bool>,
+) -> Result<Vec<PluginDescriptor>, String> {
+    let engine = Arc::clone(&state.engine);
+    let do_refresh = refresh.unwrap_or(false);
+    blocking(move || Ok(engine.list_plugins(do_refresh))).await
+}
+
+#[tauri::command]
+pub async fn load_fx_plugin(
+    state: State<'_, AppState>,
+    unit: usize,
+    plugin_id: String,
+    open_editor: Option<bool>,
+) -> Result<PluginSlotSnapshot, String> {
+    let engine = Arc::clone(&state.engine);
+    let auto_open = open_editor.unwrap_or(true);
+    blocking(move || {
+        let snap = engine.load_fx_plugin(unit, &plugin_id).map_err(err_str)?;
+        if auto_open {
+            let _ = engine.open_fx_plugin_editor(unit);
+        }
+        Ok(snap)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn unload_fx_plugin(state: State<'_, AppState>, unit: usize) -> Result<(), String> {
+    let engine = Arc::clone(&state.engine);
+    blocking(move || {
+        engine.unload_fx_plugin(unit);
+        Ok(())
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn open_fx_plugin_editor(state: State<'_, AppState>, unit: usize) -> Result<(), String> {
+    let engine = Arc::clone(&state.engine);
+    blocking(move || engine.open_fx_plugin_editor(unit).map_err(err_str)).await
+}
+
+#[tauri::command]
+pub async fn close_fx_plugin_editor(state: State<'_, AppState>, unit: usize) -> Result<(), String> {
+    let engine = Arc::clone(&state.engine);
+    blocking(move || {
+        engine.close_fx_plugin_editor(unit);
+        Ok(())
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn get_fx_plugin_params(
+    state: State<'_, AppState>,
+    unit: usize,
+) -> Result<Vec<PluginParamInfo>, String> {
+    let engine = Arc::clone(&state.engine);
+    blocking(move || Ok(engine.get_fx_plugin_params(unit))).await
+}
+
+#[tauri::command]
+pub async fn set_fx_plugin_param(
+    state: State<'_, AppState>,
+    unit: usize,
+    param_id: u64,
+    value: f32,
+) -> Result<(), String> {
+    let engine = Arc::clone(&state.engine);
+    blocking(move || engine.set_fx_plugin_param(unit, param_id, value).map_err(err_str)).await
+}
+
+#[tauri::command]
+pub fn set_lane_mode(state: State<'_, AppState>, lane: usize, mode: LaneMode) {
+    state.engine.set_lane_mode(lane, mode);
+}
+
+#[tauri::command]
+pub async fn load_lane_instrument(
+    state: State<'_, AppState>,
+    lane: usize,
+    plugin_id: String,
+    open_editor: Option<bool>,
+) -> Result<PluginSlotSnapshot, String> {
+    let engine = Arc::clone(&state.engine);
+    let auto_open = open_editor.unwrap_or(true);
+    blocking(move || {
+        let snap = engine.load_lane_instrument(lane, &plugin_id).map_err(err_str)?;
+        if auto_open {
+            let _ = engine.open_lane_instrument_editor(lane);
+        }
+        Ok(snap)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn unload_lane_instrument(state: State<'_, AppState>, lane: usize) -> Result<(), String> {
+    let engine = Arc::clone(&state.engine);
+    blocking(move || {
+        engine.unload_lane_instrument(lane);
+        Ok(())
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn open_lane_instrument_editor(
+    state: State<'_, AppState>,
+    lane: usize,
+) -> Result<(), String> {
+    let engine = Arc::clone(&state.engine);
+    blocking(move || engine.open_lane_instrument_editor(lane).map_err(err_str)).await
+}
+
+#[tauri::command]
+pub async fn close_lane_instrument_editor(
+    state: State<'_, AppState>,
+    lane: usize,
+) -> Result<(), String> {
+    let engine = Arc::clone(&state.engine);
+    blocking(move || {
+        engine.close_lane_instrument_editor(lane);
+        Ok(())
+    })
+    .await
+}
+
+#[tauri::command]
+pub fn set_lane_instrument_enabled(state: State<'_, AppState>, lane: usize, enabled: bool) {
+    state.engine.set_lane_instrument_enabled(lane, enabled);
+}
+
+#[tauri::command]
+pub fn send_lane_midi_note(
+    state: State<'_, AppState>,
+    lane: usize,
+    note: u8,
+    velocity: u8,
+    note_on: bool,
+) {
+    let ev = if note_on {
+        PluginMidiEvent::note_on(0, note, velocity)
+    } else {
+        PluginMidiEvent::note_off(0, note)
+    };
+    state.engine.send_lane_midi(lane, ev);
+}
+
+#[tauri::command]
+pub fn send_lane_midi_cc(state: State<'_, AppState>, lane: usize, cc: u8, value: u8) {
+    state
+        .engine
+        .send_lane_midi(lane, PluginMidiEvent::cc(0, cc, value));
+}
+
+#[tauri::command]
+pub async fn get_lane_instrument_params(
+    state: State<'_, AppState>,
+    lane: usize,
+) -> Result<Vec<PluginParamInfo>, String> {
+    let engine = Arc::clone(&state.engine);
+    blocking(move || Ok(engine.get_lane_instrument_params(lane))).await
+}
+
+#[tauri::command]
+pub async fn set_lane_instrument_param(
+    state: State<'_, AppState>,
+    lane: usize,
+    param_id: u64,
+    value: f32,
+) -> Result<(), String> {
+    let engine = Arc::clone(&state.engine);
+    blocking(move || {
+        engine
+            .set_lane_instrument_param(lane, param_id, value)
+            .map_err(err_str)
+    })
+    .await
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ExportedPluginSampleDto {
+    pub path: String,
+    pub filename: String,
+    pub bpm: f64,
+    pub duration_sec: f64,
+}
+
+/// Export a clean, exact-length 16-bit stereo WAV of a MashedUp sample (combining its active
+/// stems without ±1s DSP padding wings) ready to drag directly into sampler/slicer instruments
+/// like Virtual Riot Superslicer or AUSampler!
+#[tauri::command]
+pub async fn export_sample_for_plugin(
+    state: State<'_, AppState>,
+    loop_id: String,
+    reveal: Option<bool>,
+) -> Result<ExportedPluginSampleDto, String> {
+    let store = Arc::clone(&state.store);
+    let engine = Arc::clone(&state.engine);
+    let clips_dir = state.sample_clips_dir.clone();
+    let do_reveal = reveal.unwrap_or(true);
+
+    blocking(move || {
+        let meta = store.get_loop_slot_meta(&loop_id).map_err(err_str)?;
+        let active_stems = canonicalize_active_stems(meta.stem_type, &meta.active_stems);
+        let eff_grid = effective_beatgrid_for_loop(
+            &meta.beatgrid,
+            meta.start_beat,
+            meta.end_beat,
+            meta.bpm,
+        );
+        let start_sec = meta
+            .start_sec
+            .unwrap_or_else(|| eff_grid.beat_time(meta.start_beat));
+        let end_sec = meta
+            .end_sec
+            .unwrap_or_else(|| eff_grid.beat_time(meta.end_beat));
+        if !(end_sec > start_sec + 0.02) {
+            return Err("Sample duration is too short to export".to_string());
+        }
+
+        let cache = engine.buffer_cache();
+        let mut buffers: Vec<Arc<StereoBuffer>> = Vec::new();
+        for stem in &active_stems {
+            if let Some(ref p) = meta.stem_file_paths[stem.index()] {
+                let buf = cache
+                    .get_or_decode_with_offset(Path::new(p), meta.clip_offset_sec)
+                    .map_err(err_str)?;
+                buffers.push(buf);
+            }
+        }
+        if buffers.is_empty() {
+            let buf = cache
+                .get_or_decode_with_offset(Path::new(&meta.stem_file_path), meta.clip_offset_sec)
+                .map_err(err_str)?;
+            buffers.push(buf);
+        }
+
+        let sr = buffers[0].sample_rate.max(44100);
+        let start_frame = (start_sec.max(0.0) * sr as f64).round() as usize;
+        let end_frame = ((end_sec * sr as f64).round() as usize).max(start_frame + 1);
+        let total_frames = end_frame - start_frame;
+
+        let mut mix_l = vec![0.0f32; total_frames];
+        let mut mix_r = vec![0.0f32; total_frames];
+        for buf in &buffers {
+            let offset = buf.start_frame_offset;
+            let len = buf.num_frames();
+            for i in 0..total_frames {
+                let global_idx = start_frame + i;
+                if global_idx >= offset {
+                    let local = global_idx - offset;
+                    if local < len {
+                        mix_l[i] += buf.samples[local * 2];
+                        mix_r[i] += buf.samples[local * 2 + 1];
+                    }
+                }
+            }
+        }
+
+        // Gentle peak normalization safeguard so summed stems never hard-clip
+        let peak = mix_l
+            .iter()
+            .chain(mix_r.iter())
+            .fold(0.0f32, |m, &x| m.max(x.abs()));
+        let scale = if peak > 0.98 { 0.98 / peak } else { 1.0 };
+
+        let exports_dir = clips_dir
+            .parent()
+            .unwrap_or(&clips_dir)
+            .join("plugin_exports");
+        std::fs::create_dir_all(&exports_dir).map_err(err_str)?;
+
+        let bpm = meta.bpm.unwrap_or_else(|| eff_grid.avg_bpm).round();
+        let clean_name: String = format!("{}_{}", meta.track_title, meta.label)
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let trimmed: String = clean_name
+            .split('_')
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join("_")
+            .chars()
+            .take(56)
+            .collect();
+        let filename = format!(
+            "{}_{}bpm.wav",
+            if trimmed.is_empty() { "sample" } else { &trimmed },
+            bpm as i64
+        );
+        let out_path = exports_dir.join(&filename);
+
+        let spec = hound::WavSpec {
+            channels: 2,
+            sample_rate: sr,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        };
+        let mut writer = hound::WavWriter::create(&out_path, spec).map_err(err_str)?;
+        for i in 0..total_frames {
+            let l = (mix_l[i] * scale).clamp(-1.0, 1.0);
+            let r = (mix_r[i] * scale).clamp(-1.0, 1.0);
+            writer
+                .write_sample((l * i16::MAX as f32).round() as i16)
+                .map_err(err_str)?;
+            writer
+                .write_sample((r * i16::MAX as f32).round() as i16)
+                .map_err(err_str)?;
+        }
+        writer.finalize().map_err(err_str)?;
+
+        #[cfg(target_os = "macos")]
+        if do_reveal {
+            let _ = std::process::Command::new("open")
+                .arg("-R")
+                .arg(&out_path)
+                .spawn();
+        }
+
+        Ok(ExportedPluginSampleDto {
+            path: out_path.to_string_lossy().to_string(),
+            filename,
+            bpm,
+            duration_sec: total_frames as f64 / sr as f64,
+        })
+    })
+    .await
+}
+
+// =============================================================================
+// Loopable MIDI Cards CRUD, Live Slot Sync, Instrument & Audition Commands
+// =============================================================================
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct SamplerBufferCacheKey {
+    loop_id: String,
+    active_stem_mask: u8,
+    start_sec_bits: u64,
+    end_sec_bits: u64,
+    clip_offset_bits: u64,
+}
+
+static SAMPLER_BUFFER_CACHE: OnceLock<Mutex<HashMap<SamplerBufferCacheKey, Arc<StereoBuffer>>>> =
+    OnceLock::new();
+
+fn sampler_cache() -> &'static Mutex<HashMap<SamplerBufferCacheKey, Arc<StereoBuffer>>> {
+    SAMPLER_BUFFER_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Decode, slice, and mix the active stems of a Sample Library loop into a clean zero-offset
+/// `Arc<StereoBuffer>` suitable for polyphonic MIDI Sampler playback.
+fn resolve_sampler_buffer(
+    store: &LibraryStore,
+    engine: &AudioEngine,
+    loop_id: &str,
+) -> Result<(Arc<StereoBuffer>, u8, bool), String> {
+    let meta = store.get_loop_slot_meta(loop_id).map_err(err_str)?;
+    let active_stems = canonicalize_active_stems(meta.stem_type, &meta.active_stems);
+    let active_stem_mask = stems_to_mask(&active_stems);
+    let has_vocals = active_stems.contains(&StemType::Vocals);
+    let default_root = if has_pitched_stem(&active_stems) {
+        default_root_note_for_camelot(meta.camelot_key.as_deref())
+    } else {
+        60
+    };
+
+    let eff_grid = effective_beatgrid_for_loop(
+        &meta.beatgrid,
+        meta.start_beat,
+        meta.end_beat,
+        meta.bpm,
+    );
+    let start_sec = meta
+        .start_sec
+        .unwrap_or_else(|| eff_grid.beat_time(meta.start_beat))
+        .max(0.0);
+    let end_sec = meta
+        .end_sec
+        .unwrap_or_else(|| eff_grid.beat_time(meta.end_beat));
+    if !(end_sec > start_sec + 0.015) {
+        return Err("Sample duration is too short for MIDI sampler playback".to_string());
+    }
+
+    let cache_key = SamplerBufferCacheKey {
+        loop_id: loop_id.to_string(),
+        active_stem_mask,
+        start_sec_bits: start_sec.to_bits(),
+        end_sec_bits: end_sec.to_bits(),
+        clip_offset_bits: meta.clip_offset_sec.to_bits(),
+    };
+    if let Some(hit) = sampler_cache().lock().unwrap().get(&cache_key).cloned() {
+        return Ok((hit, default_root, has_vocals));
+    }
+
+    let cache = engine.buffer_cache();
+    let mut buffers: Vec<Arc<StereoBuffer>> = Vec::new();
+    for stem in &active_stems {
+        if let Some(ref p) = meta.stem_file_paths[stem.index()] {
+            let buf = cache
+                .get_or_decode_with_offset(Path::new(p), meta.clip_offset_sec)
+                .map_err(err_str)?;
+            buffers.push(buf);
+        }
+    }
+    if buffers.is_empty() {
+        let buf = cache
+            .get_or_decode_with_offset(Path::new(&meta.stem_file_path), meta.clip_offset_sec)
+            .map_err(err_str)?;
+        buffers.push(buf);
+    }
+
+    let sr = buffers[0].sample_rate.max(44100);
+    let start_frame = (start_sec * sr as f64).round() as usize;
+    let max_frames = (sr as usize).saturating_mul(60);
+    let end_frame = ((end_sec * sr as f64).round() as usize)
+        .max(start_frame + 1)
+        .min(start_frame.saturating_add(max_frames));
+    let total_frames = end_frame - start_frame;
+
+    let mut interleaved = vec![0.0f32; total_frames * 2];
+    for buf in &buffers {
+        let offset = buf.start_frame_offset;
+        let len = buf.num_frames();
+        for i in 0..total_frames {
+            let global_idx = start_frame + i;
+            if global_idx >= offset {
+                let local = global_idx - offset;
+                if local < len {
+                    interleaved[i * 2] += buf.samples[local * 2];
+                    interleaved[i * 2 + 1] += buf.samples[local * 2 + 1];
+                }
+            }
+        }
+    }
+
+    // Peak-safe safeguard so summed stems never hard-clip when played polyphonically
+    let peak = interleaved
+        .iter()
+        .fold(0.0f32, |m, &x| m.max(x.abs()));
+    if peak > 0.96 {
+        let scale = 0.96 / peak;
+        for s in &mut interleaved {
+            *s *= scale;
+        }
+    }
+
+    let arc = Arc::new(StereoBuffer {
+        sample_rate: sr,
+        samples: interleaved,
+        start_frame_offset: 0,
+    });
+    {
+        let mut map = sampler_cache().lock().unwrap();
+        if map.len() >= 64 {
+            map.clear();
+        }
+        map.insert(cache_key, Arc::clone(&arc));
+    }
+    Ok((arc, default_root, has_vocals))
+}
+
+/// Convert `MidiClipDto` into `MidiSlotMeta` and hydrate its decoded sample PCM buffer
+/// whenever `instrument_format == "sampler"` (`instrument_id == "sample:<loop_id>"`).
+fn hydrate_midi_slot_meta(
+    store: &LibraryStore,
+    engine: &AudioEngine,
+    clip: &MidiClipDto,
+) -> MidiSlotMeta {
+    let mut meta = clip.to_slot_meta();
+    if let Some(loop_id) = meta.instrument_id.strip_prefix("sample:") {
+        if let Ok((buf, _, _)) = resolve_sampler_buffer(store, engine, loop_id) {
+            meta.sampler_buffer = Some(buf);
+        }
+    }
+    meta
+}
+
+#[tauri::command]
+pub fn list_builtin_instruments(state: State<'_, AppState>) -> Vec<BuiltInInstrumentInfo> {
+    state.engine.list_builtin_instruments()
+}
+
+#[tauri::command]
+pub async fn list_midi_clips(state: State<'_, AppState>) -> Result<Vec<MidiClipDto>, String> {
+    let store = Arc::clone(&state.store);
+    blocking(move || store.list_midi_clips().map_err(err_str)).await
+}
+
+#[tauri::command]
+pub async fn get_midi_clip(
+    state: State<'_, AppState>,
+    clip_id: String,
+) -> Result<Option<MidiClipDto>, String> {
+    let store = Arc::clone(&state.store);
+    blocking(move || store.get_midi_clip(&clip_id).map_err(err_str)).await
+}
+
+#[tauri::command]
+pub async fn create_midi_clip(
+    state: State<'_, AppState>,
+    app: AppHandle,
+    input: CreateMidiClipInput,
+    target_lane: Option<usize>,
+    target_slot: Option<usize>,
+) -> Result<MidiClipDto, String> {
+    let store = Arc::clone(&state.store);
+    let engine = Arc::clone(&state.engine);
+    let clip = blocking(move || {
+        let created = store.create_midi_clip(input).map_err(err_str)?;
+        if let (Some(lane), Some(slot)) = (target_lane, target_slot) {
+            let meta = hydrate_midi_slot_meta(&store, &engine, &created);
+            engine
+                .load_midi_into_slot(lane, slot, meta)
+                .map_err(err_str)?;
+        }
+        Ok(created)
+    })
+    .await?;
+    let _ = app.emit("mashedup://midi-clips-updated", true);
+    Ok(clip)
+}
+
+#[tauri::command]
+pub async fn update_midi_clip(
+    state: State<'_, AppState>,
+    app: AppHandle,
+    input: UpdateMidiClipInput,
+) -> Result<MidiClipDto, String> {
+    let store = Arc::clone(&state.store);
+    let engine = Arc::clone(&state.engine);
+    let updated = blocking(move || {
+        let clip = store.update_midi_clip(input).map_err(err_str)?;
+        let meta = hydrate_midi_slot_meta(&store, &engine, &clip);
+        let _ = engine.refresh_midi_clip_if_loaded(meta);
+        Ok(clip)
+    })
+    .await?;
+    let _ = app.emit("mashedup://midi-clips-updated", true);
+    Ok(updated)
+}
+
+#[tauri::command]
+pub async fn delete_midi_clip(
+    state: State<'_, AppState>,
+    app: AppHandle,
+    clip_id: String,
+) -> Result<(), String> {
+    let store = Arc::clone(&state.store);
+    let engine = Arc::clone(&state.engine);
+    blocking(move || {
+        // Clear any bank slots currently referencing this deleted MIDI clip
+        let tel = engine.telemetry();
+        for lane in &tel.lanes {
+            for slot in &lane.slots {
+                if slot.slot_kind == SlotKind::Midi
+                    && slot.midi_clip_id.as_deref() == Some(clip_id.as_str())
+                {
+                    engine.clear_slot(lane.lane, slot.slot_order);
+                }
+            }
+        }
+        store.delete_midi_clip(&clip_id).map_err(err_str)
+    })
+    .await?;
+    let _ = app.emit("mashedup://midi-clips-updated", true);
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn load_midi_clip_to_slot(
+    state: State<'_, AppState>,
+    lane: usize,
+    slot: usize,
+    clip_id: String,
+) -> Result<MidiClipDto, String> {
+    let store = Arc::clone(&state.store);
+    let engine = Arc::clone(&state.engine);
+    blocking(move || {
+        let clip = store
+            .get_midi_clip(&clip_id)
+            .map_err(err_str)?
+            .ok_or_else(|| format!("MIDI clip not found: {clip_id}"))?;
+        let meta = hydrate_midi_slot_meta(&store, &engine, &clip);
+        engine
+            .load_midi_into_slot(lane, slot, meta)
+            .map_err(err_str)?;
+        Ok(clip)
+    })
+    .await
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub async fn set_midi_clip_instrument(
+    state: State<'_, AppState>,
+    app: AppHandle,
+    clip_id: String,
+    instrument_id: String,
+    instrument_name: String,
+    instrument_format: String,
+    is_drum_kit: bool,
+    sampler_root_note: Option<i32>,
+    sampler_pitch_mode: Option<String>,
+    sampler_preserve_formants: Option<bool>,
+    sampler_one_shot: Option<bool>,
+    target_lane: Option<usize>,
+    target_slot: Option<usize>,
+    open_editor: Option<bool>,
+) -> Result<MidiClipDto, String> {
+    let store = Arc::clone(&state.store);
+    let engine = Arc::clone(&state.engine);
+    let auto_open = open_editor.unwrap_or(false);
+    let updated = blocking(move || {
+        // Pre-resolve library sample buffer & default Camelot root note when selecting a sample!
+        let mut resolved_buf: Option<Arc<StereoBuffer>> = None;
+        let mut auto_root_note = sampler_root_note;
+        let mut auto_preserve_formants = sampler_preserve_formants;
+        if instrument_format == "sampler" {
+            if let Some(loop_id) = instrument_id.strip_prefix("sample:") {
+                let (buf, default_root, has_vocals) =
+                    resolve_sampler_buffer(&store, &engine, loop_id)?;
+                resolved_buf = Some(buf);
+                if auto_root_note.is_none() {
+                    auto_root_note = Some(default_root as i32);
+                }
+                if auto_preserve_formants.is_none() {
+                    auto_preserve_formants = Some(has_vocals);
+                }
+            }
+        }
+
+        let clip = store
+            .update_midi_clip(UpdateMidiClipInput {
+                id: clip_id,
+                instrument_id: Some(instrument_id),
+                instrument_name: Some(instrument_name),
+                instrument_format: Some(instrument_format.clone()),
+                clear_plugin_state: true,
+                is_drum_kit: Some(is_drum_kit),
+                sampler_root_note: auto_root_note,
+                sampler_pitch_mode,
+                sampler_preserve_formants: auto_preserve_formants,
+                sampler_one_shot,
+                ..Default::default()
+            })
+            .map_err(err_str)?;
+        let mut meta = clip.to_slot_meta();
+        if resolved_buf.is_some() {
+            meta.sampler_buffer = resolved_buf;
+        } else if meta.instrument_id.starts_with("sample:") {
+            meta = hydrate_midi_slot_meta(&store, &engine, &clip);
+        }
+        engine
+            .refresh_midi_clip_if_loaded(meta)
+            .map_err(err_str)?;
+        if auto_open && (instrument_format == "au" || instrument_format == "vst3") {
+            if let (Some(lane), Some(slot)) = (target_lane, target_slot) {
+                let _ = engine.open_slot_midi_plugin_editor(lane, slot);
+            }
+        }
+        Ok(clip)
+    })
+    .await?;
+    let _ = app.emit("mashedup://midi-clips-updated", true);
+    Ok(updated)
+}
+
+#[tauri::command]
+pub async fn open_slot_midi_plugin_editor(
+    state: State<'_, AppState>,
+    lane: usize,
+    slot: usize,
+) -> Result<(), String> {
+    let engine = Arc::clone(&state.engine);
+    blocking(move || engine.open_slot_midi_plugin_editor(lane, slot).map_err(err_str)).await
+}
+
+#[tauri::command]
+pub async fn close_slot_midi_plugin_editor(
+    state: State<'_, AppState>,
+    lane: usize,
+    slot: usize,
+) -> Result<(), String> {
+    let engine = Arc::clone(&state.engine);
+    blocking(move || {
+        engine.close_slot_midi_plugin_editor(lane, slot);
+        Ok(())
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn save_slot_midi_plugin_state(
+    state: State<'_, AppState>,
+    lane: usize,
+    slot: usize,
+    clip_id: String,
+) -> Result<bool, String> {
+    let store = Arc::clone(&state.store);
+    let engine = Arc::clone(&state.engine);
+    blocking(move || {
+        if let Some(b64) = engine.capture_slot_midi_plugin_state(lane, slot) {
+            store
+                .update_midi_clip(UpdateMidiClipInput {
+                    id: clip_id,
+                    plugin_state_b64: Some(b64),
+                    ..Default::default()
+                })
+                .map_err(err_str)?;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    })
+    .await
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub async fn audition_midi_note(
+    state: State<'_, AppState>,
+    instrument_id: String,
+    pitch: u8,
+    velocity: u8,
+    note_on: bool,
+    lane: Option<usize>,
+    slot: Option<usize>,
+    sampler_root_note: Option<i32>,
+    sampler_pitch_mode: Option<String>,
+    sampler_preserve_formants: Option<bool>,
+    sampler_one_shot: Option<bool>,
+) -> Result<(), String> {
+    let hint = match (lane, slot) {
+        (Some(l), Some(s)) => Some((l, s)),
+        _ => None,
+    };
+    if !instrument_id.starts_with("sample:") {
+        state.engine.audition_midi_note(
+            hint,
+            &instrument_id,
+            pitch,
+            velocity,
+            note_on,
+            None,
+            SamplerConfig::default(),
+        );
+        return Ok(());
+    }
+
+    let store = Arc::clone(&state.store);
+    let engine = Arc::clone(&state.engine);
+    blocking(move || {
+        let loop_id = instrument_id
+            .strip_prefix("sample:")
+            .unwrap_or(&instrument_id);
+        let (buf, default_root, has_vocals) =
+            resolve_sampler_buffer(&store, &engine, loop_id)?;
+        let cfg = SamplerConfig {
+            root_note: sampler_root_note
+                .map(|n| n.clamp(0, 127) as u8)
+                .unwrap_or(default_root),
+            pitch_mode: sampler_pitch_mode
+                .as_deref()
+                .map(SamplerPitchMode::from_str_name)
+                .unwrap_or(SamplerPitchMode::Repitch),
+            preserve_formants: sampler_preserve_formants.unwrap_or(has_vocals),
+            one_shot: sampler_one_shot.unwrap_or(false),
+        };
+        engine.audition_midi_note(
+            hint,
+            &instrument_id,
+            pitch,
+            velocity,
+            note_on,
+            Some(buf),
+            cfg,
+        );
+        Ok(())
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn start_midi_preview(
+    state: State<'_, AppState>,
+    clip_id: String,
+    lane: Option<usize>,
+    slot: Option<usize>,
+) -> Result<(), String> {
+    let store = Arc::clone(&state.store);
+    let engine = Arc::clone(&state.engine);
+    let hint = match (lane, slot) {
+        (Some(l), Some(s)) => Some((l, s)),
+        _ => None,
+    };
+    blocking(move || {
+        let clip = store
+            .get_midi_clip(&clip_id)
+            .map_err(err_str)?
+            .ok_or_else(|| format!("MIDI clip not found: {clip_id}"))?;
+        let meta = hydrate_midi_slot_meta(&store, &engine, &clip);
+        engine
+            .start_midi_preview(meta, hint)
+            .map_err(err_str)
+    })
+    .await
+}
+
+#[tauri::command]
+pub fn stop_midi_preview(state: State<'_, AppState>) {
+    state.engine.stop_midi_preview();
 }
 
 #[cfg(test)]

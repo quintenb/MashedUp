@@ -10,9 +10,11 @@ use std::sync::Mutex;
 use anyhow::{anyhow, Context, Result};
 use chrono::Utc;
 use mashedup_audio_engine::camelot::{is_camelot_adjacent, semitone_distance};
+use mashedup_audio_engine::midi_sampler::SamplerPitchMode;
 use mashedup_audio_engine::types::{
     canonicalize_active_stems, default_stop_fx_beats, default_stop_fx_decay, BeatGridData,
-    LoopSlotMeta, SamplePlayMode, StemType, StopFxKind, WarpMode, NUM_LANES, SLOTS_PER_LANE,
+    LoopSlotMeta, MidiClipPattern, MidiNoteEvent, MidiSlotMeta, SamplePlayMode, StemType,
+    StopFxKind, WarpMode, NUM_LANES, SLOTS_PER_LANE,
 };
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
@@ -227,7 +229,178 @@ CREATE TABLE IF NOT EXISTS sample_pack_loops (
 
 CREATE INDEX IF NOT EXISTS idx_sample_pack_loops_pack
     ON sample_pack_loops(pack_id, position);
+
+CREATE TABLE IF NOT EXISTS midi_clips (
+    id TEXT PRIMARY KEY,
+    label TEXT NOT NULL,
+    instrument_id TEXT NOT NULL DEFAULT 'builtin:poly_synth',
+    instrument_name TEXT NOT NULL DEFAULT 'Warm Poly Synth',
+    instrument_format TEXT NOT NULL DEFAULT 'builtin',
+    plugin_state_b64 TEXT,
+    is_drum_kit INTEGER NOT NULL DEFAULT 0,
+    sampler_root_note INTEGER NOT NULL DEFAULT 60,
+    sampler_pitch_mode TEXT NOT NULL DEFAULT 'repitch',
+    sampler_preserve_formants INTEGER NOT NULL DEFAULT 1,
+    sampler_one_shot INTEGER NOT NULL DEFAULT 0,
+    length_beats REAL NOT NULL DEFAULT 16.0,
+    notes_json TEXT NOT NULL DEFAULT '[]',
+    camelot_key TEXT,
+    key_sync INTEGER NOT NULL DEFAULT 1,
+    semitone_override INTEGER NOT NULL DEFAULT 0,
+    play_mode TEXT NOT NULL DEFAULT 'loop',
+    quantize_oneshot INTEGER NOT NULL DEFAULT 0,
+    color TEXT,
+    stop_fx TEXT NOT NULL DEFAULT 'none',
+    stop_fx_beats REAL NOT NULL DEFAULT 0.75,
+    stop_fx_decay REAL NOT NULL DEFAULT 0.62,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_midi_clips_updated
+    ON midi_clips(updated_at DESC);
 "#;
+
+fn default_sampler_root_note_field() -> i32 {
+    60
+}
+
+fn default_sampler_pitch_mode_str() -> String {
+    "repitch".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MidiClipDto {
+    pub id: String,
+    pub label: String,
+    pub instrument_id: String,
+    pub instrument_name: String,
+    pub instrument_format: String,
+    #[serde(default)]
+    pub plugin_state_b64: Option<String>,
+    #[serde(default)]
+    pub is_drum_kit: bool,
+    #[serde(default = "default_sampler_root_note_field")]
+    pub sampler_root_note: i32,
+    #[serde(default = "default_sampler_pitch_mode_str")]
+    pub sampler_pitch_mode: String,
+    #[serde(default = "default_true_field")]
+    pub sampler_preserve_formants: bool,
+    #[serde(default)]
+    pub sampler_one_shot: bool,
+    pub length_beats: f64,
+    pub notes: Vec<MidiNoteEvent>,
+    #[serde(default)]
+    pub camelot_key: Option<String>,
+    #[serde(default = "default_true_field")]
+    pub key_sync: bool,
+    #[serde(default)]
+    pub semitone_override: i32,
+    #[serde(default = "default_loop_play_mode")]
+    pub play_mode: String,
+    #[serde(default)]
+    pub quantize_oneshot: bool,
+    #[serde(default)]
+    pub color: Option<String>,
+    #[serde(default = "default_stop_fx_str")]
+    pub stop_fx: String,
+    #[serde(default = "default_stop_fx_beats")]
+    pub stop_fx_beats: f32,
+    #[serde(default = "default_stop_fx_decay")]
+    pub stop_fx_decay: f32,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+impl MidiClipDto {
+    pub fn to_slot_meta(&self) -> MidiSlotMeta {
+        MidiSlotMeta {
+            clip_id: self.id.clone(),
+            label: self.label.clone(),
+            instrument_id: self.instrument_id.clone(),
+            instrument_name: self.instrument_name.clone(),
+            instrument_format: self.instrument_format.clone(),
+            plugin_state_b64: self.plugin_state_b64.clone(),
+            is_drum_kit: self.is_drum_kit,
+            sampler_root_note: self.sampler_root_note.clamp(0, 127) as u8,
+            sampler_pitch_mode: SamplerPitchMode::from_str_name(&self.sampler_pitch_mode),
+            sampler_preserve_formants: self.sampler_preserve_formants,
+            sampler_one_shot: self.sampler_one_shot,
+            sampler_buffer: None,
+            pattern: MidiClipPattern {
+                length_beats: self.length_beats,
+                notes: self.notes.clone(),
+            }
+            .normalized(),
+            camelot_key: self.camelot_key.clone(),
+            key_sync: self.key_sync,
+            semitone_override: self.semitone_override,
+            play_mode: SamplePlayMode::from_str_name(&self.play_mode),
+            quantize_oneshot: self.quantize_oneshot,
+            color: self.color.clone(),
+            stop_fx: StopFxKind::from_str_name(&self.stop_fx),
+            stop_fx_beats: self.stop_fx_beats,
+            stop_fx_decay: self.stop_fx_decay,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CreateMidiClipInput {
+    pub label: Option<String>,
+    pub instrument_id: Option<String>,
+    pub instrument_name: Option<String>,
+    pub instrument_format: Option<String>,
+    pub plugin_state_b64: Option<String>,
+    pub is_drum_kit: Option<bool>,
+    pub sampler_root_note: Option<i32>,
+    pub sampler_pitch_mode: Option<String>,
+    pub sampler_preserve_formants: Option<bool>,
+    pub sampler_one_shot: Option<bool>,
+    pub length_beats: Option<f64>,
+    pub notes: Option<Vec<MidiNoteEvent>>,
+    pub camelot_key: Option<String>,
+    pub key_sync: Option<bool>,
+    pub semitone_override: Option<i32>,
+    pub play_mode: Option<String>,
+    pub quantize_oneshot: Option<bool>,
+    pub color: Option<String>,
+    pub stop_fx: Option<String>,
+    pub stop_fx_beats: Option<f32>,
+    pub stop_fx_decay: Option<f32>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct UpdateMidiClipInput {
+    pub id: String,
+    pub label: Option<String>,
+    pub instrument_id: Option<String>,
+    pub instrument_name: Option<String>,
+    pub instrument_format: Option<String>,
+    pub plugin_state_b64: Option<String>,
+    #[serde(default)]
+    pub clear_plugin_state: bool,
+    pub is_drum_kit: Option<bool>,
+    pub sampler_root_note: Option<i32>,
+    pub sampler_pitch_mode: Option<String>,
+    pub sampler_preserve_formants: Option<bool>,
+    pub sampler_one_shot: Option<bool>,
+    pub length_beats: Option<f64>,
+    pub notes: Option<Vec<MidiNoteEvent>>,
+    pub camelot_key: Option<String>,
+    #[serde(default)]
+    pub clear_camelot_key: bool,
+    pub key_sync: Option<bool>,
+    pub semitone_override: Option<i32>,
+    pub play_mode: Option<String>,
+    pub quantize_oneshot: Option<bool>,
+    pub color: Option<String>,
+    #[serde(default)]
+    pub clear_color: bool,
+    pub stop_fx: Option<String>,
+    pub stop_fx_beats: Option<f32>,
+    pub stop_fx_decay: Option<f32>,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DjayCachedMeta {
@@ -3274,6 +3447,360 @@ impl LibraryStore {
         Ok(())
     }
 
+    // =========================================================================
+    // Loopable MIDI Cards CRUD
+    // =========================================================================
+
+    fn row_to_midi_clip(r: &rusqlite::Row<'_>) -> rusqlite::Result<MidiClipDto> {
+        let notes_json: String = r.get(8)?;
+        let notes: Vec<MidiNoteEvent> = serde_json::from_str(&notes_json).unwrap_or_default();
+        Ok(MidiClipDto {
+            id: r.get(0)?,
+            label: r.get(1)?,
+            instrument_id: r.get(2)?,
+            instrument_name: r.get(3)?,
+            instrument_format: r.get(4)?,
+            plugin_state_b64: r.get(5)?,
+            is_drum_kit: r.get::<_, i64>(6)? != 0,
+            length_beats: r.get(7)?,
+            notes,
+            camelot_key: r.get(9)?,
+            key_sync: r.get::<_, i64>(10)? != 0,
+            semitone_override: r.get(11)?,
+            play_mode: r.get(12)?,
+            quantize_oneshot: r.get::<_, i64>(13)? != 0,
+            color: r.get(14)?,
+            stop_fx: r.get(15)?,
+            stop_fx_beats: r.get(16)?,
+            stop_fx_decay: r.get(17)?,
+            created_at: r.get(18)?,
+            updated_at: r.get(19)?,
+            sampler_root_note: r.get::<_, Option<i32>>(20)?.unwrap_or(60).clamp(0, 127),
+            sampler_pitch_mode: r
+                .get::<_, Option<String>>(21)?
+                .unwrap_or_else(|| "repitch".to_string()),
+            sampler_preserve_formants: r.get::<_, Option<i64>>(22)?.unwrap_or(1) != 0,
+            sampler_one_shot: r.get::<_, Option<i64>>(23)?.unwrap_or(0) != 0,
+        })
+    }
+
+    pub fn list_midi_clips(&self) -> Result<Vec<MidiClipDto>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, label, instrument_id, instrument_name, instrument_format, plugin_state_b64,
+                    is_drum_kit, length_beats, notes_json, camelot_key, key_sync, semitone_override,
+                    play_mode, quantize_oneshot, color, stop_fx, stop_fx_beats, stop_fx_decay,
+                    created_at, updated_at,
+                    sampler_root_note, sampler_pitch_mode, sampler_preserve_formants, sampler_one_shot
+             FROM midi_clips
+             ORDER BY updated_at DESC",
+        )?;
+        let rows = stmt.query_map([], Self::row_to_midi_clip)?;
+        Ok(rows.filter_map(Result::ok).collect())
+    }
+
+    pub fn get_midi_clip(&self, clip_id: &str) -> Result<Option<MidiClipDto>> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT id, label, instrument_id, instrument_name, instrument_format, plugin_state_b64,
+                    is_drum_kit, length_beats, notes_json, camelot_key, key_sync, semitone_override,
+                    play_mode, quantize_oneshot, color, stop_fx, stop_fx_beats, stop_fx_decay,
+                    created_at, updated_at,
+                    sampler_root_note, sampler_pitch_mode, sampler_preserve_formants, sampler_one_shot
+             FROM midi_clips
+             WHERE id = ?1",
+            params![clip_id],
+            Self::row_to_midi_clip,
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
+    pub fn create_midi_clip(&self, input: CreateMidiClipInput) -> Result<MidiClipDto> {
+        let now = Utc::now().to_rfc3339();
+        let id = format!(
+            "mid_{}",
+            &uuid::Uuid::new_v4().simple().to_string()[..12]
+        );
+        let label = input
+            .label
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "MIDI Loop".to_string());
+        let instrument_id = input
+            .instrument_id
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "builtin:poly_synth".to_string());
+        let instrument_name = input
+            .instrument_name
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "Warm Poly Synth".to_string());
+        let instrument_format = input
+            .instrument_format
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "builtin".to_string());
+        let is_drum_kit = input
+            .is_drum_kit
+            .unwrap_or_else(|| instrument_id == "builtin:drums_808");
+        let sampler_root_note = input.sampler_root_note.unwrap_or(60).clamp(0, 127);
+        let sampler_pitch_mode = SamplerPitchMode::from_str_name(
+            input.sampler_pitch_mode.as_deref().unwrap_or("repitch"),
+        )
+        .as_str()
+        .to_string();
+        let sampler_preserve_formants = input.sampler_preserve_formants.unwrap_or(true);
+        let sampler_one_shot = input.sampler_one_shot.unwrap_or(false);
+        let length_beats = input.length_beats.unwrap_or(16.0).clamp(0.25, 256.0);
+        let pattern = MidiClipPattern {
+            length_beats,
+            notes: input.notes.unwrap_or_default(),
+        }
+        .normalized();
+        let notes_json = serde_json::to_string(&pattern.notes)?;
+        let camelot_key = input
+            .camelot_key
+            .map(|s| s.trim().to_ascii_uppercase())
+            .filter(|s| !s.is_empty());
+        let key_sync = input.key_sync.unwrap_or(true);
+        let semitone_override = input.semitone_override.unwrap_or(0).clamp(-24, 24);
+        let play_mode = SamplePlayMode::from_str_name(
+            input.play_mode.as_deref().unwrap_or("loop"),
+        )
+        .as_str()
+        .to_string();
+        let quantize_oneshot = input.quantize_oneshot.unwrap_or(false);
+        let color = input
+            .color
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let stop_fx = StopFxKind::from_str_name(input.stop_fx.as_deref().unwrap_or("none"))
+            .as_str()
+            .to_string();
+        let stop_fx_beats = input
+            .stop_fx_beats
+            .unwrap_or_else(default_stop_fx_beats)
+            .clamp(0.25, 8.0);
+        let stop_fx_decay = input
+            .stop_fx_decay
+            .unwrap_or_else(default_stop_fx_decay)
+            .clamp(0.0, 1.0);
+
+        {
+            let conn = self.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO midi_clips (
+                    id, label, instrument_id, instrument_name, instrument_format, plugin_state_b64,
+                    is_drum_kit, sampler_root_note, sampler_pitch_mode, sampler_preserve_formants,
+                    sampler_one_shot, length_beats, notes_json, camelot_key, key_sync, semitone_override,
+                    play_mode, quantize_oneshot, color, stop_fx, stop_fx_beats, stop_fx_decay,
+                    created_at, updated_at
+                 ) VALUES (
+                    ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24
+                 )",
+                params![
+                    id,
+                    label,
+                    instrument_id,
+                    instrument_name,
+                    instrument_format,
+                    input.plugin_state_b64,
+                    if is_drum_kit { 1i64 } else { 0i64 },
+                    sampler_root_note,
+                    sampler_pitch_mode,
+                    if sampler_preserve_formants { 1i64 } else { 0i64 },
+                    if sampler_one_shot { 1i64 } else { 0i64 },
+                    pattern.length_beats,
+                    notes_json,
+                    camelot_key,
+                    if key_sync { 1i64 } else { 0i64 },
+                    semitone_override,
+                    play_mode,
+                    if quantize_oneshot { 1i64 } else { 0i64 },
+                    color,
+                    stop_fx,
+                    stop_fx_beats,
+                    stop_fx_decay,
+                    now,
+                    now,
+                ],
+            )?;
+        }
+        self.get_midi_clip(&id)?
+            .ok_or_else(|| anyhow!("Failed to reload created MIDI clip {id}"))
+    }
+
+    pub fn update_midi_clip(&self, input: UpdateMidiClipInput) -> Result<MidiClipDto> {
+        let mut clip = self
+            .get_midi_clip(&input.id)?
+            .ok_or_else(|| anyhow!("MIDI clip not found: {}", input.id))?;
+
+        if let Some(l) = input.label {
+            let trimmed = l.trim();
+            if !trimmed.is_empty() {
+                clip.label = trimmed.to_string();
+            }
+        }
+        if let Some(inst_id) = input.instrument_id {
+            let trimmed = inst_id.trim();
+            if !trimmed.is_empty() {
+                if clip.instrument_id != trimmed && input.plugin_state_b64.is_none() {
+                    clip.plugin_state_b64 = None;
+                }
+                clip.instrument_id = trimmed.to_string();
+            }
+        }
+        if let Some(inst_name) = input.instrument_name {
+            let trimmed = inst_name.trim();
+            if !trimmed.is_empty() {
+                clip.instrument_name = trimmed.to_string();
+            }
+        }
+        if let Some(inst_fmt) = input.instrument_format {
+            let trimmed = inst_fmt.trim();
+            if !trimmed.is_empty() {
+                clip.instrument_format = trimmed.to_string();
+            }
+        }
+        if input.clear_plugin_state {
+            clip.plugin_state_b64 = None;
+        } else if let Some(b64) = input.plugin_state_b64 {
+            clip.plugin_state_b64 = if b64.trim().is_empty() { None } else { Some(b64) };
+        }
+        if let Some(drum) = input.is_drum_kit {
+            clip.is_drum_kit = drum;
+        }
+        if let Some(root) = input.sampler_root_note {
+            clip.sampler_root_note = root.clamp(0, 127);
+        }
+        if let Some(pm) = input.sampler_pitch_mode {
+            clip.sampler_pitch_mode = SamplerPitchMode::from_str_name(&pm).as_str().to_string();
+        }
+        if let Some(pf) = input.sampler_preserve_formants {
+            clip.sampler_preserve_formants = pf;
+        }
+        if let Some(os) = input.sampler_one_shot {
+            clip.sampler_one_shot = os;
+        }
+        if let Some(len) = input.length_beats {
+            if len.is_finite() {
+                clip.length_beats = len.clamp(0.25, 256.0);
+            }
+        }
+        if let Some(notes) = input.notes {
+            clip.notes = notes;
+        }
+        let normalized = MidiClipPattern {
+            length_beats: clip.length_beats,
+            notes: clip.notes,
+        }
+        .normalized();
+        clip.length_beats = normalized.length_beats;
+        clip.notes = normalized.notes;
+
+        if input.clear_camelot_key {
+            clip.camelot_key = None;
+        } else if let Some(cam) = input.camelot_key {
+            let c = cam.trim().to_ascii_uppercase();
+            clip.camelot_key = if c.is_empty() { None } else { Some(c) };
+        }
+        if let Some(ks) = input.key_sync {
+            clip.key_sync = ks;
+        }
+        if let Some(st) = input.semitone_override {
+            clip.semitone_override = st.clamp(-24, 24);
+        }
+        if let Some(pm) = input.play_mode {
+            clip.play_mode = SamplePlayMode::from_str_name(&pm).as_str().to_string();
+        }
+        if let Some(qo) = input.quantize_oneshot {
+            clip.quantize_oneshot = qo;
+        }
+        if input.clear_color {
+            clip.color = None;
+        } else if let Some(col) = input.color {
+            let c = col.trim().to_string();
+            clip.color = if c.is_empty() { None } else { Some(c) };
+        }
+        if let Some(sfx) = input.stop_fx {
+            clip.stop_fx = StopFxKind::from_str_name(&sfx).as_str().to_string();
+        }
+        if let Some(b) = input.stop_fx_beats {
+            if b.is_finite() {
+                clip.stop_fx_beats = b.clamp(0.25, 8.0);
+            }
+        }
+        if let Some(d) = input.stop_fx_decay {
+            if d.is_finite() {
+                clip.stop_fx_decay = d.clamp(0.0, 1.0);
+            }
+        }
+
+        clip.updated_at = Utc::now().to_rfc3339();
+        let notes_json = serde_json::to_string(&clip.notes)?;
+
+        {
+            let conn = self.conn.lock().unwrap();
+            conn.execute(
+                "UPDATE midi_clips SET
+                    label = ?2,
+                    instrument_id = ?3,
+                    instrument_name = ?4,
+                    instrument_format = ?5,
+                    plugin_state_b64 = ?6,
+                    is_drum_kit = ?7,
+                    sampler_root_note = ?8,
+                    sampler_pitch_mode = ?9,
+                    sampler_preserve_formants = ?10,
+                    sampler_one_shot = ?11,
+                    length_beats = ?12,
+                    notes_json = ?13,
+                    camelot_key = ?14,
+                    key_sync = ?15,
+                    semitone_override = ?16,
+                    play_mode = ?17,
+                    quantize_oneshot = ?18,
+                    color = ?19,
+                    stop_fx = ?20,
+                    stop_fx_beats = ?21,
+                    stop_fx_decay = ?22,
+                    updated_at = ?23
+                 WHERE id = ?1",
+                params![
+                    clip.id,
+                    clip.label,
+                    clip.instrument_id,
+                    clip.instrument_name,
+                    clip.instrument_format,
+                    clip.plugin_state_b64,
+                    if clip.is_drum_kit { 1i64 } else { 0i64 },
+                    clip.sampler_root_note,
+                    clip.sampler_pitch_mode,
+                    if clip.sampler_preserve_formants { 1i64 } else { 0i64 },
+                    if clip.sampler_one_shot { 1i64 } else { 0i64 },
+                    clip.length_beats,
+                    notes_json,
+                    clip.camelot_key,
+                    if clip.key_sync { 1i64 } else { 0i64 },
+                    clip.semitone_override,
+                    clip.play_mode,
+                    if clip.quantize_oneshot { 1i64 } else { 0i64 },
+                    clip.color,
+                    clip.stop_fx,
+                    clip.stop_fx_beats,
+                    clip.stop_fx_decay,
+                    clip.updated_at,
+                ],
+            )?;
+        }
+        Ok(clip)
+    }
+
+    pub fn delete_midi_clip(&self, clip_id: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("DELETE FROM midi_clips WHERE id = ?1", params![clip_id])?;
+        Ok(())
+    }
+
     pub fn get_loop_audio_file_path(&self, loop_id: &str) -> Option<String> {
         let conn = self.conn.lock().unwrap();
         conn.query_row(
@@ -5292,6 +5819,35 @@ fn ensure_loops_active_stems_column(conn: &Connection) -> Result<()> {
     if !sp_cols.iter().any(|c| c == "last_added_at") {
         conn.execute("ALTER TABLE sample_packs ADD COLUMN last_added_at TEXT", [])?;
     }
+    let mut mc_stmt = conn.prepare("PRAGMA table_info(midi_clips)")?;
+    let mc_cols: Vec<String> = mc_stmt
+        .query_map([], |r| r.get::<_, String>(1))?
+        .filter_map(Result::ok)
+        .collect();
+    drop(mc_stmt);
+    let midi_migrations: [(&str, &str); 4] = [
+        (
+            "sampler_root_note",
+            "ALTER TABLE midi_clips ADD COLUMN sampler_root_note INTEGER NOT NULL DEFAULT 60",
+        ),
+        (
+            "sampler_pitch_mode",
+            "ALTER TABLE midi_clips ADD COLUMN sampler_pitch_mode TEXT NOT NULL DEFAULT 'repitch'",
+        ),
+        (
+            "sampler_preserve_formants",
+            "ALTER TABLE midi_clips ADD COLUMN sampler_preserve_formants INTEGER NOT NULL DEFAULT 1",
+        ),
+        (
+            "sampler_one_shot",
+            "ALTER TABLE midi_clips ADD COLUMN sampler_one_shot INTEGER NOT NULL DEFAULT 0",
+        ),
+    ];
+    for (col_name, sql) in midi_migrations {
+        if !mc_cols.iter().any(|c| c == col_name) {
+            conn.execute(sql, [])?;
+        }
+    }
     let mut wf_stmt = conn.prepare("PRAGMA table_info(waveform_cache)")?;
     let wf_cols: Vec<String> = wf_stmt
         .query_map([], |r| r.get::<_, String>(1))?
@@ -6993,6 +7549,124 @@ mod tests {
         assert_eq!(set_detail.loops.len(), 1);
         assert_eq!(set_detail.loops[0].label, "Set Keep v2");
         assert_eq!(set_detail.loops[0].arrangement_json.as_deref(), Some(arr));
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn midi_clips_crud_and_slot_meta_roundtrip() {
+        let tmp_dir = std::env::temp_dir().join(format!("mashedup_midi_db_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let store = LibraryStore::open(tmp_dir.join("library.db")).unwrap();
+
+        let created = store
+            .create_midi_clip(CreateMidiClipInput {
+                label: Some("Acid Bassline".into()),
+                instrument_id: Some("builtin:acid_303".into()),
+                instrument_name: Some("Acid 303".into()),
+                instrument_format: Some("builtin".into()),
+                plugin_state_b64: None,
+                is_drum_kit: Some(false),
+                length_beats: Some(16.0),
+                camelot_key: Some("8A".into()),
+                color: Some("#8b5cf6".into()),
+                play_mode: Some("loop".into()),
+                quantize_oneshot: None,
+                key_sync: None,
+                semitone_override: None,
+                stop_fx: None,
+                stop_fx_beats: None,
+                stop_fx_decay: None,
+                notes: Some(vec![
+                    mashedup_audio_engine::types::MidiNoteEvent {
+                        pitch: 45,
+                        start_beat: 0.0,
+                        duration_beats: 1.0,
+                        velocity: 110,
+                    },
+                    mashedup_audio_engine::types::MidiNoteEvent {
+                        pitch: 48,
+                        start_beat: 2.0,
+                        duration_beats: 0.5,
+                        velocity: 95,
+                    },
+                ]),
+                ..Default::default()
+            })
+            .unwrap();
+
+        assert_eq!(created.label, "Acid Bassline");
+        assert_eq!(created.instrument_id, "builtin:acid_303");
+        assert_eq!(created.sampler_root_note, 60);
+        assert_eq!(created.sampler_pitch_mode, "repitch");
+        assert!(created.sampler_preserve_formants);
+        assert!(!created.sampler_one_shot);
+        assert_eq!(created.notes.len(), 2);
+        assert_eq!(created.length_beats, 16.0);
+
+        let updated = store
+            .update_midi_clip(UpdateMidiClipInput {
+                id: created.id.clone(),
+                label: Some("808 Kit Groove".into()),
+                instrument_id: Some("sample:loop_demo".into()),
+                instrument_name: Some("Vocal Chop".into()),
+                instrument_format: Some("sampler".into()),
+                plugin_state_b64: Some("c3RhdGU=".into()),
+                clear_plugin_state: false,
+                is_drum_kit: Some(false),
+                sampler_root_note: Some(57),
+                sampler_pitch_mode: Some("warp".into()),
+                sampler_preserve_formants: Some(true),
+                sampler_one_shot: Some(true),
+                length_beats: Some(8.0),
+                camelot_key: None,
+                clear_camelot_key: false,
+                color: None,
+                clear_color: false,
+                play_mode: Some("one_shot".into()),
+                quantize_oneshot: Some(true),
+                key_sync: Some(false),
+                semitone_override: None,
+                stop_fx: Some("tape_stop".into()),
+                stop_fx_beats: Some(2.0),
+                stop_fx_decay: Some(0.45),
+                notes: Some(vec![mashedup_audio_engine::types::MidiNoteEvent {
+                    pitch: 36,
+                    start_beat: 0.0,
+                    duration_beats: 0.25,
+                    velocity: 127,
+                }]),
+            })
+            .unwrap();
+
+        assert_eq!(updated.label, "808 Kit Groove");
+        assert!(!updated.is_drum_kit);
+        assert_eq!(updated.instrument_format, "sampler");
+        assert_eq!(updated.sampler_root_note, 57);
+        assert_eq!(updated.sampler_pitch_mode, "warp");
+        assert!(updated.sampler_preserve_formants);
+        assert!(updated.sampler_one_shot);
+        assert_eq!(updated.play_mode, "one_shot");
+        assert_eq!(updated.stop_fx, "tape_stop");
+        assert_eq!(updated.plugin_state_b64.as_deref(), Some("c3RhdGU="));
+        assert_eq!(updated.notes.len(), 1);
+
+        let meta = updated.to_slot_meta();
+        assert_eq!(meta.clip_id, created.id);
+        assert!(!meta.is_drum_kit);
+        assert_eq!(meta.sampler_root_note, 57);
+        assert_eq!(meta.sampler_pitch_mode, SamplerPitchMode::Warp);
+        assert!(meta.sampler_preserve_formants);
+        assert!(meta.sampler_one_shot);
+        assert_eq!(meta.pattern.length_beats, 8.0);
+        assert_eq!(meta.pattern.notes.len(), 1);
+
+        let all = store.list_midi_clips().unwrap();
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].id, created.id);
+
+        store.delete_midi_clip(&created.id).unwrap();
+        assert!(store.list_midi_clips().unwrap().is_empty());
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
