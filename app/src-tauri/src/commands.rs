@@ -2912,6 +2912,35 @@ pub async fn set_sample_pack_hub_url(
 }
 
 #[tauri::command]
+pub async fn get_cloud_storage_settings(
+    state: State<'_, AppState>,
+) -> Result<sample_packs::CloudStorageSettingsDto, String> {
+    let store = Arc::clone(&state.store);
+    blocking(move || Ok(sample_packs::get_cloud_storage_settings(&store))).await
+}
+
+#[tauri::command]
+pub async fn set_cloud_storage_settings(
+    state: State<'_, AppState>,
+    vercel_blob_token: String,
+    hub_url: String,
+) -> Result<sample_packs::CloudStorageSettingsDto, String> {
+    let store = Arc::clone(&state.store);
+    blocking(move || {
+        sample_packs::set_cloud_storage_settings(&store, &vercel_blob_token, &hub_url)
+            .map_err(err_str)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn test_vercel_blob_connection(
+    token: String,
+) -> Result<sample_packs::CloudStorageTestResultDto, String> {
+    blocking(move || Ok(sample_packs::test_vercel_blob_connection(&token))).await
+}
+
+#[tauri::command]
 pub async fn publish_sample_pack(
     state: State<'_, AppState>,
     app: AppHandle,

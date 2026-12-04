@@ -173,7 +173,8 @@ export const SampleSetsView: React.FC<SampleSetsViewProps> = React.memo(
     const [loadingSetId, setLoadingSetId] = useState<string | null>(null);
 
     // Online Sharing & Discover Hub state
-    const [hubUrl, setHubUrl] = useState("https://mashedup-packs.vercel.app");
+    const [hubUrl, setHubUrl] = useState("");
+    const [cloudConfigured, setCloudConfigured] = useState(false);
     const [hubSets, setHubSets] = useState<HubSetSummary[]>([]);
     const [hubLoading, setHubLoading] = useState(false);
     const [hubError, setHubError] = useState<string | null>(null);
@@ -475,7 +476,13 @@ export const SampleSetsView: React.FC<SampleSetsViewProps> = React.memo(
 
     useEffect(() => {
       if (!isTauri()) return;
-      api.getSamplePackHubUrl().then(setHubUrl).catch(() => {});
+      api
+        .getCloudStorageSettings()
+        .then((s) => {
+          setHubUrl(s.hub_url || "");
+          setCloudConfigured(Boolean(s.configured));
+        })
+        .catch(() => {});
     }, []);
 
     const fetchHubSets = useCallback(async (q?: string) => {
@@ -484,6 +491,14 @@ export const SampleSetsView: React.FC<SampleSetsViewProps> = React.memo(
       setHubLoading(true);
       setHubError(null);
       try {
+        const cfg = await api.getCloudStorageSettings();
+        if (hubReqIdRef.current !== reqId) return;
+        setHubUrl(cfg.hub_url || "");
+        setCloudConfigured(Boolean(cfg.configured));
+        if (!cfg.configured) {
+          setHubSets([]);
+          return;
+        }
         const list = await api.listHubSampleSets(q ?? null);
         if (hubReqIdRef.current !== reqId) return;
         setHubSets(list);
@@ -647,7 +662,11 @@ export const SampleSetsView: React.FC<SampleSetsViewProps> = React.memo(
                         void handleInspectHubSet(importUrlInput);
                       }
                     }}
-                    placeholder={`Paste share link (e.g. ${hubUrl}/set/...) or set ID...`}
+                    placeholder={
+                      hubUrl
+                        ? `Paste share link (e.g. ${hubUrl}/set/... or manifest URL) or set ID...`
+                        : "Paste a set manifest share URL or set ID..."
+                    }
                     className="h-8 bg-[#0b0b0e] pl-8 text-xs"
                   />
                 </div>
@@ -671,7 +690,7 @@ export const SampleSetsView: React.FC<SampleSetsViewProps> = React.memo(
                 <Input
                   value={hubQuery}
                   onChange={(e) => setHubQuery(e.target.value)}
-                  placeholder="Search online sets..."
+                  placeholder="Search your online sets..."
                   className="h-8 bg-[#0b0b0e] pl-8 text-xs"
                 />
               </div>
@@ -689,11 +708,27 @@ export const SampleSetsView: React.FC<SampleSetsViewProps> = React.memo(
             </div>
 
             <div className="min-h-0 flex-1 overflow-y-auto rounded-lg border border-white/[0.08] bg-[#0b0b0e] p-3">
-              {hubError ? (
+              {!cloudConfigured && !hubLoading ? (
+                <div className="flex flex-col items-center justify-center gap-2.5 py-16 text-center">
+                  <Globe className="size-9 text-emerald-400/70" />
+                  <div className="text-xs font-semibold text-zinc-200">
+                    Connect Your Own Vercel Blob Key
+                  </div>
+                  <div className="max-w-md text-[11px] leading-relaxed text-zinc-400">
+                    Online Sample Sets use your own Vercel Blob store (no central server). Add your{" "}
+                    <code className="rounded bg-white/[0.06] px-1 py-0.5 font-mono text-[10px] text-emerald-300">
+                      BLOB_READ_WRITE_TOKEN
+                    </code>{" "}
+                    in <strong className="text-zinc-200">Settings → Cloud Storage</strong> to
+                    publish and browse your cloud sets — or paste any direct share link above to
+                    import a set.
+                  </div>
+                </div>
+              ) : hubError ? (
                 <div className="flex flex-col items-center justify-center gap-2 py-14 text-center">
                   <CloudOff className="size-8 text-red-400" />
                   <div className="text-xs font-medium text-red-300">
-                    Could not reach Sample Sets Hub ({hubUrl})
+                    Could not reach Cloud Storage{hubUrl ? ` (${hubUrl})` : ""}
                   </div>
                   <div className="max-w-md font-mono text-[11px] text-zinc-500">{hubError}</div>
                   <Button size="xs" variant="outline" onClick={() => void fetchHubSets(hubQuery)}>
@@ -708,16 +743,20 @@ export const SampleSetsView: React.FC<SampleSetsViewProps> = React.memo(
               ) : hubSets.length === 0 ? (
                 <div className="flex flex-col items-center justify-center gap-2 py-16 text-center text-xs text-zinc-400">
                   <Globe className="size-9 text-zinc-700" />
-                  <span>No online sample sets published yet.</span>
+                  <span>No online sample sets published in your store yet.</span>
                   <span className="text-[11px] text-zinc-500">
-                    Select any set in My Sets and click Share Online to publish a URL.
+                    Select any set in My Sets and click Share Online to publish via your Vercel Blob
+                    store.
                   </span>
                 </div>
               ) : (
                 <div className="grid grid-cols-[repeat(auto-fill,minmax(min(100%,310px),1fr))] gap-3.5">
                   {hubSets.map((hs) => {
                     const installedLocal = installedByPublishedId.get(hs.id);
-                    const shareUrl = `${hubUrl}/set/${hs.id}`;
+                    const shareUrl =
+                      (hubUrl ? `${hubUrl}/set/${hs.id}` : null) ??
+                      hs.manifest_url ??
+                      hs.id;
                     const camColor =
                       CAMELOT_COLORS[hs.master_camelot.toUpperCase()] ?? "#d4d4d8";
                     const isBusy = hubBusyId === hs.id;

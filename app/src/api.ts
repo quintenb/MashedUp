@@ -10,6 +10,8 @@ import type {
   BeatDivision,
   BeatFxKind,
   BuiltInInstrumentInfo,
+  CloudStorageSettingsDto,
+  CloudStorageTestResultDto,
   ColorFxKind,
   CreateMidiClipInput,
   CreateSamplePackInput,
@@ -607,6 +609,15 @@ export const api = {
     invoke<SamplePackDto>("install_sample_pack_file", { filePath }),
   getSamplePackHubUrl: () => invoke<string>("get_sample_pack_hub_url"),
   setSamplePackHubUrl: (url: string) => invoke<string>("set_sample_pack_hub_url", { url }),
+  getCloudStorageSettings: () =>
+    invoke<CloudStorageSettingsDto>("get_cloud_storage_settings"),
+  setCloudStorageSettings: (vercelBlobToken: string, hubUrl: string) =>
+    invoke<CloudStorageSettingsDto>("set_cloud_storage_settings", {
+      vercelBlobToken,
+      hubUrl,
+    }),
+  testVercelBlobConnection: (token: string) =>
+    invoke<CloudStorageTestResultDto>("test_vercel_blob_connection", { token }),
   publishSamplePack: (packId: string) =>
     invoke<PublishPackResultDto>("publish_sample_pack", { packId }),
   unpublishSamplePack: (packId: string) =>

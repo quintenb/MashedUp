@@ -68,7 +68,7 @@ export default async function SetDetailPage({
   }
 
   const hdrs = await headers();
-  const origin = resolveRequestOrigin(hdrs, "mashedup-packs.vercel.app");
+  const origin = resolveRequestOrigin(hdrs);
   const shareUrl = `${origin}/set/${manifest.id}`;
 
   const totalSize = manifest.samples.reduce(

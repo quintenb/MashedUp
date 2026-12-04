@@ -70,7 +70,7 @@ export default async function PackDetailPage({
   }
 
   const hdrs = await headers();
-  const origin = resolveRequestOrigin(hdrs, "mashedup-packs.vercel.app");
+  const origin = resolveRequestOrigin(hdrs);
   const shareUrl = `${origin}/pack/${manifest.id}`;
 
   const totalSize = manifest.tracks.reduce(

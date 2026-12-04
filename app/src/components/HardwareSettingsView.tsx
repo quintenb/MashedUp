@@ -64,6 +64,8 @@ import type {
   AiSelectorSettingsDto,
   AudioDeviceInfo,
   AudioRoutingConfig,
+  CloudStorageSettingsDto,
+  CloudStorageTestResultDto,
   HardwareStatusDto,
   IngestRuntimeStatusDto,
   LalalAiExtractionLevel,
@@ -76,7 +78,7 @@ import type {
   StemSeparatorSettingsDto,
 } from "@/types";
 
-export type SettingsSection = "audio" | "stems" | "ai" | "controllers";
+export type SettingsSection = "audio" | "stems" | "ai" | "cloud" | "controllers";
 
 interface HardwareSettingsViewProps {
   audioRunning: boolean;
@@ -552,13 +554,23 @@ export const HardwareSettingsView: React.FC<HardwareSettingsViewProps> = React.m
     const [testingMusicAi, setTestingMusicAi] = useState(false);
     const [musicAiTestResult, setMusicAiTestResult] = useState<MusicAiTestResultDto | null>(null);
 
+    const [cloudSettings, setCloudSettings] = useState<CloudStorageSettingsDto | null>(null);
+    const [savedCloudSettings, setSavedCloudSettings] = useState<CloudStorageSettingsDto | null>(
+      null
+    );
+    const [showBlobToken, setShowBlobToken] = useState(false);
+    const [savingCloud, setSavingCloud] = useState(false);
+    const [testingCloud, setTestingCloud] = useState(false);
+    const [cloudTestResult, setCloudTestResult] = useState<CloudStorageTestResultDto | null>(null);
+
     const loadSettings = async () => {
       try {
-        const [devs, r, ai, st] = await Promise.all([
+        const [devs, r, ai, st, cloud] = await Promise.all([
           api.listAudioDevices(),
           api.getAudioRouting(),
           api.getAiSelectorSettings(),
           api.getStemSeparatorSettings(),
+          api.getCloudStorageSettings(),
         ]);
         setDevices(devs);
         setRouting(r);
@@ -566,6 +578,8 @@ export const HardwareSettingsView: React.FC<HardwareSettingsViewProps> = React.m
         setSavedAiSettings(ai);
         setStemSettings(st);
         setSavedStemSettings(st);
+        setCloudSettings(cloud);
+        setSavedCloudSettings(cloud);
       } catch (e) {
         console.error(e);
       }
@@ -762,6 +776,52 @@ export const HardwareSettingsView: React.FC<HardwareSettingsViewProps> = React.m
     const lalalUsesCascade =
       stemSettings?.lalalai_splitter === "andromeda" || stemSettings?.lalalai_splitter === "auto";
 
+    const saveCloudSettings = async (next: CloudStorageSettingsDto) => {
+      setCloudSettings(next);
+      setSavingCloud(true);
+      setCloudTestResult(null);
+      try {
+        const saved = await api.setCloudStorageSettings(next.vercel_blob_token, next.hub_url);
+        setCloudSettings(saved);
+        setSavedCloudSettings(saved);
+        onNotify(
+          saved.configured
+            ? "Cloud storage settings saved."
+            : "Cloud storage cleared (offline .mupack / .muset export still available)."
+        );
+      } catch (e) {
+        onNotify(`Failed saving cloud storage settings: ${String(e)}`);
+      } finally {
+        setSavingCloud(false);
+      }
+    };
+
+    const handleTestCloud = async () => {
+      if (!cloudSettings) return;
+      setTestingCloud(true);
+      setCloudTestResult(null);
+      try {
+        const res = await api.testVercelBlobConnection(cloudSettings.vercel_blob_token);
+        setCloudTestResult(res);
+        onNotify(res.message);
+      } catch (e) {
+        const msg = String(e);
+        setCloudTestResult({ ok: false, message: msg });
+        onNotify(`Vercel Blob test failed: ${msg}`);
+      } finally {
+        setTestingCloud(false);
+      }
+    };
+
+    const cloudConfigured = Boolean(cloudSettings?.configured);
+    const cloudDirty = useMemo(() => {
+      if (!cloudSettings || !savedCloudSettings) return false;
+      return (
+        cloudSettings.vercel_blob_token !== savedCloudSettings.vercel_blob_token ||
+        cloudSettings.hub_url !== savedCloudSettings.hub_url
+      );
+    }, [cloudSettings, savedCloudSettings]);
+
     const stemDirty = useMemo(() => {
       if (!stemSettings || !savedStemSettings) return false;
       return (
@@ -848,6 +908,17 @@ export const HardwareSettingsView: React.FC<HardwareSettingsViewProps> = React.m
           : "Off (DSP fallback)",
         dot: aiSettings?.enabled ? (aiConfigured ? "ok" : "warn") : "muted",
         icon: Sparkles,
+      },
+      {
+        id: "cloud",
+        label: "Cloud Storage",
+        status: cloudConfigured
+          ? cloudSettings?.vercel_blob_token.trim() || cloudSettings?.env_token_present
+            ? "Vercel Blob ready"
+            : "Custom Hub URL"
+          : "Offline only",
+        dot: cloudConfigured ? "ok" : "muted",
+        icon: Cloud,
       },
       {
         id: "controllers",
@@ -2291,7 +2362,147 @@ export const HardwareSettingsView: React.FC<HardwareSettingsViewProps> = React.m
               </>
             )}
 
-            {/* ===================== 4. CONTROLLERS & MIDI ===================== */}
+            {/* ===================== 4. CLOUD STORAGE (VERCEL BLOB) ===================== */}
+            {activeSection === "cloud" && (
+              <>
+                <div className="px-0.5 pt-1">
+                  <h2 className="text-base font-semibold tracking-tight text-foreground">
+                    Cloud Storage (Sample Packs &amp; Sets)
+                  </h2>
+                  <p className="mt-0.5 text-xs text-muted-foreground">
+                    Connect your own Vercel Blob store to publish, sync, and browse online Sample
+                    Packs and Sample Sets. Local .mupack / .muset export &amp; import and direct
+                    share links work without any key.
+                  </p>
+                </div>
+
+                {cloudSettings && (
+                  <Card className="border border-border">
+                    <CardHeader className="border-b border-border/70 pb-3">
+                      <CardTitle className="flex items-center gap-2 text-sm font-semibold">
+                        <Cloud className="size-4 text-sky-400" />
+                        Vercel Blob (Bring Your Own Key)
+                      </CardTitle>
+                      <CardDescription className="text-xs">
+                        Stored locally on this Mac only — never shared with any central server.
+                      </CardDescription>
+                      <CardAction className="flex items-center gap-1.5">
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          disabled={testingCloud}
+                          onClick={() => void handleTestCloud()}
+                          className="gap-1.5"
+                        >
+                          {testingCloud ? (
+                            <Loader2 className="size-3.5 animate-spin" />
+                          ) : (
+                            <Cloud className="size-3.5 text-sky-400" />
+                          )}
+                          {testingCloud ? "Checking…" : "Test Connection"}
+                        </Button>
+                        <Button
+                          size="sm"
+                          variant={cloudDirty ? "default" : "secondary"}
+                          disabled={savingCloud || !cloudDirty}
+                          onClick={() => void saveCloudSettings(cloudSettings)}
+                          className="gap-1.5"
+                        >
+                          {savingCloud ? (
+                            <Loader2 className="size-3.5 animate-spin" />
+                          ) : (
+                            <Save className="size-3.5" />
+                          )}
+                          {cloudDirty ? "Save" : "Saved"}
+                        </Button>
+                      </CardAction>
+                    </CardHeader>
+
+                    <CardContent className="flex flex-col gap-3">
+                      <div className="divide-y divide-border/60">
+                        <SettingRow
+                          label="Vercel Blob Token"
+                          description="Create a Blob store in your Vercel Dashboard and paste its BLOB_READ_WRITE_TOKEN here."
+                          badge={
+                            cloudSettings.env_token_present && !cloudSettings.vercel_blob_token ? (
+                              <Badge
+                                variant="outline"
+                                className="h-4.5 border-sky-500/50 bg-sky-500/10 px-1.5 font-mono text-[10px] text-sky-300"
+                              >
+                                BLOB_READ_WRITE_TOKEN env
+                              </Badge>
+                            ) : undefined
+                          }
+                        >
+                          <div className="flex gap-1.5">
+                            <Input
+                              type={showBlobToken ? "text" : "password"}
+                              className="h-8 bg-background/80 font-mono text-xs"
+                              placeholder="vercel_blob_rw_…"
+                              value={cloudSettings.vercel_blob_token}
+                              onChange={(e) =>
+                                setCloudSettings((prev) =>
+                                  prev ? { ...prev, vercel_blob_token: e.target.value } : prev
+                                )
+                              }
+                              onKeyDown={(e) => {
+                                if (e.key === "Enter" && cloudDirty) {
+                                  void saveCloudSettings(cloudSettings);
+                                }
+                              }}
+                            />
+                            <Button
+                              size="icon-sm"
+                              variant="outline"
+                              onClick={() => setShowBlobToken((v) => !v)}
+                              title={showBlobToken ? "Hide token" : "Reveal token"}
+                              className="size-8 shrink-0"
+                            >
+                              {showBlobToken ? (
+                                <EyeOff className="size-3.5" />
+                              ) : (
+                                <Eye className="size-3.5" />
+                              )}
+                            </Button>
+                          </div>
+                        </SettingRow>
+
+                        <SettingRow
+                          label="Self-Hosted Hub URL (Optional)"
+                          description="Only needed if you self-host the optional packs-hub Next.js web UI. Leave blank to talk directly to your Vercel Blob store."
+                        >
+                          <Input
+                            type="url"
+                            className="h-8 bg-background/80 font-mono text-xs"
+                            placeholder="https://your-packs-hub.example.com"
+                            value={cloudSettings.hub_url}
+                            onChange={(e) =>
+                              setCloudSettings((prev) =>
+                                prev ? { ...prev, hub_url: e.target.value } : prev
+                              )
+                            }
+                            onKeyDown={(e) => {
+                              if (e.key === "Enter" && cloudDirty) {
+                                void saveCloudSettings(cloudSettings);
+                              }
+                            }}
+                          />
+                        </SettingRow>
+                      </div>
+
+                      {cloudTestResult && (
+                        <TestResultBanner
+                          ok={cloudTestResult.ok}
+                          message={cloudTestResult.message}
+                        />
+                      )}
+                    </CardContent>
+                  </Card>
+                )}
+              </>
+            )}
+
+            {/* ===================== 5. CONTROLLERS & MIDI ===================== */}
             {activeSection === "controllers" && (
               <>
                 <div className="flex flex-wrap items-start justify-between gap-3 px-0.5 pt-1">

@@ -1122,8 +1122,8 @@ mod tests {
     #[test]
     fn parses_artist_and_title_from_filename() {
         assert_eq!(
-            fallback_title_artist_from_filename(Path::new("01 Daft Punk - One More Time.m4a")),
-            ("One More Time".to_string(), Some("Daft Punk".to_string()))
+            fallback_title_artist_from_filename(Path::new("01 Demo Artist - Midnight Groove.m4a")),
+            ("Midnight Groove".to_string(), Some("Demo Artist".to_string()))
         );
         assert_eq!(
             fallback_title_artist_from_filename(Path::new("07 Disco's Revenge.m4a")),

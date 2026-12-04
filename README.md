@@ -55,8 +55,8 @@
 - **2× Native Instruments Traktor Kontrol F1** (native USB HID): RGB pad feedback, queued-slot blink, 7-segment display, filter knobs, and faders.
 - **Pioneer DDJ-FLX10 & Generic MIDI Controllers**: CoreMIDI integration, 4-channel mixer mapping, multi-channel Master/Cue audio routing, full **MIDI-Learn**, and customizable computer keyboard mapping.
 
-### Shareable Sample Packs & Sets (`packs-hub/`)
-- Package and exchange self-contained **`.mupack`** (Sample Packs) and **`.muset`** (Sample Sets) archives locally or publish/import via the included Next.js + Vercel Blob **Packs Hub**.
+### Shareable Sample Packs & Sets (BYOK Vercel Blob + Offline Archives)
+- Package and exchange self-contained **`.mupack`** (Sample Packs) and **`.muset`** (Sample Sets) archives offline — or connect your own **Vercel Blob** token (`BLOB_READ_WRITE_TOKEN`) in **Settings → Cloud Storage** to publish and share direct links from your own store (with optional self-hostable Next.js web UI in [`packs-hub/`](packs-hub/)).
 
 ---
 

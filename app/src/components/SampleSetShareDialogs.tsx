@@ -236,7 +236,7 @@ export const ShareSampleSetDialog: React.FC<ShareSampleSetDialogProps> = ({
                 <Input
                   value={author}
                   onChange={(e) => setAuthor(e.target.value)}
-                  placeholder="e.g. Quinten"
+                  placeholder="e.g. Your DJ Name"
                   className="h-8 text-xs"
                 />
               </div>
@@ -475,7 +475,7 @@ export const ImportSampleSetDialog: React.FC<ImportSampleSetDialogProps> = ({
           <DialogDescription>
             {manifest
               ? `by ${manifest.author || "Unknown DJ"} · ${manifest.master_bpm.toFixed(1)} BPM · ${manifest.master_camelot} · ${manifest.samples.length} samples · ${formatBytesCompact(totalBytes)}`
-              : "Paste a MashedUp Sample Set share URL (e.g. https://mashedup-packs.vercel.app/set/...) or Set ID."}
+              : "Paste a MashedUp Sample Set manifest/share URL or a Set ID from your connected Vercel Blob store."}
           </DialogDescription>
         </DialogHeader>
 
@@ -492,7 +492,7 @@ export const ImportSampleSetDialog: React.FC<ImportSampleSetDialogProps> = ({
                     void handleInspect();
                   }
                 }}
-                placeholder="https://mashedup-packs.vercel.app/set/..."
+                placeholder="https://...public.blob.vercel-storage.com/sets/.../manifest.json"
                 className="h-9 pl-8 text-xs"
               />
             </div>

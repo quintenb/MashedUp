@@ -24,8 +24,11 @@ use crate::db::{
 };
 use crate::sample_clips;
 
-pub const DEFAULT_PACK_HUB_URL: &str = "https://mashedup-packs.vercel.app";
+pub const DEFAULT_PACK_HUB_URL: &str = "";
 pub const PACK_HUB_URL_SETTING_KEY: &str = "sample_pack_hub_url_v1";
+pub const VERCEL_BLOB_TOKEN_SETTING_KEY: &str = "vercel_blob_token_v1";
+pub(crate) const VERCEL_BLOB_API_URL: &str = "https://vercel.com/api/blob";
+pub(crate) const VERCEL_BLOB_API_VERSION: &str = "11";
 pub const PACK_FORMAT_VERSION: u32 = 1;
 
 /// Threshold above which Vercel Blob uploads switch from single `PUT` to S3-compatible multipart upload.
@@ -238,6 +241,28 @@ pub struct HubPackSummary {
     pub updated_at: String,
     #[serde(default)]
     pub tracks_preview: Vec<HubPackTrackPreview>,
+    #[serde(default)]
+    pub manifest_url: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CloudStorageSettingsDto {
+    pub vercel_blob_token: String,
+    pub env_token_present: bool,
+    pub hub_url: String,
+    pub configured: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CloudStorageTestResultDto {
+    pub ok: bool,
+    pub message: String,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum CloudBackend {
+    DirectBlob(String),
+    CustomHub(String),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -273,6 +298,31 @@ pub(crate) fn emit_progress(app: Option<&AppHandle>, evt: PackProgressEvent) {
     }
 }
 
+pub fn vercel_blob_env_token_present() -> bool {
+    std::env::var("BLOB_READ_WRITE_TOKEN")
+        .map(|v| !v.trim().is_empty())
+        .unwrap_or(false)
+}
+
+pub fn get_stored_vercel_blob_token(store: &LibraryStore) -> String {
+    store
+        .get_setting(VERCEL_BLOB_TOKEN_SETTING_KEY)
+        .and_then(|raw| serde_json::from_str::<String>(&raw).ok().or(Some(raw)))
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default()
+}
+
+pub fn get_vercel_blob_token(store: &LibraryStore) -> Option<String> {
+    let stored = get_stored_vercel_blob_token(store);
+    if !stored.is_empty() {
+        return Some(stored);
+    }
+    std::env::var("BLOB_READ_WRITE_TOKEN")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
 pub fn get_hub_url(store: &LibraryStore) -> String {
     store
         .get_setting(PACK_HUB_URL_SETTING_KEY)
@@ -285,7 +335,7 @@ pub fn get_hub_url(store: &LibraryStore) -> String {
 pub fn set_hub_url(store: &LibraryStore, url: &str) -> Result<String> {
     let cleaned = url.trim().trim_end_matches('/');
     let final_url = if cleaned.is_empty() {
-        DEFAULT_PACK_HUB_URL.to_string()
+        String::new()
     } else if cleaned.starts_with("http://") || cleaned.starts_with("https://") {
         cleaned.to_string()
     } else {
@@ -293,6 +343,113 @@ pub fn set_hub_url(store: &LibraryStore, url: &str) -> Result<String> {
     };
     store.set_setting(PACK_HUB_URL_SETTING_KEY, &serde_json::to_string(&final_url)?)?;
     Ok(final_url)
+}
+
+pub fn get_cloud_storage_settings(store: &LibraryStore) -> CloudStorageSettingsDto {
+    let vercel_blob_token = get_stored_vercel_blob_token(store);
+    let env_token_present = vercel_blob_env_token_present();
+    let hub_url = get_hub_url(store);
+    let configured = !vercel_blob_token.is_empty() || env_token_present || !hub_url.is_empty();
+    CloudStorageSettingsDto {
+        vercel_blob_token,
+        env_token_present,
+        hub_url,
+        configured,
+    }
+}
+
+pub fn set_cloud_storage_settings(
+    store: &LibraryStore,
+    vercel_blob_token: &str,
+    hub_url: &str,
+) -> Result<CloudStorageSettingsDto> {
+    let cleaned_token = vercel_blob_token.trim().to_string();
+    store.set_setting(
+        VERCEL_BLOB_TOKEN_SETTING_KEY,
+        &serde_json::to_string(&cleaned_token)?,
+    )?;
+    let _ = set_hub_url(store, hub_url)?;
+    Ok(get_cloud_storage_settings(store))
+}
+
+pub(crate) fn resolve_cloud_backend(store: &LibraryStore) -> Result<CloudBackend> {
+    if let Some(tok) = get_vercel_blob_token(store) {
+        return Ok(CloudBackend::DirectBlob(tok));
+    }
+    let hub_url = get_hub_url(store);
+    if !hub_url.is_empty() {
+        return Ok(CloudBackend::CustomHub(hub_url));
+    }
+    anyhow::bail!(
+        "Cloud storage is not configured. Add your own Vercel Blob Read/Write Token (BLOB_READ_WRITE_TOKEN) in Settings → Cloud Storage to publish or browse online Sample Packs & Sets."
+    )
+}
+
+pub fn test_vercel_blob_connection(token_override: &str) -> CloudStorageTestResultDto {
+    let token = {
+        let trimmed = token_override.trim();
+        if !trimmed.is_empty() {
+            trimmed.to_string()
+        } else {
+            std::env::var("BLOB_READ_WRITE_TOKEN")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .unwrap_or_default()
+        }
+    };
+    if token.is_empty() {
+        return CloudStorageTestResultDto {
+            ok: false,
+            message: "Enter your Vercel Blob Read/Write Token (vercel_blob_rw_...) or set BLOB_READ_WRITE_TOKEN in your environment.".to_string(),
+        };
+    }
+    let client = match build_http_client_for_origin(None) {
+        Ok(c) => c,
+        Err(e) => {
+            return CloudStorageTestResultDto {
+                ok: false,
+                message: format!("HTTP client error: {e}"),
+            };
+        }
+    };
+    let mut url = match Url::parse(VERCEL_BLOB_API_URL) {
+        Ok(u) => u,
+        Err(e) => {
+            return CloudStorageTestResultDto {
+                ok: false,
+                message: format!("Invalid Vercel Blob API URL: {e}"),
+            };
+        }
+    };
+    url.query_pairs_mut().append_pair("limit", "1");
+    match client
+        .get(url)
+        .header("authorization", format!("Bearer {token}"))
+        .header("x-api-version", VERCEL_BLOB_API_VERSION)
+        .send()
+    {
+        Ok(res) if res.status().is_success() => CloudStorageTestResultDto {
+            ok: true,
+            message: "Connected to your Vercel Blob store! Ready to publish and browse Sample Packs & Sets.".to_string(),
+        },
+        Ok(res) => {
+            let status = res.status();
+            let body = res.text().unwrap_or_default();
+            let detail = body.trim();
+            CloudStorageTestResultDto {
+                ok: false,
+                message: if detail.is_empty() {
+                    format!("Vercel Blob rejected the token (HTTP {status}).")
+                } else {
+                    format!("Vercel Blob error ({status}): {detail}")
+                },
+            }
+        }
+        Err(e) => CloudStorageTestResultDto {
+            ok: false,
+            message: format!("Could not reach Vercel Blob API: {e}"),
+        },
+    }
 }
 
 pub(crate) fn slugify(input: &str, max_len: usize) -> String {
@@ -1298,37 +1455,44 @@ pub(crate) fn build_http_client_for_origin(
         .context("Failed to create HTTP client")
 }
 
-/// Upload a local file to Vercel Blob by requesting a scoped client token from `token_endpoint`
-/// (e.g. `{hub_url}/api/packs/upload-token` or `{hub_url}/api/sets/upload-token`) and uploading
-/// via direct PUT (<= 4.5 MB) or S3-compatible Multipart Upload (> 4.5 MB).
-pub(crate) fn upload_blob_with_token_endpoint(
+#[derive(Debug, Clone, Deserialize)]
+pub(crate) struct VercelBlobItem {
+    pub url: String,
+    pub pathname: String,
+    #[serde(default, rename = "uploadedAt")]
+    pub uploaded_at: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct VercelBlobListResponse {
+    #[serde(default)]
+    blobs: Vec<VercelBlobItem>,
+    #[serde(default, rename = "hasMore")]
+    has_more: bool,
+    #[serde(default)]
+    cursor: Option<String>,
+}
+
+/// Low-level upload of a local file to Vercel Blob using an explicit bearer token
+/// (either a scoped client token from a custom hub OR a user's own `BLOB_READ_WRITE_TOKEN`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn upload_blob_raw(
     client: &reqwest::blocking::Client,
-    token_endpoint: &str,
-    token_body: &serde_json::Value,
-    owner_token: Option<&str>,
+    blob_api_url: &str,
+    api_version: &str,
+    bearer_token: &str,
+    pathname: &str,
     disk_path: &Path,
-    ext: &str,
+    content_type: &str,
     size_bytes: u64,
+    add_random_suffix: bool,
+    allow_overwrite: bool,
     on_bytes: &mut impl FnMut(u64),
 ) -> Result<String> {
-    let content_type = ext_to_mime(ext);
-
-    let mut token_req = client.post(token_endpoint).json(token_body);
-    if let Some(tok) = owner_token.filter(|s| !s.trim().is_empty()) {
-        token_req = token_req.header("x-pack-token", tok);
-    }
-    let token_res = token_req
-        .send()
-        .context("Failed to contact MashedUp Hub for upload token")?;
-    if !token_res.status().is_success() {
-        let status = token_res.status();
-        let body = token_res.text().unwrap_or_default();
-        anyhow::bail!("Upload token error ({status}): {body}");
-    }
-    let tok: UploadTokenResponse = token_res.json()?;
-
-    let mut blob_url = Url::parse(&tok.blob_api_url)
-        .unwrap_or_else(|_| Url::parse("https://vercel.com/api/blob").unwrap());
+    let mut blob_url = Url::parse(blob_api_url)
+        .unwrap_or_else(|_| Url::parse(VERCEL_BLOB_API_URL).unwrap());
+    let suffix_header = if add_random_suffix { "1" } else { "0" };
+    let overwrite_header = if allow_overwrite { "1" } else { "0" };
 
     if size_bytes <= BLOB_MULTIPART_THRESHOLD_BYTES {
         let bytes = std::fs::read(disk_path)?;
@@ -1340,13 +1504,15 @@ pub(crate) fn upload_blob_with_token_endpoint(
         ));
         put_url
             .query_pairs_mut()
-            .append_pair("pathname", &tok.pathname);
+            .append_pair("pathname", pathname);
 
         let res = client
             .put(put_url)
-            .header("authorization", format!("Bearer {}", tok.client_token))
-            .header("x-api-version", &tok.api_version)
+            .header("authorization", format!("Bearer {bearer_token}"))
+            .header("x-api-version", api_version)
             .header("x-content-type", content_type)
+            .header("x-add-random-suffix", suffix_header)
+            .header("x-allow-overwrite", overwrite_header)
             .body(bytes)
             .send()
             .context("Failed to upload asset to Vercel Blob")?;
@@ -1365,13 +1531,15 @@ pub(crate) fn upload_blob_with_token_endpoint(
     blob_url.set_path(&format!("{base_path}/mpu"));
     blob_url
         .query_pairs_mut()
-        .append_pair("pathname", &tok.pathname);
+        .append_pair("pathname", pathname);
 
     let create_res = client
         .post(blob_url.clone())
-        .header("authorization", format!("Bearer {}", tok.client_token))
-        .header("x-api-version", &tok.api_version)
+        .header("authorization", format!("Bearer {bearer_token}"))
+        .header("x-api-version", api_version)
         .header("x-content-type", content_type)
+        .header("x-add-random-suffix", suffix_header)
+        .header("x-allow-overwrite", overwrite_header)
         .header("x-mpu-action", "create")
         .send()
         .context("Failed to start multipart blob upload")?;
@@ -1405,8 +1573,8 @@ pub(crate) fn upload_blob_with_token_endpoint(
 
         let part_res = client
             .post(blob_url.clone())
-            .header("authorization", format!("Bearer {}", tok.client_token))
-            .header("x-api-version", &tok.api_version)
+            .header("authorization", format!("Bearer {bearer_token}"))
+            .header("x-api-version", api_version)
             .header("x-content-type", content_type)
             .header("x-mpu-action", "upload")
             .header("x-mpu-upload-id", &mpu.upload_id)
@@ -1431,9 +1599,11 @@ pub(crate) fn upload_blob_with_token_endpoint(
 
     let complete_res = client
         .post(blob_url)
-        .header("authorization", format!("Bearer {}", tok.client_token))
-        .header("x-api-version", &tok.api_version)
+        .header("authorization", format!("Bearer {bearer_token}"))
+        .header("x-api-version", api_version)
         .header("x-content-type", content_type)
+        .header("x-add-random-suffix", suffix_header)
+        .header("x-allow-overwrite", overwrite_header)
         .header("x-mpu-action", "complete")
         .header("x-mpu-upload-id", &mpu.upload_id)
         .header("x-mpu-key", &encoded_key)
@@ -1449,32 +1619,361 @@ pub(crate) fn upload_blob_with_token_endpoint(
     Ok(final_blob.url)
 }
 
-fn upload_file_to_vercel_blob(
+/// Upload a local asset directly to the user's own Vercel Blob store using `BLOB_READ_WRITE_TOKEN`.
+pub(crate) fn upload_blob_direct(
     client: &reqwest::blocking::Client,
-    hub_url: &str,
+    blob_token: &str,
+    pathname: &str,
+    disk_path: &Path,
+    ext: &str,
+    size_bytes: u64,
+    on_bytes: &mut impl FnMut(u64),
+) -> Result<String> {
+    let content_type = ext_to_mime(ext);
+    upload_blob_raw(
+        client,
+        VERCEL_BLOB_API_URL,
+        VERCEL_BLOB_API_VERSION,
+        blob_token,
+        pathname,
+        disk_path,
+        content_type,
+        size_bytes,
+        true,
+        false,
+        on_bytes,
+    )
+}
+
+/// Write a JSON document directly to the user's own Vercel Blob store at an exact pathname.
+pub(crate) fn put_json_blob_direct(
+    client: &reqwest::blocking::Client,
+    blob_token: &str,
+    pathname: &str,
+    json_bytes: Vec<u8>,
+) -> Result<String> {
+    let mut put_url = Url::parse(VERCEL_BLOB_API_URL)?;
+    put_url.set_path(&format!("{}/", put_url.path().trim_end_matches('/')));
+    put_url.query_pairs_mut().append_pair("pathname", pathname);
+    let res = client
+        .put(put_url)
+        .header("authorization", format!("Bearer {blob_token}"))
+        .header("x-api-version", VERCEL_BLOB_API_VERSION)
+        .header("x-content-type", "application/json")
+        .header("x-add-random-suffix", "0")
+        .header("x-allow-overwrite", "1")
+        .header("x-cache-control-max-age", "60")
+        .body(json_bytes)
+        .send()
+        .with_context(|| format!("Failed writing {pathname} to Vercel Blob"))?;
+    if !res.status().is_success() {
+        let status = res.status();
+        let body = res.text().unwrap_or_default();
+        anyhow::bail!("Vercel Blob write failed ({status}) for {pathname}: {body}");
+    }
+    let parsed: BlobPutResponse = res.json()?;
+    Ok(parsed.url)
+}
+
+/// List all blobs matching `prefix` from the user's own Vercel Blob store.
+pub(crate) fn list_blobs_direct(
+    client: &reqwest::blocking::Client,
+    blob_token: &str,
+    prefix: &str,
+) -> Result<Vec<VercelBlobItem>> {
+    let mut out = Vec::new();
+    let mut cursor: Option<String> = None;
+    loop {
+        let mut url = Url::parse(VERCEL_BLOB_API_URL)?;
+        {
+            let mut qp = url.query_pairs_mut();
+            qp.append_pair("prefix", prefix);
+            qp.append_pair("limit", "200");
+            if let Some(ref c) = cursor {
+                qp.append_pair("cursor", c);
+            }
+        }
+        let res = client
+            .get(url)
+            .header("authorization", format!("Bearer {blob_token}"))
+            .header("x-api-version", VERCEL_BLOB_API_VERSION)
+            .send()
+            .context("Failed to list Vercel Blob store")?;
+        if !res.status().is_success() {
+            let status = res.status();
+            let body = res.text().unwrap_or_default();
+            anyhow::bail!("Vercel Blob list failed ({status}): {body}");
+        }
+        let page: VercelBlobListResponse = res.json()?;
+        out.extend(page.blobs);
+        if page.has_more {
+            if let Some(next_cursor) = page.cursor.filter(|c| !c.is_empty()) {
+                cursor = Some(next_cursor);
+                continue;
+            }
+        }
+        break;
+    }
+    Ok(out)
+}
+
+pub(crate) fn find_exact_blob_direct(
+    client: &reqwest::blocking::Client,
+    blob_token: &str,
+    pathname: &str,
+) -> Result<Option<VercelBlobItem>> {
+    let mut url = Url::parse(VERCEL_BLOB_API_URL)?;
+    url.query_pairs_mut()
+        .append_pair("prefix", pathname)
+        .append_pair("limit", "10");
+    let res = client
+        .get(url)
+        .header("authorization", format!("Bearer {blob_token}"))
+        .header("x-api-version", VERCEL_BLOB_API_VERSION)
+        .send()
+        .with_context(|| format!("Failed to query Vercel Blob for {pathname}"))?;
+    if !res.status().is_success() {
+        let status = res.status();
+        let body = res.text().unwrap_or_default();
+        anyhow::bail!("Vercel Blob query failed ({status}): {body}");
+    }
+    let page: VercelBlobListResponse = res.json()?;
+    Ok(page.blobs.into_iter().find(|b| b.pathname == pathname))
+}
+
+pub(crate) fn delete_blobs_direct(
+    client: &reqwest::blocking::Client,
+    blob_token: &str,
+    urls: &[String],
+) -> Result<()> {
+    if urls.is_empty() {
+        return Ok(());
+    }
+    let del_url = format!("{VERCEL_BLOB_API_URL}/delete");
+    for chunk in urls.chunks(100) {
+        let res = client
+            .post(&del_url)
+            .header("authorization", format!("Bearer {blob_token}"))
+            .header("x-api-version", VERCEL_BLOB_API_VERSION)
+            .json(&serde_json::json!({ "urls": chunk }))
+            .send()
+            .context("Failed to delete blobs from Vercel Blob")?;
+        if !res.status().is_success() {
+            let status = res.status();
+            let body = res.text().unwrap_or_default();
+            anyhow::bail!("Vercel Blob delete failed ({status}): {body}");
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn cache_bust_blob_url(url: &str, uploaded_at: Option<&str>) -> String {
+    let sep = if url.contains('?') { '&' } else { '?' };
+    let v = uploaded_at.unwrap_or("0");
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    format!("{url}{sep}v={v}&_t={now_ms}")
+}
+
+/// If `id_or_url` (or a `mashedup://` deep link wrapping a `url=` param) points directly to
+/// a JSON manifest URL (e.g. `https://<store>.public.blob.vercel-storage.com/packs/<id>/manifest.json`),
+/// return that URL so it can be fetched directly without a Hub server or Blob key.
+pub(crate) fn extract_direct_manifest_url(id_or_url: &str) -> Option<String> {
+    let trimmed = id_or_url.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.len() >= 11 && trimmed[..11].eq_ignore_ascii_case("mashedup://") {
+        if let Ok(parsed) = Url::parse(trimmed) {
+            for (k, v) in parsed.query_pairs() {
+                if (k == "url" || k == "pack" || k == "set" || k == "id") && !v.trim().is_empty() {
+                    return extract_direct_manifest_url(&v);
+                }
+            }
+        }
+        return None;
+    }
+    let candidate = if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        trimmed.to_string()
+    } else {
+        prepend_scheme_if_schemeless_url(trimmed)?
+    };
+    let parsed = Url::parse(&candidate).ok()?;
+    let path_lower = parsed.path().to_ascii_lowercase();
+    if path_lower.ends_with(".json") {
+        Some(candidate)
+    } else {
+        None
+    }
+}
+
+/// Build a public `HubPackSummary` catalog entry from a `PackManifest` (matching `packs-hub` schema).
+pub(crate) fn build_pack_catalog_summary(
+    manifest: &PackManifest,
+    manifest_url: Option<String>,
+) -> HubPackSummary {
+    let mut bpms = Vec::new();
+    let mut keys_set = std::collections::BTreeSet::new();
+    let mut total_loops = 0usize;
+    let mut total_size_bytes = 0u64;
+
+    let tracks_preview: Vec<HubPackTrackPreview> = manifest
+        .tracks
+        .iter()
+        .map(|t| {
+            if let Some(b) = t.avg_bpm {
+                if b.is_finite() && b > 0.0 {
+                    bpms.push(b);
+                }
+            }
+            if let Some(ref k) = t.camelot_key {
+                let up = k.trim().to_ascii_uppercase();
+                if !up.is_empty() {
+                    keys_set.insert(up);
+                }
+            }
+            let visible_loops = t.loops.iter().filter(|l| !l.is_hidden).count();
+            total_loops += visible_loops;
+            for s in &t.stems {
+                total_size_bytes = total_size_bytes.saturating_add(s.size_bytes);
+            }
+            for lp in &t.loops {
+                for cs in &lp.clip_stems {
+                    total_size_bytes = total_size_bytes.saturating_add(cs.size_bytes);
+                }
+            }
+            HubPackTrackPreview {
+                track_key: t.track_key.clone(),
+                title: t.title.clone(),
+                artist: t.artist.clone(),
+                avg_bpm: t.avg_bpm,
+                camelot_key: t.camelot_key.clone(),
+                duration_sec: t.duration_sec,
+                loop_count: visible_loops,
+                artwork_url: t.artwork_url.clone(),
+            }
+        })
+        .collect();
+
+    let bpm_min = bpms.iter().copied().reduce(f64::min);
+    let bpm_max = bpms.iter().copied().reduce(f64::max);
+
+    HubPackSummary {
+        id: manifest.id.clone(),
+        name: manifest.name.clone(),
+        author: if manifest.author.trim().is_empty() {
+            "Unknown DJ".to_string()
+        } else {
+            manifest.author.clone()
+        },
+        description: manifest.description.clone(),
+        tags: manifest.tags.clone(),
+        version: if manifest.version.trim().is_empty() {
+            "1.0.0".to_string()
+        } else {
+            manifest.version.clone()
+        },
+        accent_color: manifest.accent_color.clone(),
+        cover_url: manifest.cover_url.clone(),
+        track_count: manifest.tracks.len(),
+        loop_count: total_loops,
+        bpm_min,
+        bpm_max,
+        camelot_keys: keys_set.into_iter().collect(),
+        total_size_bytes,
+        installs: 0,
+        created_at: manifest.created_at.clone(),
+        updated_at: manifest.updated_at.clone(),
+        tracks_preview,
+        manifest_url,
+    }
+}
+
+/// Upload a local file to Vercel Blob by requesting a scoped client token from `token_endpoint`
+/// (e.g. `{hub_url}/api/packs/upload-token` or `{hub_url}/api/sets/upload-token`) and uploading
+/// via direct PUT (<= 4.5 MB) or S3-compatible Multipart Upload (> 4.5 MB).
+pub(crate) fn upload_blob_with_token_endpoint(
+    client: &reqwest::blocking::Client,
+    token_endpoint: &str,
+    token_body: &serde_json::Value,
+    owner_token: Option<&str>,
+    disk_path: &Path,
+    ext: &str,
+    size_bytes: u64,
+    on_bytes: &mut impl FnMut(u64),
+) -> Result<String> {
+    let content_type = ext_to_mime(ext);
+
+    let mut token_req = client.post(token_endpoint).json(token_body);
+    if let Some(tok) = owner_token.filter(|s| !s.trim().is_empty()) {
+        token_req = token_req.header("x-pack-token", tok);
+    }
+    let token_res = token_req
+        .send()
+        .context("Failed to contact MashedUp Hub for upload token")?;
+    if !token_res.status().is_success() {
+        let status = token_res.status();
+        let body = token_res.text().unwrap_or_default();
+        anyhow::bail!("Upload token error ({status}): {body}");
+    }
+    let tok: UploadTokenResponse = token_res.json()?;
+
+    upload_blob_raw(
+        client,
+        &tok.blob_api_url,
+        &tok.api_version,
+        &tok.client_token,
+        &tok.pathname,
+        disk_path,
+        content_type,
+        size_bytes,
+        true,
+        false,
+        on_bytes,
+    )
+}
+
+fn upload_file_to_cloud_backend(
+    client: &reqwest::blocking::Client,
+    backend: &CloudBackend,
     published_pack_id: &str,
     owner_token: Option<&str>,
     asset: &PreparedExportAsset,
     on_bytes: &mut impl FnMut(u64),
 ) -> Result<String> {
     let pathname = format!("packs/{}/{}", published_pack_id, asset.archive_path);
-    let content_type = ext_to_mime(&asset.ext);
-    let token_endpoint = format!("{hub_url}/api/packs/upload-token");
-    let token_body = serde_json::json!({
-        "pack_id": published_pack_id,
-        "pathname": pathname,
-        "content_type": content_type,
-    });
-    upload_blob_with_token_endpoint(
-        client,
-        &token_endpoint,
-        &token_body,
-        owner_token,
-        &asset.disk_path,
-        &asset.ext,
-        asset.size_bytes,
-        on_bytes,
-    )
+    match backend {
+        CloudBackend::DirectBlob(blob_token) => upload_blob_direct(
+            client,
+            blob_token,
+            &pathname,
+            &asset.disk_path,
+            &asset.ext,
+            asset.size_bytes,
+            on_bytes,
+        ),
+        CloudBackend::CustomHub(hub_url) => {
+            let content_type = ext_to_mime(&asset.ext);
+            let token_endpoint = format!("{hub_url}/api/packs/upload-token");
+            let token_body = serde_json::json!({
+                "pack_id": published_pack_id,
+                "pathname": pathname,
+                "content_type": content_type,
+            });
+            upload_blob_with_token_endpoint(
+                client,
+                &token_endpoint,
+                &token_body,
+                owner_token,
+                &asset.disk_path,
+                &asset.ext,
+                asset.size_bytes,
+                on_bytes,
+            )
+        }
+    }
 }
 
 pub fn publish_sample_pack_to_hub(
@@ -1484,7 +1983,7 @@ pub fn publish_sample_pack_to_hub(
     app: Option<&AppHandle>,
 ) -> Result<PublishPackResultDto> {
     let existing_pack = store.get_sample_pack(pack_id)?;
-    let hub_url = get_hub_url(store);
+    let backend = resolve_cloud_backend(store)?;
     let existing_token = store.get_sample_pack_publish_token(pack_id);
 
     let published_pack_id = existing_pack
@@ -1501,7 +2000,11 @@ pub fn publish_sample_pack_to_hub(
 
     let mut bundle =
         prepare_pack_bundle(store, artwork_cache_dir, pack_id, Some(&published_pack_id))?;
-    let client = build_http_client_for_origin(extract_origin(&hub_url))?;
+    let allowed_origin = match &backend {
+        CloudBackend::CustomHub(hub_url) => extract_origin(hub_url),
+        CloudBackend::DirectBlob(_) => None,
+    };
+    let client = build_http_client_for_origin(allowed_origin)?;
 
     let total_bytes = bundle.total_bytes.max(1);
     let mut bytes_done = 0u64;
@@ -1521,9 +2024,9 @@ pub fn publish_sample_pack_to_hub(
 
     if let Some(ref cover) = bundle.cover_asset {
         let stage = "Uploading cover artwork...".to_string();
-        let url = upload_file_to_vercel_blob(
+        let url = upload_file_to_cloud_backend(
             &client,
-            &hub_url,
+            &backend,
             &published_pack_id,
             existing_token.as_deref(),
             cover,
@@ -1548,9 +2051,9 @@ pub fn publish_sample_pack_to_hub(
     for (&t_idx, art) in &bundle.track_artworks {
         let title = bundle.manifest.tracks[t_idx].title.clone();
         let stage = format!("Uploading artwork for {title}...");
-        let url = upload_file_to_vercel_blob(
+        let url = upload_file_to_cloud_backend(
             &client,
-            &hub_url,
+            &backend,
             &published_pack_id,
             existing_token.as_deref(),
             art,
@@ -1576,9 +2079,9 @@ pub fn publish_sample_pack_to_hub(
         let track_title = bundle.manifest.tracks[*t_idx].title.clone();
         let stem_name = bundle.manifest.tracks[*t_idx].stems[*s_idx].stem_type.clone();
         let stage = format!("Uploading {track_title} ({stem_name})...");
-        let url = upload_file_to_vercel_blob(
+        let url = upload_file_to_cloud_backend(
             &client,
-            &hub_url,
+            &backend,
             &published_pack_id,
             existing_token.as_deref(),
             asset,
@@ -1606,9 +2109,9 @@ pub fn publish_sample_pack_to_hub(
             .stem_type
             .clone();
         let stage = format!("Uploading {lp_label} clip ({stem_name})...");
-        let url = upload_file_to_vercel_blob(
+        let url = upload_file_to_cloud_backend(
             &client,
-            &hub_url,
+            &backend,
             &published_pack_id,
             existing_token.as_deref(),
             asset,
@@ -1642,28 +2145,62 @@ pub fn publish_sample_pack_to_hub(
         },
     );
 
-    let mut pub_req = client
-        .post(format!("{hub_url}/api/packs"))
-        .json(&serde_json::json!({ "manifest": bundle.manifest }));
-    if let Some(tok) = existing_token.as_deref() {
-        pub_req = pub_req.header("x-pack-token", tok);
-    }
-    let pub_res = pub_req
-        .send()
-        .context("Failed to register published pack on Hub")?;
-    if !pub_res.status().is_success() {
-        let status = pub_res.status();
-        let body = pub_res.text().unwrap_or_default();
-        anyhow::bail!("Publish failed ({status}): {body}");
-    }
-    let published: PublishApiResponse = pub_res.json()?;
+    let (final_id, share_url, delete_token) = match &backend {
+        CloudBackend::DirectBlob(blob_token) => {
+            let now = Utc::now().to_rfc3339();
+            if bundle.manifest.created_at.trim().is_empty() {
+                bundle.manifest.created_at = now.clone();
+            }
+            bundle.manifest.updated_at = now;
+            let manifest_json = serde_json::to_vec_pretty(&bundle.manifest)?;
+            let manifest_url = put_json_blob_direct(
+                &client,
+                blob_token,
+                &format!("packs/{published_pack_id}/manifest.json"),
+                manifest_json,
+            )?;
+            let summary = build_pack_catalog_summary(&bundle.manifest, Some(manifest_url.clone()));
+            let catalog_json = serde_json::to_vec_pretty(&summary)?;
+            let _ = put_json_blob_direct(
+                &client,
+                blob_token,
+                &format!("catalog/packs/{published_pack_id}.json"),
+                catalog_json,
+            )?;
+            let custom_hub = get_hub_url(store);
+            let share = if !custom_hub.is_empty() {
+                format!("{custom_hub}/pack/{published_pack_id}")
+            } else {
+                manifest_url
+            };
+            (
+                published_pack_id.clone(),
+                share,
+                "vercel-blob-direct".to_string(),
+            )
+        }
+        CloudBackend::CustomHub(hub_url) => {
+            let mut pub_req = client
+                .post(format!("{hub_url}/api/packs"))
+                .json(&serde_json::json!({ "manifest": bundle.manifest }));
+            if let Some(tok) = existing_token.as_deref() {
+                pub_req = pub_req.header("x-pack-token", tok);
+            }
+            let pub_res = pub_req
+                .send()
+                .context("Failed to register published pack on Hub")?;
+            if !pub_res.status().is_success() {
+                let status = pub_res.status();
+                let body = pub_res.text().unwrap_or_default();
+                anyhow::bail!("Publish failed ({status}): {body}");
+            }
+            let published: PublishApiResponse = pub_res.json()?;
+            (published.id, published.share_url, published.delete_token)
+        }
+    };
 
-    let updated_pack = store.set_sample_pack_publish_info(
-        pack_id,
-        &published.id,
-        &published.share_url,
-        &published.delete_token,
-    )?;
+    let updated_pack =
+        store.set_sample_pack_publish_info(pack_id, &final_id, &share_url, &delete_token)?;
 
     emit_progress(
         app,
@@ -1679,8 +2216,8 @@ pub fn publish_sample_pack_to_hub(
 
     Ok(PublishPackResultDto {
         pack: updated_pack,
-        published_pack_id: published.id,
-        share_url: published.share_url,
+        published_pack_id: final_id,
+        share_url,
     })
 }
 
@@ -1693,15 +2230,51 @@ pub fn unpublish_sample_pack_from_hub(
         .published_pack_id
         .as_deref()
         .ok_or_else(|| anyhow!("Sample pack is not published online"))?;
-    let token = store
-        .get_sample_pack_publish_token(pack_id)
-        .ok_or_else(|| anyhow!("No owner token found for this published pack"))?;
+    let owner_token = store.get_sample_pack_publish_token(pack_id);
 
+    let is_direct_blob = owner_token.as_deref() == Some("vercel-blob-direct")
+        || pack
+            .published_url
+            .as_deref()
+            .map(|u| u.contains("blob.vercel-storage.com"))
+            .unwrap_or(false);
+
+    if is_direct_blob {
+        let blob_token = get_vercel_blob_token(store).ok_or_else(|| {
+            anyhow!(
+                "Configure your Vercel Blob Read/Write Token in Settings → Cloud Storage to unpublish this pack."
+            )
+        })?;
+        let client = build_http_client_for_origin(None)?;
+        let mut urls: Vec<String> = list_blobs_direct(
+            &client,
+            &blob_token,
+            &format!("packs/{published_id}/"),
+        )?
+        .into_iter()
+        .map(|b| b.url)
+        .collect();
+        if let Some(cat) = find_exact_blob_direct(
+            &client,
+            &blob_token,
+            &format!("catalog/packs/{published_id}.json"),
+        )? {
+            urls.push(cat.url);
+        }
+        delete_blobs_direct(&client, &blob_token, &urls)?;
+        return store.clear_sample_pack_publish_info(pack_id);
+    }
+
+    let token = owner_token
+        .ok_or_else(|| anyhow!("No owner token found for this published pack"))?;
     let hub_url = pack
         .published_url
         .as_deref()
         .and_then(extract_origin)
         .unwrap_or_else(|| get_hub_url(store));
+    if hub_url.is_empty() {
+        anyhow::bail!("No Pack Hub URL configured to unpublish this pack.");
+    }
 
     let client = build_http_client_for_origin(extract_origin(&hub_url))?;
     let res = client
@@ -1723,23 +2296,85 @@ pub fn list_hub_sample_packs(
     store: &LibraryStore,
     query: Option<&str>,
 ) -> Result<Vec<HubPackSummary>> {
-    let hub_url = get_hub_url(store);
-    let client = build_http_client_for_origin(extract_origin(&hub_url))?;
-    let mut url = Url::parse(&format!("{hub_url}/api/packs"))?;
-    if let Some(q) = query.map(str::trim).filter(|s| !s.is_empty()) {
-        url.query_pairs_mut().append_pair("q", q);
+    match resolve_cloud_backend(store)? {
+        CloudBackend::DirectBlob(blob_token) => {
+            let client = build_http_client_for_origin(None)?;
+            let blobs = list_blobs_direct(&client, &blob_token, "catalog/packs/")?;
+            let mut summaries = Vec::new();
+            for b in blobs {
+                if !b.pathname.ends_with(".json") {
+                    continue;
+                }
+                let fetch_url = cache_bust_blob_url(&b.url, b.uploaded_at.as_deref());
+                if validate_download_url(&fetch_url, None).is_err() {
+                    continue;
+                }
+                if let Ok(res) = client.get(&fetch_url).send() {
+                    if res.status().is_success() {
+                        if let Ok(entry) = res.json::<HubPackSummary>() {
+                            if !entry.id.is_empty() && !entry.name.is_empty() {
+                                summaries.push(entry);
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(q) = query
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+            {
+                summaries.retain(|p| {
+                    p.name.to_ascii_lowercase().contains(&q)
+                        || p.author.to_ascii_lowercase().contains(&q)
+                        || p.description.to_ascii_lowercase().contains(&q)
+                        || p.tags.iter().any(|t| t.to_ascii_lowercase().contains(&q))
+                        || p.camelot_keys
+                            .iter()
+                            .any(|k| k.to_ascii_lowercase().contains(&q))
+                        || p.tracks_preview.iter().any(|t| {
+                            t.title.to_ascii_lowercase().contains(&q)
+                                || t.artist
+                                    .as_deref()
+                                    .unwrap_or("")
+                                    .to_ascii_lowercase()
+                                    .contains(&q)
+                        })
+                });
+            }
+            summaries.sort_by(|a, b| {
+                let b_ts = if b.updated_at.is_empty() {
+                    &b.created_at
+                } else {
+                    &b.updated_at
+                };
+                let a_ts = if a.updated_at.is_empty() {
+                    &a.created_at
+                } else {
+                    &a.updated_at
+                };
+                b_ts.cmp(a_ts)
+            });
+            Ok(summaries)
+        }
+        CloudBackend::CustomHub(hub_url) => {
+            let client = build_http_client_for_origin(extract_origin(&hub_url))?;
+            let mut url = Url::parse(&format!("{hub_url}/api/packs"))?;
+            if let Some(q) = query.map(str::trim).filter(|s| !s.is_empty()) {
+                url.query_pairs_mut().append_pair("q", q);
+            }
+            let res = client
+                .get(url)
+                .send()
+                .context("Failed to fetch Sample Packs Hub catalog")?;
+            if !res.status().is_success() {
+                let status = res.status();
+                let body = res.text().unwrap_or_default();
+                anyhow::bail!("Hub catalog error ({status}): {body}");
+            }
+            let parsed: ListHubPacksResponse = res.json()?;
+            Ok(parsed.packs)
+        }
     }
-    let res = client
-        .get(url)
-        .send()
-        .context("Failed to fetch Sample Packs Hub catalog")?;
-    if !res.status().is_success() {
-        let status = res.status();
-        let body = res.text().unwrap_or_default();
-        anyhow::bail!("Hub catalog error ({status}): {body}");
-    }
-    let parsed: ListHubPacksResponse = res.json()?;
-    Ok(parsed.packs)
 }
 
 pub(crate) fn extract_origin(raw_url: &str) -> Option<String> {
@@ -1753,7 +2388,7 @@ pub(crate) fn extract_origin(raw_url: &str) -> Option<String> {
 }
 
 /// If `trimmed` looks like a scheme-less URL containing a host/domain and a `/` path
-/// (e.g. `mashedup-packs.vercel.app/pack/abc` or `localhost:3090/set/abc`), return it with
+/// (e.g. `packs.example.com/pack/abc` or `localhost:3090/set/abc`), return it with
 /// an explicit `http://` (for loopback) or `https://` scheme prepended.
 pub(crate) fn prepend_scheme_if_schemeless_url(trimmed: &str) -> Option<String> {
     if trimmed.contains("://") || !trimmed.contains('/') {
@@ -1778,7 +2413,7 @@ pub(crate) fn prepend_scheme_if_schemeless_url(trimmed: &str) -> Option<String> 
 }
 
 /// Resolve a raw pack ID, a `/pack/<id>` share URL, an `/api/packs/<id>` URL,
-/// a scheme-less URL (`mashedup-packs.vercel.app/pack/<id>`),
+/// a scheme-less URL (`packs.example.com/pack/<id>`),
 /// or a `mashedup://install-pack?...` / `mashedup://install-pack/<id>` deep link into `(hub_origin, pack_id)`.
 fn resolve_hub_pack_target(default_hub_url: &str, id_or_url: &str) -> Result<(String, String)> {
     let trimmed = id_or_url.trim();
@@ -1835,7 +2470,84 @@ pub fn fetch_hub_sample_pack(
 ) -> Result<HubPackDetailDto> {
     let default_hub = get_hub_url(store);
     let allowed_local_origin = extract_origin(&default_hub);
+
+    // 1. Direct manifest JSON URL (works without any Blob key so friends can install a shared link)
+    if let Some(direct_url) = extract_direct_manifest_url(id_or_url) {
+        validate_download_url(&direct_url, allowed_local_origin.as_deref())?;
+        let client = build_http_client_for_origin(allowed_local_origin)?;
+        let res = client
+            .get(&direct_url)
+            .send()
+            .with_context(|| format!("Failed to fetch pack manifest from {direct_url}"))?;
+        if !res.status().is_success() {
+            let status = res.status();
+            let body = res.text().unwrap_or_default();
+            anyhow::bail!("Pack manifest fetch failed ({status}): {body}");
+        }
+        let body_bytes = res.bytes()?;
+        let (manifest, summary) =
+            if let Ok(wrapped) = serde_json::from_slice::<GetHubPackResponse>(&body_bytes) {
+                (wrapped.manifest, wrapped.summary)
+            } else {
+                let m: PackManifest = serde_json::from_slice(&body_bytes)
+                    .context("Invalid Sample Pack manifest JSON")?;
+                let s = build_pack_catalog_summary(&m, Some(direct_url.clone()));
+                (m, Some(s))
+            };
+        let installed_pack_id = store.find_sample_pack_by_published_id(&manifest.id);
+        return Ok(HubPackDetailDto {
+            share_url: direct_url,
+            manifest,
+            summary,
+            installed_pack_id,
+        });
+    }
+
+    // 2. Resolve URL or bare ID
     let (origin, pack_id) = resolve_hub_pack_target(&default_hub, id_or_url)?;
+
+    if origin.is_empty() || (origin == default_hub && get_vercel_blob_token(store).is_some()) {
+        if let Some(blob_token) = get_vercel_blob_token(store) {
+            let client = build_http_client_for_origin(None)?;
+            let pathname = format!("packs/{pack_id}/manifest.json");
+            let blob = find_exact_blob_direct(&client, &blob_token, &pathname)?
+                .ok_or_else(|| {
+                    anyhow!("Sample pack \"{pack_id}\" not found in your Vercel Blob store")
+                })?;
+            let fetch_url = cache_bust_blob_url(&blob.url, blob.uploaded_at.as_deref());
+            validate_download_url(&fetch_url, None)?;
+            let res = client
+                .get(&fetch_url)
+                .send()
+                .with_context(|| format!("Failed to fetch pack \"{pack_id}\" manifest"))?;
+            if !res.status().is_success() {
+                let status = res.status();
+                let body = res.text().unwrap_or_default();
+                anyhow::bail!("Pack lookup failed ({status}): {body}");
+            }
+            let manifest: PackManifest = res.json()?;
+            let summary = build_pack_catalog_summary(&manifest, Some(blob.url.clone()));
+            let installed_pack_id = store.find_sample_pack_by_published_id(&manifest.id);
+            let share_url = if !default_hub.is_empty() {
+                format!("{default_hub}/pack/{}", manifest.id)
+            } else {
+                blob.url
+            };
+            return Ok(HubPackDetailDto {
+                share_url,
+                manifest,
+                summary: Some(summary),
+                installed_pack_id,
+            });
+        }
+    }
+
+    if origin.is_empty() {
+        anyhow::bail!(
+            "Paste a full manifest/share URL or configure your Vercel Blob Read/Write Token in Settings → Cloud Storage."
+        );
+    }
+
     let api_url = format!("{origin}/api/packs/{pack_id}");
     validate_download_url(&api_url, allowed_local_origin.as_deref())?;
     let client = build_http_client_for_origin(allowed_local_origin)?;
@@ -3108,20 +3820,30 @@ mod tests {
 
     #[test]
     fn resolve_hub_pack_target_and_validate_download_url_security() {
-        let default_hub = "https://mashedup-packs.vercel.app";
+        let default_hub = "https://packs.example.com";
 
         assert_eq!(
             resolve_hub_pack_target(default_hub, "mashedup://install-pack/my-pack-abc123").unwrap(),
             (default_hub.to_string(), "my-pack-abc123".to_string())
         );
         assert_eq!(
-            resolve_hub_pack_target(default_hub, "mashedup-packs.vercel.app/pack/my-pack-abc123")
+            resolve_hub_pack_target(default_hub, "packs.example.com/pack/my-pack-abc123")
                 .unwrap(),
             (
-                "https://mashedup-packs.vercel.app".to_string(),
+                "https://packs.example.com".to_string(),
                 "my-pack-abc123".to_string()
             )
         );
+        assert_eq!(
+            extract_direct_manifest_url(
+                "https://store.public.blob.vercel-storage.com/packs/my-pack-abc123/manifest.json"
+            ),
+            Some(
+                "https://store.public.blob.vercel-storage.com/packs/my-pack-abc123/manifest.json"
+                    .to_string()
+            )
+        );
+        assert_eq!(DEFAULT_PACK_HUB_URL, "");
         assert_eq!(
             resolve_hub_pack_target(default_hub, "localhost:3090/pack/my-pack-abc123").unwrap(),
             (

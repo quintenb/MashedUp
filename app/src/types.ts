@@ -1889,6 +1889,19 @@ export interface HubPackSummary {
   created_at: string;
   updated_at: string;
   tracks_preview: HubPackTrackPreview[];
+  manifest_url?: string | null;
+}
+
+export interface CloudStorageSettingsDto {
+  vercel_blob_token: string;
+  env_token_present: boolean;
+  hub_url: string;
+  configured: boolean;
+}
+
+export interface CloudStorageTestResultDto {
+  ok: boolean;
+  message: string;
 }
 
 export interface HubPackDetailDto {
@@ -2046,6 +2059,7 @@ export interface HubSetSummary {
   created_at: string;
   updated_at: string;
   samples_preview: HubSetSamplePreview[];
+  manifest_url?: string | null;
 }
 
 export interface HubSetDetailDto {

@@ -178,7 +178,8 @@ export const SamplePacksView: React.FC<SamplePacksViewProps> = React.memo(
     const [busyOp, setBusyOp] = useState<string | null>(null);
 
     // Hub browser state
-    const [hubUrl, setHubUrl] = useState<string>("https://mashedup-packs.vercel.app");
+    const [hubUrl, setHubUrl] = useState<string>("");
+    const [cloudConfigured, setCloudConfigured] = useState<boolean>(false);
     const [hubPacks, setHubPacks] = useState<HubPackSummary[]>([]);
     const [hubLoading, setHubLoading] = useState(false);
     const [hubError, setHubError] = useState<string | null>(null);
@@ -298,7 +299,13 @@ export const SamplePacksView: React.FC<SamplePacksViewProps> = React.memo(
     // Subscribe to pack export/publish/install progress events
     useEffect(() => {
       if (!isTauri()) return;
-      api.getSamplePackHubUrl().then(setHubUrl).catch(() => {});
+      api
+        .getCloudStorageSettings()
+        .then((s) => {
+          setHubUrl(s.hub_url || "");
+          setCloudConfigured(Boolean(s.configured));
+        })
+        .catch(() => {});
       const unlisten = api.onPackProgress((evt) => {
         setProgress(evt);
         if (evt.progress >= 1) {
@@ -318,6 +325,14 @@ export const SamplePacksView: React.FC<SamplePacksViewProps> = React.memo(
       setHubLoading(true);
       setHubError(null);
       try {
+        const cfg = await api.getCloudStorageSettings();
+        if (hubReqIdRef.current !== reqId) return;
+        setHubUrl(cfg.hub_url || "");
+        setCloudConfigured(Boolean(cfg.configured));
+        if (!cfg.configured) {
+          setHubPacks([]);
+          return;
+        }
         const list = await api.listHubSamplePacks(q ?? null);
         if (hubReqIdRef.current !== reqId) return;
         setHubPacks(list);
@@ -1614,7 +1629,11 @@ export const SamplePacksView: React.FC<SamplePacksViewProps> = React.memo(
                         void handleInspectHubLink(installLinkInput);
                       }
                     }}
-                    placeholder={`Paste share link (${hubUrl}/pack/... or /set/...) or ID...`}
+                    placeholder={
+                      hubUrl
+                        ? `Paste share link (${hubUrl}/pack/... or manifest URL) or ID...`
+                        : "Paste a pack/set manifest share URL or pack ID..."
+                    }
                     className="h-8 bg-[#0b0b0e] pl-8 text-xs"
                   />
                 </div>
@@ -1638,7 +1657,7 @@ export const SamplePacksView: React.FC<SamplePacksViewProps> = React.memo(
                 <Input
                   value={hubQuery}
                   onChange={(e) => setHubQuery(e.target.value)}
-                  placeholder="Search hub packs..."
+                  placeholder="Search your online packs..."
                   className="h-8 bg-[#0b0b0e] pl-8 text-xs"
                 />
               </div>
@@ -1649,7 +1668,7 @@ export const SamplePacksView: React.FC<SamplePacksViewProps> = React.memo(
                 onClick={() => void fetchHubCatalog(hubQuery)}
                 disabled={hubLoading}
                 className="size-8"
-                title="Refresh Hub catalog"
+                title="Refresh Online Packs"
               >
                 <RefreshCw className={cn("size-3.5", hubLoading && "animate-spin")} />
               </Button>
@@ -1657,11 +1676,27 @@ export const SamplePacksView: React.FC<SamplePacksViewProps> = React.memo(
 
             {/* Hub Catalog Grid */}
             <div className="min-h-0 flex-1 overflow-y-auto rounded-lg border border-white/[0.08] bg-[#0b0b0e] p-3">
-              {hubError ? (
+              {!cloudConfigured && !hubLoading ? (
+                <div className="flex flex-col items-center justify-center gap-2.5 py-16 text-center">
+                  <Globe className="size-9 text-sky-400/70" />
+                  <div className="text-xs font-semibold text-zinc-200">
+                    Connect Your Own Vercel Blob Key
+                  </div>
+                  <div className="max-w-md text-[11px] leading-relaxed text-zinc-400">
+                    Online Sample Packs use your own Vercel Blob store (no central server). Add your{" "}
+                    <code className="rounded bg-white/[0.06] px-1 py-0.5 font-mono text-[10px] text-sky-300">
+                      BLOB_READ_WRITE_TOKEN
+                    </code>{" "}
+                    in <strong className="text-zinc-200">Settings → Cloud Storage</strong> to
+                    publish and browse your cloud packs — or paste any direct share link above to
+                    install a pack.
+                  </div>
+                </div>
+              ) : hubError ? (
                 <div className="flex flex-col items-center justify-center gap-2 py-14 text-center">
                   <CloudOff className="size-8 text-red-400" />
                   <div className="text-xs font-medium text-red-300">
-                    Could not reach Sample Packs Hub ({hubUrl})
+                    Could not reach Cloud Storage{hubUrl ? ` (${hubUrl})` : ""}
                   </div>
                   <div className="max-w-md font-mono text-[11px] text-zinc-500">
                     {hubError}
@@ -1682,9 +1717,10 @@ export const SamplePacksView: React.FC<SamplePacksViewProps> = React.memo(
               ) : hubPacks.length === 0 ? (
                 <div className="flex flex-col items-center justify-center gap-2 py-16 text-center text-xs text-zinc-400">
                   <Globe className="size-9 text-zinc-700" />
-                  <span>No online packs found.</span>
+                  <span>No online packs published in your store yet.</span>
                   <span className="text-[11px] text-zinc-500">
-                    Publish one of your local packs to share it on {hubUrl}.
+                    Publish one of your local packs from My Packs to share it via your Vercel Blob
+                    store{hubUrl ? ` (${hubUrl})` : ""}.
                   </span>
                 </div>
               ) : (
@@ -1692,7 +1728,10 @@ export const SamplePacksView: React.FC<SamplePacksViewProps> = React.memo(
                   {hubPacks.map((pack) => {
                     const installedLocal = installedByPublishedId.get(pack.id);
                     const bpm = formatBpmRange(pack.bpm_min, pack.bpm_max);
-                    const shareUrl = `${hubUrl}/pack/${pack.id}`;
+                    const shareUrl =
+                      (hubUrl ? `${hubUrl}/pack/${pack.id}` : null) ??
+                      pack.manifest_url ??
+                      pack.id;
                     const previewTracks = pack.tracks_preview.slice(0, 3);
                     const remainingTrackCount =
                       Math.max(pack.track_count, pack.tracks_preview.length) -
@@ -1878,7 +1917,7 @@ export const SamplePacksView: React.FC<SamplePacksViewProps> = React.memo(
                   <Input
                     value={formName}
                     onChange={(e) => setFormName(e.target.value)}
-                    placeholder="e.g. Daft Punk Stems"
+                    placeholder="e.g. Peak Hour Drums"
                     className="h-8 text-xs"
                   />
                 </div>
@@ -1887,7 +1926,7 @@ export const SamplePacksView: React.FC<SamplePacksViewProps> = React.memo(
                   <Input
                     value={formAuthor}
                     onChange={(e) => setFormAuthor(e.target.value)}
-                    placeholder="e.g. Quinten"
+                    placeholder="e.g. Your DJ Name"
                     className="h-8 text-xs"
                   />
                 </div>

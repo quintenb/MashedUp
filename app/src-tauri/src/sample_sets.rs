@@ -22,10 +22,13 @@ use crate::db::{
 };
 use crate::sample_clips;
 use crate::sample_packs::{
-    build_http_client_for_origin, clear_stale_stem_files, download_url_to_file, emit_progress,
-    ext_to_mime, extract_origin, get_hub_url, guess_ext_from_url, prepend_scheme_if_schemeless_url,
-    sanitize_ext, sanitize_key, slugify, upload_blob_with_token_endpoint, validate_download_url,
-    PackProgressEvent,
+    build_http_client_for_origin, cache_bust_blob_url, clear_stale_stem_files,
+    delete_blobs_direct, download_url_to_file, emit_progress, ext_to_mime,
+    extract_direct_manifest_url, extract_origin, find_exact_blob_direct, get_hub_url,
+    get_vercel_blob_token, guess_ext_from_url, list_blobs_direct,
+    prepend_scheme_if_schemeless_url, put_json_blob_direct, resolve_cloud_backend, sanitize_ext,
+    sanitize_key, slugify, upload_blob_direct, upload_blob_with_token_endpoint,
+    validate_download_url, CloudBackend, PackProgressEvent,
 };
 
 pub const SET_FORMAT_VERSION: u32 = 1;
@@ -243,6 +246,8 @@ pub struct HubSetSummary {
     pub updated_at: String,
     #[serde(default)]
     pub samples_preview: Vec<HubSetSamplePreview>,
+    #[serde(default)]
+    pub manifest_url: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -685,32 +690,126 @@ fn prepare_set_bundle(
     })
 }
 
-fn upload_set_asset_to_blob(
+fn build_set_catalog_summary(
+    manifest: &SetManifest,
+    manifest_url: Option<String>,
+) -> HubSetSummary {
+    let tracks_by_key: HashMap<&str, &SetTrackEntry> = manifest
+        .tracks
+        .iter()
+        .map(|t| (t.track_key.as_str(), t))
+        .collect();
+
+    let mut slot_coords: HashMap<&str, (usize, usize)> = HashMap::new();
+    for (lane_idx, lane_slots) in manifest.lanes_state.iter().enumerate() {
+        for (slot_idx, cell) in lane_slots.iter().enumerate() {
+            if let Some(ref key) = cell {
+                slot_coords.entry(key.as_str()).or_insert((lane_idx, slot_idx));
+            }
+        }
+    }
+
+    let mut total_size_bytes = 0u64;
+    let samples_preview: Vec<HubSetSamplePreview> = manifest
+        .samples
+        .iter()
+        .map(|s| {
+            for st in &s.stems {
+                total_size_bytes = total_size_bytes.saturating_add(st.size_bytes);
+            }
+            let trk = tracks_by_key.get(s.track_key.as_str()).copied();
+            let coords = slot_coords.get(s.sample_key.as_str()).copied();
+            HubSetSamplePreview {
+                sample_key: s.sample_key.clone(),
+                label: s.label.clone(),
+                track_title: trk.map(|t| t.title.clone()).unwrap_or_default(),
+                track_artist: trk.and_then(|t| t.artist.clone()),
+                stem_type: s.stem_type.clone(),
+                active_stems: s.active_stems.clone(),
+                bpm: s.bpm_override.or_else(|| trk.and_then(|t| t.avg_bpm)),
+                camelot_key: s
+                    .camelot_override
+                    .clone()
+                    .or_else(|| trk.and_then(|t| t.camelot_key.clone())),
+                bar_count: s.bar_count,
+                play_mode: s.play_mode.clone(),
+                lane: coords.map(|(l, _)| l),
+                slot: coords.map(|(_, sl)| sl),
+                artwork_url: trk.and_then(|t| t.artwork_url.clone()),
+            }
+        })
+        .collect();
+
+    HubSetSummary {
+        id: manifest.id.clone(),
+        name: manifest.name.clone(),
+        author: if manifest.author.trim().is_empty() {
+            "Unknown DJ".to_string()
+        } else {
+            manifest.author.clone()
+        },
+        description: manifest.description.clone(),
+        tags: manifest.tags.clone(),
+        version: if manifest.version.trim().is_empty() {
+            "1.0.0".to_string()
+        } else {
+            manifest.version.clone()
+        },
+        accent_color: manifest.accent_color.clone(),
+        cover_url: manifest.cover_url.clone(),
+        master_bpm: manifest.master_bpm,
+        master_camelot: manifest.master_camelot.clone(),
+        sample_count: manifest.samples.len(),
+        track_count: manifest.tracks.len(),
+        scene_count: manifest.scenes.len(),
+        total_size_bytes,
+        installs: 0,
+        created_at: manifest.created_at.clone(),
+        updated_at: manifest.updated_at.clone(),
+        samples_preview,
+        manifest_url,
+    }
+}
+
+fn upload_set_asset_to_cloud_backend(
     client: &reqwest::blocking::Client,
-    hub_url: &str,
+    backend: &CloudBackend,
     published_set_id: &str,
     owner_token: Option<&str>,
     asset: &PreparedSetAsset,
     on_bytes: &mut impl FnMut(u64),
 ) -> Result<String> {
     let pathname = format!("sets/{}/{}", published_set_id, asset.archive_path);
-    let content_type = ext_to_mime(&asset.ext);
-    let token_endpoint = format!("{hub_url}/api/sets/upload-token");
-    let token_body = serde_json::json!({
-        "set_id": published_set_id,
-        "pathname": pathname,
-        "content_type": content_type,
-    });
-    upload_blob_with_token_endpoint(
-        client,
-        &token_endpoint,
-        &token_body,
-        owner_token,
-        &asset.disk_path,
-        &asset.ext,
-        asset.size_bytes,
-        on_bytes,
-    )
+    match backend {
+        CloudBackend::DirectBlob(blob_token) => upload_blob_direct(
+            client,
+            blob_token,
+            &pathname,
+            &asset.disk_path,
+            &asset.ext,
+            asset.size_bytes,
+            on_bytes,
+        ),
+        CloudBackend::CustomHub(hub_url) => {
+            let content_type = ext_to_mime(&asset.ext);
+            let token_endpoint = format!("{hub_url}/api/sets/upload-token");
+            let token_body = serde_json::json!({
+                "set_id": published_set_id,
+                "pathname": pathname,
+                "content_type": content_type,
+            });
+            upload_blob_with_token_endpoint(
+                client,
+                &token_endpoint,
+                &token_body,
+                owner_token,
+                &asset.disk_path,
+                &asset.ext,
+                asset.size_bytes,
+                on_bytes,
+            )
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -726,7 +825,7 @@ pub fn publish_sample_set_to_hub(
     let existing_set = store
         .get_mashup_set(set_id)?
         .ok_or_else(|| anyhow!("Sample Set not found: {set_id}"))?;
-    let hub_url = get_hub_url(store);
+    let backend = resolve_cloud_backend(store)?;
     let existing_token = store.get_mashup_set_publish_token(set_id);
 
     let published_set_id = existing_set
@@ -763,7 +862,11 @@ pub fn publish_sample_set_to_hub(
         options,
     )?;
 
-    let client = build_http_client_for_origin(extract_origin(&hub_url))?;
+    let allowed_origin = match &backend {
+        CloudBackend::CustomHub(hub_url) => extract_origin(hub_url),
+        CloudBackend::DirectBlob(_) => None,
+    };
+    let client = build_http_client_for_origin(allowed_origin)?;
     let total_bytes = bundle.total_bytes.max(1);
     let mut bytes_done = 0u64;
     let set_name = bundle.manifest.name.clone();
@@ -771,9 +874,9 @@ pub fn publish_sample_set_to_hub(
     for (&t_idx, art) in &bundle.track_artworks {
         let title = bundle.manifest.tracks[t_idx].title.clone();
         let stage = format!("Uploading artwork for {title}...");
-        let url = upload_set_asset_to_blob(
+        let url = upload_set_asset_to_cloud_backend(
             &client,
-            &hub_url,
+            &backend,
             &published_set_id,
             existing_token.as_deref(),
             art,
@@ -801,9 +904,9 @@ pub fn publish_sample_set_to_hub(
             .stem_type
             .clone();
         let stage = format!("Uploading {label} ({stem_name})...");
-        let url = upload_set_asset_to_blob(
+        let url = upload_set_asset_to_cloud_backend(
             &client,
-            &hub_url,
+            &backend,
             &published_set_id,
             existing_token.as_deref(),
             asset,
@@ -837,27 +940,65 @@ pub fn publish_sample_set_to_hub(
         },
     );
 
-    let mut pub_req = client
-        .post(format!("{hub_url}/api/sets"))
-        .json(&serde_json::json!({ "manifest": bundle.manifest }));
-    if let Some(tok) = existing_token.as_deref() {
-        pub_req = pub_req.header("x-pack-token", tok);
-    }
-    let pub_res = pub_req
-        .send()
-        .context("Failed to register published Sample Set on Hub")?;
-    if !pub_res.status().is_success() {
-        let status = pub_res.status();
-        let body = pub_res.text().unwrap_or_default();
-        anyhow::bail!("Publish set failed ({status}): {body}");
-    }
-    let published: PublishSetApiResponse = pub_res.json()?;
+    let (final_id, share_url, delete_token) = match &backend {
+        CloudBackend::DirectBlob(blob_token) => {
+            let now = Utc::now().to_rfc3339();
+            if bundle.manifest.created_at.trim().is_empty() {
+                bundle.manifest.created_at = now.clone();
+            }
+            bundle.manifest.updated_at = now;
+            let manifest_json = serde_json::to_vec_pretty(&bundle.manifest)?;
+            let manifest_url = put_json_blob_direct(
+                &client,
+                blob_token,
+                &format!("sets/{published_set_id}/manifest.json"),
+                manifest_json,
+            )?;
+            let summary = build_set_catalog_summary(&bundle.manifest, Some(manifest_url.clone()));
+            let catalog_json = serde_json::to_vec_pretty(&summary)?;
+            let _ = put_json_blob_direct(
+                &client,
+                blob_token,
+                &format!("catalog/sets/{published_set_id}.json"),
+                catalog_json,
+            )?;
+            let custom_hub = get_hub_url(store);
+            let share = if !custom_hub.is_empty() {
+                format!("{custom_hub}/set/{published_set_id}")
+            } else {
+                manifest_url
+            };
+            (
+                published_set_id.clone(),
+                share,
+                "vercel-blob-direct".to_string(),
+            )
+        }
+        CloudBackend::CustomHub(hub_url) => {
+            let mut pub_req = client
+                .post(format!("{hub_url}/api/sets"))
+                .json(&serde_json::json!({ "manifest": bundle.manifest }));
+            if let Some(tok) = existing_token.as_deref() {
+                pub_req = pub_req.header("x-pack-token", tok);
+            }
+            let pub_res = pub_req
+                .send()
+                .context("Failed to register published Sample Set on Hub")?;
+            if !pub_res.status().is_success() {
+                let status = pub_res.status();
+                let body = pub_res.text().unwrap_or_default();
+                anyhow::bail!("Publish set failed ({status}): {body}");
+            }
+            let published: PublishSetApiResponse = pub_res.json()?;
+            (published.id, published.share_url, published.delete_token)
+        }
+    };
 
     let updated_set = store.set_mashup_set_publish_info(
         set_id,
-        &published.id,
-        &published.share_url,
-        &published.delete_token,
+        &final_id,
+        &share_url,
+        &delete_token,
         Some(&bundle.manifest.author),
         Some(&bundle.manifest.description),
         Some(&bundle.manifest.tags),
@@ -878,8 +1019,8 @@ pub fn publish_sample_set_to_hub(
 
     Ok(PublishSetResultDto {
         set: updated_set,
-        published_set_id: published.id,
-        share_url: published.share_url,
+        published_set_id: final_id,
+        share_url,
     })
 }
 
@@ -891,15 +1032,51 @@ pub fn unpublish_sample_set_from_hub(store: &LibraryStore, set_id: &str) -> Resu
         .published_set_id
         .as_deref()
         .ok_or_else(|| anyhow!("Sample Set is not published online"))?;
-    let token = store
-        .get_mashup_set_publish_token(set_id)
-        .ok_or_else(|| anyhow!("No owner token found for this published Sample Set"))?;
+    let owner_token = store.get_mashup_set_publish_token(set_id);
 
+    let is_direct_blob = owner_token.as_deref() == Some("vercel-blob-direct")
+        || set
+            .published_url
+            .as_deref()
+            .map(|u| u.contains("blob.vercel-storage.com"))
+            .unwrap_or(false);
+
+    if is_direct_blob {
+        let blob_token = get_vercel_blob_token(store).ok_or_else(|| {
+            anyhow!(
+                "Configure your Vercel Blob Read/Write Token in Settings → Cloud Storage to unpublish this Sample Set."
+            )
+        })?;
+        let client = build_http_client_for_origin(None)?;
+        let mut urls: Vec<String> = list_blobs_direct(
+            &client,
+            &blob_token,
+            &format!("sets/{published_id}/"),
+        )?
+        .into_iter()
+        .map(|b| b.url)
+        .collect();
+        if let Some(cat) = find_exact_blob_direct(
+            &client,
+            &blob_token,
+            &format!("catalog/sets/{published_id}.json"),
+        )? {
+            urls.push(cat.url);
+        }
+        delete_blobs_direct(&client, &blob_token, &urls)?;
+        return store.clear_mashup_set_publish_info(set_id);
+    }
+
+    let token = owner_token
+        .ok_or_else(|| anyhow!("No owner token found for this published Sample Set"))?;
     let hub_url = set
         .published_url
         .as_deref()
         .and_then(extract_origin)
         .unwrap_or_else(|| get_hub_url(store));
+    if hub_url.is_empty() {
+        anyhow::bail!("No Hub URL configured to unpublish this Sample Set.");
+    }
 
     let client = build_http_client_for_origin(extract_origin(&hub_url))?;
     let res = client
@@ -921,27 +1098,89 @@ pub fn list_hub_sample_sets(
     store: &LibraryStore,
     query: Option<&str>,
 ) -> Result<Vec<HubSetSummary>> {
-    let hub_url = get_hub_url(store);
-    let client = build_http_client_for_origin(extract_origin(&hub_url))?;
-    let mut url = Url::parse(&format!("{hub_url}/api/sets"))?;
-    if let Some(q) = query.map(str::trim).filter(|s| !s.is_empty()) {
-        url.query_pairs_mut().append_pair("q", q);
+    match resolve_cloud_backend(store)? {
+        CloudBackend::DirectBlob(blob_token) => {
+            let client = build_http_client_for_origin(None)?;
+            let blobs = list_blobs_direct(&client, &blob_token, "catalog/sets/")?;
+            let mut summaries = Vec::new();
+            for b in blobs {
+                if !b.pathname.ends_with(".json") {
+                    continue;
+                }
+                let fetch_url = cache_bust_blob_url(&b.url, b.uploaded_at.as_deref());
+                if validate_download_url(&fetch_url, None).is_err() {
+                    continue;
+                }
+                if let Ok(res) = client.get(&fetch_url).send() {
+                    if res.status().is_success() {
+                        if let Ok(entry) = res.json::<HubSetSummary>() {
+                            if !entry.id.is_empty() && !entry.name.is_empty() {
+                                summaries.push(entry);
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(q) = query
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+            {
+                summaries.retain(|s| {
+                    s.name.to_ascii_lowercase().contains(&q)
+                        || s.author.to_ascii_lowercase().contains(&q)
+                        || s.description.to_ascii_lowercase().contains(&q)
+                        || s.tags.iter().any(|t| t.to_ascii_lowercase().contains(&q))
+                        || s.master_camelot.to_ascii_lowercase().contains(&q)
+                        || s.samples_preview.iter().any(|sp| {
+                            sp.label.to_ascii_lowercase().contains(&q)
+                                || sp.track_title.to_ascii_lowercase().contains(&q)
+                                || sp
+                                    .track_artist
+                                    .as_deref()
+                                    .unwrap_or("")
+                                    .to_ascii_lowercase()
+                                    .contains(&q)
+                        })
+                });
+            }
+            summaries.sort_by(|a, b| {
+                let b_ts = if b.updated_at.is_empty() {
+                    &b.created_at
+                } else {
+                    &b.updated_at
+                };
+                let a_ts = if a.updated_at.is_empty() {
+                    &a.created_at
+                } else {
+                    &a.updated_at
+                };
+                b_ts.cmp(a_ts)
+            });
+            Ok(summaries)
+        }
+        CloudBackend::CustomHub(hub_url) => {
+            let client = build_http_client_for_origin(extract_origin(&hub_url))?;
+            let mut url = Url::parse(&format!("{hub_url}/api/sets"))?;
+            if let Some(q) = query.map(str::trim).filter(|s| !s.is_empty()) {
+                url.query_pairs_mut().append_pair("q", q);
+            }
+            let res = client
+                .get(url)
+                .send()
+                .context("Failed to fetch Sample Sets Hub catalog")?;
+            if !res.status().is_success() {
+                let status = res.status();
+                let body = res.text().unwrap_or_default();
+                anyhow::bail!("Hub sets catalog error ({status}): {body}");
+            }
+            let parsed: ListHubSetsResponse = res.json()?;
+            Ok(parsed.sets)
+        }
     }
-    let res = client
-        .get(url)
-        .send()
-        .context("Failed to fetch Sample Sets Hub catalog")?;
-    if !res.status().is_success() {
-        let status = res.status();
-        let body = res.text().unwrap_or_default();
-        anyhow::bail!("Hub sets catalog error ({status}): {body}");
-    }
-    let parsed: ListHubSetsResponse = res.json()?;
-    Ok(parsed.sets)
 }
 
 /// Resolve a raw set ID, a `/set/<id>` share URL, an `/api/sets/<id>` URL,
-/// a scheme-less URL (`mashedup-packs.vercel.app/set/<id>`),
+/// a scheme-less URL (`packs.example.com/set/<id>`),
 /// or a `mashedup://install-set?...` / `mashedup://install-set/<id>` deep link into `(hub_origin, set_id)`.
 fn resolve_hub_set_target(default_hub_url: &str, id_or_url: &str) -> Result<(String, String)> {
     let trimmed = id_or_url.trim();
@@ -995,7 +1234,84 @@ fn resolve_hub_set_target(default_hub_url: &str, id_or_url: &str) -> Result<(Str
 pub fn fetch_hub_sample_set(store: &LibraryStore, id_or_url: &str) -> Result<HubSetDetailDto> {
     let default_hub = get_hub_url(store);
     let allowed_local_origin = extract_origin(&default_hub);
+
+    // 1. Direct manifest JSON URL (works without any Blob key so anyone can install a shared link)
+    if let Some(direct_url) = extract_direct_manifest_url(id_or_url) {
+        validate_download_url(&direct_url, allowed_local_origin.as_deref())?;
+        let client = build_http_client_for_origin(allowed_local_origin)?;
+        let res = client
+            .get(&direct_url)
+            .send()
+            .with_context(|| format!("Failed to fetch sample set manifest from {direct_url}"))?;
+        if !res.status().is_success() {
+            let status = res.status();
+            let body = res.text().unwrap_or_default();
+            anyhow::bail!("Sample set manifest fetch failed ({status}): {body}");
+        }
+        let body_bytes = res.bytes()?;
+        let (manifest, summary) =
+            if let Ok(wrapped) = serde_json::from_slice::<GetHubSetResponse>(&body_bytes) {
+                (wrapped.manifest, wrapped.summary)
+            } else {
+                let m: SetManifest = serde_json::from_slice(&body_bytes)
+                    .context("Invalid Sample Set manifest JSON")?;
+                let s = build_set_catalog_summary(&m, Some(direct_url.clone()));
+                (m, Some(s))
+            };
+        let installed_set_id = store.find_mashup_set_by_published_id(&manifest.id);
+        return Ok(HubSetDetailDto {
+            share_url: direct_url,
+            manifest,
+            summary,
+            installed_set_id,
+        });
+    }
+
+    // 2. Resolve URL or bare ID
     let (origin, set_id) = resolve_hub_set_target(&default_hub, id_or_url)?;
+
+    if origin.is_empty() || (origin == default_hub && get_vercel_blob_token(store).is_some()) {
+        if let Some(blob_token) = get_vercel_blob_token(store) {
+            let client = build_http_client_for_origin(None)?;
+            let pathname = format!("sets/{set_id}/manifest.json");
+            let blob = find_exact_blob_direct(&client, &blob_token, &pathname)?
+                .ok_or_else(|| {
+                    anyhow!("Sample set \"{set_id}\" not found in your Vercel Blob store")
+                })?;
+            let fetch_url = cache_bust_blob_url(&blob.url, blob.uploaded_at.as_deref());
+            validate_download_url(&fetch_url, None)?;
+            let res = client
+                .get(&fetch_url)
+                .send()
+                .with_context(|| format!("Failed to fetch sample set \"{set_id}\" manifest"))?;
+            if !res.status().is_success() {
+                let status = res.status();
+                let body = res.text().unwrap_or_default();
+                anyhow::bail!("Sample set lookup failed ({status}): {body}");
+            }
+            let manifest: SetManifest = res.json()?;
+            let summary = build_set_catalog_summary(&manifest, Some(blob.url.clone()));
+            let installed_set_id = store.find_mashup_set_by_published_id(&manifest.id);
+            let share_url = if !default_hub.is_empty() {
+                format!("{default_hub}/set/{}", manifest.id)
+            } else {
+                blob.url
+            };
+            return Ok(HubSetDetailDto {
+                share_url,
+                manifest,
+                summary: Some(summary),
+                installed_set_id,
+            });
+        }
+    }
+
+    if origin.is_empty() {
+        anyhow::bail!(
+            "Paste a full manifest/share URL or configure your Vercel Blob Read/Write Token in Settings → Cloud Storage."
+        );
+    }
+
     let api_url = format!("{origin}/api/sets/{set_id}");
     validate_download_url(&api_url, allowed_local_origin.as_deref())?;
     let client = build_http_client_for_origin(allowed_local_origin)?;
@@ -1563,7 +1879,7 @@ mod tests {
             &saved_set.id,
             "peak-hour-test-set-abc123",
             &PublishSampleSetOptions {
-                author: Some("DJ Quinten".into()),
+                author: Some("DJ Demo".into()),
                 description: Some("Shared test set".into()),
                 tags: Some(vec!["house".into(), "mashup".into()]),
                 accent_color: Some("teal".into()),
@@ -1617,7 +1933,7 @@ mod tests {
         let installed = persist_installed_set_manifest(
             &dst_store,
             &local_set_id,
-            "https://mashedup-packs.vercel.app/set/peak-hour-test-set-abc123",
+            "https://packs.example.com/set/peak-hour-test-set-abc123",
             &manifest,
             &local_track_id_by_key,
             &HashMap::new(),
@@ -1626,7 +1942,7 @@ mod tests {
         .unwrap();
 
         assert_eq!(installed.name, "Peak Hour Test Set");
-        assert_eq!(installed.author, "DJ Quinten");
+        assert_eq!(installed.author, "DJ Demo");
         assert_eq!(installed.master_bpm, 126.5);
         assert_eq!(installed.master_camelot, "8A");
         assert_eq!(installed.source_kind, "installed_hub");
@@ -1655,7 +1971,7 @@ mod tests {
         let _reinstalled = persist_installed_set_manifest(
             &dst_store,
             &local_set_id,
-            "https://mashedup-packs.vercel.app/set/peak-hour-test-set-abc123",
+            "https://packs.example.com/set/peak-hour-test-set-abc123",
             &manifest,
             &local_track_id_by_key,
             &HashMap::new(),
@@ -1674,7 +1990,7 @@ mod tests {
 
     #[test]
     fn resolve_hub_set_target_handles_schemeless_and_path_based_deep_links() {
-        let default_hub = "https://mashedup-packs.vercel.app";
+        let default_hub = "https://packs.example.com";
 
         // Raw ID
         assert_eq!(
@@ -1686,7 +2002,7 @@ mod tests {
         assert_eq!(
             resolve_hub_set_target(
                 default_hub,
-                "https://mashedup-packs.vercel.app/set/my-set-abc123"
+                "https://packs.example.com/set/my-set-abc123"
             )
             .unwrap(),
             (default_hub.to_string(), "my-set-abc123".to_string())
@@ -1706,10 +2022,10 @@ mod tests {
 
         // Scheme-less domain URL
         assert_eq!(
-            resolve_hub_set_target(default_hub, "mashedup-packs.vercel.app/set/my-set-abc123")
+            resolve_hub_set_target(default_hub, "packs.example.com/set/my-set-abc123")
                 .unwrap(),
             (
-                "https://mashedup-packs.vercel.app".to_string(),
+                "https://packs.example.com".to_string(),
                 "my-set-abc123".to_string()
             )
         );
