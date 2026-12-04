@@ -10,11 +10,22 @@
 </p>
 
 <p align="center">
+  <a href="https://mashedup.nl"><strong>mashedup.nl</strong></a>
+</p>
+
+<p align="center">
+  <a href="https://mashedup.nl"><img src="https://img.shields.io/badge/website-mashedup.nl-111827.svg" alt="Website: mashedup.nl" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="MIT License" /></a>
   <img src="https://img.shields.io/badge/platform-macOS%20Apple%20Silicon-black.svg" alt="macOS Apple Silicon" />
   <img src="https://img.shields.io/badge/engine-Rust%20%2B%20CoreAudio-orange.svg" alt="Rust + CoreAudio" />
   <img src="https://img.shields.io/badge/desktop-Tauri%20v2%20%2B%20React-24C8DB.svg" alt="Tauri v2 + React" />
   <a href=".github/workflows/ci.yml"><img src="https://github.com/quintenb/MashedUp/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
+</p>
+
+<p align="center">
+  <a href="https://mashedup.nl">
+    <img src="assets/live-view.png" alt="MashedUp Live Performance View — 3-stem sample bank, Beat FX, AU/VST3 plugins, MIDI clips, and hardware controller status" width="100%" />
+  </a>
 </p>
 
 ---

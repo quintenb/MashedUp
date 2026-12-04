@@ -3,6 +3,7 @@ name = "mashedup-app"
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
+homepage = "https://mashedup.nl"
 repository = "https://github.com/quintenb/MashedUp"
 description = "MashedUp standalone macOS DJ stem mashup application"
 
