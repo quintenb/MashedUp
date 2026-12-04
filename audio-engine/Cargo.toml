@@ -2,7 +2,9 @@
 name = "mashedup-audio-engine"
 version = "0.1.0"
 edition = "2021"
-description = "Real-time CoreAudio 16-lane x 3-stem mashup audio engine, dynamic warper, and hardware drivers"
+license = "MIT"
+repository = "https://github.com/quintenb/MashedUp"
+description = "Real-time CoreAudio 16-lane x 3-stem mashup audio engine, dynamic warper, AU/VST3 plugin host, and hardware drivers"
 build = "build.rs"
 
 [build-dependencies]

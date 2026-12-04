@@ -27,6 +27,7 @@ import {
   Zap,
 } from "lucide-react";
 import { api } from "@/api";
+import { IngestRuntimeCard } from "@/components/IngestRuntimeBanner";
 import { Fader } from "@/components/audio-ui/fader";
 import { Lcd } from "@/components/audio-ui/lcd";
 import { Led } from "@/components/audio-ui/led";
@@ -64,6 +65,7 @@ import type {
   AudioDeviceInfo,
   AudioRoutingConfig,
   HardwareStatusDto,
+  IngestRuntimeStatusDto,
   LalalAiExtractionLevel,
   LalalAiSplitter,
   LalalAiTestResultDto,
@@ -83,6 +85,9 @@ interface HardwareSettingsViewProps {
   recordingFormat: RecorderFormat;
   onChangeRecordingFormat: (format: RecorderFormat) => void | Promise<void>;
   hardware: HardwareStatusDto | null;
+  runtimeStatus?: IngestRuntimeStatusDto | null;
+  onStartRuntimeInstall?: (force?: boolean) => void;
+  onCancelRuntimeInstall?: () => void;
   section?: SettingsSection;
   onChangeSection?: (section: SettingsSection) => void;
   onHardwareChanged: (h: HardwareStatusDto) => void;
@@ -507,6 +512,9 @@ export const HardwareSettingsView: React.FC<HardwareSettingsViewProps> = React.m
     recordingFormat,
     onChangeRecordingFormat,
     hardware,
+    runtimeStatus,
+    onStartRuntimeInstall,
+    onCancelRuntimeInstall,
     section,
     onChangeSection,
     onHardwareChanged,
@@ -1333,6 +1341,14 @@ export const HardwareSettingsView: React.FC<HardwareSettingsViewProps> = React.m
                     </p>
                   </div>
                 </div>
+
+                {runtimeStatus && onStartRuntimeInstall && onCancelRuntimeInstall && (
+                  <IngestRuntimeCard
+                    status={runtimeStatus}
+                    onStartInstall={onStartRuntimeInstall}
+                    onCancelInstall={onCancelRuntimeInstall}
+                  />
+                )}
 
                 {stemSettings && (
                   <>

@@ -3,6 +3,7 @@ import { toast } from "sonner";
 import { api, isTauri } from "./api";
 import { QuickCreateSamplePackDialog } from "./components/AddToSamplePackMenu";
 import { HardwareSettingsView, type SettingsSection } from "./components/HardwareSettingsView";
+import { IngestRuntimeBanner } from "./components/IngestRuntimeBanner";
 import { LibraryView } from "./components/LibraryView";
 import { MasterHeader, type AppView } from "./components/MasterHeader";
 import { MidiEditorView, type MidiEditTarget } from "./components/MidiEditorView";
@@ -20,6 +21,7 @@ import {
   type FxUnitSnapshot,
   type HardwareStatusDto,
   type IngestJobDto,
+  type IngestRuntimeStatusDto,
   type LaneSnapshot,
   type MashupSetDto,
   type MidiNoteEvent,
@@ -445,6 +447,8 @@ export default function App() {
   const [sets, setSets] = useState<MashupSetDto[]>([]);
   const [activeSetId, setActiveSetId] = useState<string | null>(null);
   const [ingestJobs, setIngestJobs] = useState<IngestJobDto[]>([]);
+  const [runtimeStatus, setRuntimeStatus] = useState<IngestRuntimeStatusDto | null>(null);
+  const [runtimeBannerDismissed, setRuntimeBannerDismissed] = useState(false);
   const [hardware, setHardware] = useState<HardwareStatusDto | null>(null);
   const [prepTrackId, setPrepTrackId] = useState<string | null>(null);
   const [prepareProgress, setPrepareProgress] = useState<PrepareProgressEvent | null>(null);
@@ -488,6 +492,28 @@ export default function App() {
 
   const notify = useCallback((msg: string) => {
     toast(msg);
+  }, []);
+
+  const handleStartRuntimeInstall = useCallback(async (force = false) => {
+    if (!isTauri()) return;
+    setRuntimeBannerDismissed(false);
+    try {
+      const next = await api.installIngestRuntime(force);
+      setRuntimeStatus(next);
+    } catch (e) {
+      toast.error(`Failed to start AI Engine setup: ${String(e)}`);
+    }
+  }, []);
+
+  const handleCancelRuntimeInstall = useCallback(async () => {
+    if (!isTauri()) return;
+    try {
+      const next = await api.cancelIngestRuntimeInstall();
+      setRuntimeStatus(next);
+      toast("AI Ingest Engine setup cancelled");
+    } catch (e) {
+      toast.error(`Failed to cancel setup: ${String(e)}`);
+    }
   }, []);
 
   const refreshRecordings = useCallback(async () => {
@@ -796,6 +822,7 @@ export default function App() {
     };
 
     api.getTelemetry().then(applyTelemetry).catch(() => {});
+    api.getIngestRuntimeStatus().then(setRuntimeStatus).catch(() => {});
     api
       .getRecordingFormat()
       .then((fmt) => {
@@ -830,6 +857,18 @@ export default function App() {
           }
         }
         setIngestJobs(jobs);
+      }),
+      api.onIngestRuntimeStatus((next) => {
+        setRuntimeStatus((prev) => {
+          if (prev?.installing && !next.installing) {
+            if (next.ready && !next.error) {
+              toast.success("AI Ingest Engine is ready! Drop in any song to separate stems.");
+            } else if (next.error) {
+              toast.error(`AI Engine setup failed: ${next.error}`);
+            }
+          }
+          return next;
+        });
       }),
       api.onLibraryUpdated(() => refreshLibrary()),
       api.onRecordingsUpdated(() => refreshRecordings()),
@@ -876,6 +915,14 @@ export default function App() {
           hardware={hardware}
           activeIngestCount={activeIngestCount}
           onNotify={notify}
+        />
+
+        <IngestRuntimeBanner
+          status={runtimeStatus}
+          dismissed={runtimeBannerDismissed}
+          onDismiss={() => setRuntimeBannerDismissed(true)}
+          onStartInstall={handleStartRuntimeInstall}
+          onCancelInstall={handleCancelRuntimeInstall}
         />
 
         <main className="flex min-h-0 flex-1 flex-col gap-2.5 overflow-auto p-2.5">
@@ -1011,6 +1058,9 @@ export default function App() {
               recordingFormat={recordingFormat}
               onChangeRecordingFormat={handleChangeRecordingFormat}
               hardware={hardware}
+              runtimeStatus={runtimeStatus}
+              onStartRuntimeInstall={handleStartRuntimeInstall}
+              onCancelRuntimeInstall={handleCancelRuntimeInstall}
               section={settingsSection}
               onChangeSection={setSettingsSection}
               onHardwareChanged={setHardware}

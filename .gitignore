@@ -17,12 +17,24 @@ build/
 target/
 Cargo.lock
 app/src-tauri/gen/
+app/src-tauri/binaries/uv-*
+app/src-tauri/resources/ingest-worker/
 
-# Node / Frontend
+# Node / Frontend / Next.js
 node_modules/
 .vite/
+.next/
+.vercel/
 dist-ssr/
+*.tsbuildinfo
+.env
+.env.*
+!.env.example
 *.local
+
+# Private / WIP Moodboards
+docs/hero-direction-v2.html
+docs/marketing-moodboard.html
 
 # Local Audio / Stem Cache & Runtime DB
 data/

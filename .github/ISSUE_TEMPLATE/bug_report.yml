@@ -1,0 +1,74 @@
+name: Bug Report
+description: Report a crash, audio glitch, ingest issue, or unexpected behavior in MashedUp.
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting an issue! Please fill in the details below to help us reproduce it quickly.
+
+  - type: dropdown
+    id: component
+    attributes:
+      label: Component
+      options:
+        - Desktop App UI (app/)
+        - Real-Time Audio Engine / DSP / Plugins (audio-engine/)
+        - Hardware Controller (Kontrol F1 / DDJ-FLX10 / MIDI)
+        - Python AI Ingest Worker (ingest-worker/)
+        - Sample Packs / Sets / Packs Hub (packs-hub/)
+        - Build / Packaging
+    validations:
+      required: true
+
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: A clear, concise description of the bug.
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Load track / sample ...
+        2. Trigger slot ...
+        3. Observe ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+    validations:
+      required: false
+
+  - type: input
+    id: environment
+    attributes:
+      label: Environment (macOS & Apple Silicon chip)
+      placeholder: "e.g., macOS 15.3, M3 Pro, 36 GB RAM"
+    validations:
+      required: true
+
+  - type: input
+    id: hardware
+    attributes:
+      label: Audio interface & MIDI/HID controllers (if relevant)
+      placeholder: "e.g., Built-in CoreAudio / Pioneer DDJ-FLX10 / 2× NI Traktor Kontrol F1"
+    validations:
+      required: false
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant logs or screenshots
+      description: Paste any terminal output, crash logs, or `mashedup-ingest env-check` output.
+      render: shell
+    validations:
+      required: false

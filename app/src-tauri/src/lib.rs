@@ -6,6 +6,7 @@ pub mod hardware;
 pub mod ingest;
 pub mod library_files;
 pub mod power;
+pub mod runtime;
 pub mod sample_clips;
 pub mod sample_daw;
 pub mod sample_packs;
@@ -24,11 +25,13 @@ use crate::db::{LibraryStore, MashupSceneDto};
 use crate::hardware::HardwareManager;
 use crate::ingest::IngestManager;
 use crate::power::{telemetry_requires_display_awake, DisplayAwakeManager};
+use crate::runtime::{IngestRuntimeManager, RuntimePaths};
 
 pub struct AppState {
     pub store: Arc<LibraryStore>,
     pub engine: Arc<AudioEngine>,
     pub ingest: Arc<IngestManager>,
+    pub runtime: Arc<IngestRuntimeManager>,
     pub hardware: Arc<HardwareManager>,
     pub display_awake: Arc<DisplayAwakeManager>,
     pub scenes: Arc<Mutex<Vec<MashupSceneDto>>>,
@@ -48,40 +51,21 @@ fn default_scenes() -> Vec<MashupSceneDto> {
         .collect()
 }
 
-fn resolve_project_root() -> PathBuf {
-    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    // Support running from repo root, `app/`, or `app/src-tauri/`
-    for candidate in [
-        cwd.clone(),
-        cwd.parent().map(PathBuf::from).unwrap_or_else(|| cwd.clone()),
-        cwd.parent()
-            .and_then(|p| p.parent())
-            .map(PathBuf::from)
-            .unwrap_or_else(|| cwd.clone()),
-    ] {
-        if candidate.join("ingest-worker").is_dir() {
-            return candidate;
-        }
-    }
-    cwd
-}
-
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    let project_root = resolve_project_root();
-    let data_dir = project_root.join("data");
-    let db_path = data_dir.join("library.db");
-    let stems_cache_dir = project_root.join("stems_cache");
-    let sample_clips_dir = data_dir.join("sample_clips");
-    let artwork_cache_dir = data_dir.join("artwork_cache");
-    let reports_dir = data_dir.join("reports");
-    let recordings_dir = project_root.join("recordings");
+    let runtime_paths = RuntimePaths::resolve();
+    let _ = runtime_paths.ensure_directories();
 
-    let _ = std::fs::create_dir_all(&data_dir);
-    let _ = std::fs::create_dir_all(&stems_cache_dir);
-    let _ = std::fs::create_dir_all(&sample_clips_dir);
-    let _ = std::fs::create_dir_all(&artwork_cache_dir);
-    let _ = std::fs::create_dir_all(&recordings_dir);
+    let db_path = runtime_paths.db_path.clone();
+    let stems_cache_dir = runtime_paths.stems_cache_dir.clone();
+    let sample_clips_dir = runtime_paths.sample_clips_dir.clone();
+    let artwork_cache_dir = runtime_paths.artwork_cache_dir.clone();
+    let reports_dir = runtime_paths.reports_dir.clone();
+    let recordings_dir = runtime_paths.recordings_dir.clone();
+    let worker_bin = runtime_paths.worker_bin.clone();
+    let is_bundled = runtime_paths.is_bundled;
+
+    let runtime = Arc::new(IngestRuntimeManager::new(runtime_paths));
 
     let store = Arc::new(
         LibraryStore::open(db_path.clone()).expect("Failed to initialize MashedUp SQLite database"),
@@ -96,7 +80,8 @@ pub fn run() {
     let engine = Arc::new(AudioEngine::new(routing));
     let scenes = Arc::new(Mutex::new(default_scenes()));
     let ingest = Arc::new(IngestManager::new(
-        &project_root,
+        worker_bin,
+        is_bundled,
         db_path,
         stems_cache_dir.clone(),
         sample_clips_dir.clone(),
@@ -116,6 +101,7 @@ pub fn run() {
     let artwork_protocol_dir = artwork_cache_dir.clone();
     let store_for_setup = Arc::clone(&store);
     let ingest_for_setup = Arc::clone(&ingest);
+    let runtime_for_setup = Arc::clone(&runtime);
     let engine_for_prune = Arc::clone(&engine);
     let stems_for_prune = stems_cache_dir.clone();
     let clips_for_prune = sample_clips_dir.clone();
@@ -124,6 +110,7 @@ pub fn run() {
         store,
         engine: Arc::clone(&engine),
         ingest,
+        runtime,
         hardware: Arc::clone(&hardware),
         display_awake: Arc::clone(&display_awake),
         scenes,
@@ -180,7 +167,7 @@ pub fn run() {
             }
 
             // Quietly pre-populate djay Pro BPM / Camelot Key / Beatgrid cache once if empty
-            if store_for_setup.djay_file_cache_count() == 0 {
+            if store_for_setup.djay_file_cache_count() == 0 && runtime_for_setup.is_worker_ready() {
                 let ingest_bg = Arc::clone(&ingest_for_setup);
                 let handle_bg = handle.clone();
                 thread::Builder::new()
@@ -361,6 +348,9 @@ pub fn run() {
             commands::delete_track,
             commands::enqueue_ingest,
             commands::get_ingest_jobs,
+            commands::get_ingest_runtime_status,
+            commands::install_ingest_runtime,
+            commands::cancel_ingest_runtime_install,
             commands::seed_demo_library,
             commands::import_djay_beatgrids,
             commands::get_ai_selector_settings,

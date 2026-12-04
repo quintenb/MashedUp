@@ -7,6 +7,7 @@ name = "mashedup-ingest"
 version = "0.1.0"
 description = "Offline Apple Silicon AI ingest and smart auto-loop extraction worker for MashedUp"
 readme = "README.md"
+license = { text = "MIT" }
 requires-python = ">=3.11,<3.13"
 dependencies = [
     "all-in-one-infer>=3.1,<4",
@@ -16,7 +17,6 @@ dependencies = [
     "demucs-mlx>=1.6.0",
     "librosa>=0.10.2",
     "mlx-whisper>=0.4.0",
-    "mutagen>=1.47.0",
     "numpy>=1.26.0",
     "pyloudnorm>=0.1.1",
     "requests>=2.31.0",
@@ -24,6 +24,7 @@ dependencies = [
     "scikit-learn>=1.5.0",
     "scipy>=1.13.0",
     "soundfile>=0.12.1",
+    "tinytag>=2.0.0",
     "typer>=0.12.0",
 ]
 

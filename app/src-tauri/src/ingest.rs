@@ -280,13 +280,23 @@ struct PersistentWorker {
     stderr_state: Arc<Mutex<WorkerStderrState>>,
 }
 
+fn missing_worker_error(worker_bin: &Path, is_bundled: bool) -> anyhow::Error {
+    if is_bundled {
+        anyhow::anyhow!(
+            "AI Ingest Engine is not installed yet. Click \"Set Up AI Engine\" in the top banner or Settings → Stem Separation to install it."
+        )
+    } else {
+        anyhow::anyhow!(
+            "Python ingest worker not found at {:?}. Run `uv pip install -e .` inside `ingest-worker/` (or click \"Set Up AI Engine\" in Settings → Stem Separation).",
+            worker_bin
+        )
+    }
+}
+
 impl PersistentWorker {
-    fn spawn(worker_bin: &Path) -> Result<Self> {
+    fn spawn(worker_bin: &Path, is_bundled: bool) -> Result<Self> {
         if !worker_bin.is_file() {
-            anyhow::bail!(
-                "Python ingest worker not found at {:?}. Run `uv pip install -e .` inside `ingest-worker/`.",
-                worker_bin
-            );
+            return Err(missing_worker_error(worker_bin, is_bundled));
         }
 
         let mut child = Command::new(worker_bin)
@@ -295,6 +305,7 @@ impl PersistentWorker {
             .arg(PERSISTENT_WORKER_IDLE_TIMEOUT_SEC.to_string())
             .arg("--parent-pid")
             .arg(std::process::id().to_string())
+            .env("PATH", crate::runtime::augmented_path_env(Some(worker_bin)))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -547,6 +558,7 @@ pub struct IngestManager {
     prepare_gen: Arc<AtomicU64>,
     active_prepare_pid: Arc<Mutex<Option<u32>>>,
     worker_bin: PathBuf,
+    is_bundled: bool,
     db_path: PathBuf,
     stems_cache_dir: PathBuf,
     sample_clips_dir: PathBuf,
@@ -556,8 +568,10 @@ pub struct IngestManager {
 }
 
 impl IngestManager {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
-        project_root: &Path,
+        worker_bin: PathBuf,
+        is_bundled: bool,
         db_path: PathBuf,
         stems_cache_dir: PathBuf,
         sample_clips_dir: PathBuf,
@@ -565,12 +579,6 @@ impl IngestManager {
         store: Arc<LibraryStore>,
         engine: Arc<AudioEngine>,
     ) -> Self {
-        let worker_bin = project_root
-            .join("ingest-worker")
-            .join(".venv")
-            .join("bin")
-            .join("mashedup-ingest");
-
         Self {
             state: Arc::new(Mutex::new(QueueState {
                 jobs: Vec::new(),
@@ -581,12 +589,21 @@ impl IngestManager {
             prepare_gen: Arc::new(AtomicU64::new(0)),
             active_prepare_pid: Arc::new(Mutex::new(None)),
             worker_bin,
+            is_bundled,
             db_path,
             stems_cache_dir,
             sample_clips_dir,
             reports_dir,
             store,
             engine,
+        }
+    }
+
+    /// Shut down any warm persistent Python worker (e.g., before reinstalling/updating the venv).
+    pub fn shutdown_persistent_worker(&self) {
+        self.cancel_prepare();
+        if let Ok(mut guard) = self.persistent_worker.lock() {
+            *guard = None;
         }
     }
 
@@ -617,6 +634,7 @@ impl IngestManager {
         let active_prepare_pid = Arc::clone(&self.active_prepare_pid);
         let persistent_worker = Arc::clone(&self.persistent_worker);
         let worker_bin = self.worker_bin.clone();
+        let is_bundled = self.is_bundled;
         let db_path = self.db_path.clone();
         let stems_dir = self.stems_cache_dir.clone();
         let sample_clips_dir = self.sample_clips_dir.clone();
@@ -661,7 +679,7 @@ impl IngestManager {
                 let alive = guard.as_mut().map(|w| w.is_alive()).unwrap_or(false);
                 if !alive {
                     *guard = None;
-                    match PersistentWorker::spawn(&worker_bin) {
+                    match PersistentWorker::spawn(&worker_bin, is_bundled) {
                         Ok(w) => *guard = Some(w),
                         Err(err) => {
                             if prepare_gen.load(Ordering::SeqCst) == gen {
@@ -893,13 +911,11 @@ impl IngestManager {
         import_key: bool,
     ) -> Result<DjayImportSummaryDto> {
         if !self.worker_bin.is_file() {
-            anyhow::bail!(
-                "Python ingest worker not found at {:?}. Run `uv pip install -e .` inside `ingest-worker/`.",
-                self.worker_bin
-            );
+            return Err(missing_worker_error(&self.worker_bin, self.is_bundled));
         }
 
         let mut cmd = Command::new(&self.worker_bin);
+        cmd.env("PATH", crate::runtime::augmented_path_env(Some(&self.worker_bin)));
         cmd.arg("import-djay")
             .arg("--db")
             .arg(&self.db_path)
@@ -934,13 +950,11 @@ impl IngestManager {
         model: &str,
     ) -> Result<OpenRouterTestResultDto> {
         if !self.worker_bin.is_file() {
-            anyhow::bail!(
-                "Python ingest worker not found at {:?}. Run `uv pip install -e .` inside `ingest-worker/`.",
-                self.worker_bin
-            );
+            return Err(missing_worker_error(&self.worker_bin, self.is_bundled));
         }
 
         let mut cmd = Command::new(&self.worker_bin);
+        cmd.env("PATH", crate::runtime::augmented_path_env(Some(&self.worker_bin)));
         cmd.arg("test-openrouter")
             .arg("--db")
             .arg(&self.db_path)
@@ -972,13 +986,11 @@ impl IngestManager {
     /// Test LALAL.AI license key & query remaining processing minutes.
     pub fn test_lalalai(&self, api_key: &str) -> Result<LalalAiTestResultDto> {
         if !self.worker_bin.is_file() {
-            anyhow::bail!(
-                "Python ingest worker not found at {:?}. Run `uv pip install -e .` inside `ingest-worker/`.",
-                self.worker_bin
-            );
+            return Err(missing_worker_error(&self.worker_bin, self.is_bundled));
         }
 
         let mut cmd = Command::new(&self.worker_bin);
+        cmd.env("PATH", crate::runtime::augmented_path_env(Some(&self.worker_bin)));
         cmd.arg("test-lalalai")
             .arg("--db")
             .arg(&self.db_path)
@@ -1008,13 +1020,11 @@ impl IngestManager {
     /// Test Music.ai API key & list available stem separation workflows.
     pub fn test_musicai(&self, api_key: &str, workflow: &str) -> Result<MusicAiTestResultDto> {
         if !self.worker_bin.is_file() {
-            anyhow::bail!(
-                "Python ingest worker not found at {:?}. Run `uv pip install -e .` inside `ingest-worker/`.",
-                self.worker_bin
-            );
+            return Err(missing_worker_error(&self.worker_bin, self.is_bundled));
         }
 
         let mut cmd = Command::new(&self.worker_bin);
+        cmd.env("PATH", crate::runtime::augmented_path_env(Some(&self.worker_bin)));
         cmd.arg("test-musicai")
             .arg("--db")
             .arg(&self.db_path)
@@ -1052,13 +1062,11 @@ impl IngestManager {
         model_override: Option<&str>,
     ) -> Result<ReselectTrackResultDto> {
         if !self.worker_bin.is_file() {
-            anyhow::bail!(
-                "Python ingest worker not found at {:?}. Run `uv pip install -e .` inside `ingest-worker/`.",
-                self.worker_bin
-            );
+            return Err(missing_worker_error(&self.worker_bin, self.is_bundled));
         }
 
         let mut cmd = Command::new(&self.worker_bin);
+        cmd.env("PATH", crate::runtime::augmented_path_env(Some(&self.worker_bin)));
         cmd.arg("reselect")
             .arg(track_id)
             .arg("--db")
@@ -1160,6 +1168,7 @@ impl IngestManager {
             let state = Arc::clone(&self.state);
             let persistent_worker = Arc::clone(&self.persistent_worker);
             let worker_bin = self.worker_bin.clone();
+            let is_bundled = self.is_bundled;
             let db_path = self.db_path.clone();
             let stems_dir = self.stems_cache_dir.clone();
             let sample_clips_dir = self.sample_clips_dir.clone();
@@ -1213,6 +1222,7 @@ impl IngestManager {
                         let result = run_via_persistent_or_fallback(
                             &persistent_worker,
                             &worker_bin,
+                            is_bundled,
                             &file_path,
                             &db_path,
                             &stems_dir,
@@ -1314,6 +1324,7 @@ fn expand_audio_paths(inputs: &[String]) -> Vec<PathBuf> {
 fn run_via_persistent_or_fallback(
     worker_slot: &Arc<Mutex<Option<PersistentWorker>>>,
     worker_bin: &Path,
+    is_bundled: bool,
     audio_path: &str,
     db_path: &Path,
     stems_dir: &Path,
@@ -1327,12 +1338,13 @@ fn run_via_persistent_or_fallback(
     let alive = guard.as_mut().map(|w| w.is_alive()).unwrap_or(false);
     if !alive {
         *guard = None;
-        match PersistentWorker::spawn(worker_bin) {
+        match PersistentWorker::spawn(worker_bin, is_bundled) {
             Ok(w) => *guard = Some(w),
             Err(_) => {
                 drop(guard);
                 return run_python_ingest(
                     worker_bin,
+                    is_bundled,
                     audio_path,
                     db_path,
                     stems_dir,
@@ -1366,6 +1378,7 @@ fn run_via_persistent_or_fallback(
 #[allow(clippy::too_many_arguments)]
 fn run_python_ingest(
     worker_bin: &Path,
+    is_bundled: bool,
     audio_path: &str,
     db_path: &Path,
     stems_dir: &Path,
@@ -1376,13 +1389,11 @@ fn run_python_ingest(
     on_line: impl FnMut(&str) + Send + 'static,
 ) -> Result<()> {
     if !worker_bin.is_file() {
-        anyhow::bail!(
-            "Python ingest worker not found at {:?}. Run `uv pip install -e .` inside `ingest-worker/`.",
-            worker_bin
-        );
+        return Err(missing_worker_error(worker_bin, is_bundled));
     }
 
     let mut cmd = Command::new(worker_bin);
+    cmd.env("PATH", crate::runtime::augmented_path_env(Some(worker_bin)));
     cmd.arg("analyze")
         .arg(audio_path)
         .arg("--db")

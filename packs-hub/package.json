@@ -2,6 +2,12 @@
   "name": "mashedup-packs-hub",
   "version": "0.1.0",
   "private": true,
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/quintenb/MashedUp.git",
+    "directory": "packs-hub"
+  },
   "scripts": {
     "dev": "next dev -p 3090",
     "build": "next build",

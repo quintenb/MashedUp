@@ -28,6 +28,7 @@ import type {
   HubSetDetailDto,
   HubSetSummary,
   IngestJobDto,
+  IngestRuntimeStatusDto,
   LalalAiTestResultDto,
   LaneMode,
   LibraryRowDto,
@@ -354,6 +355,11 @@ export const api = {
       quickMode: options?.quickMode ?? false,
     }),
   getIngestJobs: () => invoke<IngestJobDto[]>("get_ingest_jobs"),
+  getIngestRuntimeStatus: () => invoke<IngestRuntimeStatusDto>("get_ingest_runtime_status"),
+  installIngestRuntime: (force = false) =>
+    invoke<IngestRuntimeStatusDto>("install_ingest_runtime", { force }),
+  cancelIngestRuntimeInstall: () =>
+    invoke<IngestRuntimeStatusDto>("cancel_ingest_runtime_install"),
   seedDemoLibrary: () => invoke<number>("seed_demo_library"),
   importDjayBeatgrids: (trackId?: string | null, importKey = true) =>
     invoke<DjayImportSummaryDto>("import_djay_beatgrids", {
@@ -765,6 +771,10 @@ export const api = {
     listen<LiveMeterFrame>("mashedup://meters", (e) => cb(e.payload)),
   onIngestUpdate: (cb: (jobs: IngestJobDto[]) => void): Promise<UnlistenFn> =>
     listen<IngestJobDto[]>("mashedup://ingest-update", (e) => cb(e.payload)),
+  onIngestRuntimeStatus: (
+    cb: (status: IngestRuntimeStatusDto) => void
+  ): Promise<UnlistenFn> =>
+    listen<IngestRuntimeStatusDto>("mashedup://ingest-runtime-status", (e) => cb(e.payload)),
   onLibraryUpdated: (cb: () => void): Promise<UnlistenFn> =>
     listen<boolean>("mashedup://library-updated", () => cb()),
   onRecordingsUpdated: (cb: () => void): Promise<UnlistenFn> =>

@@ -10,9 +10,9 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import librosa
-import mutagen
 import numpy as np
 import soundfile as sf
+from tinytag import TinyTag
 
 
 @dataclass(slots=True)
@@ -36,7 +36,7 @@ def compute_track_id(audio_path: Path) -> str:
 
 
 def read_audio_metadata(audio_path: Path) -> AudioMetadata:
-    """Read title, artist, duration, sample rate, and channels using mutagen + soundfile/librosa."""
+    """Read title, artist, duration, sample rate, and channels using tinytag + soundfile/librosa."""
     title = audio_path.stem
     artist: str | None = None
     duration_sec = 0.0
@@ -44,19 +44,17 @@ def read_audio_metadata(audio_path: Path) -> AudioMetadata:
     channels = 2
 
     try:
-        m = mutagen.File(str(audio_path), easy=True)
-        if m is not None:
-            if m.tags:
-                t_val = m.tags.get("title")
-                a_val = m.tags.get("artist")
-                if t_val:
-                    title = str(t_val[0]).strip() or title
-                if a_val:
-                    artist = str(a_val[0]).strip() or None
-            if getattr(m, "info", None) is not None:
-                duration_sec = float(getattr(m.info, "length", 0.0) or 0.0)
-                sample_rate = int(getattr(m.info, "sample_rate", sample_rate) or sample_rate)
-                channels = int(getattr(m.info, "channels", channels) or channels)
+        tag = TinyTag.get(str(audio_path))
+        if tag.title:
+            title = str(tag.title).strip() or title
+        if tag.artist:
+            artist = str(tag.artist).strip() or None
+        if tag.duration:
+            duration_sec = float(tag.duration)
+        if tag.samplerate:
+            sample_rate = int(tag.samplerate)
+        if tag.channels:
+            channels = int(tag.channels)
     except Exception:
         pass
 

@@ -1,0 +1,44 @@
+name: Feature Request
+description: Propose a new feature, hardware controller mapping, DSP module, or workflow improvement.
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - Live Performance / Sample Bank
+        - DSP / Superknobs / Beat FX
+        - AU / VST3 Plugins & MIDI Instruments
+        - Hardware Controller Support (HID / MIDI)
+        - AI Ingest & Loop Extraction
+        - Prep / Sample / MIDI Editor
+        - Sample Packs & Sets / Packs Hub
+        - Other
+    validations:
+      required: true
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or musical workflow
+      description: What live DJ/mashup workflow or pain point does this address?
+    validations:
+      required: true
+
+  - type: textarea
+    id: solution
+    attributes:
+      label: Proposed solution
+      description: Describe how you'd like this to work.
+    validations:
+      required: true
+
+  - type: textarea
+    id: context
+    attributes:
+      label: Additional context
+      description: References, controller specs, mockups, or alternatives considered.
+    validations:
+      required: false

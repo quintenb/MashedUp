@@ -1456,6 +1456,33 @@ pub fn get_ingest_jobs(state: State<'_, AppState>) -> Vec<IngestJobDto> {
 }
 
 #[tauri::command]
+pub fn get_ingest_runtime_status(
+    state: State<'_, AppState>,
+) -> crate::runtime::IngestRuntimeStatusDto {
+    state.runtime.status()
+}
+
+#[tauri::command]
+pub fn install_ingest_runtime(
+    state: State<'_, AppState>,
+    app: AppHandle,
+    force: Option<bool>,
+) -> Result<crate::runtime::IngestRuntimeStatusDto, String> {
+    state
+        .runtime
+        .start_install(app, Arc::clone(&state.ingest), force.unwrap_or(false))
+        .map_err(err_str)
+}
+
+#[tauri::command]
+pub fn cancel_ingest_runtime_install(
+    state: State<'_, AppState>,
+    app: AppHandle,
+) -> crate::runtime::IngestRuntimeStatusDto {
+    state.runtime.cancel_install(&app)
+}
+
+#[tauri::command]
 pub async fn seed_demo_library(state: State<'_, AppState>) -> Result<usize, String> {
     let store = Arc::clone(&state.store);
     let stems_cache_dir = state.stems_cache_dir.clone();

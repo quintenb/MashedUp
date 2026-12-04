@@ -1522,6 +1522,22 @@ export interface IngestJobDto {
   message: string;
 }
 
+export interface IngestRuntimeStatusDto {
+  ready: boolean;
+  installing: boolean;
+  stage: "ready" | "missing" | "installing" | "error";
+  progress_message: string;
+  error: string | null;
+  is_bundled: boolean;
+  uv_available: boolean;
+  worker_source_available: boolean;
+  ffmpeg_available: boolean;
+  needs_update: boolean;
+  worker_bin_path: string;
+  data_dir_path: string;
+  recordings_dir_path: string;
+}
+
 export interface DjayImportTrackResultDto {
   track_id: string;
   title: string;
